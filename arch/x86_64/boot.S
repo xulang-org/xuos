@@ -373,7 +373,13 @@ syscall_entry_asm:
     je .Lsys_exit
     cmpq $0x2000001, %rcx   /* macOS Darwin SYS_EXIT */
     je .Lsys_exit
+    cmpq $0x3000000, %rcx   /* XuCore Native XU_SYS_EXIT */
+    je .Lsys_exit
+    cmpq $0x4000001, %rcx   /* Windows Bridge ExitProcess */
+    je .Lsys_exit
 
+    cmpq $0x3000000, %rcx   /* XuCore Native & Windows Bridge syscalls return raw RAX */
+    jae .Lsys_ret_linux
     cmpq $0x2000000, %rcx
     jb .Lsys_ret_linux
     /* macOS Darwin BSD syscall: CF=0 on success, CF=1 & rax=errno on -4095..-1 */

@@ -1,0 +1,256 @@
+@main
+$freestanding
+
+// Pure-Xu Ring 3 Native XuCore Guest Program (/bin/xucore_native.elf).
+// Uses ONLY XuCore Native Syscalls (0x03000000+) — zero Linux or Darwin syscalls!
+
+#core/arch
+
+const XU_SYS_EXIT = 0x03000000u64
+const XU_SYS_INFO = 0x03000001u64
+const XU_SYS_CLOCK_NOW = 0x03000002u64
+const XU_SYS_HANDLE_DUP = 0x03000010u64
+const XU_SYS_HANDLE_CLOSE = 0x03000011u64
+const XU_SYS_VMO_CREATE = 0x03000020u64
+const XU_SYS_VMO_CLONE_COW = 0x03000021u64
+const XU_SYS_VMAR_MAP = 0x03000022u64
+const XU_SYS_CHAN_CREATE = 0x03000030u64
+const XU_SYS_CHAN_SEND = 0x03000031u64
+const XU_SYS_CHAN_RECV = 0x03000032u64
+const XU_SYS_WAITSET_CREATE = 0x03000040u64
+const XU_SYS_WAITSET_BIND = 0x03000041u64
+const XU_SYS_WAITSET_POLL = 0x03000042u64
+
+const XUCORE_INFO_MAGIC = 0x313045524F435558u64
+const RIGHT_READ = u64(1)
+const RIGHT_WRITE = u64(2)
+const RIGHT_MAP = u64(16)
+const SIG_READABLE = u32(1)
+const KERR_ACCESS_DENIED = 0xFFFFFFFFFFFFFFFCu64 // -4
+const XEX_START_MAGIC = 0x5452415453584558u64
+
+extern "C" fn xucore_syscall5(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 = "xucore_syscall5_asm"
+
+@naked
+@export("xucore_syscall5_asm")
+pub fn xucore_syscall5_asm() {
+    unsafe {
+        // mov rax,rdi ; mov rdi,rsi ; mov rsi,rdx ; mov rdx,rcx ; mov r10,r8 ; mov r8,r9 ; syscall ; ret
+        asm(".byte 0x48, 0x89, 0xF8, 0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4D, 0x89, 0xC2, 0x4D, 0x89, 0xC8, 0x0F, 0x05, 0xC3")
+    }
+}
+
+@repr("C")
+struct XuSysInfoUser {
+    magic u64
+    version u64
+    ticks u64
+    free_frames u64
+    active_procs u64
+    active_chans u64
+}
+
+@repr("C")
+struct WaitEventUser {
+    key u64
+    signals u32
+    pending u32
+}
+
+static tx_msg [16]u8 = "XUOS-NATIVE-CSP!"
+static $sys_info XuSysInfoUser
+static $chan_pair [2]i32
+static $rx_buf [32]u8
+static $rx_meta [3]u64
+static $ws_evs [4]WaitEventUser
+
+@noreturn
+fn fail_xu(code u64) {
+    _ := arch.syscall1(XU_SYS_EXIT, code)
+    while true {
+        arch.pause()
+    }
+}
+
+@repr("C")
+struct XexStartInfoUser {
+    magic u64
+    abi_version u32
+    pid u32
+    load_bias u64
+    tls_base u64
+    bootstrap_chan_h u64
+    cap_count u32
+    pad u32
+    cap_handles [16]u64
+    sysinfo_ro_va u64
+}
+
+@export("_start")
+@noreturn
+pub fn user_start(start_info_ptr u64) {
+    unsafe {
+        // When launched as a native .xex / .xapp executable, kernel hands off XexStartInfo* in RDI.
+        if start_info_ptr >= 0x0000008000000000u64 {
+            si := start_info_ptr as *raw XexStartInfoUser
+            if (*si).magic != XEX_START_MAGIC {
+                fail_xu(u64(50))
+            }
+            if (*si).abi_version != u32(1) {
+                fail_xu(u64(51))
+            }
+            if (*si).load_bias < 0x0000555500000000u64 || (*si).load_bias >= 0x0000555600000000u64 {
+                fail_xu(u64(52))
+            }
+            if (*si).tls_base != 0x000000800EE00000u64 {
+                fail_xu(u64(53))
+            }
+            // Verify pre-granted bootstrap XuChannel message ("XEX-BOOT-CAP-OK!")
+            if (*si).bootstrap_chan_h != u64(0) {
+                if xucore_syscall5(XU_SYS_CHAN_RECV, (*si).bootstrap_chan_h, (($&rx_buf[0]) as *raw u8) as u64, u64(32), (($&rx_meta[0]) as *raw u64) as u64, u64(0)) != u64(0) {
+                    fail_xu(u64(54))
+                }
+                if rx_meta[0] != u64(0x58455831) || rx_meta[1] != u64(16) {
+                    fail_xu(u64(55))
+                }
+                if rx_buf[0] != u8(88) || rx_buf[1] != u8(69) || rx_buf[15] != u8(33) {
+                    fail_xu(u64(56))
+                }
+            }
+            // Verify pre-granted .xapp capability handle is RO-enforced (write dup denied, RO map OK)
+            if (*si).cap_count > u32(0) {
+                cap_h := (*si).cap_handles[0]
+                if arch.syscall2(XU_SYS_HANDLE_DUP, cap_h, RIGHT_READ | RIGHT_WRITE) != KERR_ACCESS_DENIED {
+                    fail_xu(u64(57))
+                }
+                cap_va := arch.syscall3(XU_SYS_VMAR_MAP, cap_h, u64(0), RIGHT_READ | RIGHT_MAP)
+                if cap_va < 0x0000008010000000u64 {
+                    fail_xu(u64(58))
+                }
+                cap_word := *(cap_va as *raw u64)
+                if (cap_word & 0xFFFFFFFFFFFFFF00u64) != 0x5841505043415000u64 {
+                    fail_xu(u64(59))
+                }
+            }
+        }
+
+        // 1. XU_SYS_INFO & XU_SYS_CLOCK_NOW
+        if arch.syscall1(XU_SYS_INFO, (($&sys_info) as *raw XuSysInfoUser) as u64) != u64(0) {
+            fail_xu(u64(10))
+        }
+        if sys_info.magic != XUCORE_INFO_MAGIC || sys_info.version != u64(1) || sys_info.free_frames == u64(0) {
+            fail_xu(u64(11))
+        }
+        t0 := arch.syscall1(XU_SYS_CLOCK_NOW, u64(0))
+        if t0 < sys_info.ticks {
+            fail_xu(u64(12))
+        }
+
+        // 2. Create VMO, map RW in Ring 3, write directly to Ring 3 memory
+        vmo_h := arch.syscall1(XU_SYS_VMO_CREATE, u64(1))
+        if vmo_h == u64(0) || vmo_h >= 0xFFFFFFFFFFFF0000u64 {
+            fail_xu(u64(20))
+        }
+        va_rw := arch.syscall3(XU_SYS_VMAR_MAP, vmo_h, u64(0), RIGHT_READ | RIGHT_WRITE | RIGHT_MAP)
+        if va_rw < 0x0000008010000000u64 {
+            fail_xu(u64(21))
+        }
+        *(va_rw as *raw u64) = 0x58554F53CAFEBABEu64
+        *((va_rw + u64(8)) as *raw u64) = 0x1122334455667788u64
+
+        // 3. Capability attenuation via XU_SYS_HANDLE_DUP: strip RIGHT_WRITE, verify write map denied!
+        vmo_ro := arch.syscall2(XU_SYS_HANDLE_DUP, vmo_h, RIGHT_READ | RIGHT_MAP)
+        if vmo_ro == u64(0) || vmo_ro >= 0xFFFFFFFFFFFF0000u64 {
+            fail_xu(u64(22))
+        }
+        if arch.syscall3(XU_SYS_VMAR_MAP, vmo_ro, u64(0), RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) != KERR_ACCESS_DENIED {
+            fail_xu(u64(23))
+        }
+        // Privilege escalation attempt must also be denied!
+        if arch.syscall2(XU_SYS_HANDLE_DUP, vmo_ro, RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) != KERR_ACCESS_DENIED {
+            fail_xu(u64(24))
+        }
+
+        // 4. Create native XuChannel pair + WaitSet & bind peer endpoint
+        if arch.syscall1(XU_SYS_CHAN_CREATE, (($&chan_pair[0]) as *raw i32) as u64) != u64(0) {
+            fail_xu(u64(30))
+        }
+        ep_a := u64(chan_pair[0])
+        ep_b := u64(chan_pair[1])
+
+        ws_h := arch.syscall1(XU_SYS_WAITSET_CREATE, u64(0))
+        if ws_h == u64(0) || ws_h >= 0xFFFFFFFFFFFF0000u64 {
+            fail_xu(u64(31))
+        }
+        if xucore_syscall5(XU_SYS_WAITSET_BIND, ws_h, ep_b, u64(SIG_READABLE), u64(9001), u64(0)) != u64(0) {
+            fail_xu(u64(32))
+        }
+
+        // 5. Send inline payload + zero-copy VMO handle over XuChannel A -> B
+        rc_tx := xucore_syscall5(
+            XU_SYS_CHAN_SEND,
+            ep_a,
+            u64(4242),
+            ((&tx_msg[0]) as *raw u8) as u64,
+            u64(16),
+            vmo_h
+        )
+        if rc_tx != u64(0) {
+            fail_xu(u64(33))
+        }
+
+        // 6. WaitSet poll must immediately wake key 9001 with SIG_READABLE
+        n_ev := arch.syscall3(XU_SYS_WAITSET_POLL, ws_h, (($&ws_evs[0]) as *raw WaitEventUser) as u64, u64(4))
+        if n_ev != u64(1) || ws_evs[0].key != u64(9001) || (ws_evs[0].signals & SIG_READABLE) == u32(0) {
+            fail_xu(u64(34))
+        }
+
+        // 7. Receive inline payload + transferred VMO handle on B, map it RO, verify zero-copy shared bytes!
+        rc_rx := xucore_syscall5(
+            XU_SYS_CHAN_RECV,
+            ep_b,
+            (($&rx_buf[0]) as *raw u8) as u64,
+            u64(32),
+            (($&rx_meta[0]) as *raw u64) as u64,
+            u64(0)
+        )
+        if rc_rx != u64(0) {
+            fail_xu(u64(35))
+        }
+        if rx_meta[0] != u64(4242) || rx_meta[1] != u64(16) || rx_meta[2] == u64(0) {
+            fail_xu(u64(36))
+        }
+        if rx_buf[0] != u8(88) || rx_buf[1] != u8(85) || rx_buf[15] != u8(33) {
+            fail_xu(u64(37))
+        }
+
+        rx_vmo_h := rx_meta[2]
+        va_rx := arch.syscall3(XU_SYS_VMAR_MAP, rx_vmo_h, u64(0), RIGHT_READ | RIGHT_MAP)
+        if va_rx < 0x0000008010000000u64 || va_rx == va_rw {
+            fail_xu(u64(38))
+        }
+        if *(va_rx as *raw u64) != 0x58554F53CAFEBABEu64 || *((va_rx + u64(8)) as *raw u64) != 0x1122334455667788u64 {
+            fail_xu(u64(39))
+        }
+
+        // Mutate via va_rw -> immediately visible through zero-copy va_rx!
+        *(va_rw as *raw u64) = 0xFEEDFACE00000001u64
+        if *(va_rx as *raw u64) != 0xFEEDFACE00000001u64 {
+            fail_xu(u64(40))
+        }
+
+        // Close one handle explicitly; remaining handles are auto-reclaimed on XU_SYS_EXIT!
+        if arch.syscall1(XU_SYS_HANDLE_CLOSE, vmo_ro) != u64(0) {
+            fail_xu(u64(41))
+        }
+    }
+
+    _ := arch.syscall1(XU_SYS_EXIT, u64(0))
+    while true {
+        arch.pause()
+    }
+}
+
+fn main() int {
+    << 0
+}

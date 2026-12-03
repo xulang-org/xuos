@@ -1,0 +1,323 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Multi-Process Model (XuProcess):
+// Each process owns an isolated AddressSpace (4-level PML4), a capability HandleTable,
+// and an explicit Personality binding (Native XuCore, or Linux/macOS/Windows functional bridge).
+
+#core/mem
+#core/sync
+
+pub const PROC_MAX = 32
+pub const PROC_NAME_MAX = 24
+
+// Process execution personalities
+pub const PERSONALITY_XUCORE = u8(0)
+pub const PERSONALITY_LINUX = u8(1)
+pub const PERSONALITY_MACOS = u8(2)
+pub const PERSONALITY_WINDOWS = u8(3)
+
+// Process lifecycle states
+pub const PROC_UNUSED = u8(0)
+pub const PROC_ALIVE = u8(1)
+pub const PROC_EXITED = u8(2)
+
+pub const PROC_DEFAULT_MMAP_BASE = 0x0000008010000000u64
+
+@repr("C")
+struct ProcessSlot {
+    state u8
+    personality u8
+    name_len u8
+    pad0 u8
+    pid u32
+    parent_pid u32
+    handle_table_id u32
+    pml4 u64
+    mmap_cursor u64
+    tls_base u64
+    exit_code i64
+    live_tasks u32
+    pad1 u32
+    name [PROC_NAME_MAX]u8
+}
+
+static $g_proc_lock sync.IrqSpinlock
+static $g_procs [PROC_MAX]ProcessSlot
+static $g_next_pid u32 = u32(1)
+static $g_proc_active_count u32 = u32(0)
+
+pub fn process_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_procs[0]) as *raw ProcessSlot) as *raw u8, u8(0), sizeof([PROC_MAX]ProcessSlot))
+        g_proc_lock = sync.irq_spinlock_new()
+        g_next_pid = u32(1)
+        g_proc_active_count = u32(0)
+    }
+}
+
+pub fn proc_active_count() u32 {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        << g_proc_active_count
+    }
+}
+
+fn proc_find_slot_locked(pid u32) int {
+    if pid == u32(0) {
+        << -1
+    }
+    unsafe {
+        $i := 0
+        while i < PROC_MAX {
+            if g_procs[i].state != PROC_UNUSED && g_procs[i].pid == pid {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+/// Spawns a new isolated XuProcess with its own RAII AddressSpace and HandleTable.
+/// If any resource allocation fails, RAII destructors reclaim previously acquired objects.
+pub fn proc_spawn(parent_pid u32, personality u8, name *raw u8, name_len int, out_pid *raw u32) int {
+    if (out_pid as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    if personality > PERSONALITY_WINDOWS {
+        << KERR_INVALID_ARG
+    }
+
+    // Acquire AddressSpace and HandleTable via Zero-GC RAII guards first!
+    $aspace := addr_space_create()
+    if !aspace.is_valid() {
+        << KERR_NO_MEM
+    }
+    $ht := handle_table_create()
+    if !ht.is_valid() {
+        // `aspace` drops automatically here!
+        << KERR_NO_SPACE
+    }
+
+    $assigned_pid := u32(0)
+    $slot := -1
+    unsafe {
+        if true {
+            _g := g_proc_lock.acquire()
+            $i := 0
+            while i < PROC_MAX {
+                if g_procs[i].state == PROC_UNUSED {
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+            if slot >= 0 {
+                assigned_pid = g_next_pid
+                g_next_pid += u32(1)
+                if g_next_pid == u32(0) {
+                    g_next_pid = u32(1)
+                }
+                mem.memset((($&g_procs[slot]) as *raw ProcessSlot) as *raw u8, u8(0), sizeof(ProcessSlot))
+                g_procs[slot].state = PROC_ALIVE
+                g_procs[slot].personality = personality
+                g_procs[slot].pid = assigned_pid
+                g_procs[slot].parent_pid = parent_pid
+                g_procs[slot].pml4 = aspace.into_raw()
+                g_procs[slot].handle_table_id = u32(ht.id)
+                ht.id = u64(0) // ownership transferred to ProcessSlot
+                g_procs[slot].mmap_cursor = PROC_DEFAULT_MMAP_BASE
+                g_procs[slot].tls_base = u64(0)
+                g_procs[slot].exit_code = i64(0)
+                g_procs[slot].live_tasks = u32(0)
+                $nlen := name_len
+                if nlen < 0 { nlen = 0 }
+                if nlen > PROC_NAME_MAX - 1 { nlen = PROC_NAME_MAX - 1 }
+                g_procs[slot].name_len = u8(nlen)
+                if nlen > 0 && (name as usize) != usize(0) {
+                    mem.memcpy(($&g_procs[slot].name[0]) as *raw u8, name, nlen)
+                }
+                g_proc_active_count += u32(1)
+            }
+        }
+    }
+    if slot < 0 {
+        // Both `ht` and `aspace` still own their resources and drop deterministically!
+        << KERR_NO_SPACE
+    }
+    unsafe {
+        *out_pid = assigned_pid
+    }
+    << KERR_OK
+}
+
+/// Inserts an owned object (VMO, Channel endpoint, WaitSet) into the process's HandleTable.
+pub fn proc_grant_handle(pid u32, kind u8, obj_id u32, rights u8) int {
+    $ht_id := u32(0)
+    unsafe {
+        if true {
+            _g := g_proc_lock.acquire()
+            slot := proc_find_slot_locked(pid)
+            if slot < 0 || g_procs[slot].state != PROC_ALIVE {
+                << KERR_NOT_FOUND
+            }
+            ht_id = g_procs[slot].handle_table_id
+        }
+    }
+    ht_view := HandleTable{id: u64(ht_id)}
+    h := ht_view.insert(kind, obj_id, rights)
+    // Borrowed view: disarm drop before returning
+    $ht_disarm := ht_view
+    ht_disarm.id = u64(0)
+    << h
+}
+
+/// Resolves a capability handle inside `pid`'s HandleTable.
+pub fn proc_resolve_handle(pid u32, h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+    $ht_id := u32(0)
+    unsafe {
+        if true {
+            _g := g_proc_lock.acquire()
+            slot := proc_find_slot_locked(pid)
+            if slot < 0 || g_procs[slot].state != PROC_ALIVE {
+                << KERR_NOT_FOUND
+            }
+            ht_id = g_procs[slot].handle_table_id
+        }
+    }
+    $ht_view := HandleTable{id: u64(ht_id)}
+    rc := ht_view.resolve(h, want_kind, req_rights, out_obj_id)
+    ht_view.id = u64(0)
+    << rc
+}
+
+/// Returns the process's AddressSpace PML4 physical address, or 0 if not found.
+pub fn proc_pml4(pid u32) u64 {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 {
+            << u64(0)
+        }
+        << g_procs[slot].pml4
+    }
+}
+
+/// Returns the process's Personality (`PERSONALITY_*`), or 255 if not found.
+pub fn proc_personality(pid u32) u8 {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 {
+            << u8(255)
+        }
+        << g_procs[slot].personality
+    }
+}
+
+pub fn proc_inc_tasks(pid u32) bool {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state != PROC_ALIVE {
+            << false
+        }
+        g_procs[slot].live_tasks += u32(1)
+        << true
+    }
+}
+
+pub fn proc_dec_tasks(pid u32) {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot >= 0 && g_procs[slot].live_tasks > u32(0) {
+            g_procs[slot].live_tasks -= u32(1)
+        }
+    }
+}
+
+/// Marks a process exited and deterministically reclaims its HandleTable and AddressSpace.
+pub fn proc_exit(pid u32, code i64) int {
+    $pml4_to_free := u64(0)
+    $ht_to_free := u32(0)
+    unsafe {
+        if true {
+            _g := g_proc_lock.acquire()
+            slot := proc_find_slot_locked(pid)
+            if slot < 0 {
+                << KERR_NOT_FOUND
+            }
+            if g_procs[slot].state == PROC_EXITED {
+                << KERR_OK
+            }
+            g_procs[slot].state = PROC_EXITED
+            g_procs[slot].exit_code = code
+            pml4_to_free = g_procs[slot].pml4
+            ht_to_free = g_procs[slot].handle_table_id
+            g_procs[slot].pml4 = u64(0)
+            g_procs[slot].handle_table_id = u32(0)
+        }
+    }
+    // Reclaim HandleTable first (closes all channels/VMOs), then destroy AddressSpace via RAII!
+    if ht_to_free != u32(0) {
+        _ht_drop := HandleTable{id: u64(ht_to_free)}
+        _ := _ht_drop.is_valid()
+    }
+    if pml4_to_free != u64(0) {
+        _as_drop := AddressSpace{pml4: pml4_to_free}
+        _ := _as_drop.is_valid()
+    }
+    << KERR_OK
+}
+
+/// Reaps an exited process slot and returns its exit code.
+pub fn proc_reap(pid u32, out_code *raw i64) int {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_procs[slot].state != PROC_EXITED {
+            << KERR_WOULD_BLOCK
+        }
+        if (out_code as usize) != usize(0) {
+            *out_code = g_procs[slot].exit_code
+        }
+        mem.memset((($&g_procs[slot]) as *raw ProcessSlot) as *raw u8, u8(0), sizeof(ProcessSlot))
+        if g_proc_active_count > u32(0) {
+            g_proc_active_count -= u32(1)
+        }
+    }
+    << KERR_OK
+}
+
+/// Zero-GC RAII guard for a spawned process: exits and reaps automatically if dropped.
+pub struct OwnedProcess {
+    pub pid u64
+}
+
+pub fn owned_process_wrap(pid u32) OwnedProcess {
+    << OwnedProcess{pid: u64(pid)}
+}
+
+pub fn (p &OwnedProcess) is_valid() bool {
+    << p.pid != u64(0)
+}
+
+pub fn (p $&OwnedProcess) into_raw() u32 {
+    raw := u32(p.pid)
+    p.pid = u64(0)
+    << raw
+}
+
+pub fn (p $&OwnedProcess) drop() {
+    if p.pid != u64(0) {
+        pid := u32(p.pid)
+        p.pid = u64(0)
+        _ := proc_exit(pid, i64(0))
+        _ := proc_reap(pid, 0 as *raw i64)
+    }
+}

@@ -1,0 +1,331 @@
+@main
+
+#os
+#strings
+#time
+#ui/font
+
+// === Standalone XU Browser Ring-3 Process (/bin/xubrowser) ===
+// Runs in its own isolated CR3 address space & heap, launched from Aqua Desktop
+// via /dev/cmd ("run_browser") with startup URL passed through /tmp/browser_url.txt.
+
+fn try_read(path string, fallback string) string {
+    << os.read(path) >>> (err) { << fallback }
+}
+
+fn write_cmd(cmd string) {
+    _ := os.write("/dev/cmd", cmd) >>> (err) { << }
+}
+
+fn read_input_i32(buf &string, off int) int {
+    $v := ((*buf)[off] & 255) |
+          (((*buf)[off + 1] & 255) << 8) |
+          (((*buf)[off + 2] & 255) << 16) |
+          (((*buf)[off + 3] & 255) << 24)
+    if (v & 0x80000000) != 0 { v = v - 0x100000000 }
+    << v
+}
+
+fn try_fd_read(f &os.File, max int) string {
+    << f.read(max) >>> (err) { << "" }
+}
+
+fn drain_input_events(f &os.File) string {
+    $acc := try_fd_read(f, 1024)
+    if acc.len < 1024 { << acc }
+    for extra in 0:3 {
+        more := try_fd_read(f, 1024)
+        if more.len == 0 { <- }
+        acc = acc + more
+        if more.len < 1024 { <- }
+    }
+    << acc
+}
+
+fn try_load_ttf(fstack $&font.FontStack, path string, face_id int) {
+    ttf_raw := try_read(path, "")
+    if ttf_raw.len <= 1000 { << }
+    ttf_bytes := font.bytes_from_string(&ttf_raw)
+    ttf_face := font.parse_ttf(&ttf_bytes, 0, face_id) >>> (err) {
+        println("[UI-DESKTOP] ttf parse err: " + err.msg())
+        <<
+    }
+    _ := fstack.add_face(ttf_face)
+}
+
+pub struct AqDesktop {
+    pub wins []AqWin
+    pub br AqBrowserState
+    pub dark_mode bool
+    pub dirty_y0 int
+    pub dirty_y1 int
+    pub ed_clip string
+    pub last_click_target int
+    pub menu_cache_sig int
+    pub blur_tmp []u32
+    pub win_glass_valid []bool
+    pub hud_msg string
+    pub hud_until int
+    pub dirty bool
+    pub request_exit bool
+}
+
+fn br_host_new() AqDesktop {
+    $ws := []AqWin{}
+    for i in 0:6 {
+        ws.push(AqWin{x: 16, y: 12, w: SW_WIDTH - 32, h: SW_HEIGHT - 24, sx: 16, sy: 12, sw: SW_WIDTH - 32, sh: SW_HEIGHT - 24, min_w: 480, min_h: 320, vis: aq_sel_i(i == 5, 1, 0), zoomed: true})
+    }
+    $gv := [false, false, false, false, false, false]
+    << AqDesktop{
+        wins: ws,
+        br: aq_browser_state_new(false),
+        dark_mode: true,
+        dirty_y0: 0,
+        dirty_y1: SW_HEIGHT,
+        ed_clip: "",
+        last_click_target: 0,
+        menu_cache_sig: 0,
+        blur_tmp: []u32{},
+        win_glass_valid: gv,
+        hud_msg: "",
+        hud_until: 0,
+        dirty: true,
+        request_exit: false
+    }
+}
+
+pub fn (d $&AqDesktop) focus_win(id int) { _ := id }
+pub fn (d $&AqDesktop) reload_files() {}
+pub fn (d $&AqDesktop) restore_win_glass(base *raw u32, id int, x int, y int, w int, h int) {
+    _ := id
+    _ := h
+    hdr_bg := aq_sel_i(d.dark_mode, XU_DARK_ELEVATED, XU_LIGHT_ELEVATED)
+    aq_fill_rrect(base, f64(x), f64(y), f64(w), 38.0, 12.0, hdr_bg, 255)
+    aq_fill_rrect(base, f64(x), f64(y + 24), f64(w), 14.0, 0.0, hdr_bg, 255)
+}
+pub fn (d $&AqDesktop) save_win_glass(base *raw u32, id int, x int, y int, w int, h int) {
+    _ := base
+    _ := id
+    _ := x
+    _ := y
+    _ := w
+    _ := h
+}
+pub fn (d $&AqDesktop) toggle_zoom(id int) {
+    _ := id
+    d.invalidate_scene()
+}
+pub fn (d $&AqDesktop) show_hud(msg string) {
+    d.hud_msg = msg
+    d.hud_until = 90
+    d.dirty = true
+}
+pub fn (d $&AqDesktop) invalidate_scene() {
+    d.dirty_y0 = 0
+    d.dirty_y1 = SW_HEIGHT
+    d.dirty = true
+}
+pub fn (d $&AqDesktop) invalidate_win_content(id int) {
+    _ := id
+    d.dirty_y0 = 0
+    d.dirty_y1 = SW_HEIGHT
+    d.dirty = true
+}
+pub fn (d $&AqDesktop) invalidate_win_band(id int, y0 int, y1 int) {
+    _ := id
+    if y0 < d.dirty_y0 { d.dirty_y0 = aq_clamp_i(y0, 0, SW_HEIGHT) }
+    if y1 > d.dirty_y1 { d.dirty_y1 = aq_clamp_i(y1, 0, SW_HEIGHT) }
+    d.dirty = true
+}
+pub fn (d $&AqDesktop) open_in_xu_editor(path string) {
+    p_copy := path + ""
+    _ := os.write("/tmp/browser_edit_path.txt", path) >>> (err) {
+        _ := err
+        <<
+    }
+    d.show_hud("Saved " + p_copy + " (close browser to open in XU Editor)")
+}
+
+fn main() int {
+    $fb_file := os.create("/dev/fb0") >>> (err) {
+        println("[XUBROWSER] failed to open /dev/fb0: " + err.msg())
+        << 1
+    }
+    $in_file := os.open("/dev/input") >>> (err) {
+        println("[XUBROWSER] failed to open /dev/input: " + err.msg())
+        << 2
+    }
+
+    $fstack := font.new_font_stack()
+    try_load_ttf($&fstack, "/etc/font.ttf", 1)
+    try_load_ttf($&fstack, "/etc/cjk.ttf", 3)
+    try_load_ttf($&fstack, "/etc/icons.ttf", 4)
+    fstack.ensure_builtin_fallback(2) >>> (err) { << 3 }
+    $fatlas := font.new_glyph_atlas(1024, 1024, 2048, 2048) >>> (err) { << 3 }
+
+    $mfstack := font.new_font_stack()
+    try_load_ttf($&mfstack, "/etc/mono.ttf", 1)
+    try_load_ttf($&mfstack, "/etc/cjk.ttf", 3)
+    try_load_ttf($&mfstack, "/etc/icons.ttf", 4)
+    mfstack.ensure_builtin_fallback(2) >>> (err) { << 3 }
+    $matlas := font.new_glyph_atlas(1024, 1024, 2048, 2048) >>> (err) { << 3 }
+
+    $raster := sw_raster_new(SW_WIDTH, SW_HEIGHT)
+    $d := br_host_new()
+
+    start_url := strings.trim_space(&try_read("/tmp/browser_url.txt", "xuos://home"))
+    if start_url.len > 0 && start_url != "xuos://home" {
+        d.browser_open_url(start_url, false)
+    }
+
+    $mx := SW_WIDTH / 2
+    $my := SW_HEIGHT / 2
+    $btns := 0
+    $last_click_ms := 0
+    $prev_target := 0
+    $last_chrome_hov := false
+
+    while !d.request_exit {
+        ev_batch := drain_input_events(&in_file)
+        $eoff := 0
+        while eoff + 16 <= ev_batch.len {
+            $ekind := read_input_i32(&ev_batch, eoff)
+            $ex := read_input_i32(&ev_batch, eoff + 4)
+            $ey := read_input_i32(&ev_batch, eoff + 8)
+            $eval := read_input_i32(&ev_batch, eoff + 12)
+            eoff += 16
+
+            if ekind == 1 {
+                while eoff + 16 <= ev_batch.len {
+                    nk := read_input_i32(&ev_batch, eoff)
+                    nv := read_input_i32(&ev_batch, eoff + 12)
+                    if nk != 1 || nv != eval { <- }
+                    ex = read_input_i32(&ev_batch, eoff + 4)
+                    ey = read_input_i32(&ev_batch, eoff + 8)
+                    eoff += 16
+                }
+                mx = ex
+                my = ey
+                btns = eval & 7
+                w_mv := d.wins[5]
+                in_chrome := mx >= w_mv.x && mx <= w_mv.x + w_mv.w && my >= w_mv.y && my <= w_mv.y + 98
+                if in_chrome || last_chrome_hov {
+                    d.invalidate_win_band(5, w_mv.y, w_mv.y + 98)
+                    last_chrome_hov = in_chrome
+                }
+                if d.browser_on_mouse_move(mx, my, btns) {
+                    d.dirty = true
+                }
+            } else if ekind == 2 {
+                mx = ex
+                my = ey
+                btns = eval & 7
+                ev_mods := (eval >> 16) & 0x0F
+                w := d.wins[5]
+                // Red close, yellow minimize, or top-right Close pill returns cleanly to Aqua Desktop
+                hit_tl_close := mx >= w.x + 8 && mx <= w.x + 54 && my >= w.y + 4 && my <= w.y + 34
+                hit_pill_close := mx >= w.x + w.w - 92 && mx <= w.x + w.w - 8 && my >= w.y + 5 && my <= w.y + 33
+                if hit_tl_close || hit_pill_close {
+                    d.request_exit = true
+                    <-
+                }
+                cur_ms := int(time.now() / 1000000)
+                is_dbl := (cur_ms - last_click_ms) < 420
+                last_click_ms = cur_ms
+                res := d.browser_on_mouse_down(mx, my, is_dbl, prev_target, ev_mods)
+                prev_target = d.last_click_target
+                if res != 0 || d.wins[5].vis == 0 {
+                    if d.wins[5].vis == 0 { d.request_exit = true }
+                    d.dirty = true
+                }
+            } else if ekind == 3 {
+                mx = ex
+                my = ey
+                btns = eval & 7
+                d.br.drag_sel = false
+            } else if ekind == 6 {
+                mods := (eval >> 16) & 0x0F
+                ch := eval & 0xFFFF
+                has_cmd := (mods & (AQ_MOD_CMD | AQ_MOD_CTRL)) != 0
+                if (has_cmd && (ch == 113 || ch == 81)) || ch == 17 {
+                    d.request_exit = true
+                    <-
+                }
+                if ch == 27 && !d.br.url_focused && d.br.dom_input_nid < 0 {
+                    d.request_exit = true
+                    <-
+                }
+                if d.browser_on_key(ch, mods, has_cmd) {
+                    if d.wins[5].vis == 0 { d.request_exit = true }
+                    d.dirty = true
+                }
+            } else if ekind == 7 {
+                if d.browser_on_wheel(eval) {
+                    d.dirty = true
+                }
+            }
+        }
+
+        if d.request_exit { <- }
+
+        if d.hud_until > 0 {
+            d.hud_until -= 1
+            if d.hud_until == 0 {
+                d.hud_msg = ""
+                d.dirty = true
+            }
+        }
+
+        if d.dirty {
+            base := raster.pix_ptr()
+            $py0 := 0
+            $py1 := SW_HEIGHT
+            $cmode := 0
+            if d.dirty_y0 < d.dirty_y1 && d.dirty_y0 > 0 && d.hud_msg.len == 0 && d.win_glass_valid[5] {
+                py0 = aq_clamp_i(d.dirty_y0, 0, SW_HEIGHT)
+                py1 = aq_clamp_i(d.dirty_y1, 0, SW_HEIGHT)
+                cmode = 2
+            } else {
+                aq_fill_rrect(base, 0.0, 0.0, f64(SW_WIDTH), f64(SW_HEIGHT), 0.0, XU_DARK_VOID, 255)
+                d.win_glass_valid[5] = true
+            }
+            d.render_xu_browser(base, &fstack, $&fatlas, &mfstack, $&matlas, true, mx, my, false, cmode)
+            w_bar := d.wins[5]
+            if py0 < w_bar.y + 42 {
+                cb_x := w_bar.x + w_bar.w - 90
+                cb_y := w_bar.y + 7
+                hov_cb := mx >= cb_x && mx <= cb_x + 80 && my >= cb_y && my <= cb_y + 24
+                aq_fill_rrect(base, f64(cb_x), f64(cb_y), 80.0, 24.0, 7.0, aq_sel_i(hov_cb, 0xFF5F57, 0x2B2433), 240)
+                aq_stroke_rrect(base, f64(cb_x), f64(cb_y), 80.0, 24.0, 7.0, 1.0, aq_sel_i(hov_cb, 0xFF8A80, 0xFF5F57), 215)
+                aq_fill_rrect(base, f64(cb_x + 11), f64(cb_y + 8), 8.0, 8.0, 4.0, aq_sel_i(hov_cb, 0xFFFFFF, 0xFF5F57), 255)
+                cb_lbl := "Close"
+                aq_draw_text_clipped(base, &fstack, $&fatlas, f64(cb_x + 25), f64(cb_y + 5), 11.5, 0xFFFFFF, 255, true, &cb_lbl, cb_x, cb_y, cb_x + 80, cb_y + 24)
+            }
+            if d.hud_msg.len > 0 {
+                hw := aq_clamp_i(d.hud_msg.len * 8 + 28, 160, 620)
+                hx := (SW_WIDTH - hw) / 2
+                hy := SW_HEIGHT - 56
+                aq_fill_rrect(base, f64(hx), f64(hy), f64(hw), 28.0, 8.0, XU_DARK_ELEVATED, 235)
+                aq_stroke_rrect(base, f64(hx), f64(hy), f64(hw), 28.0, 8.0, 1.0, XU_BRAND_GLOW, 210)
+                aq_draw_text_clipped(base, &fstack, $&fatlas, f64(hx + 14), f64(hy + 6), 12.0, XU_DARK_TEXT, 255, false, &d.hud_msg, hx + 6, hy, hx + hw - 6, hy + 28)
+            }
+            raster.present_rows(&fb_file, py0, py1)
+            d.dirty = false
+            d.dirty_y0 = SW_HEIGHT
+            d.dirty_y1 = 0
+        } else if ev_batch.len == 0 {
+            time.sleep(4 * time.millisecond())
+        }
+    }
+
+    write_cmd("cursor:0")
+    _ := in_file.close() >>> (err) {
+        _ := err
+        << 0
+    }
+    _ := fb_file.close() >>> (err) {
+        _ := err
+        << 0
+    }
+    << 0
+}

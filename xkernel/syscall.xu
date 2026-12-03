@@ -1,0 +1,532 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Native Syscall Dispatcher (Class 0x03000000+):
+// Exposes XuCore's capability HandleTable, VMO/VMAR zero-copy mapping,
+// native CSP XuChannel (inline + VMO transfer), and WaitSet `select` to Ring 3.
+
+#core/sync
+
+pub const XU_SYS_CLASS = 0x03000000u64
+pub const XU_SYS_MASK = 0xFF000000u64
+
+pub const XU_SYS_EXIT = 0x03000000u64
+pub const XU_SYS_INFO = 0x03000001u64
+pub const XU_SYS_CLOCK_NOW = 0x03000002u64
+pub const XU_SYS_DEBUG_WRITE = 0x03000003u64
+
+pub const XU_SYS_HANDLE_DUP = 0x03000010u64
+pub const XU_SYS_HANDLE_CLOSE = 0x03000011u64
+
+pub const XU_SYS_VMO_CREATE = 0x03000020u64
+pub const XU_SYS_VMO_CLONE_COW = 0x03000021u64
+pub const XU_SYS_VMAR_MAP = 0x03000022u64
+pub const XU_SYS_VMAR_ALLOC = 0x03000023u64
+
+pub const XU_SYS_CHAN_CREATE = 0x03000030u64
+pub const XU_SYS_CHAN_SEND = 0x03000031u64
+pub const XU_SYS_CHAN_RECV = 0x03000032u64
+
+pub const XU_SYS_WAITSET_CREATE = 0x03000040u64
+pub const XU_SYS_WAITSET_BIND = 0x03000041u64
+pub const XU_SYS_WAITSET_POLL = 0x03000042u64
+
+// "XUCORE01" in little-endian u64
+pub const XUCORE_INFO_MAGIC = 0x313045524F435558u64
+
+@repr("C")
+pub struct XuSysInfo {
+    pub magic u64
+    pub version u64
+    pub ticks u64
+    pub free_frames u64
+    pub active_procs u64
+    pub active_chans u64
+}
+
+static $g_sys_ht_id u32 = u32(0)
+static $g_sys_calls u64 = u64(0)
+
+pub fn syscall_subsystem_reset() {
+    unsafe {
+        if g_sys_ht_id != u32(0) {
+            _drop_ht := HandleTable{id: u64(g_sys_ht_id)}
+            _ := _drop_ht.is_valid()
+            g_sys_ht_id = u32(0)
+        }
+        g_sys_calls = u64(0)
+    }
+}
+
+pub fn syscall_total_calls() u64 {
+    unsafe {
+        << g_sys_calls
+    }
+}
+
+/// Ensures the active Ring 3 session has a live XuCore HandleTable.
+fn ensure_session_ht() u32 {
+    unsafe {
+        if g_sys_ht_id != u32(0) {
+            << g_sys_ht_id
+        }
+    }
+    $ht := handle_table_create()
+    if !ht.is_valid() {
+        << u32(0)
+    }
+    id := u32(ht.id)
+    ht.id = u64(0)
+    unsafe {
+        g_sys_ht_id = id
+    }
+    << id
+}
+
+/// Reclaims all handles owned by the active Ring 3 session on process exit.
+pub fn syscall_session_cleanup() {
+    $ht_id := u32(0)
+    unsafe {
+        ht_id = g_sys_ht_id
+        g_sys_ht_id = u32(0)
+    }
+    if ht_id != u32(0) {
+        _drop_ht := HandleTable{id: u64(ht_id)}
+        _ := _drop_ht.is_valid()
+    }
+}
+
+/// Pre-grants a bootstrap XuChannel (with a 16-byte kernel greeting queued)
+/// and read-only capability VMOs for each bit set in `cap_mask` into the active
+/// Ring 3 session HandleTable. All handles are auto-reclaimed on exit.
+pub fn syscall_session_seed_xex(cap_mask u32, out_boot_chan *raw u64, out_caps *raw u64, out_cap_count *raw u32) bool {
+    if !is_ready() {
+        << false
+    }
+    syscall_session_cleanup()
+    ht_id := ensure_session_ht()
+    if ht_id == u32(0) {
+        << false
+    }
+
+    $ea := u32(0)
+    $eb := u32(0)
+    unsafe {
+        if chan_create_pair_raw(($&ea) as *raw u32, ($&eb) as *raw u32) != KERR_OK {
+            syscall_session_cleanup()
+            << false
+        }
+    }
+    $boot_msg := [16]u8{
+        u8(88), u8(69), u8(88), u8(45), u8(66), u8(79), u8(79), u8(84),
+        u8(45), u8(67), u8(65), u8(80), u8(45), u8(79), u8(75), u8(33)
+    } // "XEX-BOOT-CAP-OK!"
+    unsafe {
+        _ := chan_send_raw(eb, u32(0x58455831), ($&boot_msg[0]) as *raw u8, 16, u32(0))
+    }
+    chan_release_ep(eb)
+
+    $ht := HandleTable{id: u64(ht_id)}
+    boot_h := ht.insert(OBJ_CHANNEL, ea, RIGHT_READ | RIGHT_WRITE | RIGHT_WAIT)
+    if boot_h < 0 {
+        ht.id = u64(0)
+        chan_release_ep(ea)
+        syscall_session_cleanup()
+        << false
+    }
+
+    $cnt := 0
+    $bit_idx := 0
+    while bit_idx < 5 && cnt < 16 {
+        bit := u32(1) << u32(bit_idx)
+        if (cap_mask & bit) != u32(0) {
+            $v := vmo_create(1)
+            if !v.is_valid() {
+                ht.id = u64(0)
+                syscall_session_cleanup()
+                << false
+            }
+            pa := v.page_pa(0)
+            if pa != u64(0) {
+                unsafe {
+                    *(pa as *raw u64) = XAPP_CAP_MAGIC | u64(bit)
+                    *((pa + u64(8)) as *raw u64) = u64(bit_idx + 1)
+                }
+            }
+            ch := ht.insert(OBJ_VMO, v.into_raw(), RIGHT_READ | RIGHT_MAP | RIGHT_DUP)
+            if ch < 0 {
+                ht.id = u64(0)
+                syscall_session_cleanup()
+                << false
+            }
+            unsafe {
+                *(((out_caps as usize) + usize(cnt * 8)) as *raw u64) = u64(ch)
+            }
+            cnt += 1
+        }
+        bit_idx += 1
+    }
+    ht.id = u64(0)
+
+    unsafe {
+        *out_boot_chan = u64(boot_h)
+        *out_cap_count = u32(cnt)
+    }
+    << true
+}
+
+fn kerr_u64(err int) u64 {
+    << u64(i64(err))
+}
+
+pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+    if !is_ready() {
+        << kerr_u64(KERR_NOT_SUPPORTED)
+    }
+    unsafe {
+        g_sys_calls += u64(1)
+    }
+
+    if nr == XU_SYS_CLOCK_NOW {
+        << hal_ticks()
+    }
+
+    if nr == XU_SYS_INFO {
+        if a0 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $info := XuSysInfo{
+            magic: XUCORE_INFO_MAGIC,
+            version: u64(1),
+            ticks: hal_ticks(),
+            free_frames: u64(hal_free_frames()),
+            active_procs: u64(proc_active_count()),
+            active_chans: u64(chan_active_pairs())
+        }
+        unsafe {
+            if !hal_copy_to_user(a0, ($&info) as *raw u8, usize(sizeof(XuSysInfo))) {
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+        }
+        << u64(0)
+    }
+
+    ht_id := ensure_session_ht()
+    if ht_id == u32(0) {
+        << kerr_u64(KERR_NO_MEM)
+    }
+
+    // Borrowed HandleTable view (disarmed before return)
+    if nr == XU_SYS_HANDLE_DUP {
+        $ht := HandleTable{id: u64(ht_id)}
+        rc := ht.dup_with_rights(int(a0), u8(a1 & u64(0xFF)))
+        ht.id = u64(0)
+        << kerr_u64(rc)
+    }
+
+    if nr == XU_SYS_HANDLE_CLOSE {
+        $ht := HandleTable{id: u64(ht_id)}
+        rc := ht.close(int(a0))
+        ht.id = u64(0)
+        << kerr_u64(rc)
+    }
+
+    if nr == XU_SYS_VMO_CREATE {
+        $v := vmo_create(int(a0))
+        if !v.is_valid() {
+            << kerr_u64(KERR_NO_MEM)
+        }
+        $ht := HandleTable{id: u64(ht_id)}
+        h := ht.insert(OBJ_VMO, v.into_raw(), RIGHT_ALL)
+        ht.id = u64(0)
+        if h < 0 {
+            << kerr_u64(h)
+        }
+        << u64(h)
+    }
+
+    if nr == XU_SYS_VMO_CLONE_COW {
+        $oid := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(a0), OBJ_VMO, RIGHT_READ, ($&oid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            ht.id = u64(0)
+            << kerr_u64(rc)
+        }
+        $src_v := Vmo{id: u64(oid)}
+        $cow_v := src_v.clone_cow()
+        src_v.id = u64(0) // borrowed view
+        if !cow_v.is_valid() {
+            ht.id = u64(0)
+            << kerr_u64(KERR_NO_MEM)
+        }
+        new_h := ht.insert(OBJ_VMO, cow_v.into_raw(), RIGHT_ALL)
+        ht.id = u64(0)
+        << kerr_u64(new_h)
+    }
+
+    if nr == XU_SYS_VMAR_MAP {
+        // a0 = vmo_h, a1 = page_idx, a2 = req_rights (RIGHT_READ | optional RIGHT_WRITE)
+        req_w := (a2 & u64(RIGHT_WRITE)) != u64(0)
+        $need := RIGHT_MAP | RIGHT_READ
+        if req_w {
+            need = need | RIGHT_WRITE
+        }
+        $oid := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(a0), OBJ_VMO, need, ($&oid) as *raw u32)
+        }
+        ht.id = u64(0)
+        if rc != KERR_OK {
+            << kerr_u64(rc)
+        }
+        $v := Vmo{id: u64(oid)}
+        pa := v.page_pa(int(a1))
+        v.id = u64(0)
+        if pa == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        va := hal_map_user_vmo_page(pa, req_w)
+        if va == u64(0) {
+            << kerr_u64(KERR_NO_MEM)
+        }
+        << va
+    }
+
+    if nr == XU_SYS_CHAN_CREATE {
+        if a0 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $ea := u32(0)
+        $eb := u32(0)
+        unsafe {
+            rc := chan_create_pair_raw(($&ea) as *raw u32, ($&eb) as *raw u32)
+            if rc != KERR_OK {
+                << kerr_u64(rc)
+            }
+        }
+        $ht := HandleTable{id: u64(ht_id)}
+        ha := ht.insert(OBJ_CHANNEL, ea, RIGHT_ALL)
+        if ha < 0 {
+            ht.id = u64(0)
+            chan_release_ep(ea)
+            chan_release_ep(eb)
+            << kerr_u64(ha)
+        }
+        hb := ht.insert(OBJ_CHANNEL, eb, RIGHT_ALL)
+        if hb < 0 {
+            _ := ht.close(ha)
+            ht.id = u64(0)
+            chan_release_ep(eb)
+            << kerr_u64(hb)
+        }
+        ht.id = u64(0)
+        $pair := [2]i32{}
+        pair[0] = i32(ha)
+        pair[1] = i32(hb)
+        unsafe {
+            if !hal_copy_to_user(a0, ($&pair[0]) as *raw u8, usize(8)) {
+                $ht2 := HandleTable{id: u64(ht_id)}
+                _ := ht2.close(ha)
+                _ := ht2.close(hb)
+                ht2.id = u64(0)
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+        }
+        << u64(0)
+    }
+
+    if nr == XU_SYS_CHAN_SEND {
+        // a0 = ep_h, a1 = tag, a2 = buf_va, a3 = len, a4 = attach_vmo_h (0 = none)
+        len := int(a3)
+        if len < 0 || len > CHAN_INLINE_MAX {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $ep_id := u32(0)
+        $vmo_id := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        unsafe {
+            rc := ht.resolve(int(a0), OBJ_CHANNEL, RIGHT_WRITE, ($&ep_id) as *raw u32)
+            if rc != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc)
+            }
+            if a4 != u64(0) {
+                rc2 := ht.resolve(int(a4), OBJ_VMO, RIGHT_TRANSFER, ($&vmo_id) as *raw u32)
+                if rc2 != KERR_OK {
+                    ht.id = u64(0)
+                    << kerr_u64(rc2)
+                }
+            }
+        }
+        ht.id = u64(0)
+
+        $kbuf := [128]u8{}
+        unsafe {
+            if len > 0 && !hal_copy_from_user(($&kbuf[0]) as *raw u8, a2, usize(len)) {
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+        }
+        // Retain 1 ref for channel transfer (caller keeps its handle unless it closes it)
+        if vmo_id != u32(0) {
+            if !vmo_retain_id(vmo_id) {
+                << kerr_u64(KERR_BAD_HANDLE)
+            }
+        }
+        $send_rc := KERR_OK
+        unsafe {
+            send_rc = chan_send_raw(ep_id, u32(a1), ($&kbuf[0]) as *raw u8, len, vmo_id)
+        }
+        if send_rc != KERR_OK && vmo_id != u32(0) {
+            vmo_release_id(vmo_id)
+        }
+        << kerr_u64(send_rc)
+    }
+
+    if nr == XU_SYS_CHAN_RECV {
+        // a0 = ep_h, a1 = buf_va, a2 = cap, a3 = out_meta_va ([3]u64: tag, len, vmo_h)
+        cap := int(a2)
+        if cap < 0 || cap > CHAN_INLINE_MAX || a3 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $ep_id := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        unsafe {
+            rc := ht.resolve(int(a0), OBJ_CHANNEL, RIGHT_READ, ($&ep_id) as *raw u32)
+            if rc != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc)
+            }
+        }
+        ht.id = u64(0)
+
+        $kbuf := [128]u8{}
+        $rx_tag := u32(0)
+        $rx_len := 0
+        $rx_vmo := u32(0)
+        $rrc := KERR_OK
+        unsafe {
+            rrc = chan_recv_raw(ep_id, ($&rx_tag) as *raw u32, ($&kbuf[0]) as *raw u8, cap, ($&rx_len) as *raw int, ($&rx_vmo) as *raw u32)
+        }
+        if rrc != KERR_OK {
+            << kerr_u64(rrc)
+        }
+        $vmo_h := 0
+        if rx_vmo != u32(0) {
+            $ht2 := HandleTable{id: u64(ht_id)}
+            vmo_h = ht2.insert(OBJ_VMO, rx_vmo, RIGHT_ALL)
+            ht2.id = u64(0)
+            if vmo_h < 0 {
+                vmo_release_id(rx_vmo)
+                << kerr_u64(vmo_h)
+            }
+        }
+        unsafe {
+            if rx_len > 0 && !hal_copy_to_user(a1, ($&kbuf[0]) as *raw u8, usize(rx_len)) {
+                if vmo_h > 0 {
+                    $ht3 := HandleTable{id: u64(ht_id)}
+                    _ := ht3.close(vmo_h)
+                    ht3.id = u64(0)
+                }
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+            $meta := [3]u64{}
+            meta[0] = u64(rx_tag)
+            meta[1] = u64(rx_len)
+            meta[2] = u64(vmo_h)
+            if !hal_copy_to_user(a3, ($&meta[0]) as *raw u8, usize(24)) {
+                if vmo_h > 0 {
+                    $ht3 := HandleTable{id: u64(ht_id)}
+                    _ := ht3.close(vmo_h)
+                    ht3.id = u64(0)
+                }
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+        }
+        << u64(0)
+    }
+
+    if nr == XU_SYS_WAITSET_CREATE {
+        $ws := waitset_create()
+        if !ws.is_valid() {
+            << kerr_u64(KERR_NO_SPACE)
+        }
+        ws_raw := u32(ws.id)
+        ws.id = u64(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        h := ht.insert(OBJ_WAITSET, ws_raw, RIGHT_ALL)
+        ht.id = u64(0)
+        if h < 0 {
+            waitset_release_id(ws_raw)
+            << kerr_u64(h)
+        }
+        << u64(h)
+    }
+
+    if nr == XU_SYS_WAITSET_BIND {
+        // a0 = ws_h, a1 = chan_h, a2 = interest, a3 = key
+        $ws_id := u32(0)
+        $ep_id := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        unsafe {
+            rc1 := ht.resolve(int(a0), OBJ_WAITSET, RIGHT_WRITE, ($&ws_id) as *raw u32)
+            if rc1 != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc1)
+            }
+            rc2 := ht.resolve(int(a1), OBJ_CHANNEL, RIGHT_WAIT, ($&ep_id) as *raw u32)
+            if rc2 != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc2)
+            }
+        }
+        ht.id = u64(0)
+        $ws := WaitSet{id: u64(ws_id)}
+        rc := ws.bind_channel(ep_id, u32(a2), a3)
+        ws.id = u64(0)
+        << kerr_u64(rc)
+    }
+
+    if nr == XU_SYS_WAITSET_POLL {
+        // a0 = ws_h, a1 = out_events_va, a2 = max_events
+        max_ev := int(a2)
+        if max_ev <= 0 || max_ev > 16 || a1 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $ws_id := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        unsafe {
+            rc1 := ht.resolve(int(a0), OBJ_WAITSET, RIGHT_WAIT, ($&ws_id) as *raw u32)
+            if rc1 != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc1)
+            }
+        }
+        ht.id = u64(0)
+        $evs := [16]WaitEvent{}
+        $ws := WaitSet{id: u64(ws_id)}
+        $n := 0
+        unsafe {
+            n = ws.poll(($&evs[0]) as *raw WaitEvent, max_ev)
+        }
+        ws.id = u64(0)
+        if n < 0 {
+            << kerr_u64(n)
+        }
+        if n > 0 {
+            unsafe {
+                if !hal_copy_to_user(a1, ($&evs[0]) as *raw u8, usize(n * sizeof(WaitEvent))) {
+                    << kerr_u64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        << u64(n)
+    }
+
+    << kerr_u64(KERR_NOT_SUPPORTED)
+}

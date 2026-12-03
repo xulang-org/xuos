@@ -205,8 +205,14 @@ def main() -> int:
     fault_elf = os.path.join(build_dir, "fault.elf")
     vfs_ipc_elf = os.path.join(build_dir, "vfs_ipc.elf")
     darwin_xnu_elf = os.path.join(build_dir, "darwin_xnu.elf")
+    xucore_native_elf = os.path.join(build_dir, "xucore_native.elf")
+    xucore_native_xex = os.path.join(build_dir, "xucore_native.xex")
+    xuos_hosted_xex = os.path.join(build_dir, "xuos_hosted_app.xex")
+    xunative_manifest = os.path.join(root_dir, "userprog", "xunative.manifest.xun")
+    xuhosted_manifest = os.path.join(root_dir, "userprog", "xuhosted.manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
     macos_app = os.path.join(build_dir, "macos_app")
+    windows_app = os.path.join(build_dir, "windows_app.exe")
     desktop_linux = os.path.join(build_dir, "desktop_linux")
     desktop_macos = os.path.join(build_dir, "desktop_macos")
     font_ttf = os.path.join(root_dir, "assets", "font.ttf")
@@ -225,8 +231,14 @@ def main() -> int:
         fault_elf,
         vfs_ipc_elf,
         darwin_xnu_elf,
+        xucore_native_elf,
+        xucore_native_xex,
+        xuos_hosted_xex,
+        xunative_manifest,
+        xuhosted_manifest,
         linux_app,
         macos_app,
+        windows_app,
         desktop_linux,
         desktop_macos,
         font_ttf,
@@ -247,8 +259,15 @@ def main() -> int:
             f"/bin/fault.elf={fault_elf}",
             f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
             f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
+            f"/bin/xucore_native.elf={xucore_native_elf}",
+            f"/bin/xucore_native.xex={xucore_native_xex}",
+            f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
+            f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
+            f"/apps/XuHosted.xapp/manifest.xun={xuhosted_manifest}",
+            f"/apps/XuHosted.xapp/bin/main-x64.xex={xuos_hosted_xex}",
             f"/bin/linux_app={linux_app}",
             f"/bin/macos_app={macos_app}",
+            f"/bin/windows_app.exe={windows_app}",
             f"/bin/desktop_linux={desktop_linux}",
             f"/bin/desktop_macos={desktop_macos}",
             f"/etc/font.ttf={font_ttf}",
@@ -276,10 +295,11 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] PMM bitmap frame allocator initialized", "boot")
             must_contain(boot_out, "[BOOT] VMM 4-level paging active, CR3=0x", "boot")
             must_contain(boot_out, "[BOOT] GDT/TSS (64-bit) & SYSCALL/SYSRET MSRs configured.", "boot")
+            must_contain(boot_out, "[BOOT] XuCore native kernel foundation (RAII/VMO/Caps/Channel/WaitSet) ready.", "boot")
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
             must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (32768 sectors) [Modern 1.0 MMIO].", "boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (13 files).", "boot")
+            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (20 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
 
@@ -337,14 +357,21 @@ def main() -> int:
                 "launchdtest",
                 "notifytest",
                 "oslogtest",
+                "xucoretest",
+                "xupmtest",
+                "xusystest",
+                "xextest",
+                "xapptest",
+                "xapphostedtest",
+                "wintest",
                 "launchctl",
                 "log",
             ):
                 must_contain(out_help, cmd_name, "help")
 
             out_self = sess.send_cmd("selftest")
-            must_contain(out_self, "[PASS] 60/60", "selftest")
-            must_contain(out_self, "[SELFTEST] ALL 60 CHECKS PASSED", "selftest")
+            must_contain(out_self, "[PASS] 67/67", "selftest")
+            must_contain(out_self, "[SELFTEST] ALL 67 CHECKS PASSED", "selftest")
 
             out_info = sess.send_cmd("info")
             must_contain(out_info, "CPU Vendor     :", "info")
@@ -651,6 +678,36 @@ def main() -> int:
             out_oslog = sess.send_cmd("oslogtest")
             must_contain(out_oslog, "[OSLOG-ULOCK] unfair_lock_smp=2500 owner_guard=OK qos_boost=9->33", "oslogtest")
             must_contain(out_oslog, "[OSLOG-ULOCK] PASS", "oslogtest")
+
+            out_xucore = sess.send_cmd("xucoretest")
+            must_contain(out_xucore, "[XUCORE] raii_frames=OK vmo_cow=OK addrspace=OK caps=OK chan_vmo=OK waitset=OK err_bridge=OK reclaim=OK", "xucoretest")
+            must_contain(out_xucore, "[XUCORE] PASS", "xucoretest")
+
+            out_xupm = sess.send_cmd("xupmtest")
+            must_contain(out_xupm, "[XUCORE-PM] procs=3 personalities=XU/LNX/WIN prio=UI>NORM>BG chan_wake=OK sleep_wake=OK reclaim=OK", "xupmtest")
+            must_contain(out_xupm, "[XUCORE-PM] PASS", "xupmtest")
+
+            out_xusys = sess.send_cmd("xusystest")
+            must_contain(out_xusys, "[XUCORE-SYS] ring3_native=OK vmo_vmar=OK cap_deny=OK chan_vmo=OK waitset=OK reclaim=OK", "xusystest")
+            must_contain(out_xusys, "[XUCORE-SYS] PASS", "xusystest")
+
+            out_xex = sess.send_cmd("xextest")
+            must_contain(out_xex, "[XEX] run_xex=OK startinfo=OK aslr=OK sha256_tamper_deny=OK wx_deny=OK reclaim=OK", "xextest")
+            must_contain(out_xex, "[XEX] PASS", "xextest")
+
+            out_xapp = sess.send_cmd("xapptest")
+            must_contain(out_xapp, "[XAPP] manifest=OK boot_chan=OK cap_grant=OK cap_ro_enforce=OK cap_policy_deny=OK reclaim=OK", "xapptest")
+            must_contain(out_xapp, "[XAPP] PASS", "xapptest")
+
+            out_xapph = sess.send_cmd("xapphostedtest")
+            must_contain(out_xapph, "[XUOS-HOSTED] runtime/core=OK host_xuos=OK vec_len=100 sum=5050 OK", "xapphostedtest")
+            must_contain(out_xapph, "[XAPP-HOSTED] xuos_runtime_core=OK vmo_heap=OK debug_write=OK unified_launch=OK reclaim=OK", "xapphostedtest")
+            must_contain(out_xapph, "[XAPP-HOSTED] PASS", "xapphostedtest")
+
+            out_win = sess.send_cmd("wintest")
+            must_contain(out_win, "[GUEST-WINDOWS] abi=2 sum=89440 map=600 motd=39 OK", "wintest")
+            must_contain(out_win, "[WINDOWS-APP] Unmodified Windows x86_64 PE32+ (XUOS ASLR+RO-IAT Bridge) OK", "wintest")
+            must_contain(out_win, "[WINDOWS] PASS", "wintest")
 
             out_lctl = sess.send_cmd("launchctl")
             must_contain(out_lctl, "com.apple.WindowServer", "launchctl")

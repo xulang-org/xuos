@@ -1,0 +1,162 @@
+# XUOS 原生内核架构规划（XuCore）与跨平台功能桥接方案
+
+> **定位声明**：XUOS 不是“用 Xu 语言重写一遍 XNU/Darwin 或 Linux”，而是拥有独立架构与原生 ABI 的 **XuCore** 内核——把 Xu 语言的核心特长（零 GC 编译期所有权、原生 CSP 协程与强类型通道、符号化错误流、严格隔离的 `unsafe` 边界）直接转化为操作系统内核机制；Linux、macOS、Windows 应用支持则统一降级为薄的**功能桥接层（Functional Bridges）**。
+
+---
+
+## 1. 现状诊断：为什么当前 XUOS 还没发挥 Xu 的特长
+
+| 问题维度 | 当前代码现状 | 根因 |
+| :--- | :--- | :--- |
+| **内核身份错位** | `KERNEL_DARWIN_SRCS` 占 11 个核心文件，`mach.xu` 直接标称 `XNU-Hybrid-24.0.0`；自研桌面与浏览器需编译成 `--target=linux-x64` / `macos-x64` 才能运行 | 借用了 Darwin/Linux 的抽象作为内核骨架，没有定义 XUOS 自己的内核对象模型与原生 ABI |
+| **“用 Xu 语法写 C”** | 满屏全局静态数组、`*raw T` 指针偏移算术、数百处 `unsafe` 块、手工配对 `pmm_free_frame`、魔数错误码 `0xFFFFFFFFFFFFFFF2u64` | 仅把 Xu 当成带语法糖的 C，未启用所有权 RAII、安全借用与 `>>`/`>>>` 错误流 |
+| **进程与 IPC 割裂** | `user.xu` 通过单槽 `CpuLocal` + `saved_cl`/`saved_ufd_table` 同步嵌套跑子程序；桌面与内核靠 `/dev/cmd` 字符串与 `/proc/app_out` 交互；同时并存 Mach Port、Pipe、kqueue、GCD 四套机制 | 缺少统一的原生 `Process`/`Task`/`Handle`/`Channel` 核心抽象 |
+
+好消息是：底层 **PMM、4 级 VMM（含 CoW/W^X/SMEP/SMAP/PKU）、SMP、IDT、VirtIO/NVMe/AHCI/xHCI/Net 驱动** 与 60 项 QEMU 硬件验证基座已经跑通，可以完整保留为 **HAL（硬件抽象层）**，无需推倒重来。
+
+---
+
+## 2. XuCore 原生内核：把 Xu 的 5 大特长做成内核灵魂
+
+### 2.1 零 GC 编译期所有权 → 物理页与内核对象 RAII
+- 将 `pmm.xu` / `vmm.xu` 的裸 `u64` 物理地址封装为所有权值类型：
+  - `OwnedFrame`：持有 1 个 4 KiB 物理页帧（含引用计数语义），作用域退出或出错早退时由 `drop()` 确定性归还 PMM，杜绝失败分支漏释放。
+  - `Vmo`（Virtual Memory Object）：管理一组物理页，支持零拷贝 CoW 克隆、跨进程通道传递与帧缓冲共享映射。
+  - `AddressSpace`：封装用户态 4 级页表（PML4），销毁时自动回收全部用户页表与页帧。
+  - `Handle`（Capability）：带权限位（`READ | WRITE | TRANSFER | WAIT | MAP`）的内核对象句柄，进程退出时 `HandleTable` 确定性释放所有引用。
+
+### 2.2 原生 CSP 并发（`xu` + `chan`）→ 内核原生 `Channel` 与 `Task`
+- **统一 IPC 原语 `XuChannel`**：双向/单向强类型消息通道，支持：
+  - 小消息内联零分配传输（`<= 256 B`）；
+  - **句柄与 `Vmo` 所有权转移（Zero-Copy Transfer）**，直接覆盖大块数据、帧缓冲、网络包和图形合成需求；
+  - 原生阻塞/唤醒与多路复用 `WaitSet`（对应 Xu 语言的 `select` 语义）。
+- **统一调度模型 `XuTask`**：
+  - 取代 `sched.xu` 16 槽轮询和 `user.xu` 单槽同步 `enter_ring3`；
+  - 内核任务与 Ring 3 用户线程共享同一套可抢占 SMP 调度器（支持优先级/QoS 提示 + Channel 等待队列唤醒），彻底消除 `saved_cl` / `saved_ufd_table` 嵌套保存。
+- **消灭 `/dev/cmd` 字符串胶水**：桌面合成器、浏览器、终端、文件系统服务、网络服务全部通过标准 `XuChannel` + 共享 `Vmo` 通信。
+
+### 2.3 符号化错误流（`>>` / `>>>`）→ 内核统一 `KernelError`
+- 定义统一强类型错误枚举 `KernelError`：
+  `Ok | NoMem | InvalidArg | BadHandle | AccessDenied | NotFound | AlreadyExists | WouldBlock | PeerClosed | BadAddress | IoError | NotSupported`。
+- `xkernel/` 内部函数统一用 `>> KernelError.xxx` 抛错、调用方用 `>>>` 传播或就地处理；**仅在 `bridge/*` 边界层**翻译成 Linux `-errno`、Darwin `errno`/`kern_return_t` 或 Windows `NTSTATUS`。
+
+### 2.4 安全借用（`&T` / `$&T`）→ `unsafe` 严格锁死在 `hal/`
+- **硬边界规范**：
+  - `hal/`（启动、IDT/GDT/TSS、SMP、PMM/VMM 底层页表、MMIO 驱动、`copy_from_user`/`copy_to_user`、上下文切换）：允许 `unsafe` 与 `*raw T`。
+  - `xkernel/`（对象管理、调度、Channel、Vmo、VFS、网络协议栈）与 `bridge/`：**默认零 `unsafe`**，通过安全切片、借用引用和所有权句柄操作数据。
+
+### 2.5 原生 ABI（`--target=xuos-x64`）与精简原生 Syscall 集
+原生系统调用采用 `syscall` 指令（`RAX` 为调用号，最高位标识命名空间：`0x0000_xxxx` 为 XuCore 原生，`bridge/*` 通过进程所属 Personality 自动路由，不再混用魔数前缀）。
+
+| 类别 | 原生 Syscall（草案，~22 个） | 说明 |
+| :--- | :--- | :--- |
+| **进程与任务** | `xu_proc_spawn`, `xu_proc_exit`, `xu_task_spawn`, `xu_task_yield`, `xu_task_exit`, `xu_task_sleep` | 真正的多进程与多线程/协程载体 |
+| **句柄与能力** | `xu_handle_dup`, `xu_handle_close`, `xu_handle_rights` | 最小权限能力传递与回收 |
+| **通道与等待** | `xu_chan_create`, `xu_chan_send`, `xu_chan_recv`, `xu_waitset_create`, `xu_waitset_ctl`, `xu_waitset_wait` | 原生 CSP 通信与 `select` 多路复用（同时支持带 `Handle`/`Vmo` 转移） |
+| **内存与映射** | `xu_vmo_create`, `xu_vmo_clone_cow`, `xu_vmar_map`, `xu_vmar_unmap`, `xu_vmar_protect` | 统一替代 `mmap`/`munmap`/`mprotect`/OOL CoW/共享帧缓冲 |
+| **时钟与系统** | `xu_clock_now`, `xu_entropy`, `xu_sys_info` | 高精度单调/墙钟时间、硬件熵源、系统状态只读查询 |
+
+> **关键设计**：文件系统（XuFS/9P/FAT32/ext2）、网络（TCP/UDP/DNS）、图形显示（Display/Input）在 XuCore 中均表现为**可打开/绑定的 `Handle`（底层走 `XuChannel` + 共享 `Vmo`）**，无需为每个设备新增大量特化 syscall 或硬编码 `VFD_10..27`。
+
+---
+
+## 3. Linux / macOS / Windows 应用适配：纯功能桥接层
+
+三大外部生态**不参与内核核心设计**，统一作为可插拔的 **Personality Bridge（功能桥接层）** 挂载在 XuCore 之上。每个桥接层只做两件事：
+1. **可执行文件加载器（Loader）**：解析二进制格式、设置目标平台 TLS/栈/寄存器约定、绑定对应 Personality；
+2. **功能翻译器（Translator）**：将目标平台的 syscall 或系统 DLL 调用，直接映射为 XuCore 原生对象调用与错误码翻译。
+
+| 维度 | `bridge/linux`（Linux x86_64） | `bridge/macos`（macOS x86_64） | `bridge/windows`（Windows x86_64） |
+| :--- | :--- | :--- | :--- |
+| **二进制格式** | ELF64 (`ET_EXEC` / Static-PIE `ET_DYN` + RELRO) | Mach-O 64 (`LC_SEGMENT_64` + `__DATA_CONST`) | PE32+ (`IMAGE_NT_HEADERS64` + `.reloc` + IAT) |
+| **TLS / 线程块** | `FS_BASE` (`arch_prctl`) | `GS_BASE` + 只读 CommPage VMO | `GS_BASE` → 合成 `TEB` / `PEB` 页（标准偏移） |
+| **调用入口** | Linux `syscall`（`RAX = 0..335`） | Darwin BSD (`0x2000000+`) & Mach (`0x1000000+`) | **IAT 桥接桩（Thunk）**：加载 PE 时将 `kernel32.dll` / `ntdll.dll` / `ucrtbase.dll` 导入表直接绑定到内核/用户态桥接桩（无需重实现完整 NT 内核） |
+| **内存映射桥接** | `mmap`/`munmap`/`mprotect` → `Vmo` + `AddressSpace` | `mmap`/OOL CoW → `Vmo` (`clone_cow`) | `VirtualAlloc`/`VirtualFree`/`VirtualProtect` → `Vmo` + `AddressSpace` |
+| **文件与 I/O 桥接** | `openat`/`read`/`write`/`stat`/`getdents64`/`pipe2` → `VfsNode` / `XuChannel` | `open`/`read`/`write`/`kqueue` → `VfsNode` / `WaitSet` | `CreateFileW`/`ReadFile`/`WriteFile`/`CloseHandle`/`GetStdHandle` → `VfsNode` / `Handle` |
+| **并发与 IPC 桥接** | `clone`/`futex`/`rt_sig*` → `XuTask` / `WaitSet` | Mach Port → `XuChannel`；GCD → `XuTask` 池；`libnotify` → 共享只读 `Vmo` | `CreateThread`/`WaitForSingleObject`/`Sleep`/`ExitProcess` → `XuTask` / `WaitSet` |
+| **代码来源与瘦身** | 复用现有 `user.xu` + `exec_vfs.xu` 中 Linux 部分并改调 `xkernel` | 将现有 11 个 `KERNEL_DARWIN_SRCS` 瘦身收口为桥接实现，移除“内核即 XNU”耦合 | 新增轻量 `pe_loader.xu` + `win32_bridge.xu`（聚焦 CLI/文件/内存/网络/图形核心 API 桥接） |
+
+> **为什么 Windows 采用 IAT 桥接桩而不是模拟完整 NT Syscall？**
+> Windows 的 `ntdll` syscall 号跨版本不稳定，而几乎所有 Windows x64 程序（包括 Xu 编译器生成的 `--target=windows-x64` 程序）都通过 PE 的 Import Address Table（IAT）调用 `kernel32.dll` / `ntdll.dll` / `ws2_32.dll`。在 PE 加载期把常用导出函数直接解析到 XUOS 桥接桩，实现成本不到完整 NT 内核的 1/10，且能直接复用 XuCore 原生对象。
+
+---
+
+## 4. 目标目录结构（4 层清晰解耦）
+
+```text
+xuos/
+├── arch/x86_64/          # 引导汇编 boot.S 与 linker.ld
+├── hal/                  # [Layer 1: 硬件抽象与驱动 — 唯一允许 unsafe 的底层]
+│   ├── cpu/              # idt.xu, smp.xu, xsave.xu, harden.xu, serial.xu, rtc.xu
+│   ├── mm/               # pmm.xu, vmm.xu, heap.xu, slab.xu, vm_compress.xu
+│   └── drv/              # pci.xu, blk.xu, nvme.xu, ahci.xu, rng.xu, fb.xu, vgpu.xu, input.xu, xhci.xu, v9p.xu, net.xu
+├── xkernel/              # [Layer 2: XuCore 原生内核 — 安全 Xu + 所有权 + Channel]
+│   ├── error.xu          # KernelError 统一错误类型
+│   ├── owned.xu          # OwnedFrame, Vmo, AddressSpace (Zero-GC RAII)
+│   ├── handle.xu         # Capability Handle & HandleTable
+│   ├── channel.xu        # XuChannel (内联消息 + 零拷贝 Handle/Vmo 转移)
+│   ├── waitset.xu        # 原生多路复用 WaitSet (对齐 Xu select)
+│   ├── task.xu           # XuTask & SMP 抢占/阻塞调度器
+│   ├── process.xu        # XuProcess (多进程隔离、Personality 绑定)
+│   ├── vfs.xu            # 统一对象/文件命名空间 (挂载 XuFS/9P/FAT32/ext2/设备)
+│   └── syscall.xu        # XuCore 原生 ~22 个 syscall 分发器
+├── bridge/               # [Layer 3: 三大生态薄功能桥接层]
+│   ├── linux/            # elf_loader.xu, linux_syscall.xu, linux_signal.xu
+│   ├── macos/            # macho_loader.xu, darwin_bsd.xu, mach_bridge.xu, commpage_bridge.xu
+│   └── windows/          # pe_loader.xu, teb_peb.xu, win32_bridge.xu
+├── shell/                # Ring 0 诊断 Shell 与自检入口
+├── userprog/             # [Layer 4: XUOS 原生用户态与三平台桥接验证程序]
+│   ├── desktop/          # XUOS Studio（从 linux/macos 迁移为 --target=xuos-x64 原生）
+│   ├── browser/          # XuBrowser（迁移为 --target=xuos-x64 原生）
+│   └── compat_tests/     # linux_app, macos_app, windows_app 三端桥接回归测试
+└── docs/
+    └── XU_KERNEL_ARCHITECTURE.md
+```
+
+---
+
+## 5. 分阶段实施路线图（每阶段保持 `make verify` 全绿）
+
+### Phase 1：XuCore 地基与所有权封装（零破坏）
+- **目标**：建立 `xkernel/` 核心原语，让 Xu 的所有权和错误流先在内核落地。
+- **交付**：
+  1. 新增 `xkernel/error.xu`（`KernelError`）、`xkernel/owned.xu`（`OwnedFrame` / `Vmo` / `AddressSpace` RAII 包装）；
+  2. 新增 `xkernel/handle.xu`（`HandleTable` + 权限位）与 `xkernel/channel.xu`（`XuChannel` + 零拷贝 `Vmo` 转移）及 `xkernel/waitset.xu`；
+  3. 增加对应 QEMU 自检项（`xucore_own_test`、`xucore_chan_test`），原有 60 项测试 100% 保持通过。
+
+### Phase 2：真正的多进程模型与统一调度器
+- **目标**：干掉 `user.xu` 里的单槽 `CpuLocal` 嵌套执行（`saved_cl`/`saved_ufd_table`），让 Ring 3 进程成为调度器一等公民。
+- **交付**：
+  1. 新增 `xkernel/process.xu` 与 `xkernel/task.xu`，每个进程独立拥有 `AddressSpace`、`HandleTable`、Personality 标识（`Native` / `Linux` / `MacOS` / `Windows`）；
+  2. 调度器支持真正的 Ring 0 / Ring 3 并发任务切换与 `XuChannel` 阻塞唤醒；
+  3. `userprog/desktop` 与 `userprog/browser` 可作为真正并发的独立进程运行（不再阻塞父进程栈）。
+
+### Phase 3：XuCore 原生 Syscall 与图形/输入通道化
+- **目标**：上线 ~22 个原生 syscall，淘汰 `/dev/cmd` 字符串通道和 `/dev/fb0` 整帧拷贝。
+- **交付**：
+  1. 实现 `xkernel/syscall.xu`；
+  2. 帧缓冲改用共享 `Vmo`（零拷贝映射 + 脏矩形提交消息走 `XuChannel`），键盘鼠标事件走原生 `XuChannel` + `WaitSet`；
+  3. 目录整理：将底层驱动归入 `hal/`，将现有 Linux/Darwin 代码迁入 `bridge/linux/` 与 `bridge/macos/`，并把 `mach_bridge` / `kqueue` / `gcd` 改写为调用 `XuChannel` / `WaitSet` / `XuTask`。
+
+### Phase 4：Windows 功能桥接层（`bridge/windows`）
+- **目标**：补齐 Linux + macOS + Windows 三端应用桥接闭环。
+- **交付**：
+  1. 实现 `bridge/windows/pe_loader.xu`（解析 PE32+ 头、节表 W^X 映射、基址重定位、IAT 解析）；
+  2. 实现 `bridge/windows/teb_peb.xu`（`GS_BASE` TEB/PEB 初始化）与 `bridge/windows/win32_bridge.xu`（桥接 `kernel32.dll`/`ntdll.dll` 核心文件、控制台、内存、线程、时钟 API 到 XuCore）；
+  3. 用 `xu build --target=windows-x64` 编译 `userprog/guest_cli.xu` 为 `/bin/windows_app.exe`，加入 `make verify` 自动化验证。
+
+### Phase 5：`xu` 编译器与运行时接入 `--target=xuos-x64`
+- **目标**：让 XUOS 成为 Xu 语言的一等原生目标平台。
+- **交付**（联动 `xulang-org/xu` 仓库）：
+  1. 在编译器 `driver` / `codegen` 增加 `--target=xuos-x64`（生成静态 PIE ELF64，标记 XUOS 原生 ABI）；
+  2. 在 `xu/src/runtime/core/` 新增 `os_xuos.xu`，将 Xu 运行时的内存分配、文件/网络、时钟以及 `xu`/`chan` 调度直接对接 `xkernel/syscall.xu`；
+  3. 将 `userprog/desktop`（XUOS Studio）和 `userprog/browser`（XuBrowser）切换为 `--target=xuos-x64` 原生构建；Linux / macOS / Windows 仅保留作为应用兼容桥接层运行外部程序。
+
+---
+
+## 6. 关键架构红线（后续开发约束）
+
+1. **核心不反向依赖桥接**：`hal/` 和 `xkernel/` 禁止引用 `bridge/*` 的任何类型或常量。
+2. **新增内核能力先做原生，再做桥接**：新功能（如音频、GPU 合成、多进程剪贴板、安全沙箱）一律先设计为 XuCore 原生对象与 `XuChannel` 协议，三大桥接层按需映射。
+3. **`unsafe` 只减不增**：`xkernel/` 与 `bridge/` 新代码默认禁止裸指针算术；需要跨 Ring 3 拷贝或硬件操作时，统一调用 `hal/` 提供的安全封装。
+4. **测试门禁不退化**：每个 Phase 合入 `dev` 前必须通过 `make check`、`make all` 与 `make verify`。
