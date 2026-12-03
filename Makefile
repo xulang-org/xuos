@@ -6,7 +6,7 @@ QEMU ?= qemu-system-x86_64
 PYTHON ?= python3
 
 XU_SRCS := main.xu serial.xu idt.xu pmm.xu vmm.xu heap.xu sched.xu user.xu exec_vfs.xu blk.xu fs.xu font.xu fb.xu input.xu gui.xu shell.xu substrate.xu smp.xu pci.xu net.xu ipc.xu nvme.xu ahci.xu rng.xu rtc.xu vgpu.xu xhci.xu xsave.xu harden.xu slab.xu v9p.xu commpage.xu mach.xu kqueue.xu gcd.xu iokit.xu apfs.xu codesign.xu sandbox.xu vm_compress.xu launchd.xu darwin_notify.xu oslog.xu kmeta/mod.xu
-DESKTOP_SRCS := userprog/desktop/main.xu userprog/desktop/xdf_sw.xu userprog/desktop/aqua_wm.xu userprog/desktop/aqua_ux.xu userprog/desktop/xu.xun
+DESKTOP_SRCS := userprog/desktop/main.xu userprog/desktop/xdf_sw.xu userprog/desktop/aqua_wm.xu userprog/desktop/aqua_ux.xu userprog/desktop/aqua_browser.xu userprog/desktop/aqua_browser_img.xu userprog/desktop/xu.xun
 CPU_FLAGS := max
 
 .PHONY: all qemu gui gui-console verify clean check debug
@@ -86,7 +86,7 @@ build/os64.elf: build/boot.o build/kernel_xu.o arch/x86_64/linker.ld
 build/os.elf: build/os64.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64.elf build/os.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/linux_app build/macos_app build/desktop_linux build/desktop_macos assets/font.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/linux_app build/macos_app build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -96,7 +96,10 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/bin/macos_app=build/macos_app \
 		/bin/desktop_linux=build/desktop_linux \
 		/bin/desktop_macos=build/desktop_macos \
-		/etc/font.ttf=assets/font.ttf
+		/etc/font.ttf=assets/font.ttf \
+		/etc/mono.ttf=assets/mono.ttf \
+		/etc/cjk.ttf=assets/cjk.ttf \
+		/etc/icons.ttf=assets/icons.ttf
 
 build/nvme.img: scripts/mkfat32.py | build
 	$(PYTHON) scripts/mkfat32.py build/nvme.img

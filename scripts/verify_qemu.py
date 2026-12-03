@@ -210,6 +210,9 @@ def main() -> int:
     desktop_linux = os.path.join(build_dir, "desktop_linux")
     desktop_macos = os.path.join(build_dir, "desktop_macos")
     font_ttf = os.path.join(root_dir, "assets", "font.ttf")
+    mono_ttf = os.path.join(root_dir, "assets", "mono.ttf")
+    cjk_ttf = os.path.join(root_dir, "assets", "cjk.ttf")
+    icons_ttf = os.path.join(root_dir, "assets", "icons.ttf")
     disk = os.path.join(build_dir, "disk.img")
     nvme_img = os.path.join(build_dir, "nvme.img")
     sata_img = os.path.join(build_dir, "sata.img")
@@ -227,6 +230,9 @@ def main() -> int:
         desktop_linux,
         desktop_macos,
         font_ttf,
+        mono_ttf,
+        cjk_ttf,
+        icons_ttf,
     ):
         if not os.path.exists(p):
             print(f"Required build artifact not found: {p}", file=sys.stderr)
@@ -246,6 +252,9 @@ def main() -> int:
             f"/bin/desktop_linux={desktop_linux}",
             f"/bin/desktop_macos={desktop_macos}",
             f"/etc/font.ttf={font_ttf}",
+            f"/etc/mono.ttf={mono_ttf}",
+            f"/etc/cjk.ttf={cjk_ttf}",
+            f"/etc/icons.ttf={icons_ttf}",
         ]
     )
     subprocess.check_call([sys.executable, mkfat32, nvme_img])
@@ -270,7 +279,7 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
             must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (32768 sectors) [Modern 1.0 MMIO].", "boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (10 files).", "boot")
+            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (13 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
 
@@ -379,6 +388,10 @@ def main() -> int:
             must_contain(out_ls, "/bin/macos_app", "ls")
             must_contain(out_ls, "/bin/desktop_linux", "ls")
             must_contain(out_ls, "/bin/desktop_macos", "ls")
+            must_contain(out_ls, "/etc/font.ttf", "ls")
+            must_contain(out_ls, "/etc/mono.ttf", "ls")
+            must_contain(out_ls, "/etc/cjk.ttf", "ls")
+            must_contain(out_ls, "/etc/icons.ttf", "ls")
             must_contain(out_ls, "/tmp/persist.txt", "ls")
 
             out_cat = sess.send_cmd("cat")
