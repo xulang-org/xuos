@@ -17,7 +17,7 @@ KERNEL_BRIDGE_SRCS := win_bridge.xu
 KERNEL_SHELL_SRCS  := shell.xu gui.xu
 XU_SRCS := $(KERNEL_ARCH_SRCS) $(KERNEL_XCORE_SRCS) $(KERNEL_MM_SRCS) $(KERNEL_SCHED_SRCS) $(KERNEL_DRV_SRCS) $(KERNEL_FS_NET_SRCS) $(KERNEL_DARWIN_SRCS) $(KERNEL_BRIDGE_SRCS) $(KERNEL_SHELL_SRCS)
 DESKTOP_SRCS := userprog/desktop/main.xu userprog/desktop/xdf_sw.xu userprog/desktop/fb_xuos.xu userprog/desktop/fb_linux.xu userprog/desktop/fb_macos.xu userprog/desktop/aqua_wm.xu userprog/desktop/aqua_ux.xu userprog/desktop/aqua_browser_launcher.xu userprog/desktop/xu.xun
-BROWSER_SRCS := userprog/browser/main.xu userprog/browser/xdf_sw.xu userprog/browser/gfx_host.xu userprog/browser/aqua_browser.xu userprog/browser/aqua_browser_img.xu userprog/browser/aqua_browser_wasm.xu userprog/browser/aqua_browser_js_dom.xu userprog/browser/aqua_browser_js_parse.xu userprog/browser/aqua_browser_js.xu userprog/browser/xu.xun
+BROWSER_SRCS := userprog/browser/main.xu userprog/browser/xdf_sw.xu userprog/browser/fb_xuos.xu userprog/browser/fb_linux.xu userprog/browser/fb_macos.xu userprog/browser/gfx_host.xu userprog/browser/aqua_browser.xu userprog/browser/aqua_browser_img.xu userprog/browser/aqua_browser_wasm.xu userprog/browser/aqua_browser_js_dom.xu userprog/browser/aqua_browser_js_parse.xu userprog/browser/aqua_browser_js.xu userprog/browser/xu.xun
 CPU_FLAGS := max
 
 .PHONY: all qemu gui gui-console verify clean check debug
