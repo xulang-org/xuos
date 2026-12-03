@@ -208,8 +208,12 @@ def main() -> int:
     xucore_native_elf = os.path.join(build_dir, "xucore_native.elf")
     xucore_native_xex = os.path.join(build_dir, "xucore_native.xex")
     xuos_hosted_xex = os.path.join(build_dir, "xuos_hosted_app.xex")
+    xubrowser_xex = os.path.join(build_dir, "xubrowser.xex")
+    xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
     xunative_manifest = os.path.join(root_dir, "userprog", "xunative.manifest.xun")
     xuhosted_manifest = os.path.join(root_dir, "userprog", "xuhosted.manifest.xun")
+    xubrowser_manifest = os.path.join(root_dir, "userprog", "xubrowser.manifest.xun")
+    xudesktop_manifest = os.path.join(root_dir, "userprog", "xudesktop.manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
     macos_app = os.path.join(build_dir, "macos_app")
     windows_app = os.path.join(build_dir, "windows_app.exe")
@@ -234,8 +238,12 @@ def main() -> int:
         xucore_native_elf,
         xucore_native_xex,
         xuos_hosted_xex,
+        xubrowser_xex,
+        xudesktop_xex,
         xunative_manifest,
         xuhosted_manifest,
+        xubrowser_manifest,
+        xudesktop_manifest,
         linux_app,
         macos_app,
         windows_app,
@@ -265,6 +273,10 @@ def main() -> int:
             f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
             f"/apps/XuHosted.xapp/manifest.xun={xuhosted_manifest}",
             f"/apps/XuHosted.xapp/bin/main-x64.xex={xuos_hosted_xex}",
+            f"/apps/XuBrowser.xapp/manifest.xun={xubrowser_manifest}",
+            f"/apps/XuBrowser.xapp/bin/main-x64.xex={xubrowser_xex}",
+            f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
+            f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
             f"/bin/linux_app={linux_app}",
             f"/bin/macos_app={macos_app}",
             f"/bin/windows_app.exe={windows_app}",
@@ -298,8 +310,8 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] XuCore native kernel foundation (RAII/VMO/Caps/Channel/WaitSet) ready.", "boot")
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
-            must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (32768 sectors) [Modern 1.0 MMIO].", "boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (20 files).", "boot")
+            must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (65536 sectors) [Modern 1.0 MMIO].", "boot")
+            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (24 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
 
@@ -402,7 +414,7 @@ def main() -> int:
             must_contain(out_user, "[USER] PASS", "usertest")
 
             out_blk = sess.send_cmd("blktest")
-            must_contain(out_blk, "[BLK] VirtIO-PCI DMA RW OK sectors=32768 (16384 KiB)", "blktest")
+            must_contain(out_blk, "[BLK] VirtIO-PCI DMA RW OK sectors=65536 (32768 KiB)", "blktest")
             must_contain(out_blk, "[BLK] PASS", "blktest")
 
             out_ls = sess.send_cmd("ls")
@@ -449,9 +461,11 @@ def main() -> int:
             must_contain(out_mac, "[MACOS] PASS", "mactest")
 
             out_ui = sess.send_cmd("uitest")
+            must_contain(out_ui, "[UI-DESKTOP] ABI=xuos", "uitest")
+            must_contain(out_ui, "zcfb=1 OK", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=linux", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=macos", "uitest")
-            must_contain(out_ui, "[UI-WIDGETS] Ring3 #ui/widgets Desktop (Linux ELF64 + macOS Mach-O) OK", "uitest")
+            must_contain(out_ui, "[UI-WIDGETS] Ring3 #ui/widgets Desktop (XuCore .xapp + Linux ELF64 + macOS Mach-O) OK", "uitest")
             must_contain(out_ui, "[UI] PASS", "uitest")
 
             out_sub = sess.send_cmd("subtest")
@@ -700,7 +714,7 @@ def main() -> int:
             must_contain(out_xapp, "[XAPP] PASS", "xapptest")
 
             out_xapph = sess.send_cmd("xapphostedtest")
-            must_contain(out_xapph, "[XUOS-HOSTED] runtime/core=OK host_xuos=OK vec_len=100 sum=5050 OK", "xapphostedtest")
+            must_contain(out_xapph, "[XUOS-HOSTED] runtime/core=OK host_xuos=OK vec_len=100 sum=5050 motd=39 rw=OK OK", "xapphostedtest")
             must_contain(out_xapph, "[XAPP-HOSTED] xuos_runtime_core=OK vmo_heap=OK debug_write=OK unified_launch=OK reclaim=OK", "xapphostedtest")
             must_contain(out_xapph, "[XAPP-HOSTED] PASS", "xapphostedtest")
 

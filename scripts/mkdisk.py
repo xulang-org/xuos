@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Create or inspect a 32768-sector (16 MiB) disk.img with XuFS superblock, inodes, and Ring 3 binaries."""
+"""Create or inspect a 65536-sector (32 MiB) disk.img with XuFS superblock, inodes, and Ring 3 binaries."""
 
 import os
 import struct
 import sys
 
 SECTOR_SIZE = 512
-TOTAL_SECTORS = 32768
+TOTAL_SECTORS = 65536
 XUFS_MAGIC = 0x5346555830303130  # "XUFS0010" little-endian
 SUPER_SECTOR = 4
 INODE_START = 5
-INODE_SECTORS = 3
-MAX_INODES = 24
-DATA_START = 8
+INODE_SECTORS = 4
+MAX_INODES = 32
+DATA_START = 9
 DATA_SECTORS = TOTAL_SECTORS - DATA_START
 
 SUPER_FMT = "<QIIIIIIII"

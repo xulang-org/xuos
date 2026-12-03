@@ -16,7 +16,7 @@ KERNEL_DARWIN_SRCS := commpage.xu mach.xu kqueue.xu gcd.xu iokit.xu apfs.xu code
 KERNEL_BRIDGE_SRCS := win_bridge.xu
 KERNEL_SHELL_SRCS  := shell.xu gui.xu
 XU_SRCS := $(KERNEL_ARCH_SRCS) $(KERNEL_XCORE_SRCS) $(KERNEL_MM_SRCS) $(KERNEL_SCHED_SRCS) $(KERNEL_DRV_SRCS) $(KERNEL_FS_NET_SRCS) $(KERNEL_DARWIN_SRCS) $(KERNEL_BRIDGE_SRCS) $(KERNEL_SHELL_SRCS)
-DESKTOP_SRCS := userprog/desktop/main.xu userprog/desktop/xdf_sw.xu userprog/desktop/aqua_wm.xu userprog/desktop/aqua_ux.xu userprog/desktop/aqua_browser_launcher.xu userprog/desktop/xu.xun
+DESKTOP_SRCS := userprog/desktop/main.xu userprog/desktop/xdf_sw.xu userprog/desktop/fb_xuos.xu userprog/desktop/fb_linux.xu userprog/desktop/fb_macos.xu userprog/desktop/aqua_wm.xu userprog/desktop/aqua_ux.xu userprog/desktop/aqua_browser_launcher.xu userprog/desktop/xu.xun
 BROWSER_SRCS := userprog/browser/main.xu userprog/browser/xdf_sw.xu userprog/browser/gfx_host.xu userprog/browser/aqua_browser.xu userprog/browser/aqua_browser_img.xu userprog/browser/aqua_browser_wasm.xu userprog/browser/aqua_browser_js_dom.xu userprog/browser/aqua_browser_js_parse.xu userprog/browser/aqua_browser_js.xu userprog/browser/xu.xun
 CPU_FLAGS := max
 
@@ -103,8 +103,11 @@ build/desktop_linux: $(DESKTOP_SRCS) | build
 build/desktop_macos: $(DESKTOP_SRCS) | build
 	$(XU) build --target=macos-x64 userprog/desktop -o build/desktop_macos
 
-build/xubrowser: $(BROWSER_SRCS) | build
-	$(XU) build --target=linux-x64 userprog/browser -o build/xubrowser
+build/xudesktop.xex: $(DESKTOP_SRCS) | build
+	$(XU) build --target=xuos-x64 userprog/desktop -o build/xudesktop.xex
+
+build/xubrowser.xex: $(BROWSER_SRCS) | build
+	$(XU) build --target=xuos-x64 userprog/browser -o build/xubrowser.xex
 
 build/boot.o: arch/x86_64/boot.S | build
 	$(CROSS_AS) --64 arch/x86_64/boot.S -o build/boot.o
@@ -115,7 +118,7 @@ build/os64.elf: build/boot.o build/kernel_xu.o arch/x86_64/linker.ld
 build/os.elf: build/os64.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64.elf build/os.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex userprog/xunative.manifest.xun userprog/xuhosted.manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos build/xubrowser assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xudesktop.xex userprog/xunative.manifest.xun userprog/xuhosted.manifest.xun userprog/xubrowser.manifest.xun userprog/xudesktop.manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -127,12 +130,15 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuNative.xapp/bin/main-x64.xex=build/xucore_native.xex \
 		/apps/XuHosted.xapp/manifest.xun=userprog/xuhosted.manifest.xun \
 		/apps/XuHosted.xapp/bin/main-x64.xex=build/xuos_hosted_app.xex \
+		/apps/XuBrowser.xapp/manifest.xun=userprog/xubrowser.manifest.xun \
+		/apps/XuBrowser.xapp/bin/main-x64.xex=build/xubrowser.xex \
+		/apps/XuDesktop.xapp/manifest.xun=userprog/xudesktop.manifest.xun \
+		/apps/XuDesktop.xapp/bin/main-x64.xex=build/xudesktop.xex \
 		/bin/linux_app=build/linux_app \
 		/bin/macos_app=build/macos_app \
 		/bin/windows_app.exe=build/windows_app.exe \
 		/bin/desktop_linux=build/desktop_linux \
 		/bin/desktop_macos=build/desktop_macos \
-		/bin/xubrowser=build/xubrowser \
 		/etc/font.ttf=assets/font.ttf \
 		/etc/mono.ttf=assets/mono.ttf \
 		/etc/cjk.ttf=assets/cjk.ttf \
@@ -152,7 +158,9 @@ check:
 	$(XU) check --target=xuos-x64 userprog/xucore_native.xu
 	$(XU) check --target=xuos-x64 userprog/xuos_hosted_app.xu
 	$(XU) check userprog/desktop
+	$(XU) check --target=xuos-x64 userprog/desktop
 	$(XU) check userprog/browser
+	$(XU) check --target=xuos-x64 userprog/browser
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
 	$(QEMU) -m 512M -cpu $(CPU_FLAGS) -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
