@@ -21,6 +21,7 @@ BROWSER_SRCS := userprog/browser/main.xu userprog/browser/xdf_sw.xu userprog/bro
 SCOPE_SRCS := userprog/scope/main.xu userprog/scope/fb_xuos.xu userprog/scope/i18n.xu userprog/scope/xu.xun
 FORGE_SRCS := userprog/forge/main.xu userprog/forge/fb_xuos.xu userprog/forge/i18n.xu userprog/forge/xu.xun
 PROMPT_SRCS := userprog/prompt/main.xu userprog/prompt/fb_xuos.xu userprog/prompt/i18n.xu userprog/prompt/xu.xun
+FOLIO_SRCS := userprog/folio/main.xu userprog/folio/fb_xuos.xu userprog/folio/i18n.xu userprog/folio/xu.xun
 CPU_FLAGS := max
 
 .PHONY: all qemu gui gui-console verify clean check debug
@@ -121,6 +122,9 @@ build/xuforge.xex: $(FORGE_SRCS) | build
 build/xuprompt.xex: $(PROMPT_SRCS) | build
 	$(XU) build --target=xuos-x64 userprog/prompt -o build/xuprompt.xex
 
+build/xufolio.xex: $(FOLIO_SRCS) | build
+	$(XU) build --target=xuos-x64 userprog/folio -o build/xufolio.xex
+
 build/boot.o: arch/x86_64/boot.S | build
 	$(CROSS_AS) --64 arch/x86_64/boot.S -o build/boot.o
 
@@ -130,7 +134,7 @@ build/os64.elf: build/boot.o build/kernel_xu.o arch/x86_64/linker.ld
 build/os.elf: build/os64.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64.elf build/os.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xudesktop.xex userprog/xunative.manifest.xun userprog/xuhosted.manifest.xun userprog/xubrowser.manifest.xun userprog/xuscope.manifest.xun userprog/xuforge.manifest.xun userprog/xuprompt.manifest.xun userprog/xudesktop.manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xudesktop.xex userprog/xunative.manifest.xun userprog/xuhosted.manifest.xun userprog/xubrowser.manifest.xun userprog/xuscope.manifest.xun userprog/xuforge.manifest.xun userprog/xuprompt.manifest.xun userprog/xufolio.manifest.xun userprog/xudesktop.manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -150,6 +154,8 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuForge.xapp/bin/main-x64.xex=build/xuforge.xex \
 		/apps/XuPrompt.xapp/manifest.xun=userprog/xuprompt.manifest.xun \
 		/apps/XuPrompt.xapp/bin/main-x64.xex=build/xuprompt.xex \
+		/apps/XuFolio.xapp/manifest.xun=userprog/xufolio.manifest.xun \
+		/apps/XuFolio.xapp/bin/main-x64.xex=build/xufolio.xex \
 		/apps/XuDesktop.xapp/manifest.xun=userprog/xudesktop.manifest.xun \
 		/apps/XuDesktop.xapp/bin/main-x64.xex=build/xudesktop.xex \
 		/bin/linux_app=build/linux_app \
@@ -182,6 +188,7 @@ check:
 	$(XU) check --target=xuos-x64 userprog/scope
 	$(XU) check --target=xuos-x64 userprog/forge
 	$(XU) check --target=xuos-x64 userprog/prompt
+	$(XU) check --target=xuos-x64 userprog/folio
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
 	$(QEMU) -m 512M -cpu $(CPU_FLAGS) -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
