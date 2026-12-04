@@ -476,7 +476,7 @@ def main() -> int:
             out_ui = sess.send_cmd("uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=xuos", "uitest")
             must_contain(out_ui, "zcfb=1 ninp=1 nspawn=1 nloc=1 npwr=1 nxlist=1 nnet=1 ntel=1 OK", "uitest")
-            must_contain(out_ui, "[XUBROWSER] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1", "uitest")
+            must_contain(out_ui, "[XUBROWSER] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1 nipc=1", "uitest")
             must_contain(out_ui, "[XUSCOPE] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1", "uitest")
             must_contain(out_ui, "[XUFORGE] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1 nipc=1", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=linux", "uitest")

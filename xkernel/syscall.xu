@@ -64,6 +64,8 @@ pub const XU_SYS_NET_TCP_WRITE = 0x0300007Cu64
 pub const XU_SYS_NET_TCP_HANDLE = 0x0300007Du64
 pub const XU_SYS_SPAWN_XAPP_MSG = 0x0300007Eu64
 pub const XU_SYS_BOOTSTRAP_RECV = 0x0300007Fu64
+pub const XU_SYS_BOOTSTRAP_SEND = 0x03000080u64
+pub const XU_SYS_LAST_IPC_REPLY = 0x03000081u64
 
 // "XUCORE01" in little-endian u64
 pub const XUCORE_INFO_MAGIC = 0x313045524F435558u64
@@ -82,6 +84,8 @@ static $g_sys_ht_id u32 = u32(0)
 static $g_sys_calls u64 = u64(0)
 static $g_sys_cap_mask u32 = u32(0)
 static $g_sys_boot_chan_h u32 = u32(0)
+static $g_last_ipc_reply [128]u8
+static $g_last_ipc_reply_len int = 0
 static $g_sys_locale [16]u8 = [
     u8(101), u8(110), u8(45), u8(85), u8(83), u8(0), u8(0), u8(0),
     u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)
@@ -98,6 +102,7 @@ pub fn syscall_subsystem_reset() {
         g_sys_calls = u64(0)
         g_sys_cap_mask = u32(0)
         g_sys_boot_chan_h = u32(0)
+        g_last_ipc_reply_len = 0
     }
 }
 
@@ -244,6 +249,10 @@ pub fn syscall_session_seed_xex(cap_mask u32, out_boot_chan *raw u64, out_caps *
 }
 
 pub fn syscall_session_seed_xex_msg(cap_mask u32, msg_ptr *raw u8, msg_len int, out_boot_chan *raw u64, out_caps *raw u64, out_cap_count *raw u32) bool {
+    << syscall_session_seed_xex_ipc(cap_mask, msg_ptr, msg_len, out_boot_chan, out_caps, out_cap_count, 0 as *raw u32)
+}
+
+pub fn syscall_session_seed_xex_ipc(cap_mask u32, msg_ptr *raw u8, msg_len int, out_boot_chan *raw u64, out_caps *raw u64, out_cap_count *raw u32, out_peer_ep *raw u32) bool {
     if !is_ready() {
         << false
     }
@@ -274,13 +283,13 @@ pub fn syscall_session_seed_xex_msg(cap_mask u32, msg_ptr *raw u8, msg_len int, 
             _ := chan_send_raw(eb, u32(0x58415050), msg_ptr, msg_len, u32(0))
         }
     }
-    chan_release_ep(eb)
 
     $ht := HandleTable{id: u64(ht_id)}
     boot_h := ht.insert(OBJ_CHANNEL, ea, RIGHT_READ | RIGHT_WRITE | RIGHT_WAIT)
     if boot_h < 0 {
         ht.id = u64(0)
         chan_release_ep(ea)
+        chan_release_ep(eb)
         syscall_session_cleanup()
         << false
     }
@@ -296,6 +305,7 @@ pub fn syscall_session_seed_xex_msg(cap_mask u32, msg_ptr *raw u8, msg_len int, 
             $v := vmo_create(1)
             if !v.is_valid() {
                 ht.id = u64(0)
+                chan_release_ep(eb)
                 syscall_session_cleanup()
                 << false
             }
@@ -309,6 +319,7 @@ pub fn syscall_session_seed_xex_msg(cap_mask u32, msg_ptr *raw u8, msg_len int, 
             ch := ht.insert(OBJ_VMO, v.into_raw(), RIGHT_READ | RIGHT_MAP | RIGHT_DUP)
             if ch < 0 {
                 ht.id = u64(0)
+                chan_release_ep(eb)
                 syscall_session_cleanup()
                 << false
             }
@@ -321,11 +332,55 @@ pub fn syscall_session_seed_xex_msg(cap_mask u32, msg_ptr *raw u8, msg_len int, 
     }
     ht.id = u64(0)
 
+    if (out_peer_ep as usize) != usize(0) {
+        unsafe { *out_peer_ep = eb }
+    } else {
+        chan_release_ep(eb)
+    }
+
     unsafe {
         *out_boot_chan = u64(boot_h)
         *out_cap_count = u32(cnt)
     }
     << true
+}
+
+pub fn syscall_drain_peer_reply(peer_ep u32) {
+    unsafe {
+        g_last_ipc_reply_len = 0
+    }
+    if peer_ep == u32(0) {
+        <<
+    }
+    $kbuf := [128]u8{}
+    $iter := 0
+    while iter < 4 {
+        $rx_tag := u32(0)
+        $rx_len := 0
+        $rx_vmo := u32(0)
+        $rrc := KERR_OK
+        unsafe {
+            rrc = chan_recv_raw(peer_ep, ($&rx_tag) as *raw u32, ($&kbuf[0]) as *raw u8, CHAN_INLINE_MAX, ($&rx_len) as *raw int, ($&rx_vmo) as *raw u32)
+        }
+        if rrc != KERR_OK {
+            <-
+        }
+        if rx_vmo != u32(0) {
+            vmo_release_id(rx_vmo)
+        }
+        if rx_tag == u32(0x58524550) && rx_len > 0 && rx_len <= CHAN_INLINE_MAX {
+            unsafe {
+                $i := 0
+                while i < rx_len {
+                    g_last_ipc_reply[i] = kbuf[i]
+                    i += 1
+                }
+                g_last_ipc_reply_len = rx_len
+            }
+        }
+        iter += 1
+    }
+    chan_release_ep(peer_ep)
 }
 
 fn kerr_u64(err int) u64 {
@@ -668,6 +723,57 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             }
         }
         << u64(rx_len)
+    }
+
+    if nr == XU_SYS_BOOTSTRAP_SEND {
+        // a0 = buf_va, a1 = len (1..128)
+        len := int(a1)
+        if len <= 0 || len > CHAN_INLINE_MAX || a0 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $bh := u32(0)
+        unsafe { bh = g_sys_boot_chan_h }
+        if bh == u32(0) {
+            << kerr_u64(KERR_BAD_HANDLE)
+        }
+        $ep_id := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        unsafe {
+            rc := ht.resolve(int(bh), OBJ_CHANNEL, RIGHT_WRITE, ($&ep_id) as *raw u32)
+            if rc != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc)
+            }
+        }
+        ht.id = u64(0)
+        $kbuf := [128]u8{}
+        unsafe {
+            if !hal_copy_from_user(($&kbuf[0]) as *raw u8, a0, usize(len)) {
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+            send_rc := chan_send_raw(ep_id, u32(0x58524550), ($&kbuf[0]) as *raw u8, len, u32(0))
+            if send_rc != KERR_OK {
+                << kerr_u64(send_rc)
+            }
+        }
+        << u64(len)
+    }
+
+    if nr == XU_SYS_LAST_IPC_REPLY {
+        // a0 = out_buf_va, a1 = cap (1..128)
+        cap := int(a1)
+        if cap <= 0 || cap > CHAN_INLINE_MAX || a0 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $n := 0
+        unsafe {
+            n = g_last_ipc_reply_len
+            if n > cap { n = cap }
+            if n > 0 && !hal_copy_to_user(a0, ($&g_last_ipc_reply[0]) as *raw u8, usize(n)) {
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+        }
+        << u64(n)
     }
 
     if nr == XU_SYS_WAITSET_CREATE {
