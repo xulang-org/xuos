@@ -463,8 +463,8 @@ def main() -> int:
 
             out_ui = sess.send_cmd("uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=xuos", "uitest")
-            must_contain(out_ui, "zcfb=1 ninp=1 nspawn=1 nloc=1 OK", "uitest")
-            must_contain(out_ui, "[XUBROWSER] ABI=xuos zcfb=1 ninp=1 nloc=1", "uitest")
+            must_contain(out_ui, "zcfb=1 ninp=1 nspawn=1 nloc=1 npwr=1 OK", "uitest")
+            must_contain(out_ui, "[XUBROWSER] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=linux", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=macos", "uitest")
             must_contain(out_ui, "[UI-WIDGETS] Ring3 #ui/widgets Desktop (XuCore .xapp + Linux ELF64 + macOS Mach-O) OK", "uitest")
