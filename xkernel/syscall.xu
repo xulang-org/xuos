@@ -62,6 +62,8 @@ pub const XU_SYS_TELEMETRY_READ = 0x0300007Au64
 pub const XU_SYS_NET_TCP_READ = 0x0300007Bu64
 pub const XU_SYS_NET_TCP_WRITE = 0x0300007Cu64
 pub const XU_SYS_NET_TCP_HANDLE = 0x0300007Du64
+pub const XU_SYS_SPAWN_XAPP_MSG = 0x0300007Eu64
+pub const XU_SYS_BOOTSTRAP_RECV = 0x0300007Fu64
 
 // "XUCORE01" in little-endian u64
 pub const XUCORE_INFO_MAGIC = 0x313045524F435558u64
@@ -79,6 +81,7 @@ pub struct XuSysInfo {
 static $g_sys_ht_id u32 = u32(0)
 static $g_sys_calls u64 = u64(0)
 static $g_sys_cap_mask u32 = u32(0)
+static $g_sys_boot_chan_h u32 = u32(0)
 static $g_sys_locale [16]u8 = [
     u8(101), u8(110), u8(45), u8(85), u8(83), u8(0), u8(0), u8(0),
     u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)
@@ -94,6 +97,7 @@ pub fn syscall_subsystem_reset() {
         }
         g_sys_calls = u64(0)
         g_sys_cap_mask = u32(0)
+        g_sys_boot_chan_h = u32(0)
     }
 }
 
@@ -103,12 +107,25 @@ pub fn syscall_session_has_cap(bit u32) bool {
     }
 }
 
+pub fn syscall_session_get_boot_h() u32 {
+    unsafe {
+        << g_sys_boot_chan_h
+    }
+}
+
+pub fn syscall_session_set_boot_h(h u32) {
+    unsafe {
+        g_sys_boot_chan_h = h
+    }
+}
+
 pub fn syscall_session_detach(out_ht *raw u32, out_caps *raw u32) {
     unsafe {
         if (out_ht as usize) != usize(0) { *out_ht = g_sys_ht_id }
         if (out_caps as usize) != usize(0) { *out_caps = g_sys_cap_mask }
         g_sys_ht_id = u32(0)
         g_sys_cap_mask = u32(0)
+        g_sys_boot_chan_h = u32(0)
     }
 }
 
@@ -210,6 +227,7 @@ pub fn syscall_session_cleanup() {
         ht_id = g_sys_ht_id
         g_sys_ht_id = u32(0)
         g_sys_cap_mask = u32(0)
+        g_sys_boot_chan_h = u32(0)
     }
     if ht_id != u32(0) {
         _drop_ht := HandleTable{id: u64(ht_id)}
@@ -217,10 +235,15 @@ pub fn syscall_session_cleanup() {
     }
 }
 
-/// Pre-grants a bootstrap XuChannel (with a 16-byte kernel greeting queued)
+/// Pre-grants a bootstrap XuChannel (with a 16-byte kernel greeting queued plus
+/// an optional parent-supplied launch-args message with tag 0x58415050)
 /// and read-only capability VMOs for each bit set in `cap_mask` into the active
 /// Ring 3 session HandleTable. All handles are auto-reclaimed on exit.
 pub fn syscall_session_seed_xex(cap_mask u32, out_boot_chan *raw u64, out_caps *raw u64, out_cap_count *raw u32) bool {
+    << syscall_session_seed_xex_msg(cap_mask, 0 as *raw u8, 0, out_boot_chan, out_caps, out_cap_count)
+}
+
+pub fn syscall_session_seed_xex_msg(cap_mask u32, msg_ptr *raw u8, msg_len int, out_boot_chan *raw u64, out_caps *raw u64, out_cap_count *raw u32) bool {
     if !is_ready() {
         << false
     }
@@ -247,6 +270,9 @@ pub fn syscall_session_seed_xex(cap_mask u32, out_boot_chan *raw u64, out_caps *
     } // "XEX-BOOT-CAP-OK!"
     unsafe {
         _ := chan_send_raw(eb, u32(0x58455831), ($&boot_msg[0]) as *raw u8, 16, u32(0))
+        if (msg_ptr as usize) != usize(0) && msg_len > 0 && msg_len <= CHAN_INLINE_MAX {
+            _ := chan_send_raw(eb, u32(0x58415050), msg_ptr, msg_len, u32(0))
+        }
     }
     chan_release_ep(eb)
 
@@ -257,6 +283,9 @@ pub fn syscall_session_seed_xex(cap_mask u32, out_boot_chan *raw u64, out_caps *
         chan_release_ep(ea)
         syscall_session_cleanup()
         << false
+    }
+    unsafe {
+        g_sys_boot_chan_h = u32(boot_h)
     }
 
     $cnt := 0
@@ -590,6 +619,55 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             }
         }
         << u64(0)
+    }
+
+    if nr == XU_SYS_BOOTSTRAP_RECV {
+        // a0 = out_buf_va, a1 = cap (<=128), a2 = optional out_tag_va (u64*)
+        cap := int(a1)
+        if cap <= 0 || cap > CHAN_INLINE_MAX || a0 == u64(0) {
+            << kerr_u64(KERR_INVALID_ARG)
+        }
+        $bh := u32(0)
+        unsafe { bh = g_sys_boot_chan_h }
+        if bh == u32(0) {
+            << kerr_u64(KERR_BAD_HANDLE)
+        }
+        $ep_id := u32(0)
+        $ht := HandleTable{id: u64(ht_id)}
+        unsafe {
+            rc := ht.resolve(int(bh), OBJ_CHANNEL, RIGHT_READ, ($&ep_id) as *raw u32)
+            if rc != KERR_OK {
+                ht.id = u64(0)
+                << kerr_u64(rc)
+            }
+        }
+        ht.id = u64(0)
+        $kbuf := [128]u8{}
+        $rx_tag := u32(0)
+        $rx_len := 0
+        $rx_vmo := u32(0)
+        $rrc := KERR_OK
+        unsafe {
+            rrc = chan_recv_raw(ep_id, ($&rx_tag) as *raw u32, ($&kbuf[0]) as *raw u8, cap, ($&rx_len) as *raw int, ($&rx_vmo) as *raw u32)
+        }
+        if rrc != KERR_OK {
+            << kerr_u64(rrc)
+        }
+        if rx_vmo != u32(0) {
+            vmo_release_id(rx_vmo)
+        }
+        unsafe {
+            if rx_len > 0 && !hal_copy_to_user(a0, ($&kbuf[0]) as *raw u8, usize(rx_len)) {
+                << kerr_u64(KERR_BAD_ADDRESS)
+            }
+            if a2 != u64(0) {
+                $tag64 := u64(rx_tag)
+                if !hal_copy_to_user(a2, ($&tag64) as *raw u8, usize(8)) {
+                    << kerr_u64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        << u64(rx_len)
     }
 
     if nr == XU_SYS_WAITSET_CREATE {

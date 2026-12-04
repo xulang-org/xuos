@@ -210,11 +210,13 @@ def main() -> int:
     xuos_hosted_xex = os.path.join(build_dir, "xuos_hosted_app.xex")
     xubrowser_xex = os.path.join(build_dir, "xubrowser.xex")
     xuscope_xex = os.path.join(build_dir, "xuscope.xex")
+    xuforge_xex = os.path.join(build_dir, "xuforge.xex")
     xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
     xunative_manifest = os.path.join(root_dir, "userprog", "xunative.manifest.xun")
     xuhosted_manifest = os.path.join(root_dir, "userprog", "xuhosted.manifest.xun")
     xubrowser_manifest = os.path.join(root_dir, "userprog", "xubrowser.manifest.xun")
     xuscope_manifest = os.path.join(root_dir, "userprog", "xuscope.manifest.xun")
+    xuforge_manifest = os.path.join(root_dir, "userprog", "xuforge.manifest.xun")
     xudesktop_manifest = os.path.join(root_dir, "userprog", "xudesktop.manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
     macos_app = os.path.join(build_dir, "macos_app")
@@ -242,11 +244,13 @@ def main() -> int:
         xuos_hosted_xex,
         xubrowser_xex,
         xuscope_xex,
+        xuforge_xex,
         xudesktop_xex,
         xunative_manifest,
         xuhosted_manifest,
         xubrowser_manifest,
         xuscope_manifest,
+        xuforge_manifest,
         xudesktop_manifest,
         linux_app,
         macos_app,
@@ -281,6 +285,8 @@ def main() -> int:
             f"/apps/XuBrowser.xapp/bin/main-x64.xex={xubrowser_xex}",
             f"/apps/XuScope.xapp/manifest.xun={xuscope_manifest}",
             f"/apps/XuScope.xapp/bin/main-x64.xex={xuscope_xex}",
+            f"/apps/XuForge.xapp/manifest.xun={xuforge_manifest}",
+            f"/apps/XuForge.xapp/bin/main-x64.xex={xuforge_xex}",
             f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
             f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
             f"/bin/linux_app={linux_app}",
@@ -317,7 +323,7 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
             must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (65536 sectors) [Modern 1.0 MMIO].", "boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (27 files).", "boot")
+            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (29 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
 
@@ -472,6 +478,7 @@ def main() -> int:
             must_contain(out_ui, "zcfb=1 ninp=1 nspawn=1 nloc=1 npwr=1 nxlist=1 nnet=1 ntel=1 OK", "uitest")
             must_contain(out_ui, "[XUBROWSER] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1", "uitest")
             must_contain(out_ui, "[XUSCOPE] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1", "uitest")
+            must_contain(out_ui, "[XUFORGE] ABI=xuos zcfb=1 ninp=1 nloc=1 npwr=1 nnet=1 ntel=1 nipc=1", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=linux", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=macos", "uitest")
             must_contain(out_ui, "[UI-WIDGETS] Ring3 #ui/widgets Desktop (XuCore .xapp + Linux ELF64 + macOS Mach-O) OK", "uitest")
