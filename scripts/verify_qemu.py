@@ -216,16 +216,16 @@ def main() -> int:
     xuatelier_xex = os.path.join(build_dir, "xuatelier.xex")
     xuhallmark_xex = os.path.join(build_dir, "xuhallmark.xex")
     xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
-    xunative_manifest = os.path.join(root_dir, "userprog", "xunative.manifest.xun")
-    xuhosted_manifest = os.path.join(root_dir, "userprog", "xuhosted.manifest.xun")
-    xubrowser_manifest = os.path.join(root_dir, "userprog", "xubrowser.manifest.xun")
-    xuscope_manifest = os.path.join(root_dir, "userprog", "xuscope.manifest.xun")
-    xuforge_manifest = os.path.join(root_dir, "userprog", "xuforge.manifest.xun")
-    xuprompt_manifest = os.path.join(root_dir, "userprog", "xuprompt.manifest.xun")
-    xufolio_manifest = os.path.join(root_dir, "userprog", "xufolio.manifest.xun")
-    xuatelier_manifest = os.path.join(root_dir, "userprog", "xuatelier.manifest.xun")
-    xuhallmark_manifest = os.path.join(root_dir, "userprog", "xuhallmark.manifest.xun")
-    xudesktop_manifest = os.path.join(root_dir, "userprog", "xudesktop.manifest.xun")
+    xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
+    xuhosted_manifest = os.path.join(root_dir, "apps", "hosted", "manifest.xun")
+    xubrowser_manifest = os.path.join(root_dir, "apps", "browser", "manifest.xun")
+    xuscope_manifest = os.path.join(root_dir, "apps", "scope", "manifest.xun")
+    xuforge_manifest = os.path.join(root_dir, "apps", "forge", "manifest.xun")
+    xuprompt_manifest = os.path.join(root_dir, "apps", "prompt", "manifest.xun")
+    xufolio_manifest = os.path.join(root_dir, "apps", "folio", "manifest.xun")
+    xuatelier_manifest = os.path.join(root_dir, "apps", "atelier", "manifest.xun")
+    xuhallmark_manifest = os.path.join(root_dir, "apps", "hallmark", "manifest.xun")
+    xudesktop_manifest = os.path.join(root_dir, "apps", "desktop", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
     macos_app = os.path.join(build_dir, "macos_app")
     windows_app = os.path.join(build_dir, "windows_app.exe")
@@ -235,9 +235,6 @@ def main() -> int:
     mono_ttf = os.path.join(root_dir, "assets", "mono.ttf")
     cjk_ttf = os.path.join(root_dir, "assets", "cjk.ttf")
     icons_ttf = os.path.join(root_dir, "assets", "icons.ttf")
-    disk = os.path.join(build_dir, "disk.img")
-    nvme_img = os.path.join(build_dir, "nvme.img")
-    sata_img = os.path.join(build_dir, "sata.img")
     mkdisk = os.path.join(root_dir, "scripts", "mkdisk.py")
     mkfat32 = os.path.join(root_dir, "scripts", "mkfat32.py")
     mkext2 = os.path.join(root_dir, "scripts", "mkext2.py")
@@ -282,52 +279,55 @@ def main() -> int:
             print(f"Required build artifact not found: {p}", file=sys.stderr)
             return 1
 
-    subprocess.check_call(
-        [
-            sys.executable,
-            mkdisk,
-            disk,
-            f"/bin/hello.elf={hello_elf}",
-            f"/bin/fault.elf={fault_elf}",
-            f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
-            f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
-            f"/bin/xucore_native.elf={xucore_native_elf}",
-            f"/bin/xucore_native.xex={xucore_native_xex}",
-            f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
-            f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
-            f"/apps/XuHosted.xapp/manifest.xun={xuhosted_manifest}",
-            f"/apps/XuHosted.xapp/bin/main-x64.xex={xuos_hosted_xex}",
-            f"/apps/XuBrowser.xapp/manifest.xun={xubrowser_manifest}",
-            f"/apps/XuBrowser.xapp/bin/main-x64.xex={xubrowser_xex}",
-            f"/apps/XuScope.xapp/manifest.xun={xuscope_manifest}",
-            f"/apps/XuScope.xapp/bin/main-x64.xex={xuscope_xex}",
-            f"/apps/XuForge.xapp/manifest.xun={xuforge_manifest}",
-            f"/apps/XuForge.xapp/bin/main-x64.xex={xuforge_xex}",
-            f"/apps/XuPrompt.xapp/manifest.xun={xuprompt_manifest}",
-            f"/apps/XuPrompt.xapp/bin/main-x64.xex={xuprompt_xex}",
-            f"/apps/XuFolio.xapp/manifest.xun={xufolio_manifest}",
-            f"/apps/XuFolio.xapp/bin/main-x64.xex={xufolio_xex}",
-            f"/apps/XuAtelier.xapp/manifest.xun={xuatelier_manifest}",
-            f"/apps/XuAtelier.xapp/bin/main-x64.xex={xuatelier_xex}",
-            f"/apps/XuHallmark.xapp/manifest.xun={xuhallmark_manifest}",
-            f"/apps/XuHallmark.xapp/bin/main-x64.xex={xuhallmark_xex}",
-            f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
-            f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
-            f"/bin/linux_app={linux_app}",
-            f"/bin/macos_app={macos_app}",
-            f"/bin/windows_app.exe={windows_app}",
-            f"/bin/desktop_linux={desktop_linux}",
-            f"/bin/desktop_macos={desktop_macos}",
-            f"/etc/font.ttf={font_ttf}",
-            f"/etc/mono.ttf={mono_ttf}",
-            f"/etc/cjk.ttf={cjk_ttf}",
-            f"/etc/icons.ttf={icons_ttf}",
-        ]
-    )
-    subprocess.check_call([sys.executable, mkfat32, nvme_img])
-    subprocess.check_call([sys.executable, mkext2, sata_img])
-
     with tempfile.TemporaryDirectory(prefix="xuos_verify_") as tmp_rt:
+        disk = os.path.join(tmp_rt, "disk.img")
+        nvme_img = os.path.join(tmp_rt, "nvme.img")
+        sata_img = os.path.join(tmp_rt, "sata.img")
+        subprocess.check_call(
+            [
+                sys.executable,
+                mkdisk,
+                disk,
+                f"/bin/hello.elf={hello_elf}",
+                f"/bin/fault.elf={fault_elf}",
+                f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
+                f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
+                f"/bin/xucore_native.elf={xucore_native_elf}",
+                f"/bin/xucore_native.xex={xucore_native_xex}",
+                f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
+                f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
+                f"/apps/XuHosted.xapp/manifest.xun={xuhosted_manifest}",
+                f"/apps/XuHosted.xapp/bin/main-x64.xex={xuos_hosted_xex}",
+                f"/apps/XuBrowser.xapp/manifest.xun={xubrowser_manifest}",
+                f"/apps/XuBrowser.xapp/bin/main-x64.xex={xubrowser_xex}",
+                f"/apps/XuScope.xapp/manifest.xun={xuscope_manifest}",
+                f"/apps/XuScope.xapp/bin/main-x64.xex={xuscope_xex}",
+                f"/apps/XuForge.xapp/manifest.xun={xuforge_manifest}",
+                f"/apps/XuForge.xapp/bin/main-x64.xex={xuforge_xex}",
+                f"/apps/XuPrompt.xapp/manifest.xun={xuprompt_manifest}",
+                f"/apps/XuPrompt.xapp/bin/main-x64.xex={xuprompt_xex}",
+                f"/apps/XuFolio.xapp/manifest.xun={xufolio_manifest}",
+                f"/apps/XuFolio.xapp/bin/main-x64.xex={xufolio_xex}",
+                f"/apps/XuAtelier.xapp/manifest.xun={xuatelier_manifest}",
+                f"/apps/XuAtelier.xapp/bin/main-x64.xex={xuatelier_xex}",
+                f"/apps/XuHallmark.xapp/manifest.xun={xuhallmark_manifest}",
+                f"/apps/XuHallmark.xapp/bin/main-x64.xex={xuhallmark_xex}",
+                f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
+                f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
+                f"/bin/linux_app={linux_app}",
+                f"/bin/macos_app={macos_app}",
+                f"/bin/windows_app.exe={windows_app}",
+                f"/bin/desktop_linux={desktop_linux}",
+                f"/bin/desktop_macos={desktop_macos}",
+                f"/etc/font.ttf={font_ttf}",
+                f"/etc/mono.ttf={mono_ttf}",
+                f"/etc/cjk.ttf={cjk_ttf}",
+                f"/etc/icons.ttf={icons_ttf}",
+            ]
+        )
+        subprocess.check_call([sys.executable, mkfat32, nvme_img])
+        subprocess.check_call([sys.executable, mkext2, sata_img])
+
         hostshare_dir = os.path.join(tmp_rt, "hostshare")
         os.makedirs(hostshare_dir, exist_ok=True)
         seed_file = os.path.join(hostshare_dir, "hello_host.txt")
