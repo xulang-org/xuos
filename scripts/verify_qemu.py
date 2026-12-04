@@ -311,7 +311,7 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
             must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (65536 sectors) [Modern 1.0 MMIO].", "boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (24 files).", "boot")
+            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (25 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
 
@@ -419,6 +419,7 @@ def main() -> int:
 
             out_ls = sess.send_cmd("ls")
             must_contain(out_ls, "/etc/motd", "ls")
+            must_contain(out_ls, "/etc/locale.conf", "ls")
             must_contain(out_ls, "/bin/hello.elf", "ls")
             must_contain(out_ls, "/bin/fault.elf", "ls")
             must_contain(out_ls, "/bin/vfs_ipc.elf", "ls")
@@ -462,7 +463,7 @@ def main() -> int:
 
             out_ui = sess.send_cmd("uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=xuos", "uitest")
-            must_contain(out_ui, "zcfb=1 ninp=1 OK", "uitest")
+            must_contain(out_ui, "zcfb=1 ninp=1 nspawn=1 nloc=1 OK", "uitest")
             must_contain(out_ui, "[XUBROWSER] ABI=xuos zcfb=1 ninp=1", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=linux", "uitest")
             must_contain(out_ui, "[UI-DESKTOP] ABI=macos", "uitest")

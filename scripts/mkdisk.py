@@ -22,6 +22,7 @@ INODE_FMT = "<IIIIII40s"
 def build_disk(disk_path: str, file_specs: list[tuple[str, str]]):
     files: list[tuple[str, bytes, int]] = [
         ("/etc/motd", b"Welcome to Xu OS (XuFS on VirtIO-Blk)!\n", 1),
+        ("/etc/locale.conf", b"en-US\n", 1),
     ]
     for guest_path, host_path in file_specs:
         with open(host_path, "rb") as f:
