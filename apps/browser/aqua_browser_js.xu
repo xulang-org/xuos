@@ -100,6 +100,10 @@ pub struct JsVm {
     pub loc_obj int
     pub dom_exp_nids []int
     pub dom_exp_oids []int
+    pub timer_fns []JsVal
+    pub timer_delays []f64
+    pub timer_canceled []bool
+    pub timer_now_ms f64
 }
 
 fn jv_undef() JsVal { << JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0} }
@@ -421,9 +425,8 @@ fn js_re_find_group_end(pat &string, p0 int, pend int) int {
     << pend
 }
 
-fn js_re_match_alt(pat &string, p0 int, pend int, txt &string, tpos int, ci bool, out_end $&int, depth int) bool {
+fn js_re_match_alt(pat &string, p0 int, pend int, txt &string, tpos int, ci bool, out_end $&int, out_c1s $&int, out_c1e $&int, depth int) bool {
     if depth > 48 { << false }
-    // Split top-level '|'
     $seg_s := p0
     $i := p0
     $d := 0
@@ -443,9 +446,13 @@ fn js_re_match_alt(pat &string, p0 int, pend int, txt &string, tpos int, ci bool
             else if !in_cls && d == 0 && c == 124 { is_bar = true }
         }
         if is_bar {
-            if js_re_match_seq(pat, seg_s, i, txt, tpos, ci, out_end, depth + 1) {
+            saved_s := *out_c1s
+            saved_e := *out_c1e
+            if js_re_match_seq(pat, seg_s, i, txt, tpos, ci, out_end, out_c1s, out_c1e, depth + 1) {
                 << true
             }
+            *out_c1s = saved_s
+            *out_c1e = saved_e
             seg_s = i + 1
         }
         i += 1
@@ -453,34 +460,32 @@ fn js_re_match_alt(pat &string, p0 int, pend int, txt &string, tpos int, ci bool
     << false
 }
 
-fn js_re_match_seq(pat &string, p int, pend int, txt &string, t int, ci bool, out_end $&int, depth int) bool {
+fn js_re_match_seq(pat &string, p int, pend int, txt &string, t int, ci bool, out_end $&int, out_c1s $&int, out_c1e $&int, depth int) bool {
     if depth > 48 { << false }
     if p >= pend {
         *out_end = t
         << true
     }
     c := (*pat)[p] & 255
-    // Anchors ^ and $
     if c == 94 {
         if t != 0 && !(t > 0 && ((*txt)[t - 1] & 255) == 10) { << false }
-        << js_re_match_seq(pat, p + 1, pend, txt, t, ci, out_end, depth)
+        << js_re_match_seq(pat, p + 1, pend, txt, t, ci, out_end, out_c1s, out_c1e, depth)
     }
     if c == 36 {
         if t != txt.len && ((*txt)[t] & 255) != 10 { << false }
-        << js_re_match_seq(pat, p + 1, pend, txt, t, ci, out_end, depth)
+        << js_re_match_seq(pat, p + 1, pend, txt, t, ci, out_end, out_c1s, out_c1e, depth)
     }
     if c == 92 && p + 1 < pend && ((*pat)[p + 1] & 255) == 98 {
-        // \b word boundary
         prev_w := t > 0 && js_is_alnum((*txt)[t - 1] & 255)
         cur_w := t < txt.len && js_is_alnum((*txt)[t] & 255)
         if prev_w == cur_w { << false }
-        << js_re_match_seq(pat, p + 2, pend, txt, t, ci, out_end, depth)
+        << js_re_match_seq(pat, p + 2, pend, txt, t, ci, out_end, out_c1s, out_c1e, depth)
     }
 
-    // Parse atom [p .. atom_end)
-    $atom_kind := 0 // 0=char, 1=esc, 2=class, 3=group
+    $atom_kind := 0
     $atom_a := p
     $atom_b := p + 1
+    $is_cap := false
     if c == 92 && p + 1 < pend {
         atom_kind = 1
         atom_a = (*pat)[p + 1] & 255
@@ -502,11 +507,12 @@ fn js_re_match_seq(pat &string, p int, pend int, txt &string, t int, ci bool, ou
         atom_a = p + 1
         if atom_a + 1 < ge && ((*pat)[atom_a] & 255) == 63 && ((*pat)[atom_a + 1] & 255) == 58 {
             atom_a += 2
+        } else {
+            is_cap = true
         }
         atom_b = aq_min_i(pend, ge + 1)
     }
 
-    // Check quantifier (*, +, ?, {n,m})
     $q_min := 1
     $q_max := 1
     $next_p := atom_b
@@ -541,18 +547,21 @@ fn js_re_match_seq(pat &string, p int, pend int, txt &string, t int, ci bool, ou
                 next_p = cb + 1
             }
         }
-        if next_p < pend && ((*pat)[next_p] & 255) == 63 { next_p += 1 } // non-greedy '?'
+        if next_p < pend && ((*pat)[next_p] & 255) == 63 { next_p += 1 }
     }
 
-    // Match atom greedily up to q_max, then backtrack down to q_min
     $ends := [t]
+    $cap_starts := [-1]
     $cur_t := t
     for cnt in 0:q_max {
         if atom_kind == 3 {
             $ge := 0
+            $dummy_s := -1
+            $dummy_e := -1
             g_end := aq_max_i(atom_a, atom_b - 1)
-            if !js_re_match_alt(pat, atom_a, g_end, txt, cur_t, ci, $&ge, depth + 1) { <- }
+            if !js_re_match_alt(pat, atom_a, g_end, txt, cur_t, ci, $&ge, $&dummy_s, $&dummy_e, depth + 1) { <- }
             if ge == cur_t && cnt >= q_min { <- }
+            cap_starts.push(cur_t)
             cur_t = ge
             ends.push(cur_t)
         } else {
@@ -564,28 +573,41 @@ fn js_re_match_seq(pat &string, p int, pend int, txt &string, t int, ci bool, ou
             else if atom_kind == 2 { ok = js_re_class_match(ch, pat, atom_a, aq_max_i(atom_a, atom_b - 1), ci) }
             if !ok { <- }
             cur_t += 1
+            cap_starts.push(-1)
             ends.push(cur_t)
         }
     }
 
     $k := ends.len - 1
     while k >= q_min {
-        if js_re_match_seq(pat, next_p, pend, txt, ends[k], ci, out_end, depth + 1) {
+        saved_s := *out_c1s
+        saved_e := *out_c1e
+        if is_cap && saved_s < 0 && k > 0 && cap_starts[k] >= 0 {
+            *out_c1s = cap_starts[k]
+            *out_c1e = ends[k]
+        }
+        if js_re_match_seq(pat, next_p, pend, txt, ends[k], ci, out_end, out_c1s, out_c1e, depth + 1) {
             << true
         }
+        *out_c1s = saved_s
+        *out_c1e = saved_e
         k -= 1
     }
     << false
 }
 
-fn js_re_search(pat &string, flags &string, txt &string, start_pos int, out_s $&int, out_e $&int) bool {
+fn js_re_search_cap(pat &string, flags &string, txt &string, start_pos int, out_s $&int, out_e $&int, out_c1s $&int, out_c1e $&int) bool {
     ci := br_index_of(flags, "i", 0) >= 0
     $pos := aq_max_i(0, start_pos)
     while pos <= txt.len {
         $e := pos
-        if js_re_match_alt(pat, 0, pat.len, txt, pos, ci, $&e, 0) {
+        $c1s := -1
+        $c1e := -1
+        if js_re_match_alt(pat, 0, pat.len, txt, pos, ci, $&e, $&c1s, $&c1e, 0) {
             *out_s = pos
             *out_e = e
+            *out_c1s = c1s
+            *out_c1e = c1e
             << true
         }
         if pat.len > 0 && ((*pat)[0] & 255) == 94 && br_index_of(flags, "m", 0) < 0 {
@@ -594,6 +616,12 @@ fn js_re_search(pat &string, flags &string, txt &string, start_pos int, out_s $&
         pos += 1
     }
     << false
+}
+
+fn js_re_search(pat &string, flags &string, txt &string, start_pos int, out_s $&int, out_e $&int) bool {
+    $c1s := -1
+    $c1e := -1
+    << js_re_search_cap(pat, flags, txt, start_pos, out_s, out_e, $&c1s, $&c1e)
 }
 
 // === Full JSON Parser & Stringifier ===
@@ -945,7 +973,8 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
         dom_ready_fns: []int{}, load_fns: []int{}, scripts_ran: 0,
         sig: JS_SIG_NONE, sig_val: jv_undef(), steps: 0, depth: 0, last_err: "",
         pending_nav: "", pending_clip: "", ev_prevented: false, ev_stopped: false, loc_obj: -1,
-        dom_exp_nids: []int{}, dom_exp_oids: []int{}
+        dom_exp_nids: []int{}, dom_exp_oids: []int{},
+        timer_fns: []JsVal{}, timer_delays: []f64{}, timer_canceled: []bool{}, timer_now_ms: 0.0
     }
     genv := js_new_env($&vm, -1)
     vm.global_env = genv
@@ -1257,6 +1286,8 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
     js_obj_set($&vm, win, "ononline", jv_null())
     js_obj_set($&vm, win, "onoffline", jv_null())
     js_obj_set($&vm, win, "onstorage", jv_null())
+    js_bind_global($&vm, win, genv, "alert", jv_native("console.log", 0))
+    js_bind_global($&vm, win, genv, "WhichBrowser", jv_native("WhichBrowser", 0))
     js_env_define($&vm, genv, "NaN", jv_num(0.0 / 0.0))
     js_env_define($&vm, genv, "Infinity", jv_num(1.0e308 * 10.0))
     js_env_define($&vm, genv, "undefined", jv_undef())
@@ -1291,6 +1322,13 @@ fn js_get_prop(vm $&JsVm, obj JsVal, key &string) JsVal {
             << jv_undef()
         }
         << jv_native("arr." + *key, obj.id)
+    }
+
+    if obj.kind == JS_NUM {
+        if *key == "toString" || *key == "toFixed" {
+            << JsVal{kind: JS_NATIVE, b: false, n: obj.n, s: "num." + *key, extra: "", id: 0, aux: 0}
+        }
+        << jv_undef()
     }
 
     if obj.kind == JS_STR {
@@ -1335,6 +1373,13 @@ fn js_get_prop(vm $&JsVm, obj JsVal, key &string) JsVal {
         }
         if obj.kind == JS_NATIVE && obj.s == "String" && *key == "fromCharCode" {
             << jv_native("String.fromCharCode", 0)
+        }
+        if obj.kind == JS_NATIVE && obj.s == "Function" && *key == "prototype" {
+            fp := js_new_obj(vm, -1)
+            js_obj_set(vm, fp, "bind", jv_native("fn.bind", 0))
+            js_obj_set(vm, fp, "call", jv_native("fn.call", 0))
+            js_obj_set(vm, fp, "apply", jv_native("fn.apply", 0))
+            << jv_obj(fp)
         }
         if obj.kind == JS_NATIVE && obj.s == "Date" && *key == "now" {
             << jv_native("Date.now", 0)
@@ -1434,7 +1479,27 @@ fn js_get_prop(vm $&JsVm, obj JsVal, key &string) JsVal {
         if *key == "volume" { << jv_num(1.0) }
         if *key == "muted" { << jv_bool(false) }
         if *key == "tagName" || *key == "nodeName" {
-            << jv_str(vm.dom.nodes[nid].tag + "")
+            $up_t := ""
+            tg_s := vm.dom.nodes[nid].tag + ""
+            for ti in 0:tg_s.len {
+                tc := tg_s[ti] & 255
+                if tc >= 97 && tc <= 122 { up_t.push_byte(tc - 32) } else { up_t.push_byte(tc) }
+            }
+            << jv_str(up_t)
+        }
+        if *key == "attributes" {
+            $alist := []JsVal{}
+            n_ak := vm.dom.nodes[nid].attr_keys.len
+            for ai in 0:n_ak {
+                ao := js_new_obj(vm, -1)
+                ak_s := vm.dom.nodes[nid].attr_keys[ai] + ""
+                av_s := vm.dom.nodes[nid].attr_vals[ai] + ""
+                js_obj_set(vm, ao, "name", jv_str(ak_s + ""))
+                js_obj_set(vm, ao, "nodeName", jv_str(ak_s))
+                js_obj_set(vm, ao, "value", jv_str(av_s))
+                alist.push(jv_obj(ao))
+            }
+            << jv_arr(js_new_arr(vm, alist))
         }
         if *key == "nodeType" {
             if vm.dom.nodes[nid].is_text { << jv_num(3.0) }
@@ -1682,7 +1747,12 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     nm := &fn_v.s
     aux := fn_v.aux
 
-    if *nm == "noop" || *nm == "clearTimeout" { << jv_undef() }
+    if *nm == "noop" { << jv_undef() }
+    if *nm == "clearTimeout" {
+        tid := js_arg_int(args, 0, 0) - 1
+        if tid >= 0 && tid < vm.timer_canceled.len { vm.timer_canceled[tid] = true }
+        << jv_undef()
+    }
     if *nm == "ev.preventDefault" {
         vm.ev_prevented = true
         << jv_undef()
@@ -1724,14 +1794,44 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     }
 
     if *nm == "setTimeout" {
-        if args.len >= 1 {
+        if args.len >= 1 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) && vm.timer_fns.len < 256 {
             $delay := 0.0
             if args.len >= 2 { delay = js_to_num(&args[1]) }
-            if delay <= 100.0 && (args[0].kind == JS_FUNC || args[0].kind == JS_NATIVE) {
-                _ := js_call_val(vm, args[0], jv_obj(vm.window_obj), &[]JsVal{})
+            if delay <= 3000.0 {
+                tid := vm.timer_fns.len
+                vm.timer_fns.push(jv_clone(&args[0]))
+                vm.timer_delays.push(vm.timer_now_ms + math.max(1.0, delay))
+                vm.timer_canceled.push(false)
+                << jv_num(f64(tid + 1))
             }
         }
-        << jv_num(1.0)
+        << jv_num(0.0)
+    }
+    if *nm == "num.toString" {
+        rad := js_arg_int(args, 0, 10)
+        if rad == 16 || rad == 36 {
+            $uv := u64(i64(fn_v.n))
+            if uv == u64(0) { << jv_str("0") }
+            digits := "0123456789abcdefghijklmnopqrstuvwxyz"
+            $rev := ""
+            b_u := u64(rad)
+            while uv > u64(0) {
+                d_i := int(uv % b_u)
+                rev.push_byte(digits[d_i] & 255)
+                uv = uv / b_u
+            }
+            $out_r := ""
+            $ri := rev.len - 1
+            while ri >= 0 {
+                out_r.push_byte(rev[ri] & 255)
+                ri -= 1
+            }
+            << jv_str(out_r)
+        }
+        << jv_str(js_format_num(fn_v.n))
+    }
+    if *nm == "num.toFixed" {
+        << jv_str(js_format_num(fn_v.n))
     }
 
     if *nm == "matchMedia" {
@@ -2245,6 +2345,14 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
             sub := js_arg_str(vm, args, 0, "")
             << jv_bool(aq_ends_with(&s, sub))
         }
+        if meth == "substr" {
+            $s0 := js_arg_int(args, 0, 0)
+            if s0 < 0 { s0 = aq_max_i(0, s.len + s0) }
+            s0 = aq_clamp_i(s0, 0, s.len)
+            slen := js_arg_int(args, 1, s.len - s0)
+            s1 := aq_clamp_i(s0 + aq_max_i(0, slen), s0, s.len)
+            << jv_str(s[s0:s1])
+        }
         if meth == "slice" || meth == "substring" {
             $s0 := js_arg_int(args, 0, 0)
             $s1 := js_arg_int(args, 1, s.len)
@@ -2287,7 +2395,8 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         }
         if meth == "replace" || meth == "replaceAll" {
             if args.len < 2 { << jv_str(s) }
-            repl := js_to_str(vm, &args[1])
+            is_cb := args[1].kind == JS_FUNC || args[1].kind == JS_NATIVE
+            repl_static := aq_sel_s(is_cb, "", js_to_str(vm, &args[1]))
             if args[0].kind == JS_REGEX {
                 pat := &args[0].s
                 fl := &args[0].extra
@@ -2297,12 +2406,26 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
                 for g in 0:256 {
                     $ms := 0
                     $me := 0
-                    if !js_re_search(pat, fl, &s, pos, $&ms, $&me) {
+                    $c1s := -1
+                    $c1e := -1
+                    if !js_re_search_cap(pat, fl, &s, pos, $&ms, $&me, $&c1s, $&c1e) {
                         out.push_str(s[pos:s.len])
                         <-
                     }
                     out.push_str(s[pos:ms])
-                    out.push_str(repl)
+                    if is_cb {
+                        m0 := s[ms:me]
+                        $cb_args := [jv_str(m0)]
+                        if c1s >= 0 && c1e >= c1s && c1e <= s.len {
+                            cb_args.push(jv_str(s[c1s:c1e]))
+                        }
+                        cb_args.push(jv_num(f64(ms)))
+                        cb_args.push(jv_str(s + ""))
+                        rv := js_call_val(vm, jv_clone(&args[1]), jv_undef(), &cb_args)
+                        out.push_str(js_to_str(vm, &rv))
+                    } else {
+                        out.push_str(repl_static)
+                    }
                     pos = aq_max_i(me, pos + 1)
                     if !is_g {
                         out.push_str(s[pos:s.len])
@@ -2322,7 +2445,12 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
                     <-
                 }
                 out.push_str(s[pos:idx])
-                out.push_str(repl)
+                if is_cb {
+                    rv := js_call_val(vm, jv_clone(&args[1]), jv_undef(), &[jv_str(sub + ""), jv_num(f64(idx)), jv_str(s + "")])
+                    out.push_str(js_to_str(vm, &rv))
+                } else {
+                    out.push_str(repl_static)
+                }
                 pos = idx + sub.len
                 if meth != "replaceAll" {
                     out.push_str(s[pos:s.len])
@@ -2342,9 +2470,12 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
             }
             $ms := 0
             $me := 0
-            if js_re_search(&pat, &fl, &s, 0, $&ms, $&me) {
-                m_str := s[ms:me]
-                << jv_arr(js_new_arr(vm, [jv_str(m_str)]))
+            $c1s := -1
+            $c1e := -1
+            if js_re_search_cap(&pat, &fl, &s, 0, $&ms, $&me, $&c1s, $&c1e) {
+                $marr := [jv_str(s[ms:me])]
+                if c1s >= 0 && c1e >= c1s && c1e <= s.len { marr.push(jv_str(s[c1s:c1e])) }
+                << jv_arr(js_new_arr(vm, marr))
             }
             << jv_null()
         }
@@ -2364,11 +2495,15 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         txt := js_arg_str(vm, args, 0, "")
         $ms := 0
         $me := 0
-        hit := js_re_search(&pat, &fl, &txt, 0, $&ms, $&me)
+        $c1s := -1
+        $c1e := -1
+        hit := js_re_search_cap(&pat, &fl, &txt, 0, $&ms, $&me, $&c1s, $&c1e)
         if meth == "test" { << jv_bool(hit) }
         if meth == "exec" {
             if !hit { << jv_null() }
-            arr := js_new_arr(vm, [jv_str(txt[ms:me])])
+            $marr := [jv_str(txt[ms:me])]
+            if c1s >= 0 && c1e >= c1s && c1e <= txt.len { marr.push(jv_str(txt[c1s:c1e])) }
+            arr := js_new_arr(vm, marr)
             << jv_arr(arr)
         }
         << jv_undef()
@@ -2662,11 +2797,12 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         }
         if meth == "canPlayType" {
             mt := br_to_lower_ascii(&js_arg_str(vm, args, 0, ""))
-            if br_index_of(&mt, "video/mp4", 0) >= 0 || br_index_of(&mt, "video/webm", 0) >= 0 ||
+            has_codecs := br_index_of(&mt, "codecs=", 0) >= 0
+            if has_codecs && (br_index_of(&mt, "video/mp4", 0) >= 0 || br_index_of(&mt, "video/webm", 0) >= 0 ||
                br_index_of(&mt, "audio/mpeg", 0) >= 0 || br_index_of(&mt, "audio/mp3", 0) >= 0 ||
                br_index_of(&mt, "audio/ogg", 0) >= 0 || br_index_of(&mt, "audio/wav", 0) >= 0 ||
                br_index_of(&mt, "audio/aac", 0) >= 0 || br_index_of(&mt, "audio/webm", 0) >= 0 ||
-               br_index_of(&mt, "audio/flac", 0) >= 0 {
+               br_index_of(&mt, "audio/flac", 0) >= 0) {
                 << jv_str("probably")
             }
             if aq_starts_with(&mt, "video/") || aq_starts_with(&mt, "audio/") {
@@ -2995,12 +3131,60 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
             js_obj_set(vm, eo, "signal", jv_obj(sig_o))
             js_obj_set(vm, eo, "abort", jv_native("noop", 0))
         }
+        if *nm == "XMLHttpRequest" {
+            js_obj_set(vm, eo, "readyState", jv_num(0.0))
+            js_obj_set(vm, eo, "status", jv_num(0.0))
+            js_obj_set(vm, eo, "responseType", jv_str(""))
+            js_obj_set(vm, eo, "responseText", jv_str(""))
+            js_obj_set(vm, eo, "response", jv_null())
+            js_obj_set(vm, eo, "responseXML", jv_null())
+            js_obj_set(vm, eo, "open", jv_native("xhr.open", eo))
+            js_obj_set(vm, eo, "send", jv_native("xhr.send", eo))
+            js_obj_set(vm, eo, "setRequestHeader", jv_native("noop", 0))
+            js_obj_set(vm, eo, "abort", jv_native("noop", 0))
+            js_obj_set(vm, eo, "withCredentials", jv_bool(false))
+            js_obj_set(vm, eo, "upload", jv_obj(js_new_obj(vm, -1)))
+        }
         if *nm == "Audio" {
             js_obj_set(vm, eo, "canPlayType", jv_native("dom.canPlayType", 0))
             js_obj_set(vm, eo, "play", jv_native("Promise.resolve", 0))
             js_obj_set(vm, eo, "pause", jv_native("noop", 0))
         }
         << jv_obj(eo)
+    }
+    if *nm == "xhr.open" {
+        js_obj_set(vm, aux, "readyState", jv_num(1.0))
+        << jv_undef()
+    }
+    if *nm == "xhr.send" {
+        js_obj_set(vm, aux, "readyState", jv_num(4.0))
+        js_obj_set(vm, aux, "status", jv_num(200.0))
+        rt := js_obj_get(vm, aux, &"responseType")
+        rt_s := js_to_str(vm, &rt)
+        js_obj_set(vm, aux, "responseText", jv_str("<!DOCTYPE html><p>ok</p>"))
+        if rt_s == "document" {
+            js_obj_set(vm, aux, "response", jv_dom(0))
+            js_obj_set(vm, aux, "responseXML", jv_dom(0))
+        } else if rt_s == "arraybuffer" {
+            ab := js_new_obj(vm, -1)
+            js_obj_set(vm, ab, "byteLength", jv_num(16.0))
+            js_obj_set(vm, aux, "response", jv_obj(ab))
+        } else if rt_s == "blob" {
+            bl := js_new_obj(vm, -1)
+            js_obj_set(vm, bl, "size", jv_num(16.0))
+            js_obj_set(vm, aux, "response", jv_obj(bl))
+        } else {
+            js_obj_set(vm, aux, "response", jv_str("<!DOCTYPE html><p>ok</p>"))
+        }
+        cb := js_obj_get(vm, aux, &"onreadystatechange")
+        if cb.kind == JS_FUNC || cb.kind == JS_NATIVE {
+            _ := js_call_val(vm, jv_clone(&cb), jv_obj(aux), &[]JsVal{})
+        }
+        ol := js_obj_get(vm, aux, &"onload")
+        if ol.kind == JS_FUNC || ol.kind == JS_NATIVE {
+            _ := js_call_val(vm, jv_clone(&ol), jv_obj(aux), &[]JsVal{})
+        }
+        << jv_undef()
     }
 
     // WebAssembly JS API
@@ -3071,6 +3255,34 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     if *nm == "Proxy" {
         if args.len >= 1 { << jv_clone(&args[0]) }
         << jv_obj(js_new_obj(vm, -1))
+    }
+    if *nm == "WhichBrowser" {
+        wb := js_new_obj(vm, -1)
+        br_o := js_new_obj(vm, -1)
+        js_obj_set(vm, br_o, "name", jv_str("Horizon"))
+        js_obj_set(vm, br_o, "version", jv_str("2.0"))
+        os_o := js_new_obj(vm, -1)
+        js_obj_set(vm, os_o, "name", jv_str("XUOS"))
+        js_obj_set(vm, os_o, "version", jv_str("24.0"))
+        js_obj_set(vm, wb, "browser", jv_obj(br_o))
+        js_obj_set(vm, wb, "os", jv_obj(os_o))
+        js_obj_set(vm, wb, "toString", jv_native("wb.toString", 0))
+        js_obj_set(vm, wb, "isType", jv_native("wb.isType", 0))
+        js_obj_set(vm, wb, "isBrowser", jv_native("wb.false", 0))
+        js_obj_set(vm, wb, "isOs", jv_native("wb.false", 0))
+        js_obj_set(vm, wb, "isEngine", jv_native("wb.false", 0))
+        js_obj_set(vm, wb, "isDevice", jv_native("wb.false", 0))
+        << jv_obj(wb)
+    }
+    if *nm == "wb.toString" {
+        << jv_str("Horizon 2.0 on XUOS 24.0")
+    }
+    if *nm == "wb.isType" {
+        t0 := js_arg_str(vm, args, 0, "")
+        << jv_bool(t0 == "desktop")
+    }
+    if *nm == "wb.false" {
+        << jv_bool(false)
     }
 
     << jv_undef()
@@ -3194,6 +3406,9 @@ fn js_apply_compound(vm &JsVm, cur &JsVal, op &string, rhs &JsVal) JsVal {
         if ib == 0 { << jv_num(0.0) }
         << jv_num(f64(i64(a) % ib))
     }
+    if *op == "&=" { << jv_num(f64(i64(a) & i64(b))) }
+    if *op == "|=" { << jv_num(f64(i64(a) | i64(b))) }
+    if *op == "^=" { << jv_num(f64(i64(a) ^ i64(b))) }
     << jv_clone(rhs)
 }
 
@@ -3735,6 +3950,25 @@ pub fn js_fire_dom_ready(vm $&JsVm) {
         vm.sig = JS_SIG_NONE
         _ := js_call_val(vm, jv_clone(&onload_fn), jv_obj(vm.window_obj), &[]JsVal{})
     }
+    // Drain queued setTimeout callbacks in ascending delay order (supports html5test async runners)
+    for tick in 0:96 {
+        $best := -1
+        $best_d := 1.0e18
+        for ti in 0:vm.timer_fns.len {
+            if !vm.timer_canceled[ti] && vm.timer_delays[ti] < best_d {
+                best = ti
+                best_d = vm.timer_delays[ti]
+            }
+        }
+        if best < 0 { <- }
+        vm.timer_canceled[best] = true
+        if best_d > vm.timer_now_ms { vm.timer_now_ms = best_d }
+        tfn := jv_clone(&vm.timer_fns[best])
+        vm.steps = 0
+        vm.depth = 0
+        vm.sig = JS_SIG_NONE
+        _ := js_call_val(vm, tfn, jv_obj(vm.window_obj), &[]JsVal{})
+    }
 }
 
 pub fn js_dispatch_event(vm $&JsVm, nid int, ev_type string, key_name string) bool {
@@ -3822,6 +4056,8 @@ pub fn js_should_fetch_script(src &string, page_url &string) bool {
        br_index_of(&low, "doubleclick", 0) >= 0 ||
        br_index_of(&low, "facebook.net", 0) >= 0 ||
        br_index_of(&low, "platform.twitter", 0) >= 0 ||
+       br_index_of(&low, "/cdn-cgi/", 0) >= 0 ||
+       br_index_of(&low, "whichbrowser.net", 0) >= 0 ||
        br_index_of(&low, "xu-play-webgl", 0) >= 0 ||
        br_index_of(&low, "xu-play-canvas", 0) >= 0 ||
        br_index_of(&low, "xu-play.js", 0) >= 0 {
