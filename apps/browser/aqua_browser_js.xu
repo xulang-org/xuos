@@ -107,6 +107,9 @@ pub struct JsVm {
     pub timer_now_ms f64
     pub doc_cookie string
     pub pending_cookies []string
+    pub ls_obj int
+    pub ls_dirty bool
+    pub pending_net_logs []AqNetLogEntry
 }
 
 fn jv_undef() JsVal { << JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0} }
@@ -1021,7 +1024,8 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
         pending_nav: "", pending_clip: "", ev_prevented: false, ev_stopped: false, loc_obj: -1,
         dom_exp_nids: []int{}, dom_exp_oids: []int{},
         timer_fns: []JsVal{}, timer_delays: []f64{}, timer_canceled: []bool{}, timer_now_ms: 0.0,
-        doc_cookie: "", pending_cookies: []string{}
+        doc_cookie: "", pending_cookies: []string{},
+        ls_obj: -1, ls_dirty: false, pending_net_logs: []AqNetLogEntry{}
     }
     genv := js_new_env($&vm, -1)
     vm.global_env = genv
@@ -1122,20 +1126,17 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
     js_obj_set($&vm, obj_ctor, "setPrototypeOf", jv_native("Object.setPrototypeOf", 0))
     js_obj_set($&vm, obj_ctor, "prototype", jv_obj(obj_proto))
 
-    // localStorage (persisted via /tmp/local_storage.txt) & sessionStorage
-    raw_ls := try_read("/tmp/local_storage.txt", "")
-    if raw_ls.len > 0 {
-        ls_lines := strings.split(&raw_ls, "\n")
-        for lsi in 0:ls_lines.len {
-            ln := ls_lines[lsi]
-            eq := br_index_of(&ln, "=", 0)
-            if eq > 0 && vm.ls_keys.len < 64 {
-                vm.ls_keys.push(ln[0:eq])
-                vm.ls_vals.push(ln[eq + 1 : ln.len])
-            }
-        }
+    // localStorage (per-origin persisted via /tmp/horizon_ls.txt) & sessionStorage
+    ls_orig := br_host_from_url(&vm.url)
+    if ls_orig.len > 0 {
+        $init_lsk := []string{}
+        $init_lsv := []string{}
+        br_ls_load_origin(&ls_orig, $&init_lsk, $&init_lsv)
+        vm.ls_keys = init_lsk
+        vm.ls_vals = init_lsv
     }
     ls := js_new_obj($&vm, -1)
+    vm.ls_obj = ls
     js_obj_set($&vm, ls, "getItem", jv_native("ls.getItem", 0))
     js_obj_set($&vm, ls, "setItem", jv_native("ls.setItem", 0))
     js_obj_set($&vm, ls, "removeItem", jv_native("ls.removeItem", 0))
@@ -2308,13 +2309,10 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
             vm.ls_keys.push(k)
             vm.ls_vals.push(v)
         }
-        if xu_target_os() != 6 {
-            $out_ls := ""
-            for i in 0:vm.ls_keys.len {
-                if vm.ls_keys[i].len > 0 { out_ls = out_ls + vm.ls_keys[i] + "=" + vm.ls_vals[i] + "\n" }
-            }
-            _ := os.write("/tmp/local_storage.txt", out_ls) >>> (err) { << jv_undef() }
-        }
+        vm.ls_dirty = true
+        if vm.ls_obj >= 0 { js_obj_set(vm, vm.ls_obj, "length", jv_num(f64(vm.ls_keys.len))) }
+        ls_orig := br_host_from_url(&vm.url)
+        if ls_orig.len > 0 { br_ls_save_origin(&ls_orig, &vm.ls_keys, &vm.ls_vals) }
         << jv_undef()
     }
     if *nm == "ls.removeItem" && args.len >= 1 {
@@ -2329,13 +2327,10 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         }
         vm.ls_keys = nk
         vm.ls_vals = nv
-        if xu_target_os() != 6 {
-            $out_ls := ""
-            for i in 0:vm.ls_keys.len {
-                if vm.ls_keys[i].len > 0 { out_ls = out_ls + vm.ls_keys[i] + "=" + vm.ls_vals[i] + "\n" }
-            }
-            _ := os.write("/tmp/local_storage.txt", out_ls) >>> (err) { << jv_undef() }
-        }
+        vm.ls_dirty = true
+        if vm.ls_obj >= 0 { js_obj_set(vm, vm.ls_obj, "length", jv_num(f64(vm.ls_keys.len))) }
+        ls_orig := br_host_from_url(&vm.url)
+        if ls_orig.len > 0 { br_ls_save_origin(&ls_orig, &vm.ls_keys, &vm.ls_vals) }
         << jv_undef()
     }
 
@@ -3379,9 +3374,10 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     if *nm == "ls.clear" {
         vm.ls_keys = []string{}
         vm.ls_vals = []string{}
-        if xu_target_os() != 6 {
-            _ := os.write("/tmp/local_storage.txt", "") >>> (err) { << jv_undef() }
-        }
+        vm.ls_dirty = true
+        if vm.ls_obj >= 0 { js_obj_set(vm, vm.ls_obj, "length", jv_num(0.0)) }
+        ls_orig := br_host_from_url(&vm.url)
+        if ls_orig.len > 0 { br_ls_save_origin(&ls_orig, &vm.ls_keys, &vm.ls_vals) }
         << jv_undef()
     }
     if *nm == "ss.getItem" && args.len >= 1 {
@@ -3578,18 +3574,44 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     if *nm == "fetch" {
         $f_status := 200
         $f_body := ""
+        $f_url := ""
+        $f_method := "GET"
+        $f_req_body := ""
+        if args.len >= 2 && args[1].kind == JS_OBJ {
+            m_v := js_obj_get(vm, args[1].id, &"method")
+            if m_v.kind == JS_STR && m_v.s.len > 0 {
+                ml := br_to_lower_ascii(&m_v.s)
+                if ml == "post" { f_method = "POST" }
+                else if ml == "put" { f_method = "PUT" }
+                else if ml == "delete" { f_method = "DELETE" }
+                else if ml == "head" { f_method = "HEAD" }
+                else { f_method = "GET" }
+            }
+            b_v := js_obj_get(vm, args[1].id, &"body")
+            if b_v.kind != JS_UNDEF && b_v.kind != JS_NULL {
+                f_req_body = js_to_str(vm, &b_v)
+            }
+        }
         if args.len >= 1 {
             raw_u := js_to_str(vm, &args[0])
             if raw_u.len > 0 {
                 res_u := br_resolve_url(&vm.url, &raw_u)
-                $f_err := ""
-                f_body = br_fetch_binary_asset_diag(&res_u, $&f_status, $&f_err)
+                f_url = res_u + ""
+                cur_ck := vm.doc_cookie + ""
+                cur_pu := vm.url + ""
+                $new_cks := []string{}
+                f_body = br_js_http_request(f_method, &res_u, &f_req_body, &cur_ck, &cur_pu, $&new_cks, $&vm.pending_net_logs, $&f_status)
+                for nci in 0:new_cks.len {
+                    vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
+                    if vm.pending_cookies.len < 64 { vm.pending_cookies.push(new_cks[nci] + "") }
+                }
                 if f_status == 0 { f_status = 502 }
             }
         }
         resp := js_new_obj(vm, -1)
         js_obj_set(vm, resp, "ok", jv_bool(f_status >= 200 && f_status < 300))
         js_obj_set(vm, resp, "status", jv_num(f64(f_status)))
+        js_obj_set(vm, resp, "url", jv_str(f_url))
         js_obj_set(vm, resp, "__body", jv_str(f_body))
         js_obj_set(vm, resp, "text", jv_native("fetch.text", resp))
         js_obj_set(vm, resp, "json", jv_native("fetch.json", resp))
@@ -3692,33 +3714,80 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
         << jv_obj(eo)
     }
     if *nm == "xhr.open" {
+        $xhr_meth := "GET"
+        $xhr_url := ""
+        if args.len >= 1 {
+            ml := br_to_lower_ascii(&js_to_str(vm, &args[0]))
+            if ml == "post" { xhr_meth = "POST" }
+            else if ml == "put" { xhr_meth = "PUT" }
+            else if ml == "delete" { xhr_meth = "DELETE" }
+            else if ml == "head" { xhr_meth = "HEAD" }
+        }
+        if args.len >= 2 { xhr_url = js_to_str(vm, &args[1]) }
+        js_obj_set(vm, aux, "__method", jv_str(xhr_meth))
+        js_obj_set(vm, aux, "__url", jv_str(xhr_url))
         js_obj_set(vm, aux, "readyState", jv_num(1.0))
         << jv_undef()
     }
     if *nm == "xhr.send" {
-        js_obj_set(vm, aux, "readyState", jv_num(4.0))
-        js_obj_set(vm, aux, "status", jv_num(200.0))
+        xm_v := js_obj_get(vm, aux, &"__method")
+        xu_v := js_obj_get(vm, aux, &"__url")
+        xm_s := aq_sel_s(xm_v.kind == JS_STR && xm_v.s.len > 0, xm_v.s + "", "GET")
+        xu_s := aq_sel_s(xu_v.kind == JS_STR, xu_v.s + "", "")
+        $xbody := ""
+        if args.len >= 1 && args[0].kind != JS_UNDEF && args[0].kind != JS_NULL {
+            xbody = js_to_str(vm, &args[0])
+        }
         rt := js_obj_get(vm, aux, &"responseType")
         rt_s := js_to_str(vm, &rt)
-        js_obj_set(vm, aux, "responseText", jv_str("<!DOCTYPE html><p>ok</p>"))
-        if rt_s == "document" {
-            doc_r := js_new_obj(vm, -1)
-            js_obj_set(vm, doc_r, "title", jv_str("&&<"))
-            js_obj_set(vm, doc_r, "nodeType", jv_num(9.0))
-            js_obj_set(vm, aux, "response", jv_obj(doc_r))
-            js_obj_set(vm, aux, "responseXML", jv_obj(doc_r))
-        } else if rt_s == "arraybuffer" {
-            ab := js_new_obj(vm, -1)
-            js_obj_set(vm, ab, "__ctor", jv_str("ArrayBuffer"))
-            js_obj_set(vm, ab, "byteLength", jv_num(16.0))
-            js_obj_set(vm, aux, "response", jv_obj(ab))
-        } else if rt_s == "blob" {
-            bl := js_new_obj(vm, -1)
-            js_obj_set(vm, bl, "__ctor", jv_str("Blob"))
-            js_obj_set(vm, bl, "size", jv_num(16.0))
-            js_obj_set(vm, aux, "response", jv_obj(bl))
+        hs := br_http_scheme()
+        hss := br_https_scheme()
+        $res_xu := ""
+        if xu_s.len > 0 { res_xu = br_resolve_url(&vm.url, &xu_s) }
+        is_real_xhr := (rt_s.len == 0 || rt_s == "text" || rt_s == "json") && (aq_starts_with(&res_xu, hs + "") || aq_starts_with(&res_xu, hss + "") || aq_starts_with(&res_xu, "file://"))
+        if is_real_xhr {
+            $x_st := 0
+            cur_ck := vm.doc_cookie + ""
+            cur_pu := vm.url + ""
+            $new_cks := []string{}
+            resp_txt := br_js_http_request(xm_s, &res_xu, &xbody, &cur_ck, &cur_pu, $&new_cks, $&vm.pending_net_logs, $&x_st)
+            for nci in 0:new_cks.len {
+                vm.doc_cookie = js_apply_doc_cookie(&vm.doc_cookie, &new_cks[nci])
+                if vm.pending_cookies.len < 64 { vm.pending_cookies.push(new_cks[nci] + "") }
+            }
+            if x_st == 0 { x_st = 502 }
+            js_obj_set(vm, aux, "readyState", jv_num(4.0))
+            js_obj_set(vm, aux, "status", jv_num(f64(x_st)))
+            js_obj_set(vm, aux, "responseText", jv_str(resp_txt + ""))
+            if rt_s == "json" {
+                $jp := 0
+                js_obj_set(vm, aux, "response", js_json_parse_val(vm, &resp_txt, $&jp, 0))
+            } else {
+                js_obj_set(vm, aux, "response", jv_str(resp_txt))
+            }
         } else {
-            js_obj_set(vm, aux, "response", jv_str("<!DOCTYPE html><p>ok</p>"))
+            js_obj_set(vm, aux, "readyState", jv_num(4.0))
+            js_obj_set(vm, aux, "status", jv_num(200.0))
+            js_obj_set(vm, aux, "responseText", jv_str("<!DOCTYPE html><p>ok</p>"))
+            if rt_s == "document" {
+                doc_r := js_new_obj(vm, -1)
+                js_obj_set(vm, doc_r, "title", jv_str("&&<"))
+                js_obj_set(vm, doc_r, "nodeType", jv_num(9.0))
+                js_obj_set(vm, aux, "response", jv_obj(doc_r))
+                js_obj_set(vm, aux, "responseXML", jv_obj(doc_r))
+            } else if rt_s == "arraybuffer" {
+                ab := js_new_obj(vm, -1)
+                js_obj_set(vm, ab, "__ctor", jv_str("ArrayBuffer"))
+                js_obj_set(vm, ab, "byteLength", jv_num(16.0))
+                js_obj_set(vm, aux, "response", jv_obj(ab))
+            } else if rt_s == "blob" {
+                bl := js_new_obj(vm, -1)
+                js_obj_set(vm, bl, "__ctor", jv_str("Blob"))
+                js_obj_set(vm, bl, "size", jv_num(16.0))
+                js_obj_set(vm, aux, "response", jv_obj(bl))
+            } else {
+                js_obj_set(vm, aux, "response", jv_str("<!DOCTYPE html><p>ok</p>"))
+            }
         }
         cb := js_obj_get(vm, aux, &"onreadystatechange")
         if cb.kind == JS_FUNC || cb.kind == JS_NATIVE {
