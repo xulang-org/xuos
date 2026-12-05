@@ -768,10 +768,10 @@ def main() -> int:
             must_contain(out_win, "[WINDOWS] PASS", "wintest")
 
             out_lctl = sess.send_cmd("launchctl")
-            must_contain(out_lctl, "com.apple.WindowServer", "launchctl")
+            must_contain(out_lctl, "org.xulang.lattice", "launchctl")
 
             out_log_cli = sess.send_cmd("log")
-            must_contain(out_log_cli, "[com.apple.xnu]", "log")
+            must_contain(out_log_cli, "[org.xulang.xucore]", "log")
 
             out_spawn = sess.send_cmd("spawn")
             must_contain(out_spawn, "[SCHED] Spawned dyn_worker tid=", "spawn")
