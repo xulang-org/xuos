@@ -67,6 +67,18 @@ pub struct JsEnv {
     pub vals []JsVal
 }
 
+pub struct JsCanvasBuf {
+    pub dom_nid int
+    pub w int
+    pub h int
+    pub pixels []u32
+    pub dirty bool
+    pub path_x []f64
+    pub path_y []f64
+    pub cur_x f64
+    pub cur_y f64
+}
+
 pub struct JsVm {
     pub asts []JsAst
     pub objs []JsObj
@@ -110,6 +122,7 @@ pub struct JsVm {
     pub ls_obj int
     pub ls_dirty bool
     pub pending_net_logs []AqNetLogEntry
+    pub canvases []JsCanvasBuf
 }
 
 fn jv_undef() JsVal { << JsVal{kind: JS_UNDEF, b: false, n: 0.0, s: "", extra: "", id: 0, aux: 0} }
@@ -1011,6 +1024,328 @@ fn js_apply_doc_cookie(cur &string, raw &string) string {
     << out
 }
 
+fn js_canvas_arg_f64(args &[]JsVal, idx int, def f64) f64 {
+    if idx < 0 || idx >= args.len { << def }
+    v := &args[idx]
+    if v.kind == JS_NUM { << v.n }
+    if v.kind == JS_STR { << br_css_parse_f64(&v.s) }
+    << def
+}
+
+fn js_canvas_ensure(vm $&JsVm, dom_nid int) int {
+    for i in 0:vm.canvases.len {
+        if vm.canvases[i].dom_nid == dom_nid { << i }
+    }
+    $cw := 300
+    $ch := 150
+    if dom_nid >= 0 && dom_nid < vm.dom.nodes.len {
+        n := &vm.dom.nodes[dom_nid]
+        for ai in 0:n.attr_keys.len {
+            if n.attr_keys[ai] == "width" {
+                pw := br_parse_px_int(&n.attr_vals[ai], 300)
+                if pw >= 16 { cw = pw }
+            } else if n.attr_keys[ai] == "height" {
+                ph := br_parse_px_int(&n.attr_vals[ai], 150)
+                if ph >= 16 { ch = ph }
+            }
+        }
+    }
+    cw = aq_clamp_i(cw, 16, 640)
+    ch = aq_clamp_i(ch, 16, 360)
+    total := cw * ch
+    $pix := []u32{}
+    pix.reserve(total)
+    for i in 0:total { pix.push(u32(0)) }
+    vm.canvases.push(JsCanvasBuf{
+        dom_nid: dom_nid, w: cw, h: ch, pixels: pix, dirty: false,
+        path_x: []f64{}, path_y: []f64{}, cur_x: 0.0, cur_y: 0.0
+    })
+    << vm.canvases.len - 1
+}
+
+fn js_canvas_blend_px(pix $&[]u32, w int, h int, x int, y int, rgb int, a int) {
+    if x < 0 || x >= w || y < 0 || y >= h || a <= 0 { << }
+    idx := y * w + x
+    if a >= 255 {
+        pix[idx] = u32(0xFF000000) | u32(rgb & 0xFFFFFF)
+        <<
+    }
+    dst := pix[idx]
+    da := int((dst >> u32(24)) & u32(255))
+    if da == 0 {
+        pix[idx] = (u32(a & 255) << u32(24)) | u32(rgb & 0xFFFFFF)
+        <<
+    }
+    ia := 255 - a
+    nr := (((rgb >> 16) & 255) * a + int((dst >> u32(16)) & u32(255)) * ia + 127) >> 8
+    ng := (((rgb >> 8) & 255) * a + int((dst >> u32(8)) & u32(255)) * ia + 127) >> 8
+    nb := ((rgb & 255) * a + int(dst & u32(255)) * ia + 127) >> 8
+    na := aq_min_i(255, a + ((da * ia + 127) >> 8))
+    pix[idx] = (u32(na) << u32(24)) | u32(nr << 16) | u32(ng << 8) | u32(nb)
+}
+
+fn js_canvas_fill_rect(pix $&[]u32, w int, h int, x0 int, y0 int, rw int, rh int, rgb int, a int, clear_mode bool) {
+    rx0 := aq_clamp_i(x0, 0, w)
+    ry0 := aq_clamp_i(y0, 0, h)
+    rx1 := aq_clamp_i(x0 + rw, 0, w)
+    ry1 := aq_clamp_i(y0 + rh, 0, h)
+    if rx0 >= rx1 || ry0 >= ry1 { << }
+    if clear_mode {
+        for py in ry0:ry1 {
+            row := py * w
+            for px in rx0:rx1 { pix[row + px] = u32(0) }
+        }
+        <<
+    }
+    if a >= 255 {
+        packed := u32(0xFF000000) | u32(rgb & 0xFFFFFF)
+        for py in ry0:ry1 {
+            row := py * w
+            for px in rx0:rx1 { pix[row + px] = packed }
+        }
+        <<
+    }
+    for py in ry0:ry1 {
+        for px in rx0:rx1 { js_canvas_blend_px(pix, w, h, px, py, rgb, a) }
+    }
+}
+
+fn js_canvas_draw_line(pix $&[]u32, w int, h int, ix0 int, iy0 int, ix1 int, iy1 int, rgb int, a int, lw int) {
+    $x0 := ix0
+    $y0 := iy0
+    dx := aq_abs_i(ix1 - ix0)
+    dy := aq_abs_i(iy1 - iy0)
+    sx := aq_sel_i(ix0 < ix1, 1, -1)
+    sy := aq_sel_i(iy0 < iy1, 1, -1)
+    $err := dx - dy
+    rad := aq_clamp_i((lw - 1) / 2, 0, 6)
+    steps := aq_min_i(2048, dx + dy + 2)
+    for st in 0:steps {
+        if rad <= 0 {
+            js_canvas_blend_px(pix, w, h, x0, y0, rgb, a)
+        } else {
+            for oy in (0 - rad):(rad + 1) {
+                for ox in (0 - rad):(rad + 1) {
+                    js_canvas_blend_px(pix, w, h, x0 + ox, y0 + oy, rgb, a)
+                }
+            }
+        }
+        if x0 == ix1 && y0 == iy1 { <- }
+        e2 := err * 2
+        if e2 > (0 - dy) {
+            err -= dy
+            x0 += sx
+        }
+        if e2 < dx {
+            err += dx
+            y0 += sy
+        }
+    }
+}
+
+fn js_canvas_fill_poly(pix $&[]u32, w int, h int, xs &[]f64, ys &[]f64, rgb int, a int) {
+    n := xs.len
+    if n < 3 || ys.len < n { << }
+    $miny := ys[0]
+    $maxy := ys[0]
+    for i in 1:n {
+        if ys[i] < miny { miny = ys[i] }
+        if ys[i] > maxy { maxy = ys[i] }
+    }
+    y_start := aq_clamp_i(int(math.floor(miny)), 0, h - 1)
+    y_end := aq_clamp_i(int(math.ceil(maxy)), 0, h - 1)
+    for py in y_start:(y_end + 1) {
+        fy := f64(py) + 0.5
+        $nodes := []f64{}
+        $j := n - 1
+        for i in 0:n {
+            yi := ys[i]
+            yj := ys[j]
+            if (yi < fy && yj >= fy) || (yj < fy && yi >= fy) {
+                if yj != yi {
+                    ix := xs[i] + (fy - yi) * (xs[j] - xs[i]) / (yj - yi)
+                    nodes.push(ix)
+                }
+            }
+            j = i
+        }
+        // insertion sort intersections
+        for ki in 1:nodes.len {
+            kv := nodes[ki]
+            $kj := ki - 1
+            while kj >= 0 && nodes[kj] > kv {
+                nodes[kj + 1] = nodes[kj]
+                kj -= 1
+            }
+            nodes[kj + 1] = kv
+        }
+        $ni := 0
+        while ni + 1 < nodes.len {
+            x_s := aq_clamp_i(int(math.ceil(nodes[ni] - 0.5)), 0, w)
+            x_e := aq_clamp_i(int(math.floor(nodes[ni + 1] + 0.5)), 0, w)
+            if x_e > x_s {
+                if a >= 255 {
+                    packed := u32(0xFF000000) | u32(rgb & 0xFFFFFF)
+                    row := py * w
+                    for px in x_s:x_e { pix[row + px] = packed }
+                } else {
+                    for px in x_s:x_e { js_canvas_blend_px(pix, w, h, px, py, rgb, a) }
+                }
+            }
+            ni += 2
+        }
+    }
+}
+
+fn js_canvas_ctx_color(vm &JsVm, ctx_id int, prop string, out_rgb $&int, out_a $&int) {
+    $rgb := 0x000000
+    $a := 255
+    cv := js_obj_get(vm, ctx_id, &prop)
+    if cv.kind == JS_STR {
+        $parsed := 0
+        if br_parse_css_color(&cv.s, $&parsed) { rgb = parsed }
+    }
+    ga := js_obj_get(vm, ctx_id, &"globalAlpha")
+    if ga.kind == JS_NUM {
+        a = aq_clamp_i(int(ga.n * 255.0 + 0.5), 0, 255)
+    }
+    *out_rgb = rgb
+    *out_a = a
+}
+
+fn js_canvas_dispatch(vm $&JsVm, nm &string, ctx_id int, args &[]JsVal) JsVal {
+    cid_v := js_obj_get(vm, ctx_id, &"__cid")
+    cid := int(cid_v.n)
+    if cid < 0 || cid >= vm.canvases.len { << jv_undef() }
+    cw := vm.canvases[cid].w
+    ch := vm.canvases[cid].h
+
+    if *nm == "ctx.fillRect" {
+        x := int(js_canvas_arg_f64(args, 0, 0.0) + 0.5)
+        y := int(js_canvas_arg_f64(args, 1, 0.0) + 0.5)
+        rw := int(js_canvas_arg_f64(args, 2, 0.0) + 0.5)
+        rh := int(js_canvas_arg_f64(args, 3, 0.0) + 0.5)
+        $rgb := 0
+        $a := 255
+        js_canvas_ctx_color(vm, ctx_id, "fillStyle", $&rgb, $&a)
+        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y, rw, rh, rgb, a, false)
+        vm.canvases[cid].dirty = true
+        << jv_undef()
+    }
+    if *nm == "ctx.clearRect" {
+        x := int(js_canvas_arg_f64(args, 0, 0.0) + 0.5)
+        y := int(js_canvas_arg_f64(args, 1, 0.0) + 0.5)
+        rw := int(js_canvas_arg_f64(args, 2, 0.0) + 0.5)
+        rh := int(js_canvas_arg_f64(args, 3, 0.0) + 0.5)
+        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y, rw, rh, 0, 0, true)
+        vm.canvases[cid].dirty = true
+        << jv_undef()
+    }
+    if *nm == "ctx.strokeRect" {
+        x := int(js_canvas_arg_f64(args, 0, 0.0) + 0.5)
+        y := int(js_canvas_arg_f64(args, 1, 0.0) + 0.5)
+        rw := int(js_canvas_arg_f64(args, 2, 0.0) + 0.5)
+        rh := int(js_canvas_arg_f64(args, 3, 0.0) + 0.5)
+        $rgb := 0
+        $a := 255
+        js_canvas_ctx_color(vm, ctx_id, "strokeStyle", $&rgb, $&a)
+        lw_v := js_obj_get(vm, ctx_id, &"lineWidth")
+        lw := aq_max_i(1, int(aq_sel_f(lw_v.kind == JS_NUM, lw_v.n, 1.0) + 0.5))
+        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y, rw, lw, rgb, a, false)
+        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y + rh - lw, rw, lw, rgb, a, false)
+        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x, y, lw, rh, rgb, a, false)
+        js_canvas_fill_rect($&vm.canvases[cid].pixels, cw, ch, x + rw - lw, y, lw, rh, rgb, a, false)
+        vm.canvases[cid].dirty = true
+        << jv_undef()
+    }
+    if *nm == "ctx.beginPath" {
+        vm.canvases[cid].path_x = []f64{}
+        vm.canvases[cid].path_y = []f64{}
+        << jv_undef()
+    }
+    if *nm == "ctx.moveTo" || *nm == "ctx.lineTo" {
+        px := js_canvas_arg_f64(args, 0, 0.0)
+        py := js_canvas_arg_f64(args, 1, 0.0)
+        vm.canvases[cid].path_x.push(px)
+        vm.canvases[cid].path_y.push(py)
+        vm.canvases[cid].cur_x = px
+        vm.canvases[cid].cur_y = py
+        << jv_undef()
+    }
+    if *nm == "ctx.closePath" {
+        if vm.canvases[cid].path_x.len > 1 {
+            x0 := vm.canvases[cid].path_x[0]
+            y0 := vm.canvases[cid].path_y[0]
+            vm.canvases[cid].path_x.push(x0)
+            vm.canvases[cid].path_y.push(y0)
+        }
+        << jv_undef()
+    }
+    if *nm == "ctx.rect" {
+        x := js_canvas_arg_f64(args, 0, 0.0)
+        y := js_canvas_arg_f64(args, 1, 0.0)
+        rw := js_canvas_arg_f64(args, 2, 0.0)
+        rh := js_canvas_arg_f64(args, 3, 0.0)
+        vm.canvases[cid].path_x.push(x)
+        vm.canvases[cid].path_y.push(y)
+        vm.canvases[cid].path_x.push(x + rw)
+        vm.canvases[cid].path_y.push(y)
+        vm.canvases[cid].path_x.push(x + rw)
+        vm.canvases[cid].path_y.push(y + rh)
+        vm.canvases[cid].path_x.push(x)
+        vm.canvases[cid].path_y.push(y + rh)
+        << jv_undef()
+    }
+    if *nm == "ctx.arc" {
+        cx := js_canvas_arg_f64(args, 0, 0.0)
+        cy := js_canvas_arg_f64(args, 1, 0.0)
+        r := js_canvas_arg_f64(args, 2, 0.0)
+        a0 := js_canvas_arg_f64(args, 3, 0.0)
+        a1 := js_canvas_arg_f64(args, 4, 6.2831853)
+        if r > 0.0 {
+            segs := 24
+            for si in 0:(segs + 1) {
+                ang := a0 + (a1 - a0) * f64(si) / f64(segs)
+                vm.canvases[cid].path_x.push(cx + r * math.cos(ang))
+                vm.canvases[cid].path_y.push(cy + r * math.sin(ang))
+            }
+        }
+        << jv_undef()
+    }
+    if *nm == "ctx.fill" {
+        $rgb := 0
+        $a := 255
+        js_canvas_ctx_color(vm, ctx_id, "fillStyle", $&rgb, $&a)
+        $xs := []f64{}
+        $ys := []f64{}
+        for pi in 0:vm.canvases[cid].path_x.len {
+            xs.push(vm.canvases[cid].path_x[pi])
+            ys.push(vm.canvases[cid].path_y[pi])
+        }
+        js_canvas_fill_poly($&vm.canvases[cid].pixels, cw, ch, &xs, &ys, rgb, a)
+        vm.canvases[cid].dirty = true
+        << jv_undef()
+    }
+    if *nm == "ctx.stroke" {
+        $rgb := 0
+        $a := 255
+        js_canvas_ctx_color(vm, ctx_id, "strokeStyle", $&rgb, $&a)
+        lw_v := js_obj_get(vm, ctx_id, &"lineWidth")
+        lw := aq_max_i(1, int(aq_sel_f(lw_v.kind == JS_NUM, lw_v.n, 1.0) + 0.5))
+        n := vm.canvases[cid].path_x.len
+        for pi in 1:n {
+            x0 := int(vm.canvases[cid].path_x[pi - 1] + 0.5)
+            y0 := int(vm.canvases[cid].path_y[pi - 1] + 0.5)
+            x1 := int(vm.canvases[cid].path_x[pi] + 0.5)
+            y1 := int(vm.canvases[cid].path_y[pi] + 0.5)
+            js_canvas_draw_line($&vm.canvases[cid].pixels, cw, ch, x0, y0, x1, y1, rgb, a, lw)
+        }
+        vm.canvases[cid].dirty = true
+        << jv_undef()
+    }
+    << jv_undef()
+}
+
 pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
     $vm := JsVm{
         asts: []JsAst{}, objs: []JsObj{}, arrs: []JsArr{}, funcs: []JsFunc{}, envs: []JsEnv{},
@@ -1025,7 +1360,8 @@ pub fn js_vm_new(url string, html &string, page_dark bool) JsVm {
         dom_exp_nids: []int{}, dom_exp_oids: []int{},
         timer_fns: []JsVal{}, timer_delays: []f64{}, timer_canceled: []bool{}, timer_now_ms: 0.0,
         doc_cookie: "", pending_cookies: []string{},
-        ls_obj: -1, ls_dirty: false, pending_net_logs: []AqNetLogEntry{}
+        ls_obj: -1, ls_dirty: false, pending_net_logs: []AqNetLogEntry{},
+        canvases: []JsCanvasBuf{}
     }
     genv := js_new_env($&vm, -1)
     vm.global_env = genv
@@ -3169,7 +3505,9 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
             kind_s := br_to_lower_ascii(&js_arg_str(vm, args, 0, "2d"))
             if kind_s == "2d" || kind_s == "webgl" || kind_s == "webgl2" || kind_s == "bitmaprenderer" {
                 ctx := js_new_obj(vm, -1)
+                cid := js_canvas_ensure(vm, aux)
                 js_obj_set(vm, ctx, "__ctor", jv_str("CanvasRenderingContext2D"))
+                js_obj_set(vm, ctx, "__cid", jv_num(f64(cid)))
                 js_obj_set(vm, ctx, "canvas", jv_dom(aux))
                 js_obj_set(vm, ctx, "globalCompositeOperation", jv_str("source-over"))
                 js_obj_set(vm, ctx, "drawFocusIfNeeded", jv_native("noop", 0))
@@ -3179,16 +3517,16 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
                 js_obj_set(vm, ctx, "lineWidth", jv_num(1.0))
                 js_obj_set(vm, ctx, "font", jv_str("10px sans-serif"))
                 js_obj_set(vm, ctx, "globalAlpha", jv_num(1.0))
-                js_obj_set(vm, ctx, "fillRect", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "strokeRect", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "clearRect", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "beginPath", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "closePath", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "moveTo", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "lineTo", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "arc", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "fill", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "stroke", jv_native("noop", 0))
+                js_obj_set(vm, ctx, "fillRect", jv_native("ctx.fillRect", ctx))
+                js_obj_set(vm, ctx, "strokeRect", jv_native("ctx.strokeRect", ctx))
+                js_obj_set(vm, ctx, "clearRect", jv_native("ctx.clearRect", ctx))
+                js_obj_set(vm, ctx, "beginPath", jv_native("ctx.beginPath", ctx))
+                js_obj_set(vm, ctx, "closePath", jv_native("ctx.closePath", ctx))
+                js_obj_set(vm, ctx, "moveTo", jv_native("ctx.moveTo", ctx))
+                js_obj_set(vm, ctx, "lineTo", jv_native("ctx.lineTo", ctx))
+                js_obj_set(vm, ctx, "arc", jv_native("ctx.arc", ctx))
+                js_obj_set(vm, ctx, "fill", jv_native("ctx.fill", ctx))
+                js_obj_set(vm, ctx, "stroke", jv_native("ctx.stroke", ctx))
                 js_obj_set(vm, ctx, "fillText", jv_native("noop", 0))
                 js_obj_set(vm, ctx, "strokeText", jv_native("noop", 0))
                 js_obj_set(vm, ctx, "save", jv_native("noop", 0))
@@ -3207,7 +3545,7 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
                 js_obj_set(vm, ctx, "bezierCurveTo", jv_native("noop", 0))
                 js_obj_set(vm, ctx, "quadraticCurveTo", jv_native("noop", 0))
                 js_obj_set(vm, ctx, "arcTo", jv_native("noop", 0))
-                js_obj_set(vm, ctx, "rect", jv_native("noop", 0))
+                js_obj_set(vm, ctx, "rect", jv_native("ctx.rect", ctx))
                 js_obj_set(vm, ctx, "clip", jv_native("noop", 0))
                 js_obj_set(vm, ctx, "isPointInPath", jv_native("nav.sendBeacon", 0))
                 js_obj_set(vm, ctx, "setLineDash", jv_native("noop", 0))
@@ -3285,6 +3623,12 @@ fn js_call_native(vm $&JsVm, fn_v &JsVal, this_v JsVal, args &[]JsVal) JsVal {
     }
 
     // Canvas 2D helper methods
+    if *nm == "ctx.fillRect" || *nm == "ctx.clearRect" || *nm == "ctx.strokeRect" ||
+       *nm == "ctx.beginPath" || *nm == "ctx.closePath" || *nm == "ctx.moveTo" ||
+       *nm == "ctx.lineTo" || *nm == "ctx.rect" || *nm == "ctx.arc" ||
+       *nm == "ctx.fill" || *nm == "ctx.stroke" {
+        << js_canvas_dispatch(vm, nm, aux, args)
+    }
     if *nm == "ctx.measureText" {
         s := js_arg_str(vm, args, 0, "")
         mo := js_new_obj(vm, -1)
