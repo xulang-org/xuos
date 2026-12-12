@@ -172,3 +172,11 @@ xuos/
 3. **XuRing 裸块访问**：`xuring_exec_blk_io`（包括 AP 核 SQPOLL 路径）在沙箱环下禁止所有裸扇区写操作，裸扇区读操作必须持有 `XAPP_CAP_VFS_RO`。
 4. **驱动宿主与诊断 Syscall**：在 P4 引入 `DriverHost` capability handle 之前，`XU_SYS_DRV_MAP_MMIO..XU_SYS_DRV_INFO` 仅开放给由内核直接拉起的非沙箱宿主；`drv_sys_pci_cfg` 禁止 Ring 3 写入 VID/DID、BAR、ROM BAR (`0x30..0x33`) 及 PCI-to-PCI 桥窗口寄存器 (`0x18..0x3C`)；`XU_SYS_DIAG_RUN` 对沙箱会话要求 `XAPP_CAP_POWER`。
 5. **遗留 Syscall 隔离**：`SYS_GETINFO` (`2`) 与 `SYS_FS_READ` (`3`) 仅对 native 裸 ELF（`guest_abi == 0`）生效，避免与 Linux `open`/`close` 冲突，且 `SYS_FS_READ` 同样受 `user_vfs_check_ro` 策略约束。
+
+---
+
+## 8. 构建配置（P2）
+
+1. **`KERNEL_DIAG` 开关**：通过文件选择机制区分诊断构建与发布构建——`KERNEL_MAIN_SRCS` 链接 `kconfig/diag_on.xu`（`const KERNEL_DIAG = true`），`KERNEL_RELEASE_SRCS` 替换为 `kconfig/diag_off.xu`（`const KERNEL_DIAG = false`）。
+2. **Release 构建与验证（`make release` / `make verify-release`）**：生成 `build/os_release.elf` 并通过 `scripts/verify_release.py` 验证。当 `KERNEL_DIAG = false` 时，关闭启动期合作调度自检与 `worker_a`/`worker_b` 演示任务，shell `help` 与调度分发仅保留核心命令白名单（`help`/`info`/`mem`/`ps`/`uptime`/`ls`/`cat`/`clear`/`sync`/`poweroff`/`lspci`），并关闭 `XU_SYS_DIAG_RUN` 与 `/dev/cmd` 的 `run_*` 诊断入口（返回 `-ENOSYS`）。
+3. **模拟设备惰性 Fixture**：纯内存协议/硬件仿真模型（SR-IOV、CXL、UFS、ZNS、virtio-* 等）已从 `main.xu` 启动路径移出，改为在 `shell/sim_fixture.xu` 中由 `sim_fixture_ensure()` 于首次执行诊断 shell 命令时惰性加载。
