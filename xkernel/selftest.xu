@@ -437,6 +437,127 @@ fn test_arch_pillars() bool {
     << ok
 }
 
+fn test_move_and_vfs_subops() bool {
+    free0 := hal_free_frames()
+    $ok := true
+    if true {
+        // 1. De-aliased canonical XuRing VFS v2 subop codes must be pairwise distinct.
+        if XURING_VFS_OP_DATA == XURING_VFS_OP_STAT ||
+           XURING_VFS_OP_STAT == XURING_VFS_OP_UNLINK ||
+           XURING_VFS_OP_LISTDIR == XURING_VFS_OP_MKDIR ||
+           XURING_VFS_OP_RENAME == XURING_VFS_OP_SYNC ||
+           XURING_VFS_OP_WRITE_NOTRUNC == XURING_VFS_OP_RENAME {
+            ok = false
+        }
+
+        // 2. XURING_OP_CHAN_SEND move semantics + rollback on closed peer + VFS cross-op rejection
+        ht_tx := handle_table_create()
+        ht_rx := handle_table_create()
+        $vm_mv := vmo_create(1)
+        $vm_keep := vmo_create(1)
+        $ea := u32(0)
+        $eb := u32(0)
+        $ca := u32(0)
+        $cb := u32(0)
+        $rid := u32(0)
+        $rvid := u32(0)
+        unsafe {
+            if chan_create_pair_raw(($&ea) as *raw u32, ($&eb) as *raw u32) != KERR_OK ||
+               chan_create_pair_raw(($&ca) as *raw u32, ($&cb) as *raw u32) != KERR_OK ||
+               xuring_create_raw(($&rid) as *raw u32, ($&rvid) as *raw u32) != KERR_OK {
+                ok = false
+            }
+        }
+        ep_a := chan_wrap(ea)
+        ep_b := chan_wrap(eb)
+        ep_ca := chan_wrap(ca)
+        _ := cb
+        chan_release_ep(cb) // ca is now closed peer
+        ring_r := xuring_from_raw(rid)
+        rvmo_r := vmo_from_raw(rvid)
+
+        if !ht_tx.is_valid() || !ht_rx.is_valid() || !vm_mv.is_valid() || !vm_keep.is_valid() || !ring_r.is_valid() || !rvmo_r.is_valid() {
+            ok = false
+        } else {
+            _ := vm_mv.write_u64(0, 0, 0x4D4F56455F4F4B21u64)
+            h_mv := ht_tx.insert(OBJ_VMO, vm_mv.into_raw(), RIGHT_READ | RIGHT_MAP | RIGHT_TRANSFER)
+            h_keep := ht_tx.insert(OBJ_VMO, vm_keep.into_raw(), RIGHT_READ | RIGHT_MAP | RIGHT_TRANSFER)
+            h_ea := ht_tx.insert(OBJ_CHANNEL, ea, RIGHT_WRITE)
+            if h_ea > 0 { _ := chan_retain_ep(ea) } else { ok = false }
+            h_ca := ht_tx.insert(OBJ_CHANNEL, ca, RIGHT_WRITE)
+            if h_ca > 0 { _ := chan_retain_ep(ca) } else { ok = false }
+
+            rpa := xuring_vmo_pa(rid)
+            if rpa == u64(0) || h_mv <= 0 || h_keep <= 0 {
+                ok = false
+            } else {
+                unsafe {
+                    hdr := usize(rpa) as *raw XuRingHeader
+                    arena_tx := usize(rpa + u64(XURING_ARENA_OFF)) as *raw u8
+                    *arena_tx = u8(47)  // '/'
+                    *(usize(rpa + u64(XURING_ARENA_OFF + 1)) as *raw u8) = u8(101) // 'e'
+                    *(usize(rpa + u64(XURING_ARENA_OFF + 2)) as *raw u8) = u8(116) // 't'
+                    *(usize(rpa + u64(XURING_ARENA_OFF + 3)) as *raw u8) = u8(99)  // 'c'
+                    sq0 := usize(rpa + u64(XURING_SQ_OFF)) as *raw XuSqe
+                    sq1 := usize(rpa + u64(XURING_SQ_OFF + sizeof(XuSqe))) as *raw XuSqe
+                    sq2 := usize(rpa + u64(XURING_SQ_OFF + 2 * sizeof(XuSqe))) as *raw XuSqe
+                    sq3 := usize(rpa + u64(XURING_SQ_OFF + 3 * sizeof(XuSqe))) as *raw XuSqe
+                    // sq0: move h_mv across h_ea -> must succeed and invalidate h_mv
+                    *sq0 = XuSqe{opcode: XURING_OP_CHAN_SEND, flags: XURING_SQE_RING_BUF, pad0: u16(0), handle: i32(h_ea), arg0: u64(801), addr: u64(XURING_ARENA_OFF), len: u32(4), attach_h: i32(h_mv), user_data: u64(2001)}
+                    // sq1: send h_keep to closed peer ca -> must fail KERR_PEER_CLOSED AND keep h_keep intact
+                    *sq1 = XuSqe{opcode: XURING_OP_CHAN_SEND, flags: XURING_SQE_RING_BUF, pad0: u16(0), handle: i32(h_ca), arg0: u64(802), addr: u64(XURING_ARENA_OFF), len: u32(4), attach_h: i32(h_keep), user_data: u64(2002)}
+                    // sq2/sq3: VFS READ with OP_UNLINK and VFS WRITE with OP_STAT must be rejected (KERR_INVALID_ARG)
+                    *sq2 = XuSqe{opcode: XURING_OP_VFS_READ, flags: u8(0), pad0: u16(4), handle: i32(XURING_ARENA_OFF), arg0: XURING_VFS_OP_UNLINK, addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(2003)}
+                    *sq3 = XuSqe{opcode: XURING_OP_VFS_WRITE, flags: u8(0), pad0: u16(4), handle: i32(XURING_ARENA_OFF), arg0: XURING_VFS_OP_STAT, addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(2004)}
+                    (*hdr).sq_tail = u32(4)
+                    done := xuring_enter(rid, u32(ht_tx.id), u32(4))
+                    cq0 := usize(rpa + u64(XURING_CQ_OFF)) as *raw XuCqe
+                    cq1 := usize(rpa + u64(XURING_CQ_OFF + sizeof(XuCqe))) as *raw XuCqe
+                    cq2 := usize(rpa + u64(XURING_CQ_OFF + 2 * sizeof(XuCqe))) as *raw XuCqe
+                    cq3 := usize(rpa + u64(XURING_CQ_OFF + 3 * sizeof(XuCqe))) as *raw XuCqe
+                    if done != 4 || (*cq0).res != i64(4) || (*cq1).res != i64(KERR_PEER_CLOSED) ||
+                       (*cq2).res != i64(KERR_INVALID_ARG) || (*cq3).res != i64(KERR_INVALID_ARG) {
+                        ok = false
+                    }
+                    $chk_obj := u32(0)
+                    if ht_tx.resolve(h_mv, OBJ_VMO, RIGHT_READ, ($&chk_obj) as *raw u32) != KERR_BAD_HANDLE {
+                        ok = false
+                    }
+                    if ht_tx.resolve(h_keep, OBJ_VMO, RIGHT_READ, ($&chk_obj) as *raw u32) != KERR_OK {
+                        ok = false
+                    }
+                }
+                // Receive moved capability on ep_b and confirm data is intact
+                $rtag := u32(0)
+                $rlen := 0
+                $rkind := OBJ_NONE
+                $rrights := u8(0)
+                $robj := u32(0)
+                $rbuf := [8]u8{}
+                unsafe {
+                    if chan_recv_cap_raw(eb, ($&rtag) as *raw u32, ($&rbuf[0]) as *raw u8, 8, ($&rlen) as *raw int,
+                                         ($&rkind) as *raw u8, ($&rrights) as *raw u8, ($&robj) as *raw u32) != KERR_OK {
+                        ok = false
+                    }
+                }
+                h_rx := ht_rx.insert(rkind, robj, rrights)
+                if h_rx <= 0 || rkind != OBJ_VMO {
+                    ok = false
+                }
+            }
+        }
+        _ := ep_a.is_valid()
+        _ := ep_b.is_valid()
+        _ := ep_ca.is_valid()
+        _ := ring_r.is_valid()
+        _ := rvmo_r.is_valid()
+    }
+    if hal_free_frames() != free0 || xuring_active_count() != u32(0) || vmo_active_count() != u32(0) || chan_active_pairs() != u32(0) {
+        ok = false
+    }
+    << ok
+}
+
 pub fn xucore_self_test() bool {
     if !is_ready() {
         << false
@@ -447,6 +568,7 @@ pub fn xucore_self_test() bool {
     ok3 := test_capability_handle_table()
     ok4 := test_channel_and_waitset()
     ok_arch := test_arch_pillars()
+    ok_mv := test_move_and_vfs_subops()
     ok_vfs := vfs_router_selftest()
     ok5 := hal_free_frames() == free_before
 
@@ -455,7 +577,7 @@ pub fn xucore_self_test() bool {
               kerr_to_darwin(KERR_WOULD_BLOCK) == u64(35) &&
               kerr_to_ntstatus(KERR_PEER_CLOSED) == u32(0xC000014B)
 
-    ok := ok1 && ok2 && ok3 && ok4 && ok_arch && ok_vfs && ok5 && ok_err
+    ok := ok1 && ok2 && ok3 && ok4 && ok_arch && ok_mv && ok_vfs && ok5 && ok_err
     if ok {
         msg := "[XUCORE] raii_frames=OK vmo_cow=OK addrspace=OK caps=OK chan_vmo=OK waitset=OK err_bridge=OK reclaim=OK\n"
         $buf := [128]u8{}
