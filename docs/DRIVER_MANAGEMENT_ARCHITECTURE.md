@@ -104,7 +104,7 @@
   - **真实硬件层**：`drivers/{devmgr,class_ops,drvhost,power_match,mod}.xu` + `drivers/{bus,storage,display,input,net,audio,entropy}/*.xu` + 各架构板级枚举（`board_x64.xu`、`arch/arm64/virtio_arm64.xu`、`arch/esp32p4/*`）。
   - **协议验证与仿真模型**：上述 23 个纯状态机模块属于软件协议契约与自测模型。
 - **渐进裁剪路线**：
-  - 短期：保持全量 `drvinfo` / `/proc/driver/*` / 121 项自检 100% 向后兼容，不破坏既有回归；
+  - 短期：这些协议模型仅用于诊断，启动阶段（`main.xu`）不再登记，改由 `shell/sim_fixture.xu` 的 `sim_fixture_ensure()` 在第一条 shell 命令时惰性加载，保持全量 `drvinfo` / `/proc/driver/*` / 122 项自检 100% 向后兼容；
   - 后续：通过板级构建清单（`BOARD_SIM_DRIVERS=0/1`）将其迁入 `drivers/sim/`，使真实 MCU（如 ESP32-P4）发行固件可彻底剔除无真实硬件对应的仿真状态机以节省 SRAM/Flash。
 
 ---

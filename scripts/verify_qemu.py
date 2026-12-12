@@ -360,8 +360,11 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (37 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
+            if "[SIM]" in boot_out:
+                raise AssertionError(f"[boot] Unexpected '[SIM]' in boot output:\n{boot_out}")
 
             out_help = sess.send_cmd("help")
+            must_contain(out_help, "[SIM] diagnostic device models seeded", "help")
             must_contain(out_help, "Available commands:", "help")
             must_contain(out_help, "Show CPU, BootInfo, CR3, and IRQ stats", "help")
             for cmd_name in (
