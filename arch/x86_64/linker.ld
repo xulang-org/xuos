@@ -27,6 +27,10 @@ SECTIONS
         _rodata_start = .;
         *(.rodata.boot)
         *(.rodata .rodata.*)
+        . = ALIGN(8);
+        _extable_start = .;
+        KEEP(*(.ex_table))
+        _extable_end = .;
         . = ALIGN(4096);
         _rodata_end = .;
     } :rodata

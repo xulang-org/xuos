@@ -550,6 +550,101 @@ vmmouse_cmd_asm:
     popq %rbx
     ret
 
+.globl os_copy_user_raw
+/* u64 os_copy_user_raw(u8 *dst, u8 *src, usize len, u64 use_smap) -> 0 ok, 1 fault */
+os_copy_user_raw:
+    testq %rdx, %rdx
+    jz .Lcu_done_no_smap
+    testq %rcx, %rcx
+    jz .Lcu_q_loop
+    .byte 0x0f, 0x01, 0xcb          /* stac */
+.Lcu_q_loop:
+    cmpq $8, %rdx
+    jb .Lcu_b_loop
+.Lcu_ld_q:
+    movq (%rsi), %rax
+.Lcu_st_q:
+    movq %rax, (%rdi)
+    addq $8, %rsi
+    addq $8, %rdi
+    subq $8, %rdx
+    jmp .Lcu_q_loop
+.Lcu_b_loop:
+    testq %rdx, %rdx
+    jz .Lcu_ok
+.Lcu_ld_b:
+    movb (%rsi), %al
+.Lcu_st_b:
+    movb %al, (%rdi)
+    incq %rsi
+    incq %rdi
+    decq %rdx
+    jmp .Lcu_b_loop
+.Lcu_ok:
+    testq %rcx, %rcx
+    jz .Lcu_done_no_smap
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcu_done_no_smap:
+    xorl %eax, %eax
+    ret
+.Lcu_fault:
+    testq %rcx, %rcx
+    jz .Lcu_fault_ret
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcu_fault_ret:
+    movl $1, %eax
+    ret
+
+.globl os_copy_cstr_user_raw
+/* i64 os_copy_cstr_user_raw(u8 *dst, u64 user_src, usize max_len, u64 use_smap) -> len >=0, -1 fault, -2 no nul */
+os_copy_cstr_user_raw:
+    testq %rdx, %rdx
+    jz .Lcs_no_nul_raw
+    xorq %r8, %r8
+    testq %rcx, %rcx
+    jz .Lcs_loop
+    .byte 0x0f, 0x01, 0xcb          /* stac */
+.Lcs_loop:
+    cmpq %rdx, %r8
+    jae .Lcs_no_nul
+.Lcs_ld:
+    movb (%rsi,%r8,1), %al
+    movb %al, (%rdi,%r8,1)
+    testb %al, %al
+    jz .Lcs_ok
+    incq %r8
+    jmp .Lcs_loop
+.Lcs_ok:
+    testq %rcx, %rcx
+    jz .Lcs_ok_ret
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcs_ok_ret:
+    movq %r8, %rax
+    ret
+.Lcs_no_nul:
+    testq %rcx, %rcx
+    jz .Lcs_no_nul_raw
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcs_no_nul_raw:
+    movq $-2, %rax
+    ret
+.Lcs_fault:
+    testq %rcx, %rcx
+    jz .Lcs_fault_ret
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcs_fault_ret:
+    movq $-1, %rax
+    ret
+
+.pushsection .ex_table, "a"
+    .align 8
+    .quad .Lcu_ld_q, .Lcu_fault
+    .quad .Lcu_st_q, .Lcu_fault
+    .quad .Lcu_ld_b, .Lcu_fault
+    .quad .Lcu_st_b, .Lcu_fault
+    .quad .Lcs_ld, .Lcs_fault
+.popsection
+
 /* ===== Relocatable 16->32->64-bit AP Startup Trampoline (copied to 0x8000) ===== */
 .code16
 .globl ap_trampoline_start
