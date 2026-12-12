@@ -180,3 +180,13 @@ xuos/
 1. **`KERNEL_DIAG` 开关**：通过文件选择机制区分诊断构建与发布构建——`KERNEL_MAIN_SRCS` 链接 `kconfig/diag_on.xu`（`const KERNEL_DIAG = true`），`KERNEL_RELEASE_SRCS` 替换为 `kconfig/diag_off.xu`（`const KERNEL_DIAG = false`）。
 2. **Release 构建与验证（`make release` / `make verify-release`）**：生成 `build/os_release.elf` 并通过 `scripts/verify_release.py` 验证。当 `KERNEL_DIAG = false` 时，关闭启动期合作调度自检与 `worker_a`/`worker_b` 演示任务，shell `help` 与调度分发仅保留核心命令白名单（`help`/`info`/`mem`/`ps`/`uptime`/`ls`/`cat`/`clear`/`sync`/`poweroff`/`lspci`），并关闭 `XU_SYS_DIAG_RUN` 与 `/dev/cmd` 的 `run_*` 诊断入口（返回 `-ENOSYS`）。
 3. **模拟设备惰性 Fixture**：纯内存协议/硬件仿真模型（SR-IOV、CXL、UFS、ZNS、virtio-* 等）已从 `main.xu` 启动路径移出，改为在 `shell/sim_fixture.xu` 中由 `sim_fixture_ensure()` 于首次执行诊断 shell 命令时惰性加载。
+
+---
+
+## 9. 构建期分层与 Release 裁剪（P3）
+
+1. **目录职责纠偏**：将原误置于 `hal/` 下的文件系统、VirtIO-9P 驱动与网络协议栈迁出至对应层：`fs/xufs.xu`（XuFS）、`drivers/fs/v9p.xu`（VirtIO-9P PCI 驱动）、`net/{dhcp_dns,http_client,socket}.xu`（网络协议栈）。
+2. **`HalOps` 与 `KernelServiceOps` 拆分**：`xkernel.HalOps` 收敛为 14 个纯硬件/MMU/块设备原语，`vfs_read_at`/`vfs_write_at`/`net_tcp_io`/`ui_step` 移入 `xkernel.KernelServiceOps`，通过 `xkernel.register_services()` 在高层服务就绪后注册；嵌入式 `arch/embedded/hal.xu` 不再需要提供空服务桩。
+3. **底层反向依赖钩子化**：通过 `IdtTrapHooks`、`smp_register_ap_cmd` / `smp_register_sqpoll_exit_hook`、`vmm_register_shared_user_page`、`vm_compress_register_log_hook`、`fb_register_cursor_suppress_hook`、`rng_register_entropy_sink` 及 `sched_start(entry)` 等回调注入机制，消除 `hal/cpu`、`hal/mm`、`drivers`、`proc -> shell`、`bridge -> shell` 与 `shell -> main` 的全部下层向上引用，并把 `kernel_halt_forever`、`harden_umip_pku_self_test`、`user_darwin_xnu_self_test`、`vfs_verify_guest_file_and_clean` 与 `board_x64_boot_ids` 归位至所属层。
+4. **`surfaces` 策略抽离与 Shell 拆分**：将极简的形态策略匹配逻辑（`surface_negotiate_profile` / `surface_is_manifest_compatible`）抽离至 `xkernel/surface_policy.xu`，使内核加载器与 ARM64 宿主零依赖 `#xuos/surfaces`；同时将 Shell 拆分为核心态 `shell/shell.xu`、诊断命令集 `shell/diag_cmds.xu` 与发布桩 `shell/diag_stub.xu`，使 `make release`（`build/os_release.elf`）彻底不编译、不链接 `surfaces/*`、`shell/diag_cmds.xu`、`shell/user_selftest.xu` 与 `shell/sim_fixture.xu`（镜像体积由 `2.6M` 降至 `1.4M`），并在 `scripts/verify_release.py` 中校验 `.symmap` 无诊断/surfaces 残留符号。
+5. **构建期分层门禁**：`scripts/check_layering.py` 已接入 `make check`，持续阻断任何新的下层向上引用、`#xuos/surfaces` 核心泄露、`hal/{fs,net}` 回流、Release 诊断源码包含以及新增 `proc -> bridge` 债务。
