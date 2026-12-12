@@ -24,10 +24,13 @@ pub const BLKFS_SLOT_EXT2     = 1
 pub const BLKFS_SLOT_TEST_F32 = 2
 pub const BLKFS_SLOT_TEST_E2  = 3
 
-const BLKFS_BCACHE_SETS   = 32
-const BLKFS_BCACHE_WAYS   = 4
-const BLKFS_BCACHE_SLOTS  = 128
-const BLKFS_BCACHE_FRAMES = 16
+const BLKFS_BCACHE_SETS       = 32
+const BLKFS_BCACHE_WAYS       = 4
+const BLKFS_BCACHE_SLOTS      = 128
+const BLKFS_BCACHE_FRAMES     = 16
+const BLKFS_BCACHE_WB_HIGH_WM = u32(96)
+const BLKFS_BCACHE_WB_LOW_WM  = u32(64)
+pub const BLKFS_WB_DEFAULT_AGE_TICKS = u64(1500)
 
 pub struct BlkDevOps {
     pub dev_id u32
@@ -105,16 +108,19 @@ static $g_blkfs_dev_valid [4]u8
 // keeping static `.bss` under 2.0 KiB and `.xapp` runtime PMM allocations at zero.
 static $g_bcache_ready u8
 static $g_bcache_wb_mode u8
+static $g_bcache_reentrant u8
 static $g_bcache_frames [16]u64
 static $g_bcache_valid [128]u8
 static $g_bcache_dirty [128]u8
 static $g_bcache_tag [128]u64
+static $g_bcache_dirty_tick [128]u64
 static $g_bcache_stamp [128]u32
 static $g_bcache_clock u32
 static $g_bcache_dirty_count u32
 static $g_bcache_hits u64
 static $g_bcache_misses u64
 static $g_bcache_writebacks u64
+static $g_bcache_bg_flushes u64
 
 pub fn blkfs_cache_is_ready() bool {
     unsafe {
@@ -165,6 +171,12 @@ pub fn blkfs_cache_writebacks() u64 {
     }
 }
 
+pub fn blkfs_cache_bg_flushes() u64 {
+    unsafe {
+        << g_bcache_bg_flushes
+    }
+}
+
 pub fn blkfs_cache_slot_dirty_lines(slot int) u32 {
     s_u := u64(slot & 3)
     $cnt := u32(0)
@@ -187,6 +199,7 @@ fn blkfs_bcache_mark_dirty(idx int) {
     unsafe {
         if g_bcache_dirty[idx] == u8(0) {
             g_bcache_dirty[idx] = u8(1)
+            g_bcache_dirty_tick[idx] = hal_ticks()
             g_bcache_dirty_count += u32(1)
         }
     }
@@ -196,6 +209,7 @@ fn blkfs_bcache_clear_dirty(idx int) {
     unsafe {
         if g_bcache_dirty[idx] != u8(0) {
             g_bcache_dirty[idx] = u8(0)
+            g_bcache_dirty_tick[idx] = u64(0)
             if g_bcache_dirty_count > u32(0) {
                 g_bcache_dirty_count -= u32(1)
             }
@@ -246,18 +260,20 @@ fn blkfs_bcache_ensure_init() bool {
             g_bcache_valid[si] = u8(0)
             g_bcache_dirty[si] = u8(0)
             g_bcache_tag[si] = u64(0)
+            g_bcache_dirty_tick[si] = u64(0)
             g_bcache_stamp[si] = u32(0)
             si += 1
         }
         g_bcache_dirty_count = u32(0)
         g_bcache_clock = u32(1)
+        g_bcache_reentrant = u8(0)
         g_bcache_wb_mode = u8(1)
         g_bcache_ready = u8(1)
         << true
     }
 }
 
-fn blkfs_bcache_release(restore_hits u64, restore_misses u64, restore_wbs u64) {
+fn blkfs_bcache_release(restore_hits u64, restore_misses u64, restore_wbs u64, restore_bg u64) {
     unsafe {
         if g_bcache_ready != u8(0) {
             $fi := 0
@@ -272,15 +288,18 @@ fn blkfs_bcache_release(restore_hits u64, restore_misses u64, restore_wbs u64) {
             while si < BLKFS_BCACHE_SLOTS {
                 g_bcache_valid[si] = u8(0)
                 g_bcache_dirty[si] = u8(0)
+                g_bcache_dirty_tick[si] = u64(0)
                 si += 1
             }
             g_bcache_dirty_count = u32(0)
+            g_bcache_reentrant = u8(0)
             g_bcache_ready = u8(0)
             g_bcache_wb_mode = u8(0)
         }
         g_bcache_hits = restore_hits
         g_bcache_misses = restore_misses
         g_bcache_writebacks = restore_wbs
+        g_bcache_bg_flushes = restore_bg
     }
 }
 
@@ -317,6 +336,115 @@ fn blkfs_bcache_flush_line(idx int) bool {
     }
 }
 
+fn blkfs_bcache_sort_oldest(d_idx *raw u8, dn int) {
+    unsafe {
+        $a := 1
+        while a < dn {
+            key_i := *(((d_idx as usize) + usize(a)) as *raw u8)
+            key_t := g_bcache_dirty_tick[int(key_i)]
+            key_s := g_bcache_stamp[int(key_i)]
+            $b := a - 1
+            while b >= 0 {
+                cur_i := int(*(((d_idx as usize) + usize(b)) as *raw u8))
+                cur_t := g_bcache_dirty_tick[cur_i]
+                cur_s := g_bcache_stamp[cur_i]
+                if cur_t < key_t || (cur_t == key_t && cur_s <= key_s) {
+                    <-
+                }
+                *(((d_idx as usize) + usize(b + 1)) as *raw u8) = u8(cur_i)
+                b -= 1
+            }
+            *(((d_idx as usize) + usize(b + 1)) as *raw u8) = key_i
+            a += 1
+        }
+    }
+}
+
+fn blkfs_bcache_flush_tag_sorted(d_idx *raw u8, dn int, is_bg bool, out_ok *raw bool) int {
+    if dn <= 0 {
+        unsafe {
+            if (out_ok as usize) != usize(0) { *out_ok = true }
+        }
+        << 0
+    }
+    unsafe {
+        // Sort by full 64-bit tag ((slot << 56) | lba) so device slots & adjacent LBAs coalesce in one pass
+        $a := 1
+        while a < dn {
+            key_i := *(((d_idx as usize) + usize(a)) as *raw u8)
+            key_tag := g_bcache_tag[int(key_i)]
+            $b := a - 1
+            while b >= 0 {
+                cur_i := *(((d_idx as usize) + usize(b)) as *raw u8)
+                if g_bcache_tag[int(cur_i)] <= key_tag {
+                    <-
+                }
+                *(((d_idx as usize) + usize(b + 1)) as *raw u8) = cur_i
+                b -= 1
+            }
+            *(((d_idx as usize) + usize(b + 1)) as *raw u8) = key_i
+            a += 1
+        }
+        $coal := [4096]u8{}
+        cp := ($&coal[0]) as *raw u8
+        $ok := true
+        $flushed := 0
+        $p := 0
+        while p < dn {
+            first_idx := int(*(((d_idx as usize) + usize(p)) as *raw u8))
+            base_tag := g_bcache_tag[first_idx]
+            s := int((base_tag >> u64(56)) & u64(3))
+            base_lba := base_tag & u64(0x00FFFFFFFFFFFFFF)
+            if g_blkfs_dev_valid[s] == u8(0) {
+                blkfs_bcache_clear_dirty(first_idx)
+                p += 1
+            } else {
+                $run := 1
+                while (p + run) < dn && run < 8 {
+                    nxt_idx := int(*(((d_idx as usize) + usize(p + run)) as *raw u8))
+                    if g_bcache_tag[nxt_idx] != base_tag + u64(run) {
+                        <-
+                    }
+                    run += 1
+                }
+                if run == 1 {
+                    if bfs_raw_write_secs(s, base_lba, 1, blkfs_bcache_line_ptr(first_idx)) {
+                        blkfs_bcache_clear_dirty(first_idx)
+                        g_bcache_writebacks += u64(1)
+                        if is_bg { g_bcache_bg_flushes += u64(1) }
+                        flushed += 1
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    $r := 0
+                    while r < run {
+                        r_idx := int(*(((d_idx as usize) + usize(p + r)) as *raw u8))
+                        mem.memcpy(((cp as usize) + usize(r * 512)) as *raw u8, blkfs_bcache_line_ptr(r_idx), 512)
+                        r += 1
+                    }
+                    if bfs_raw_write_secs(s, base_lba, run, cp) {
+                        $c := 0
+                        while c < run {
+                            c_idx := int(*(((d_idx as usize) + usize(p + c)) as *raw u8))
+                            blkfs_bcache_clear_dirty(c_idx)
+                            c += 1
+                        }
+                        g_bcache_writebacks += u64(run)
+                        if is_bg { g_bcache_bg_flushes += u64(run) }
+                        flushed += run
+                    } else {
+                        ok = false
+                    }
+                }
+                p += run
+            }
+        }
+        if (out_ok as usize) != usize(0) { *out_ok = ok }
+        << flushed
+    }
+}
+
 pub fn blkfs_cache_sync_slot(slot int) bool {
     s := slot & 3
     s_u := u64(s)
@@ -337,73 +465,8 @@ pub fn blkfs_cache_sync_slot(slot int) bool {
         if dn == 0 {
             << true
         }
-        if g_blkfs_dev_valid[s] == u8(0) {
-            $k := 0
-            while k < dn {
-                blkfs_bcache_clear_dirty(int(d_idx[k]))
-                k += 1
-            }
-            << true
-        }
-        // Sort dirty lines by ascending LBA so adjacent dirty sectors coalesce into multi-sector DMA writes
-        $a := 1
-        while a < dn {
-            key_i := d_idx[a]
-            key_lba := g_bcache_tag[int(key_i)] & u64(0x00FFFFFFFFFFFFFF)
-            $b := a - 1
-            while b >= 0 {
-                cur_lba := g_bcache_tag[int(d_idx[b])] & u64(0x00FFFFFFFFFFFFFF)
-                if cur_lba <= key_lba {
-                    <-
-                }
-                d_idx[b + 1] = d_idx[b]
-                b -= 1
-            }
-            d_idx[b + 1] = key_i
-            a += 1
-        }
-        $coal := [4096]u8{}
-        cp := ($&coal[0]) as *raw u8
         $ok := true
-        $p := 0
-        while p < dn {
-            first_idx := int(d_idx[p])
-            base_lba := g_bcache_tag[first_idx] & u64(0x00FFFFFFFFFFFFFF)
-            $run := 1
-            while (p + run) < dn && run < 8 {
-                nxt_idx := int(d_idx[p + run])
-                nxt_lba := g_bcache_tag[nxt_idx] & u64(0x00FFFFFFFFFFFFFF)
-                if nxt_lba != base_lba + u64(run) {
-                    <-
-                }
-                run += 1
-            }
-            if run == 1 {
-                if bfs_raw_write_secs(s, base_lba, 1, blkfs_bcache_line_ptr(first_idx)) {
-                    blkfs_bcache_clear_dirty(first_idx)
-                    g_bcache_writebacks += u64(1)
-                } else {
-                    ok = false
-                }
-            } else {
-                $r := 0
-                while r < run {
-                    mem.memcpy(((cp as usize) + usize(r * 512)) as *raw u8, blkfs_bcache_line_ptr(int(d_idx[p + r])), 512)
-                    r += 1
-                }
-                if bfs_raw_write_secs(s, base_lba, run, cp) {
-                    $c := 0
-                    while c < run {
-                        blkfs_bcache_clear_dirty(int(d_idx[p + c]))
-                        c += 1
-                    }
-                    g_bcache_writebacks += u64(run)
-                } else {
-                    ok = false
-                }
-            }
-            p += run
-        }
+        _ := blkfs_bcache_flush_tag_sorted(($&d_idx[0]) as *raw u8, dn, false, ($&ok) as *raw bool)
         << ok
     }
 }
@@ -414,6 +477,73 @@ pub fn blkfs_cache_sync_all() bool {
     ok2 := blkfs_cache_sync_slot(2)
     ok3 := blkfs_cache_sync_slot(3)
     << ok0 && ok1 && ok2 && ok3
+}
+
+/// Incrementally flushes aged dirty block-cache lines (`now_tick - dirty_tick >= max_age_ticks`),
+/// coalescing adjacent LBAs up to `max_lines` sectors per poll to keep frame/scheduler latency bounded.
+pub fn blkfs_cache_writeback_aged(now_tick u64, max_age_ticks u64, max_lines int) int {
+    if max_lines <= 0 {
+        << 0
+    }
+    $d_idx := [128]u8{}
+    $dn := 0
+    unsafe {
+        if g_bcache_ready == u8(0) || g_bcache_dirty_count == u32(0) || g_bcache_reentrant != u8(0) {
+            << 0
+        }
+        g_bcache_reentrant = u8(1)
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && g_bcache_dirty[i] != u8(0) {
+                dt := g_bcache_dirty_tick[i]
+                if now_tick >= dt && (now_tick - dt) >= max_age_ticks {
+                    d_idx[dn] = u8(i)
+                    dn += 1
+                }
+            }
+            i += 1
+        }
+        if dn == 0 {
+            g_bcache_reentrant = u8(0)
+            << 0
+        }
+        dp := ($&d_idx[0]) as *raw u8
+        if dn > max_lines {
+            blkfs_bcache_sort_oldest(dp, dn)
+            dn = max_lines
+        }
+        $ok := true
+        flushed := blkfs_bcache_flush_tag_sorted(dp, dn, true, ($&ok) as *raw bool)
+        g_bcache_reentrant = u8(0)
+        << flushed
+    }
+}
+
+fn blkfs_bcache_balance_dirty() {
+    $d_idx := [128]u8{}
+    $dn := 0
+    unsafe {
+        if g_bcache_ready == u8(0) || g_bcache_reentrant != u8(0) || g_bcache_dirty_count < BLKFS_BCACHE_WB_HIGH_WM {
+            <<
+        }
+        g_bcache_reentrant = u8(1)
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && g_bcache_dirty[i] != u8(0) {
+                d_idx[dn] = u8(i)
+                dn += 1
+            }
+            i += 1
+        }
+        target := int(BLKFS_BCACHE_WB_LOW_WM)
+        if dn > target {
+            dp := ($&d_idx[0]) as *raw u8
+            blkfs_bcache_sort_oldest(dp, dn)
+            $ok := true
+            _ := blkfs_bcache_flush_tag_sorted(dp, dn - target, true, ($&ok) as *raw bool)
+        }
+        g_bcache_reentrant = u8(0)
+    }
 }
 
 fn blkfs_bcache_lookup(s int, lba u64, dst *raw u8) bool {
@@ -785,6 +915,9 @@ fn bfs_write_secs(slot int, lba u64, count int, src *raw u8) bool {
                     << false
                 }
                 i += 1
+            }
+            if g_bcache_dirty_count >= BLKFS_BCACHE_WB_HIGH_WM {
+                blkfs_bcache_balance_dirty()
             }
             << true
         }
@@ -2578,9 +2711,21 @@ pub fn fat32_mkdir_path(vol *raw Fat32Volume, rel *raw u8, rel_len int) bool {
         if p_ref == (*vol).root_cluster { p_ref = u32(0) }
         bfs_put_u16_le(sp, 32 + 20, u32_to_u16(p_ref >> u32(16)))
         bfs_put_u16_le(sp, 32 + 26, u32_to_u16(p_ref))
-        if !bfs_write_sec(slot, fat32_cluster_to_lba(&vsnap, dclus), sp) {
+        dir_base_lba := fat32_cluster_to_lba(&vsnap, dclus)
+        if !bfs_write_sec(slot, dir_base_lba, sp) {
             fat32_free_chain(vol, dclus)
             << false
+        }
+        if vsnap.sec_per_clus > u8(1) {
+            mem.memset(sp, u8(0), 512)
+            $zs := 1
+            while zs < int(vsnap.sec_per_clus) {
+                if !bfs_write_sec(slot, dir_base_lba + u64(zs), sp) {
+                    fat32_free_chain(vol, dclus)
+                    << false
+                }
+                zs += 1
+            }
         }
 
         if use_lfn && !fat32_write_lfn_slots(slot, &run, n11p, child_ptr, child_len) {
@@ -2947,6 +3092,56 @@ fn blkfs_emit_tsv_entry(dst *raw u8, max_len int, cur_len int,
     }
 }
 
+fn blkfs_emit_tsv_dir_entry(dst *raw u8, max_len int, cur_len int,
+                            pfx *raw u8, pfx_len int,
+                            rel_dir *raw u8, rel_dir_len int) int {
+    if (dst as usize) == usize(0) || pfx_len <= 0 || rel_dir_len <= 0 {
+        << cur_len
+    }
+    needed := pfx_len + 1 + rel_dir_len + 4
+    if cur_len + needed > max_len {
+        << cur_len
+    }
+    unsafe {
+        $pos := cur_len
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, pfx, pfx_len)
+        pos += pfx_len
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+        pos += 1
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, rel_dir, rel_dir_len)
+        pos += rel_dir_len
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+        pos += 1
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(9)
+        pos += 1
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(48)
+        pos += 1
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(10)
+        pos += 1
+        << pos
+    }
+}
+
+fn blkfs_join_rel_dir(parent *raw u8, parent_len int, child *raw u8, child_len int, out_buf *raw u8) int {
+    if child_len <= 0 || (out_buf as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        if parent_len <= 0 {
+            if child_len > 62 { << -1 }
+            mem.memcpy(out_buf, child, child_len)
+            << child_len
+        }
+        if parent_len + 1 + child_len > 62 {
+            << -1
+        }
+        mem.memcpy(out_buf, parent, parent_len)
+        *(((out_buf as usize) + usize(parent_len)) as *raw u8) = u8(47)
+        mem.memcpy(((out_buf as usize) + usize(parent_len + 1)) as *raw u8, child, child_len)
+        << parent_len + 1 + child_len
+    }
+}
+
 @repr("C")
 struct BlkfsSubdirRec {
     id u32
@@ -2967,96 +3162,40 @@ pub fn fat32_enum_files_tsv(vol &Fat32Volume, mount_pfx &string, dst *raw u8, ma
     spc := int(vol.sec_per_clus)
     $sec := [512]u8{}
     $nm := [64]u8{}
-    $subdirs := [8]BlkfsSubdirRec{}
+    $jbuf := [64]u8{}
+    $subdirs := [16]BlkfsSubdirRec{}
     $lfn := Fat32LfnAcc{
         valid: u8(0), chk: u8(0), expect: u8(0), cnt: u8(0), len: u8(0),
         pad0: u8(0), pad1: u16(0), lbas: [6]u64{}, offs: [6]u16{}, pad2: u32(0), buf: [64]u8{}
     }
-    $sub_cnt := 0
+    $q_head := 0
+    $q_tail := 1
+    subdirs[0] = BlkfsSubdirRec{id: vol.root_cluster, nlen: u8(0), pad0: u8(0), pad1: u16(0), name: [64]u8{}}
     $out_len := cur_len
     unsafe {
         pp := ($&pfx_buf[0]) as *raw u8
         sp := ($&sec[0]) as *raw u8
         np := ($&nm[0]) as *raw u8
+        jp := ($&jbuf[0]) as *raw u8
         lp := ($&lfn) as *raw Fat32LfnAcc
 
-        $cur := vol.root_cluster
-        $steps := 0
-        $done_root := false
-        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && steps < 16 && !done_root {
-            base_lba := fat32_cluster_to_lba(vol, cur)
-            $s := 0
-            while s < spc && !done_root {
-                slba := base_lba + u64(s)
-                if !bfs_read_sec(int(vol.ops_slot), slba, sp) {
-                    done_root = true
-                    <-
-                }
-                $idx := 0
-                while idx < 16 {
-                    off := idx * 32
-                    first_ch := bfs_u8(sp, off)
-                    if first_ch == u8(0) {
-                        done_root = true
-                        <-
-                    }
-                    attr := bfs_u8(sp, off + 11)
-                    if first_ch == u8(0xE5) {
-                        fat32_lfn_reset(lp)
-                    } else if attr == u8(0x0F) {
-                        fat32_lfn_feed(lp, sp, off, slba)
-                    } else if (attr & u8(0x08)) == u8(0) {
-                        de := ((sp as usize) + usize(off)) as *raw u8
-                        nlen := fat32_entry_extract_name(&lfn, de, np)
-                        if !blkfs_is_dot_or_dotdot(np, nlen) {
-                            hi := u32(bfs_u16_le(sp, off + 20))
-                            lo := u32(bfs_u16_le(sp, off + 26))
-                            eclus := (hi << u32(16)) | lo
-                            esize := bfs_u32_le(sp, off + 28)
-                            if (attr & u8(0x10)) != u8(0) {
-                                if sub_cnt < 8 && eclus >= u32(2) && nlen <= 63 {
-                                    $sname := [64]u8{}
-                                    for ki in 0:nlen { sname[ki] = nm[ki] }
-                                    subdirs[sub_cnt] = BlkfsSubdirRec{
-                                        id: eclus,
-                                        nlen: u8(nlen),
-                                        pad0: u8(0),
-                                        pad1: u16(0),
-                                        name: sname
-                                    }
-                                    sub_cnt += 1
-                                }
-                            } else {
-                                out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, 0 as *raw u8, 0, np, nlen, u64(esize))
-                            }
-                        }
-                        fat32_lfn_reset(lp)
-                    } else {
-                        fat32_lfn_reset(lp)
-                    }
-                    idx += 1
-                }
-                s += 1
-            }
-            cur = fat32_next_cluster(vol, cur)
-            steps += 1
-        }
-
-        $di := 0
-        while di < sub_cnt {
-            sub_p := ($&subdirs[di].name[0]) as *raw u8
-            sub_l := int(subdirs[di].nlen)
-            $scur := subdirs[di].id
+        while q_head < q_tail {
+            $par_buf := [64]u8{}
+            par_l := int(subdirs[q_head].nlen)
+            for cpi in 0:par_l { par_buf[cpi] = subdirs[q_head].name[cpi] }
+            par_p := ($&par_buf[0]) as *raw u8
+            $scur := subdirs[q_head].id
+            q_head += 1
             $ssteps := 0
-            $done_sub := false
+            $done_dir := false
             fat32_lfn_reset(lp)
-            while scur >= u32(2) && scur < BLKFS_FAT32_EOC && ssteps < 16 && !done_sub {
+            while scur >= u32(2) && scur < BLKFS_FAT32_EOC && ssteps < 16 && !done_dir {
                 base_lba := fat32_cluster_to_lba(vol, scur)
                 $s := 0
-                while s < spc && !done_sub {
+                while s < spc && !done_dir {
                     slba := base_lba + u64(s)
                     if !bfs_read_sec(int(vol.ops_slot), slba, sp) {
-                        done_sub = true
+                        done_dir = true
                         <-
                     }
                     $idx := 0
@@ -3064,7 +3203,7 @@ pub fn fat32_enum_files_tsv(vol &Fat32Volume, mount_pfx &string, dst *raw u8, ma
                         off := idx * 32
                         first_ch := bfs_u8(sp, off)
                         if first_ch == u8(0) {
-                            done_sub = true
+                            done_dir = true
                             <-
                         }
                         attr := bfs_u8(sp, off + 11)
@@ -3073,12 +3212,32 @@ pub fn fat32_enum_files_tsv(vol &Fat32Volume, mount_pfx &string, dst *raw u8, ma
                         } else if attr == u8(0x0F) {
                             fat32_lfn_feed(lp, sp, off, slba)
                         } else if (attr & u8(0x08)) == u8(0) {
-                            if (attr & u8(0x10)) == u8(0) {
-                                de := ((sp as usize) + usize(off)) as *raw u8
-                                nlen := fat32_entry_extract_name(&lfn, de, np)
-                                if !blkfs_is_dot_or_dotdot(np, nlen) {
-                                    esize := bfs_u32_le(sp, off + 28)
-                                    out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, sub_p, sub_l, np, nlen, u64(esize))
+                            de := ((sp as usize) + usize(off)) as *raw u8
+                            nlen := fat32_entry_extract_name(&lfn, de, np)
+                            if !blkfs_is_dot_or_dotdot(np, nlen) {
+                                hi := u32(bfs_u16_le(sp, off + 20))
+                                lo := u32(bfs_u16_le(sp, off + 26))
+                                eclus := (hi << u32(16)) | lo
+                                esize := bfs_u32_le(sp, off + 28)
+                                if (attr & u8(0x10)) != u8(0) {
+                                    jlen := blkfs_join_rel_dir(par_p, par_l, np, nlen, jp)
+                                    if jlen > 0 {
+                                        out_len = blkfs_emit_tsv_dir_entry(dst, max_len, out_len, pp, mount_pfx.len, jp, jlen)
+                                        if q_tail < 16 && eclus >= u32(2) {
+                                            $sname := [64]u8{}
+                                            for ki in 0:jlen { sname[ki] = jbuf[ki] }
+                                            subdirs[q_tail] = BlkfsSubdirRec{
+                                                id: eclus,
+                                                nlen: u8(jlen),
+                                                pad0: u8(0),
+                                                pad1: u16(0),
+                                                name: sname
+                                            }
+                                            q_tail += 1
+                                        }
+                                    }
+                                } else {
+                                    out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, par_p, par_l, np, nlen, u64(esize))
                                 }
                             }
                             fat32_lfn_reset(lp)
@@ -3092,7 +3251,6 @@ pub fn fat32_enum_files_tsv(vol &Fat32Volume, mount_pfx &string, dst *raw u8, ma
                 scur = fat32_next_cluster(vol, scur)
                 ssteps += 1
             }
-            di += 1
         }
     }
     << out_len
@@ -3627,83 +3785,29 @@ pub fn ext2_enum_files_tsv(vol &Ext2Volume, mount_pfx &string, dst *raw u8, max_
     $dir_ino := [128]u8{}
     $ent_ino := [128]u8{}
     $blk_buf := [4096]u8{}
-    $subdirs := [8]BlkfsSubdirRec{}
-    $sub_cnt := 0
+    $jbuf := [64]u8{}
+    $subdirs := [16]BlkfsSubdirRec{}
+    $q_head := 0
+    $q_tail := 1
+    subdirs[0] = BlkfsSubdirRec{id: BLKFS_EXT2_ROOT_INO, nlen: u8(0), pad0: u8(0), pad1: u16(0), name: [64]u8{}}
     $out_len := cur_len
     unsafe {
         pp := ($&pfx_buf[0]) as *raw u8
         dp := ($&dir_ino[0]) as *raw u8
         ep := ($&ent_ino[0]) as *raw u8
         bp := ($&blk_buf[0]) as *raw u8
+        jp := ($&jbuf[0]) as *raw u8
 
-        if !ext2_read_inode_raw(vol, BLKFS_EXT2_ROOT_INO, dp) {
-            << cur_len
-        }
-        rmode := u32(bfs_u16_le(dp, 0))
-        if (rmode & BLKFS_S_IFMT) != BLKFS_S_IFDIR {
-            << cur_len
-        }
-        rsize := int(bfs_u32_le(dp, 4))
-        rblks := (rsize + bsz - 1) >> bsh
-        $b := 0
-        while b < rblks && b < 16 {
-            pblk := ext2_map_file_block(vol, dp, u32(b))
-            if pblk != u32(0) && ext2_read_block(vol, pblk, bp) {
-                $off := 0
-                while off + 8 <= bsz {
-                    de_ino := bfs_u32_le(bp, off)
-                    de_rec := int(bfs_u16_le(bp, off + 4))
-                    de_nlen := int(bfs_u8(bp, off + 6))
-                    if de_rec < 8 || off + de_rec > bsz {
-                        <-
-                    }
-                    if de_ino != u32(0) && de_nlen > 0 && off + 8 + de_nlen <= bsz {
-                        np := ((bp as usize) + usize(off + 8)) as *raw u8
-                        if !blkfs_is_dot_or_dotdot(np, de_nlen) && ext2_read_inode_raw(vol, de_ino, ep) {
-                            emode := u32(bfs_u16_le(ep, 0))
-                            esize := u64(bfs_u32_le(ep, 4))
-                            if (emode & BLKFS_S_IFMT) == BLKFS_S_IFDIR {
-                                lnf := "lost+found"
-                                $is_lnf := de_nlen == lnf.len
-                                if is_lnf {
-                                    for li in 0:lnf.len {
-                                        if int(*(((np as usize) + usize(li)) as *raw u8)) != (lnf[li] & 255) {
-                                            is_lnf = false
-                                        }
-                                    }
-                                }
-                                if !is_lnf && sub_cnt < 8 && de_nlen <= 63 {
-                                    $sname := [64]u8{}
-                                    for ki in 0:de_nlen {
-                                        sname[ki] = *(((np as usize) + usize(ki)) as *raw u8)
-                                    }
-                                    subdirs[sub_cnt] = BlkfsSubdirRec{
-                                        id: de_ino,
-                                        nlen: u8(de_nlen),
-                                        pad0: u8(0),
-                                        pad1: u16(0),
-                                        name: sname
-                                    }
-                                    sub_cnt += 1
-                                }
-                            } else if (emode & BLKFS_S_IFMT) == BLKFS_S_IFREG {
-                                out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, 0 as *raw u8, 0, np, de_nlen, esize)
-                            }
-                        }
-                    }
-                    off += de_rec
-                }
-            }
-            b += 1
-        }
-
-        $di := 0
-        while di < sub_cnt {
-            if ext2_read_inode_raw(vol, subdirs[di].id, dp) {
+        while q_head < q_tail {
+            cur_ino := subdirs[q_head].id
+            $par_buf := [64]u8{}
+            par_l := int(subdirs[q_head].nlen)
+            for cpi in 0:par_l { par_buf[cpi] = subdirs[q_head].name[cpi] }
+            par_p := ($&par_buf[0]) as *raw u8
+            q_head += 1
+            if ext2_read_inode_raw(vol, cur_ino, dp) {
                 smode := u32(bfs_u16_le(dp, 0))
                 if (smode & BLKFS_S_IFMT) == BLKFS_S_IFDIR {
-                    sub_p := ($&subdirs[di].name[0]) as *raw u8
-                    sub_l := int(subdirs[di].nlen)
                     ssize := int(bfs_u32_le(dp, 4))
                     sblks := (ssize + bsz - 1) >> bsh
                     $sb := 0
@@ -3723,8 +3827,39 @@ pub fn ext2_enum_files_tsv(vol &Ext2Volume, mount_pfx &string, dst *raw u8, max_
                                     if !blkfs_is_dot_or_dotdot(np, de_nlen) && ext2_read_inode_raw(vol, de_ino, ep) {
                                         emode := u32(bfs_u16_le(ep, 0))
                                         esize := u64(bfs_u32_le(ep, 4))
-                                        if (emode & BLKFS_S_IFMT) == BLKFS_S_IFREG {
-                                            out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, sub_p, sub_l, np, de_nlen, esize)
+                                        if (emode & BLKFS_S_IFMT) == BLKFS_S_IFDIR {
+                                            $is_lnf := false
+                                            if par_l == 0 {
+                                                lnf := "lost+found"
+                                                if de_nlen == lnf.len {
+                                                    is_lnf = true
+                                                    for li in 0:lnf.len {
+                                                        if int(*(((np as usize) + usize(li)) as *raw u8)) != (lnf[li] & 255) {
+                                                            is_lnf = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !is_lnf {
+                                                jlen := blkfs_join_rel_dir(par_p, par_l, np, de_nlen, jp)
+                                                if jlen > 0 {
+                                                    out_len = blkfs_emit_tsv_dir_entry(dst, max_len, out_len, pp, mount_pfx.len, jp, jlen)
+                                                    if q_tail < 16 {
+                                                        $sname := [64]u8{}
+                                                        for ki in 0:jlen { sname[ki] = jbuf[ki] }
+                                                        subdirs[q_tail] = BlkfsSubdirRec{
+                                                            id: de_ino,
+                                                            nlen: u8(jlen),
+                                                            pad0: u8(0),
+                                                            pad1: u16(0),
+                                                            name: sname
+                                                        }
+                                                        q_tail += 1
+                                                    }
+                                                }
+                                            }
+                                        } else if (emode & BLKFS_S_IFMT) == BLKFS_S_IFREG {
+                                            out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, par_p, par_l, np, de_nlen, esize)
                                         }
                                     }
                                 }
@@ -3735,7 +3870,6 @@ pub fn ext2_enum_files_tsv(vol &Ext2Volume, mount_pfx &string, dst *raw u8, max_
                     }
                 }
             }
-            di += 1
         }
     }
     << out_len
@@ -5042,6 +5176,7 @@ pub fn block_fs_selftest() bool {
     saved_hits := blkfs_cache_hits()
     saved_misses := blkfs_cache_misses()
     saved_wbs := blkfs_cache_writebacks()
+    saved_bg := blkfs_cache_bg_flushes()
     if !was_bcache_ready {
         _ := blkfs_bcache_ensure_init()
     }
@@ -5489,6 +5624,40 @@ pub fn block_fs_selftest() bool {
                 ok = false
             }
 
+            // Multi-level nested BFS directory enumeration (including empty nested directories)
+            pe_n1 := "/Volumes/SATA/nest1"
+            pe_n2 := "/Volumes/SATA/nest1/deep2"
+            bfs_write_lit(pp, 0, &pe_n1)
+            _ := vfs_resolve_mount(pp, pe_n1.len, ($&rel_off) as *raw int, 0 as *raw u32)
+            bfs_write_lit(pp2, 0, &pe_n2)
+            _ := vfs_resolve_mount(pp2, pe_n2.len, ($&rel_off2) as *raw int, 0 as *raw u32)
+            if !vfs_mounted_blkfs_mkdir(VFS_BACKEND_EXT2, ((pp as usize) + usize(rel_off)) as *raw u8, pe_n1.len - rel_off) ||
+               !vfs_mounted_blkfs_mkdir(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_n2.len - rel_off2) {
+                ok = false
+            } else {
+                tsv_len := vfs_append_mounted_files_tsv(wp, 512, 0)
+                if tsv_len <= 0 {
+                    ok = false
+                } else {
+                    s_exp_d1 := "/Volumes/SATA/nest1/\t0\n"
+                    s_exp_d2 := "/Volumes/SATA/nest1/deep2/\t0\n"
+                    $found_d1 := false
+                    $found_d2 := false
+                    $ti := 0
+                    while ti + s_exp_d1.len <= tsv_len {
+                        if bfs_matches_lit(wp, ti, &s_exp_d1) { found_d1 = true }
+                        if ti + s_exp_d2.len <= tsv_len && bfs_matches_lit(wp, ti, &s_exp_d2) { found_d2 = true }
+                        ti += 1
+                    }
+                    if !found_d1 || !found_d2 { ok = false }
+                }
+                if !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_n2.len - rel_off2) ||
+                   !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, ((pp as usize) + usize(rel_off)) as *raw u8, pe_n1.len - rel_off) ||
+                   vfs_ext2_free_sectors() != u64(18) || vfs_ext2_free_inodes() != u32(21) {
+                    ok = false
+                }
+            }
+
             // Doubly-Indirect (i_block[13]) + Triply-Indirect (i_block[14]) Multi-BG Tree & Zero-Leak Reclamation
             pe_big := "/Volumes/SATA/bigtree.bin"
             pe_big_len := pe_big.len
@@ -5632,12 +5801,55 @@ pub fn block_fs_selftest() bool {
                g_selftest_evict_tags[6] != u8(0xB2) {
                 ok = false
             }
+
+            // Age-based periodic auto-writeback: fresh lines remain buffered, aged lines coalesce & flush
+            bg0 := blkfs_cache_bg_flushes()
+            g_selftest_evict_tags[5] = u8(0)
+            g_selftest_evict_tags[6] = u8(0)
+            t0_wb := hal_ticks()
+            mem.memset(esp, u8(0xC1), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(1), esp) { ok = false }
+            mem.memset(esp, u8(0xC2), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(2), esp) { ok = false }
+            t_birth := hal_ticks()
+            age_win := (t_birth - t0_wb) + u64(500)
+            if blkfs_cache_writeback_aged(t_birth, age_win, 8) != 0 ||
+               blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(2) ||
+               g_selftest_evict_tags[5] != u8(0) {
+                ok = false
+            }
+            if blkfs_cache_writeback_aged(t_birth + age_win, age_win, 8) != 2 ||
+               blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(0) ||
+               g_selftest_evict_tags[5] != u8(0xC1) ||
+               g_selftest_evict_tags[6] != u8(0xC2) ||
+               blkfs_cache_bg_flushes() < bg0 + u64(2) {
+                ok = false
+            }
+
+            // High-Watermark dirty throttling (96 dirty lines -> auto-balanced down to <= 64 via coalesced DMA)
+            blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_F32)
+            bg1 := blkfs_cache_bg_flushes()
+            g_selftest_evict_coalesced = u32(0)
+            mem.memset(esp, u8(0xD5), 512)
+            $hw := 0
+            while hw < 96 {
+                if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(100 + hw), esp) { ok = false }
+                hw += 1
+            }
+            rem_dirty := blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32)
+            if rem_dirty > BLKFS_BCACHE_WB_LOW_WM ||
+               blkfs_cache_bg_flushes() < bg1 + u64(32) ||
+               g_selftest_evict_coalesced < u32(4) {
+                ok = false
+            }
+            _ := blkfs_cache_sync_slot(BLKFS_SLOT_TEST_F32)
+            if blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(0) { ok = false }
         }
         blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_F32)
     }
 
     if !was_bcache_ready {
-        blkfs_bcache_release(saved_hits, saved_misses, saved_wbs)
+        blkfs_bcache_release(saved_hits, saved_misses, saved_wbs, saved_bg)
     }
 
     vfs_restore_fat32_mount(saved_f32)
