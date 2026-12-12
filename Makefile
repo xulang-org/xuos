@@ -37,8 +37,10 @@ KERNEL_BRIDGE_WIN  := bridge/windows/nt_env.xu bridge/windows/win_bridge.xu brid
 KERNEL_SHELL_SRCS  := shell/shell.xu shell/user_selftest.xu shell/sim_fixture.xu
 SURFACE_PKG_SRCS   := surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
 KERNEL_PKG_SRCS    := kmeta/mod.xu drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu $(SURFACE_PKG_SRCS) xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/selftest.xu
-KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_HAL_FS) $(KERNEL_HAL_NET) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_SRCS)
+KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) kconfig/diag_on.xu $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_HAL_FS) $(KERNEL_HAL_NET) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_SRCS)
+KERNEL_RELEASE_SRCS := $(filter-out kconfig/diag_on.xu,$(KERNEL_MAIN_SRCS)) kconfig/diag_off.xu
 XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_PKG_SRCS)
+XU_RELEASE_SRCS    := $(KERNEL_RELEASE_SRCS) $(KERNEL_PKG_SRCS)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/xdf_sw.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun
 HORIZON_ROOT ?= $(abspath ../horizon)
 BROWSER_DIR := $(HORIZON_ROOT)
@@ -52,9 +54,11 @@ ATELIER_SRCS := apps/atelier/main.xu apps/atelier/xdf_sw.xu apps/atelier/fb_xuos
 HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/fb_xuos.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun
 CPU_FLAGS := max
 
-.PHONY: all qemu gui gui-console verify clean check debug
+.PHONY: all qemu gui gui-console verify clean check debug release verify-release
 
 all: build/os.elf build/disk.img build/nvme.img build/sata.img
+
+release: build/os_release.elf
 
 debug: build/os64_dbg.elf
 
@@ -166,6 +170,15 @@ build/os64.elf: build/boot.o build/kernel_xu.o arch/x86_64/linker.ld
 build/os.elf: build/os64.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64.elf build/os.elf
 
+build/kernel_xu_release.o: $(XU_RELEASE_SRCS) xu.xun | build
+	XU_SYMMAP=build/kernel_xu_release.symmap $(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --no-sse --emit-obj $(KERNEL_RELEASE_SRCS) -o build/kernel_xu_release.o
+
+build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linker.ld
+	$(CROSS_LD) -T arch/x86_64/linker.ld -z max-page-size=0x1000 -nostdlib build/boot.o build/kernel_xu_release.o -o build/os64_release.elf
+
+build/os_release.elf: build/os64_release.elf
+	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
+
 build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
@@ -228,6 +241,7 @@ check:
 	$(XU) check --target=xuos-x64 apps/folio
 	$(XU) check --target=xuos-x64 apps/atelier
 	$(XU) check --target=xuos-x64 apps/hallmark
+	$(XU) check --target=x64-none $(KERNEL_RELEASE_SRCS)
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
 	$(QEMU) -m 512M -cpu $(CPU_FLAGS) -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -audiodev none,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
@@ -240,6 +254,9 @@ gui-console: build/os.elf build/disk.img build/nvme.img build/sata.img build/hos
 
 verify: build/os.elf build/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_qemu.py
+
+verify-release: build/os_release.elf build/disk.img build/nvme.img build/sata.img
+	$(PYTHON) scripts/verify_release.py
 
 clean:
 	rm -rf build
