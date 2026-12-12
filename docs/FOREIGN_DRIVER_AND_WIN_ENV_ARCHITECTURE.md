@@ -92,3 +92,18 @@ Windows 兼容不局限于高层字符串替换，而是 **自底向上逐层真
 | `0x010E_0000 .. 0x010E_4000` | 16 KiB | SMP AP 启动内核栈 (`AP_STACK_BASE`, `hal/cpu/smp.xu`) |
 | `0x010E_4000 .. 0x010E_8000` | 16 KiB | VirtIO-GPU 扫描输出帧缓冲 (`VGPU_FB_PHYS_BASE`, `drivers/display/vgpu.xu`) |
 | `0x010E_8000 .. 0x0110_0000` | 96 KiB | 预留扩展区 |
+
+---
+
+## 4. AArch64 多生态 Guest 执行与原生 `.xex` 隔离模型
+
+在 `arch/arm64/guest_arm64.xu` 与 `arch/arm64/uart_mmu.xu` 中为 ARM64 提供与 x86_64 对称的跨生态二进制加载与容器根目录隔离，同时严格保持原生 XuOS `.xex`/`.xapp` 的宿主直通语义：
+
+1. **原生 `.xex`/`.xapp`（`guest_abi = 0`）**：
+   - 继续由 `arch/arm64/proc_arm64.xu` 加载与调度，直接操作 XuOS 宿主 `/tmp`、`/etc`、`/Volumes`、`/windows/arm64/*`、`/linux/arm64/*`、`/macos/arm64/*`，不与任何异构盘符映射或 `chroot` 挂钩。
+2. **Linux ARM64 ELF64（`guest_abi = 1`）**：
+   - 加载 `EM_AARCH64` `ET_EXEC`/`ET_DYN`（64 KiB ASLR + `PT_GNU_RELRO` RO+NX），桥接 `x8` 通用 Linux AArch64 系统调用；根目录隔离在 `/linux/arm64`，写操作严格停留在容器内部，`/etc/*` 与 `/bin/*` 按容器优先只读回落宿主。
+3. **macOS Apple Silicon Mach-O（`guest_abi = 2`）**：
+   - 在 `vmm_create_user_pml4()` 为每个进程分配独立 `L1_0[2..511]` 页表项以映射 `0x100000000+` Mach-O 段，解析 `LC_DYLD_CHAINED_FIXUPS` 并锁定 `__DATA_CONST` RO+NX，通过 `svc #0x80`（`x16` 调用号 + `SPSR_EL1.C` 进位报错）桥接 BSD 系统调用；根目录隔离在 `/macos/arm64`。
+4. **Windows ARM64 PE32+（`guest_abi = 3`）**：
+   - 加载 `0xAA64` PE32+（64 KiB ASLR + `.reloc` `DIR64` 重定位 + `USER_WIN_TRAMP_VA` 16B `svc #0` 跳板 + `kernel32.dll` RO-IAT 冻结），并将盘符映射到 `/windows/arm64/{c,d,e,z}`（`C:` 可写 XuFS 容器、`D:` 可写 FAT32 `/Volumes/NVMe`、`E:` 可写 ext2 `/Volumes/SATA` 与读大小写折叠、`Z:` 只读宿主 `/`）。

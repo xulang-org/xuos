@@ -454,11 +454,25 @@ build/arm64/xuatelier_arm64.xex: $(ATELIER_SRCS) $(wildcard $(XU)) | build/arm64
 build/arm64/xuhallmark_arm64.xex: $(HALLMARK_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 apps/hallmark -o $@
 
+build/arm64/linux_arm64_app: userprog/guest_cli.xu $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=linux-arm64 userprog/guest_cli.xu -o $@
+
+build/arm64/macos_arm64_app: userprog/guest_cli.xu $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=macos-arm64 userprog/guest_cli.xu -o $@
+
+build/arm64/windows_arm64_app.exe: userprog/guest_cli.xu $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=windows-arm64 userprog/guest_cli.xu -o $@
+
+ARM64_GUEST_BINS := build/arm64/linux_arm64_app build/arm64/macos_arm64_app build/arm64/windows_arm64_app.exe
+
 ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex build/arm64/xubrowser_arm64.xex build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex
 
-build/arm64/disk.img: $(ARM64_XEX_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
 	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
 		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
+		/bin/linux_arm64_app=build/arm64/linux_arm64_app \
+		/bin/macos_arm64_app=build/arm64/macos_arm64_app \
+		/bin/windows_arm64_app.exe=build/arm64/windows_arm64_app.exe \
 		/apps/XuNative.xapp/manifest.xun=apps/native/manifest.xun \
 		/apps/XuNative.xapp/bin/main-arm64.xex=build/arm64/xucore_native_arm64.xex \
 		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
@@ -488,7 +502,7 @@ build/arm64/gen_xex_arm64.xu: build/arm64/app_arm64.xex scripts/embed_xex32.py |
 	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64'
 
 ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu hal/fs/fs.xu drivers/net/virtio_net.xu hal/net/dhcp_dns.xu hal/net/http_client.xu hal/net/socket.xu $(wildcard xkernel/*.xu) drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
-ARM64_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/xex_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/shell_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
+ARM64_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/xex_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/guest_arm64.xu arch/arm64/shell_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
 
 build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --profile=freestanding --target=arm64-none -o $@ $(filter %.xu,$^)

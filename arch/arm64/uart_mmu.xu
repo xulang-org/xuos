@@ -58,9 +58,16 @@ pub const USER_HEAP_VA_BASE  = 0x60400000u64
 pub const USER_HEAP_VA_LIMIT = 0x62000000u64
 
 // Full XuCore 48-bit User VA Partition (matches x86_64 `docs/XU_EXECUTABLE_FORMAT.md`)
+pub const USER_GUEST_VA_MIN      = 0x0000000100000000u64
+pub const USER_MACHO_BASE        = 0x0000000100000000u64
+pub const USER_MACHO_LIMIT       = 0x0000000110000000u64
+pub const USER_PE_BASE           = 0x0000000140000000u64
+pub const USER_PE_LIMIT          = 0x0000000144000000u64
 pub const USER_VA_BASE           = 0x0000008000000000u64
 pub const USER_TLS_VA            = 0x000000800EE00000u64
 pub const USER_XEX_STARTINFO_VA  = 0x000000800EE01000u64
+pub const USER_MACHO_TRAMP_VA    = 0x000000800EF00000u64
+pub const USER_WIN_TRAMP_VA      = 0x000000800EF10000u64
 pub const USER_ELF_STACK_BASE    = 0x000000800F000000u64
 pub const USER_ELF_STACK_EAGER   = 0x000000800FEC0000u64
 pub const USER_ELF_STACK_TOP     = 0x000000800FF00000u64
@@ -737,10 +744,19 @@ pub fn vmm_create_user_pml4() u64 {
     if l0 == u64(0) {
         << u64(0)
     }
+    l1_0 := pmm_alloc_frame()
+    if l1_0 == u64(0) {
+        pmm_free_frame(l0)
+        << u64(0)
+    }
     unsafe {
         mem.memset(usize(l0) as *raw u8, u8(0), 4096)
-        // Share L0[0] (kernel 1 GiB Device MMIO + 512 MiB EL1-only RAM + 32 MiB legacy L3)
-        *(usize(l0) as *raw u64) = L1_PA | PTE_TABLE
+        mem.memset(usize(l1_0) as *raw u8, u8(0), 4096)
+        // Share kernel L1_PA[0] (1 GiB Device MMIO) and L1_PA[1] (1 GiB Kernel RAM + legacy L3),
+        // while keeping L1_0[2..511] private per-process for >=4 GiB Mach-O / PE32+ guests.
+        *(usize(l1_0) as *raw u64) = *(usize(L1_PA) as *raw u64)
+        *(usize(l1_0 + u64(8)) as *raw u64) = *(usize(L1_PA + u64(8)) as *raw u64)
+        *(usize(l0) as *raw u64) = l1_0 | PTE_TABLE
     }
     << l0
 }
@@ -754,7 +770,35 @@ pub fn vmm_destroy_user_pml4(user_l0 u64) {
             vmm_switch_pml4(L0_PA)
         }
         _g := g_vmm_lock.acquire()
-        // Walk private user entries L0[1..511] (never touch shared L0[0]!)
+        // Walk private user entries inside L0[0] (L1_0[2..511]; never touch shared kernel L1_0[0..1]!)
+        e0_0 := *(usize(user_l0) as *raw u64)
+        if (e0_0 & u64(3)) == PTE_TABLE {
+            l1_0 := e0_0 & VMM_PA_MASK
+            if l1_0 != L1_PA {
+                for i1_0 in 2:512 {
+                    e1_0 := *(usize(l1_0 + u64(i1_0 * 8)) as *raw u64)
+                    if (e1_0 & u64(3)) == PTE_TABLE {
+                        l2_0 := e1_0 & VMM_PA_MASK
+                        for i2_0 in 0:512 {
+                            e2_0 := *(usize(l2_0 + u64(i2_0 * 8)) as *raw u64)
+                            if (e2_0 & u64(3)) == PTE_TABLE {
+                                l3_0 := e2_0 & VMM_PA_MASK
+                                for i3_0 in 0:512 {
+                                    e3_0 := *(usize(l3_0 + u64(i3_0 * 8)) as *raw u64)
+                                    if (e3_0 & u64(3)) == PTE_PAGE {
+                                        pmm_free_frame(e3_0 & VMM_PA_MASK)
+                                    }
+                                }
+                                pmm_free_frame(l3_0)
+                            }
+                        }
+                        pmm_free_frame(l2_0)
+                    }
+                }
+                pmm_free_frame(l1_0)
+            }
+        }
+        // Walk private user entries L0[1..511]
         for i0 in 1:512 {
             e0 := *(usize(user_l0 + u64(i0 * 8)) as *raw u64)
             if (e0 & u64(1)) != u64(0) {
@@ -873,14 +917,14 @@ pub fn vmm_map_page(l0_pa u64, va u64, pa u64, vmm_flags u64) bool {
     if l0_pa == L0_PA && va < USER_XEX_VA && va == pa {
         << true
     }
-    if va < USER_VA_BASE || (va >> u64(48)) != u64(0) {
+    if va < USER_GUEST_VA_MIN || (va >> u64(48)) != u64(0) {
         << false
     }
     i0 := int((va >> u64(39)) & u64(0x1FF))
     i1 := int((va >> u64(30)) & u64(0x1FF))
     i2 := int((va >> u64(21)) & u64(0x1FF))
     i3 := int((va >> u64(12)) & u64(0x1FF))
-    if i0 == 0 {
+    if (l0_pa == L0_PA && i0 == 0) || (i0 == 0 && i1 < 2) {
         << false
     }
     $old_pa := u64(0)
@@ -909,7 +953,7 @@ pub fn vmm_map_page(l0_pa u64, va u64, pa u64, vmm_flags u64) bool {
 }
 
 pub fn vmm_protect_page(l0_pa u64, va u64, vmm_flags u64) bool {
-    if l0_pa == u64(0) || va < USER_VA_BASE {
+    if l0_pa == u64(0) || va < USER_GUEST_VA_MIN {
         << false
     }
     unsafe {
@@ -932,7 +976,7 @@ pub fn vmm_protect_page(l0_pa u64, va u64, vmm_flags u64) bool {
 }
 
 pub fn vmm_unmap_page_take_pa(l0_pa u64, va u64, out_pa *raw u64) bool {
-    if l0_pa == u64(0) || va < USER_VA_BASE {
+    if l0_pa == u64(0) || va < USER_GUEST_VA_MIN {
         << false
     }
     unsafe {
