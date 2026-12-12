@@ -160,7 +160,7 @@ pub fn user_vfs_check_ro(path *raw u8, plen int) bool {
     }
 }
 
-fn sys_open_vdev(path_ptr u64) u64 {
+fn sys_open_vdev(path_ptr u64, flags u64) u64 {
     p_fb0 := "/dev/fb0"
     p_in := "/dev/input"
     p_stat := "/proc/stat"
@@ -236,6 +236,35 @@ fn sys_open_vdev(path_ptr u64) u64 {
             if (*cl).guest_abi == u64(4) {
                 // Retired for XUCORE native .xapp: use XU_SYS_TELEMETRY_READ & native syscalls.
                 << 0xFFFFFFFFFFFFFFFEu64 // -ENOENT
+            }
+        }
+    }
+    if fd == VFD_MOTD || fd == VFD_FONT || fd == VFD_MONO || fd == VFD_CJK || fd == VFD_ICONS {
+        unsafe {
+            cl := cpu_local()
+            gabi := (*cl).guest_abi
+            if gabi == u64(1) || gabi == u64(2) {
+                is_wr := (flags & u64(3)) != u64(0) || (flags & LNX_O_CREAT) != u64(0) || (flags & LNX_O_TRUNC) != u64(0)
+                if is_wr {
+                    << 0xFFFFFFFFFFFFFFFEu64
+                }
+                $lbuf := [112]u8{}
+                $llen := 0
+                if user_copy_cstr_path(($&lbuf[0]) as *raw u8, path_ptr, ($&llen) as *raw int) {
+                    $gpfx := [32]u8{}
+                    gplen := xkernel.vfs_guest_rootfs_prefix(gabi, ($&gpfx[0]) as *raw u8, 32)
+                    if gplen > 0 && gplen + llen < 128 {
+                        $cbuf := [128]u8{}
+                        cp := ($&cbuf[0]) as *raw u8
+                        mem.memcpy(cp, ($&gpfx[0]) as *raw u8, gplen)
+                        mem.memcpy(((cp as usize) + usize(gplen)) as *raw u8, ($&lbuf[0]) as *raw u8, llen)
+                        clen := gplen + llen
+                        cbuf[clen] = u8(0)
+                        if fs_file_size(cp, clen) >= 0 {
+                            << 0xFFFFFFFFFFFFFFFEu64
+                        }
+                    }
+                }
             }
         }
     }
@@ -419,12 +448,47 @@ pub fn sys_open_ro_vfs_path(kp *raw u8, klen int, flags u64) u64 {
     if (kp as usize) == usize(0) || klen <= 0 || klen >= 104 {
         << 0xFFFFFFFFFFFFFFFEu64
     }
-    if (flags & u64(3)) != u64(0) || (flags & LNX_O_CREAT) != u64(0) || (flags & LNX_O_TRUNC) != u64(0) {
-        << 0xFFFFFFFFFFFFFFE2u64 // -EROFS (-30)
+    $rel_off := 0
+    $mflags := u32(0)
+    $backend := u8(0)
+    unsafe {
+        backend = xkernel.vfs_resolve_mount(kp, klen, ($&rel_off) as *raw int, ($&mflags) as *raw u32)
     }
-    fsize := vfs_ro_file_size(kp, klen)
-    if fsize < 0 {
-        << 0xFFFFFFFFFFFFFFFEu64
+    vfs_ensure_blkfs_mounted(backend)
+    is_wr := (flags & u64(3)) != u64(0) || (flags & LNX_O_CREAT) != u64(0) || (flags & LNX_O_TRUNC) != u64(0)
+    $fsize := -1
+    if is_wr {
+        if (backend != xkernel.VFS_BACKEND_FAT32 && backend != xkernel.VFS_BACKEND_EXT2) ||
+           (mflags & xkernel.VFS_MNT_RW) == u32(0) || klen <= rel_off {
+            << 0xFFFFFFFFFFFFFFE2u64 // -EROFS (-30)
+        }
+        fsize = vfs_ro_file_size(kp, klen)
+        $zbyte := u8(0)
+        rel_p := ((kp as usize) + usize(rel_off)) as *raw u8
+        rel_l := klen - rel_off
+        if fsize < 0 {
+            if (flags & LNX_O_CREAT) == u64(0) {
+                << 0xFFFFFFFFFFFFFFFEu64 // -ENOENT
+            }
+            unsafe {
+                if xkernel.vfs_mounted_blkfs_write_at(backend, rel_p, rel_l, u64(0), ($&zbyte) as *raw u8, 0, true) < 0 {
+                    << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+                }
+            }
+            fsize = 0
+        } else if (flags & LNX_O_TRUNC) != u64(0) {
+            unsafe {
+                if xkernel.vfs_mounted_blkfs_write_at(backend, rel_p, rel_l, u64(0), ($&zbyte) as *raw u8, 0, true) < 0 {
+                    << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+                }
+            }
+            fsize = 0
+        }
+    } else {
+        fsize = vfs_ro_file_size(kp, klen)
+        if fsize < 0 {
+            << 0xFFFFFFFFFFFFFFFEu64
+        }
     }
     unsafe {
         $xslot := -1
@@ -725,6 +789,31 @@ fn ufd_xufs_write_at(slot int, offset int, user_buf u64, count int) u64 {
         }
         kp := (&user_xfiles[slot].path[0]) as *raw u8
         klen := int(user_xfiles[slot].path_len)
+        $b_rel := 0
+        $b_fl := u32(0)
+        b_be := xkernel.vfs_resolve_mount(kp, klen, ($&b_rel) as *raw int, ($&b_fl) as *raw u32)
+        if b_be == xkernel.VFS_BACKEND_FAT32 || b_be == xkernel.VFS_BACKEND_EXT2 {
+            if (b_fl & xkernel.VFS_MNT_RW) == u32(0) || klen <= b_rel {
+                << 0xFFFFFFFFFFFFFFE2u64 // -EROFS
+            }
+            vfs_ensure_blkfs_mounted(b_be)
+            $bpages := (count + 4095) / 4096
+            if bpages < 1 { bpages = 1 }
+            bpa := pmm_alloc_contiguous(bpages)
+            if bpa == u64(0) {
+                << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM
+            }
+            if !user_copy_from_user(bpa as *raw u8, user_buf, usize(count)) {
+                pmm_free_contiguous(bpa, bpages)
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            bw := xkernel.vfs_mounted_blkfs_write_at(b_be, ((kp as usize) + usize(b_rel)) as *raw u8, klen - b_rel, u64(offset), bpa as *raw u8, count, false)
+            pmm_free_contiguous(bpa, bpages)
+            if bw < 0 {
+                << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+            }
+            << u64(bw)
+        }
         cur_size := fs_file_size(kp, klen)
         if cur_size < 0 {
             << 0xFFFFFFFFFFFFFFFEu64
@@ -1331,7 +1420,7 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
                         << 0xFFFFFFFFFFFFFFF2u64
                     }
                     if (ufd_table[ufdi].flags & u32(LNX_O_APPEND)) != u32(0) {
-                        fsize := fs_file_size((&user_xfiles[slot].path[0]) as *raw u8, int(user_xfiles[slot].path_len))
+                        fsize := vfs_ro_file_size((&user_xfiles[slot].path[0]) as *raw u8, int(user_xfiles[slot].path_len))
                         if fsize >= 0 {
                             ufd_table[ufdi].off = fsize
                         }
@@ -2083,10 +2172,25 @@ pub fn user_export_vfs_read_at(path *raw u8, packed_len_off u64, dst *raw u8, ma
                 tlen -= 1
             }
         }
-        if vfs_is_virtual_or_v9p_path(path, tlen) {
+        vfs_maybe_init_windows(path, tlen)
+        $rw_sbuf := [256]u8{}
+        $eff_sp := path
+        $eff_slen := tlen
+        unsafe {
+            rw_sl := xkernel.vfs_rewrite_bind_path(path, tlen, ($&rw_sbuf[0]) as *raw u8, 256, 0 as *raw u32)
+            if rw_sl > 0 {
+                eff_sp = ($&rw_sbuf[0]) as *raw u8
+                eff_slen = rw_sl
+            }
+        }
+        if xkernel.vfs_is_guest_os_root(eff_sp, eff_slen) || xkernel.vfs_is_windows_arch_root(eff_sp, eff_slen) ||
+           xkernel.vfs_is_guest_arch_root(eff_sp, eff_slen) || xkernel.vfs_is_guest_container_tmp(eff_sp, eff_slen) {
+            << 1073741824
+        }
+        if vfs_is_virtual_or_v9p_path(eff_sp, eff_slen) {
             // Virtual /dev or /proc cannot be stat-polled via raw XuRing VFS, except /hostshare via vfs_stat_any
             unsafe {
-                c1 := *(((path as usize) + usize(1)) as *raw u8)
+                c1 := *(((eff_sp as usize) + usize(1)) as *raw u8)
                 if c1 == u8(100) || c1 == u8(112) {
                     << xkernel.KERR_NOT_SUPPORTED
                 }
@@ -2096,7 +2200,7 @@ pub fn user_export_vfs_read_at(path *raw u8, packed_len_off u64, dst *raw u8, ma
         $fmode := u32(0)
         $fino := u64(0)
         unsafe {
-            if vfs_stat_any(path, tlen, ($&fsize) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
+            if vfs_stat_any(eff_sp, eff_slen, ($&fsize) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
                 if (fmode & u32(0xF000)) == u32(0x4000) {
                     << 1073741824
                 }
@@ -2144,34 +2248,86 @@ pub fn user_export_vfs_read_at(path *raw u8, packed_len_off u64, dst *raw u8, ma
             while tlen > 1 && *(((path as usize) + usize(tlen - 1)) as *raw u8) == u8(47) {
                 tlen -= 1
             }
-            if vfs_is_virtual_or_v9p_path(path, tlen) {
-                c1 := *(((path as usize) + usize(1)) as *raw u8)
+            vfs_maybe_init_windows(path, tlen)
+            $rw_lbuf := [256]u8{}
+            $eff_lp := path
+            $eff_llen := tlen
+            rw_ll := xkernel.vfs_rewrite_bind_path(path, tlen, ($&rw_lbuf[0]) as *raw u8, 256, 0 as *raw u32)
+            if rw_ll > 0 {
+                eff_lp = ($&rw_lbuf[0]) as *raw u8
+                eff_llen = rw_ll
+            }
+            if vfs_is_virtual_or_v9p_path(eff_lp, eff_llen) {
+                c1 := *(((eff_lp as usize) + usize(1)) as *raw u8)
                 if c1 == u8(100) || c1 == u8(112) {
                     << xkernel.KERR_NOT_SUPPORTED
                 }
             }
-            if xkernel.vfs_is_volumes_root(path, tlen) {
+            if xkernel.vfs_is_volumes_root(eff_lp, eff_llen) {
                 vfs_ensure_blkfs_mounted(xkernel.VFS_BACKEND_FAT32)
                 vfs_ensure_blkfs_mounted(xkernel.VFS_BACKEND_EXT2)
                 << xkernel.vfs_list_volumes_root(dst, max_len)
             }
+            if xkernel.vfs_is_guest_os_root(eff_lp, eff_llen) {
+                << xkernel.vfs_list_guest_os_root(dst, max_len)
+            }
+            if xkernel.vfs_is_windows_arch_root(eff_lp, eff_llen) {
+                << xkernel.vfs_list_windows_arch_root(dst, max_len)
+            }
             $blk_ls_rel := 0
-            blk_ls_backend := xkernel.vfs_resolve_mount(path, tlen, ($&blk_ls_rel) as *raw int, 0 as *raw u32)
+            blk_ls_backend := xkernel.vfs_resolve_mount(eff_lp, eff_llen, ($&blk_ls_rel) as *raw int, 0 as *raw u32)
             if blk_ls_backend == xkernel.VFS_BACKEND_FAT32 || blk_ls_backend == xkernel.VFS_BACKEND_EXT2 {
                 vfs_ensure_blkfs_mounted(blk_ls_backend)
-                blk_ls_n := xkernel.vfs_mounted_blkfs_listdir(blk_ls_backend, ((path as usize) + usize(blk_ls_rel)) as *raw u8, tlen - blk_ls_rel, dst, max_len)
+                blk_ls_n := xkernel.vfs_mounted_blkfs_listdir(blk_ls_backend, ((eff_lp as usize) + usize(blk_ls_rel)) as *raw u8, eff_llen - blk_ls_rel, dst, max_len)
                 if blk_ls_n < 0 {
                     << xkernel.KERR_NOT_FOUND
                 }
                 << blk_ls_n
             }
-            $out_len := fs_listdir_buf(path, tlen, dst, max_len)
-            if tlen == 1 && (xkernel.vfs_is_fat32_mounted() || xkernel.vfs_is_ext2_mounted() || nvme_has_controller() || ahci_has_controller()) {
+            $out_len := fs_listdir_buf(eff_lp, eff_llen, dst, max_len)
+            if eff_llen == 1 {
                 if out_len < 0 { out_len = 0 }
-                $vstr := [8]u8{}
-                s_vol := "Volumes"
-                for vi in 0:7 { vstr[vi] = u8(s_vol[vi]) }
-                out_len = fs_listdir_emit(dst, max_len, out_len, ($&vstr[0]) as *raw u8, 7)
+                if xkernel.vfs_is_fat32_mounted() || xkernel.vfs_is_ext2_mounted() || nvme_has_controller() || ahci_has_controller() {
+                    $vstr := [8]u8{}
+                    s_vol := "Volumes"
+                    for vi in 0:7 { vstr[vi] = u8(s_vol[vi]) }
+                    out_len = fs_listdir_emit(dst, max_len, out_len, ($&vstr[0]) as *raw u8, 7)
+                }
+                $dstr := [8]u8{}
+                s_win := "windows"
+                for wi in 0:7 { dstr[wi] = u8(s_win[wi]) }
+                out_len = fs_listdir_emit(dst, max_len, out_len, ($&dstr[0]) as *raw u8, 7)
+                s_lnx := "linux"
+                for li in 0:5 { dstr[li] = u8(s_lnx[li]) }
+                out_len = fs_listdir_emit(dst, max_len, out_len, ($&dstr[0]) as *raw u8, 5)
+                s_mac := "macos"
+                for mi in 0:5 { dstr[mi] = u8(s_mac[mi]) }
+                out_len = fs_listdir_emit(dst, max_len, out_len, ($&dstr[0]) as *raw u8, 5)
+            } else if xkernel.vfs_is_guest_arch_root(eff_lp, eff_llen) || xkernel.vfs_is_guest_container_tmp(eff_lp, eff_llen) {
+                if out_len < 0 { out_len = 0 }
+                if xkernel.vfs_is_guest_arch_root(eff_lp, eff_llen) {
+                    $gbuf := [16]u8{}
+                    s_b := "bin"
+                    for bi in 0:3 { gbuf[bi] = u8(s_b[bi]) }
+                    out_len = fs_listdir_emit(dst, max_len, out_len, ($&gbuf[0]) as *raw u8, 3)
+                    s_e := "etc"
+                    for ei in 0:3 { gbuf[ei] = u8(s_e[ei]) }
+                    out_len = fs_listdir_emit(dst, max_len, out_len, ($&gbuf[0]) as *raw u8, 3)
+                    s_t := "tmp"
+                    for ti in 0:3 { gbuf[ti] = u8(s_t[ti]) }
+                    out_len = fs_listdir_emit(dst, max_len, out_len, ($&gbuf[0]) as *raw u8, 3)
+                    s_d := "dev"
+                    for di in 0:3 { gbuf[di] = u8(s_d[di]) }
+                    out_len = fs_listdir_emit(dst, max_len, out_len, ($&gbuf[0]) as *raw u8, 3)
+                    s_p := "proc"
+                    for pi in 0:4 { gbuf[pi] = u8(s_p[pi]) }
+                    out_len = fs_listdir_emit(dst, max_len, out_len, ($&gbuf[0]) as *raw u8, 4)
+                    if *(((eff_lp as usize) + usize(1)) as *raw u8) == u8(109) {
+                        s_v := "Volumes"
+                        for vi in 0:7 { gbuf[vi] = u8(s_v[vi]) }
+                        out_len = fs_listdir_emit(dst, max_len, out_len, ($&gbuf[0]) as *raw u8, 7)
+                    }
+                }
             }
             if out_len < 0 && xur_tmp_dir_match(path, tlen) {
                 out_len = 0
@@ -2269,41 +2425,59 @@ pub fn user_export_vfs_read_at(path *raw u8, packed_len_off u64, dst *raw u8, ma
         << 0
     }
     unsafe {
-        if vfs_is_virtual_or_v9p_path(path, plen) {
-            c1 := *(((path as usize) + usize(1)) as *raw u8)
+        vfs_maybe_init_windows(path, plen)
+        $rw_rbuf := [256]u8{}
+        $eff_p := path
+        $eff_len := plen
+        rw_rl := xkernel.vfs_rewrite_bind_path(path, plen, ($&rw_rbuf[0]) as *raw u8, 256, 0 as *raw u32)
+        if rw_rl > 0 {
+            eff_p = ($&rw_rbuf[0]) as *raw u8
+            eff_len = rw_rl
+        }
+        if vfs_is_virtual_or_v9p_path(eff_p, eff_len) {
+            c1 := *(((eff_p as usize) + usize(1)) as *raw u8)
             if c1 == u8(100) || c1 == u8(112) {
                 << xkernel.KERR_NOT_SUPPORTED
             }
         }
         $blk_rd_rel := 0
-        blk_rd_backend := xkernel.vfs_resolve_mount(path, plen, ($&blk_rd_rel) as *raw int, 0 as *raw u32)
+        blk_rd_backend := xkernel.vfs_resolve_mount(eff_p, eff_len, ($&blk_rd_rel) as *raw int, 0 as *raw u32)
         if blk_rd_backend == xkernel.VFS_BACKEND_FAT32 || blk_rd_backend == xkernel.VFS_BACKEND_EXT2 {
             vfs_ensure_blkfs_mounted(blk_rd_backend)
-            bgot := xkernel.vfs_mounted_blkfs_read_at(blk_rd_backend, ((path as usize) + usize(blk_rd_rel)) as *raw u8, plen - blk_rd_rel, u64(raw_off), dst, max_len)
+            bgot := xkernel.vfs_mounted_blkfs_read_at(blk_rd_backend, ((eff_p as usize) + usize(blk_rd_rel)) as *raw u8, eff_len - blk_rd_rel, u64(raw_off), dst, max_len)
             if bgot >= 0 {
                 g_vfs_fast_reads += u64(1)
                 << bgot
             }
             << xkernel.KERR_NOT_FOUND
         }
-        got := fs_read_at(path, plen, raw_off, dst, max_len)
+        if blk_rd_backend == xkernel.VFS_BACKEND_V9P && eff_len > blk_rd_rel {
+            if v9p_init() {
+                vgot := v9p_read_at(((eff_p as usize) + usize(blk_rd_rel)) as *raw u8, eff_len - blk_rd_rel, u64(raw_off), dst, max_len)
+                if vgot >= 0 {
+                    g_vfs_fast_reads += u64(1)
+                    << vgot
+                }
+            }
+        }
+        got := fs_read_at(eff_p, eff_len, raw_off, dst, max_len)
         if got >= 0 {
             g_vfs_fast_reads += u64(1)
             << got
         }
         p_hs := "/hostshare/"
         p_tmp := "/tmp/"
-        if plen > 11 && kbytes_has_prefix(path, plen, &p_hs) {
+        if eff_len > 11 && kbytes_has_prefix(eff_p, eff_len, &p_hs) {
             if v9p_init() {
-                vgot := v9p_read_at(((path as usize) + usize(11)) as *raw u8, plen - 11, u64(raw_off), dst, max_len)
+                vgot := v9p_read_at(((eff_p as usize) + usize(11)) as *raw u8, eff_len - 11, u64(raw_off), dst, max_len)
                 if vgot >= 0 {
                     g_vfs_fast_reads += u64(1)
                     << vgot
                 }
             }
-        } else if plen > 5 && kbytes_has_prefix(path, plen, &p_tmp) {
+        } else if eff_len > 5 && kbytes_has_prefix(eff_p, eff_len, &p_tmp) {
             if v9p_init() {
-                vgot := v9p_read_at(((path as usize) + usize(1)) as *raw u8, plen - 1, u64(raw_off), dst, max_len)
+                vgot := v9p_read_at(((eff_p as usize) + usize(1)) as *raw u8, eff_len - 1, u64(raw_off), dst, max_len)
                 if vgot >= 0 {
                     g_vfs_fast_reads += u64(1)
                     << vgot
@@ -2314,7 +2488,15 @@ pub fn user_export_vfs_read_at(path *raw u8, packed_len_off u64, dst *raw u8, ma
     << xkernel.KERR_NOT_FOUND
 }
 
-pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, len int) int {
+fn vfs_xufs_path_writable(p *raw u8, plen int) bool {
+    $rel := 0
+    $mf := u32(0)
+    $b := u8(0)
+    unsafe { b = xkernel.vfs_resolve_mount(p, plen, ($&rel) as *raw int, ($&mf) as *raw u32) }
+    << b == xkernel.VFS_BACKEND_XUFS3 && (mf & xkernel.VFS_MNT_RW) != u32(0) && plen > rel
+}
+
+pub fn user_export_vfs_write_at(in_path *raw u8, packed_len_off u64, src *raw u8, len int) int {
     op := xkernel.vfs_decode_write_subop(packed_len_off, len)
     if op.kind == xkernel.VFS_SUBOP_SYNC {
         if !xkernel.vfs_sync_all() {
@@ -2322,8 +2504,17 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
         }
         << 0
     }
-    plen := op.path_len
-    p_tmp := "/tmp/"
+    $eff_wbuf := [256]u8{}
+    $path := in_path
+    $plen := op.path_len
+    if (in_path as usize) != usize(0) && plen > 0 && plen < 256 {
+        unsafe {
+            if vfs_bind_resolve_write(in_path, op.path_len, true, ($&eff_wbuf[0]) as *raw u8, 256, ($&plen) as *raw int) < 0 {
+                << xkernel.KERR_ACCESS_DENIED
+            }
+            path = ($&eff_wbuf[0]) as *raw u8
+        }
+    }
     if path != (0 as *raw u8) && plen >= 15 && plen <= 250 {
         $rel_off := 0
         $mflags := u32(0)
@@ -2390,7 +2581,7 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
         if path == (0 as *raw u8) || plen < 6 || plen > XUFS_MAX_NAME {
             << xkernel.KERR_INVALID_ARG
         }
-        if !kbytes_has_prefix(path, plen, &p_tmp) {
+        if !vfs_xufs_path_writable(path, plen) {
             << xkernel.KERR_ACCESS_DENIED
         }
         unsafe {
@@ -2398,7 +2589,8 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
             if plen <= XUFS_MAX_NAME && fs_unlink(path, plen) {
                 removed = true
             }
-            if v9p_init() {
+            p_tmp_u := "/tmp/"
+            if kbytes_has_prefix(path, plen, &p_tmp_u) && v9p_init() {
                 rel := ((path as usize) + usize(1)) as *raw u8
                 if v9p_unlink_path(rel, plen - 1, u32(0)) || v9p_unlink_path(rel, plen - 1, u32(0x200)) {
                     removed = true
@@ -2415,7 +2607,7 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
         if path == (0 as *raw u8) || plen < 6 || plen >= XUR_TMP_DIR_MAX {
             << xkernel.KERR_INVALID_ARG
         }
-        if !kbytes_has_prefix(path, plen, &p_tmp) {
+        if !vfs_xufs_path_writable(path, plen) {
             << xkernel.KERR_ACCESS_DENIED
         }
         $fsize := u64(0)
@@ -2425,7 +2617,8 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
             if vfs_stat_any(path, plen, ($&fsize) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) || (plen <= XUFS_MAX_NAME && fs_is_dir(path, plen)) || xur_tmp_dir_match(path, plen) {
                 << xkernel.KERR_ALREADY_EXISTS
             }
-            if v9p_init() {
+            p_tmp_m := "/tmp/"
+            if kbytes_has_prefix(path, plen, &p_tmp_m) && v9p_init() {
                 $troot := [4]u8{u8(116), u8(109), u8(112), u8(0)}
                 _ := v9p_mkdir_path(($&troot[0]) as *raw u8, 3, u32(0x1ED))
                 if !v9p_mkdir_path(((path as usize) + usize(1)) as *raw u8, plen - 1, u32(0x1ED)) {
@@ -2447,25 +2640,28 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
         }
         $dst_path := [132]u8{}
         unsafe {
-            mem.memcpy(($&dst_path[0]) as *raw u8, src, len)
-            dst_path[len] = u8(0)
+            $dlen2 := len
+            if vfs_bind_resolve_write(src, len, true, ($&dst_path[0]) as *raw u8, 132, ($&dlen2) as *raw int) < 0 {
+                << xkernel.KERR_ACCESS_DENIED
+            }
             dp := ($&dst_path[0]) as *raw u8
-            if !kbytes_has_prefix(path, plen, &p_tmp) || !kbytes_has_prefix(dp, len, &p_tmp) {
+            if !vfs_xufs_path_writable(path, plen) || !vfs_xufs_path_writable(dp, dlen2) {
                 << xkernel.KERR_ACCESS_DENIED
             }
             $moved := false
-            if plen <= XUFS_MAX_NAME && len <= XUFS_MAX_NAME {
-                if fs_rename(path, plen, dp, len) {
+            if plen <= XUFS_MAX_NAME && dlen2 <= XUFS_MAX_NAME {
+                if fs_rename(path, plen, dp, dlen2) {
                     moved = true
                 }
             }
-            if v9p_init() {
-                if v9p_rename_path(((path as usize) + usize(1)) as *raw u8, plen - 1, ((dp as usize) + usize(1)) as *raw u8, len - 1) {
+            p_tmp_r := "/tmp/"
+            if kbytes_has_prefix(path, plen, &p_tmp_r) && kbytes_has_prefix(dp, dlen2, &p_tmp_r) && v9p_init() {
+                if v9p_rename_path(((path as usize) + usize(1)) as *raw u8, plen - 1, ((dp as usize) + usize(1)) as *raw u8, dlen2 - 1) {
                     moved = true
                 }
             }
             if xur_tmp_dir_del(path, plen) {
-                xur_tmp_dir_add(dp, len)
+                xur_tmp_dir_add(dp, dlen2)
                 moved = true
             }
             if !moved {
@@ -2483,15 +2679,16 @@ pub fn user_export_vfs_write_at(path *raw u8, packed_len_off u64, src *raw u8, l
     if len > 0 && src == (0 as *raw u8) {
         << xkernel.KERR_INVALID_ARG
     }
-    if !kbytes_has_prefix(path, plen, &p_tmp) {
+    if !vfs_xufs_path_writable(path, plen) {
         << xkernel.KERR_ACCESS_DENIED
     }
+    p_tmp_w := "/tmp/"
     unsafe {
         wrote := fs_write_at(path, plen, file_off, src, len, !no_trunc)
         if wrote < 0 {
             << xkernel.KERR_IO_ERROR
         }
-        if v9p_is_ready() {
+        if kbytes_has_prefix(path, plen, &p_tmp_w) && v9p_is_ready() {
             new_sz := fs_file_size(path, plen)
             if file_off == 0 && new_sz == len {
                 vfs_mirror_xufs_tmp_write(path, plen, src, len)
@@ -3505,9 +3702,23 @@ pub fn user_vfs_check_tmp_write(path *raw u8, path_len int) bool {
     p_tmp := "/tmp/"
     p_nvme := "/Volumes/NVMe/"
     p_sata := "/Volumes/SATA/"
-    << (path_len >= 6 && kbytes_has_prefix(path, path_len, &p_tmp)) ||
+    if (path_len >= 6 && kbytes_has_prefix(path, path_len, &p_tmp)) ||
        (path_len >= 15 && kbytes_has_prefix(path, path_len, &p_nvme)) ||
-       (path_len >= 15 && kbytes_has_prefix(path, path_len, &p_sata))
+       (path_len >= 15 && kbytes_has_prefix(path, path_len, &p_sata)) {
+        << true
+    }
+    p_wx := "/windows/"
+    $rel := 0
+    $mf := u32(0)
+    $mb := u8(0)
+    unsafe { mb = xkernel.vfs_resolve_mount(path, path_len, ($&rel) as *raw int, ($&mf) as *raw u32) }
+    if (mf & xkernel.VFS_MNT_RW) != u32(0) && path_len > rel {
+        if mb == xkernel.VFS_BACKEND_XUFS3 || mb == xkernel.VFS_BACKEND_FAT32 ||
+           mb == xkernel.VFS_BACKEND_EXT2 || kbytes_has_prefix(path, path_len, &p_wx) {
+            << true
+        }
+    }
+    << false
 }
 
 fn user_format_telemetry(kind int, pbuf *raw u8) int {

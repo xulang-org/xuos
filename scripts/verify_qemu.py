@@ -582,11 +582,13 @@ def main() -> int:
 
             out_lnx = sess.send_cmd("linuxtest")
             must_contain(out_lnx, "[GUEST-LINUX]", "linuxtest")
+            must_contain(out_lnx, "[GUEST-LINUX] fs_rw=OK container=/linux/x64", "linuxtest")
             must_contain(out_lnx, "[LINUX-APP] Unmodified Linux x86_64 ELF64 OK", "linuxtest")
             must_contain(out_lnx, "[LINUX] PASS", "linuxtest")
 
             out_mac = sess.send_cmd("mactest")
             must_contain(out_mac, "[GUEST-MACOS]", "mactest")
+            must_contain(out_mac, "[GUEST-MACOS] fs_rw=OK container=/macos/x64", "mactest")
             must_contain(out_mac, "[MACOS-APP] Unmodified macOS x86_64 Mach-O OK", "mactest")
             must_contain(out_mac, "[MACOS] PASS", "mactest")
 
@@ -1061,6 +1063,10 @@ def main() -> int:
             out_dtest = sess.send_cmd("drvctl test")
             must_contain(out_dtest, "[DRVCTL] PASS", "drvctl test")
 
+            out_dhost = sess.send_cmd("drvhosttest")
+            must_contain(out_dhost, "[DRVHOST] mmio_uc=OK oob_deny=OK dma_contig=OK pci_cfg=OK irq_ws=OK proxy_quarantine=OK leak=0", "drvhosttest")
+            must_contain(out_dhost, "[DRVHOST] PASS", "drvhosttest")
+
             out_surf = sess.send_cmd("surfinfo")
             must_contain(out_surf, "[SURF] embedded=OK mobile=OK desktop=OK server=OK contract=OK handoff=4WAY_OK input_bus=4SURF_A11Y_OK frame_ime=4SURF_UTF8_OK share_dpi=4SURF_CAP_Q8_OK persist_theme=4SURF_CRC32C_OK a11y_multitouch=4SURF_Q8_OK damage_vrr=4SURF_ADAPTIVE_OK color_hdr=4SURF_PQ_8PLANE_OK haptics_capture=4SURF_LRA_DRM_OK audio_occlusion=4SURF_DUCK_CULL_OK clip_cursor=4SURF_OK gesture_ime=4SURF_PALM_CAND_OK dnd_pip=4SURF_CAP_SNAP_OK toast_split=4SURF_DND_SNAP_OK shortcut_inset=4SURF_CHORD_SAFE_OK focus_tooltip=4SURF_RING_CLAMP_OK ctxmenu_scroll=4SURF_FLIP_Q8_OK", "surfinfo")
             must_contain(out_surf, "tabs_undo=4SURF_8TAB_16RING_OK", "surfinfo")
@@ -1330,9 +1336,26 @@ def main() -> int:
                 raise AssertionError(f"[xuv57test] Expected literal 0 syscalls, got:\n{out_xuv57}")
 
             out_win = sess.send_cmd("wintest")
+            must_contain(out_win, "[GUEST-WINDOWS] fs_rw=OK drives=C/D/E/Z", "wintest")
             must_contain(out_win, "[GUEST-WINDOWS] abi=2 sum=89440 map=600 motd=39 OK", "wintest")
             must_contain(out_win, "[WINDOWS-APP] Unmodified Windows x86_64 PE32+ (XUOS ASLR+RO-IAT Bridge) OK", "wintest")
             must_contain(out_win, "[WINDOWS] PASS", "wintest")
+
+            out_dos = sess.send_cmd("dosdev")
+            must_contain(out_dos, "C:", "dosdev")
+            must_contain(out_dos, "/windows/x64/c", "dosdev")
+            must_contain(out_dos, "/windows/x64/d", "dosdev")
+            must_contain(out_dos, "/windows/x64/e", "dosdev")
+            must_contain(out_dos, "/windows/x64/z", "dosdev")
+            must_contain(out_dos, "PhysicalDrive0", "dosdev")
+
+            out_wenv = sess.send_cmd("winenvtest")
+            must_contain(out_wenv, "[WIN-ENV] drives=C/D/E/H/Z physdisk=OK fat32=OK ext2_casefold=OK utf16=OK reg=OK", "winenvtest")
+            must_contain(out_wenv, "[WIN-ENV] PASS", "winenvtest")
+
+            out_wdrv = sess.send_cmd("windrvtest")
+            must_contain(out_wdrv, "[WINDRV] pe_sys=OK wx_relro=OK iat=ntoskrnl+ndis mmio_cap=OK nt_dev=OK leak=0", "windrvtest")
+            must_contain(out_wdrv, "[WINDRV] PASS", "windrvtest")
 
             out_lctl = sess.send_cmd("launchctl")
             must_contain(out_lctl, "org.xulang.lattice", "launchctl")
