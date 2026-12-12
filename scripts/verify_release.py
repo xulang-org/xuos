@@ -13,13 +13,27 @@ def main() -> int:
     root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     build_dir = os.path.join(root_dir, "build")
     kernel = os.path.join(build_dir, "os_release.elf")
+    symmap = os.path.join(build_dir, "kernel_xu_release.symmap")
     src_disk = os.path.join(build_dir, "disk.img")
     src_nvme = os.path.join(build_dir, "nvme.img")
     src_sata = os.path.join(build_dir, "sata.img")
-    for p in (kernel, src_disk, src_nvme, src_sata):
+    for p in (kernel, symmap, src_disk, src_nvme, src_sata):
         if not os.path.exists(p):
             print(f"Required release build artifact not found: {p}", file=sys.stderr)
             return 1
+
+    with open(symmap, "r", encoding="utf-8", errors="replace") as sf:
+        sym_txt = sf.read()
+    forbidden = (
+        "surfaces_",
+        "xuv57_self_test",
+        "sim_fixture_ensure",
+        "harden_umip_pku_self_test",
+        "cmd_selftest",
+    )
+    leaked = [tok for tok in forbidden if tok in sym_txt]
+    if leaked:
+        raise AssertionError(f"[release_symmap] Stripped symbols leaked into {symmap}: {leaked}")
 
     with tempfile.TemporaryDirectory(prefix="xuos_verify_release_") as tmp_rt:
         disk = os.path.join(tmp_rt, "disk.img")
@@ -52,6 +66,9 @@ def main() -> int:
 
             out_self = sess.send_cmd("selftest")
             must_contain(out_self, "[DIAG] command unavailable in release build", "release_selftest")
+
+            out_surf = sess.send_cmd("surfinfo")
+            must_contain(out_surf, "[DIAG] command unavailable in release build", "release_surfinfo")
 
             out_ls = sess.send_cmd("ls")
             must_contain(out_ls, "/etc/motd", "release_ls")
