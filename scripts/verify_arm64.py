@@ -351,6 +351,8 @@ def verify_ext2_persisted_file(
     expected_free_inodes: int,
     expected_min_ino: int = 1,
     absent_parts: tuple[str, ...] | None = None,
+    require_dblind: bool = False,
+    expected_i_blocks: int | None = None,
 ) -> tuple[bool, str]:
     raw = img_path.read_bytes()
     sb_off = 1024
@@ -364,6 +366,7 @@ def verify_ext2_persisted_file(
     if free_blks != expected_free_blocks or free_inos != expected_free_inodes:
         return False, f"superblock free_blks={free_blks} (exp {expected_free_blocks}), free_inos={free_inos} (exp {expected_free_inodes})"
     bsz = 1024 << log_bsz
+    ptrs_per_blk = bsz // 4
     num_groups = ((tot_blks - first_data) + blks_per_grp - 1) // blks_per_grp
     bgd_off = (first_data + 1 if bsz == 1024 else 1) * bsz
     sum_fb = 0
@@ -385,14 +388,41 @@ def verify_ext2_persisted_file(
         off = itables[grp] * bsz + local_idx * 128
         return raw[off : off + 128]
 
+    def read_ptr(blk_num: int, idx: int) -> int:
+        if blk_num == 0:
+            return 0
+        return struct.unpack_from("<I", raw, blk_num * bsz + idx * 4)[0]
+
+    def map_logical_blk(ino_bytes: bytes, lblk: int) -> int:
+        if lblk < 12:
+            return struct.unpack_from("<I", ino_bytes, 40 + lblk * 4)[0]
+        if lblk < 12 + ptrs_per_blk:
+            ind1 = struct.unpack_from("<I", ino_bytes, 88)[0]
+            return read_ptr(ind1, lblk - 12)
+        base2 = 12 + ptrs_per_blk
+        p2 = ptrs_per_blk * ptrs_per_blk
+        if lblk < base2 + p2:
+            ind2 = struct.unpack_from("<I", ino_bytes, 92)[0]
+            rel2 = lblk - base2
+            l1 = read_ptr(ind2, rel2 // ptrs_per_blk)
+            return read_ptr(l1, rel2 % ptrs_per_blk)
+        base3 = base2 + p2
+        ind3 = struct.unpack_from("<I", ino_bytes, 96)[0]
+        rel3 = lblk - base3
+        l1 = read_ptr(ind3, rel3 // p2)
+        l2 = read_ptr(l1, (rel3 // ptrs_per_blk) % ptrs_per_blk)
+        return read_ptr(l2, rel3 % ptrs_per_blk)
+
     def read_inode_data(ino_bytes: bytes) -> bytes:
         sz = struct.unpack_from("<I", ino_bytes, 4)[0]
+        nblks = (sz + bsz - 1) // bsz
         out = bytearray()
-        for bi in range(12):
-            pblk = struct.unpack_from("<I", ino_bytes, 40 + bi * 4)[0]
-            if pblk == 0 or len(out) >= sz:
-                break
-            out.extend(raw[pblk * bsz : (pblk + 1) * bsz])
+        for lblk in range(nblks):
+            pblk = map_logical_blk(ino_bytes, lblk)
+            if pblk == 0:
+                out.extend(b"\x00" * bsz)
+            else:
+                out.extend(raw[pblk * bsz : (pblk + 1) * bsz])
         return bytes(out[:sz])
 
     def lookup_path(parts: tuple[str, ...]) -> int:
@@ -428,6 +458,12 @@ def verify_ext2_persisted_file(
     fsize = struct.unpack_from("<I", fino, 4)[0]
     if fsize != expected_size:
         return False, f"ext2 file size={fsize} != expected {expected_size}"
+    if require_dblind and struct.unpack_from("<I", fino, 92)[0] == 0:
+        return False, "expected non-zero doubly-indirect i_block[13] pointer"
+    if expected_i_blocks is not None:
+        iblocks = struct.unpack_from("<I", fino, 28)[0]
+        if iblocks != expected_i_blocks:
+            return False, f"ext2 i_blocks={iblocks} != expected {expected_i_blocks}"
     payload = read_inode_data(fino)
     if not payload.startswith(expected_head) or not payload.endswith(expected_tail):
         return False, f"ext2 payload mismatch: head={payload[:28]!r} tail={payload[-24:]!r}"
@@ -567,7 +603,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "aegis_drbg=OK",
             "XUOS-ARM64 COW+XEX: PASS",
             "XUOS-ARM64 BLK+XUFS: PASS",
-            "XUOS-ARM64 EXT-VOLUMES: PASS (fat32=/Volumes/NVMe vfat+rw+rename=OK ext2=/Volumes/SATA multi-bg+rw+rename=OK bcache=OK)",
+            "XUOS-ARM64 EXT-VOLUMES: PASS (fat32=/Volumes/NVMe vfat+rw+rename=OK ext2=/Volumes/SATA multi-bg+dblind300k+rename=OK bcache_wb+sync=OK)",
             "XUOS-ARM64 VGPU+INPUT: PASS",
             "XUOS-ARM64 RNG+RTC: PASS",
             "XUOS-ARM64 VIRTIO-NET: PASS",
@@ -628,13 +664,28 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             1500,
             b"XUOS-ARM64-EXT2-RW-HEAD!\n",
             b"EXT2-BLK2-PERSIST-OK!\n",
-            expected_free_blocks=12242,
-            expected_free_inodes=242,
+            expected_free_blocks=11939,
+            expected_free_inodes=241,
             expected_min_ino=129,
             absent_parts=("arm64", "draft_ext2.txt"),
         )
         if not ext2_ok:
             return False, f"VirtIO-Blk 12 MiB Multi-BG ext2 persistence check failed: {ext2_err}"
+
+        big_ok, big_err = verify_ext2_persisted_file(
+            tmp_sata,
+            ("arm64", "big300k.bin"),
+            307200,
+            b"XUOS-EXT2-300K-DBLIND-HEAD!\n",
+            b"EXT2-300K-DBLIND-TAIL-OK!\n",
+            expected_free_blocks=11939,
+            expected_free_inodes=241,
+            expected_min_ino=129,
+            require_dblind=True,
+            expected_i_blocks=606,
+        )
+        if not big_ok:
+            return False, f"VirtIO-Blk 300 KiB doubly-indirect ext2 persistence check failed: {big_err}"
 
         # Verify interactive UART shell (`-append shell`) including external /Volumes RW & free-space telemetry
         shell_cmd = [
@@ -680,7 +731,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 b"ls /Volumes\nls /Volumes/NVMe/ARM64\ncat /Volumes/NVMe/HELLO.TXT\ncat /Volumes/NVMe/ARM64/PERSIST.TXT\n"
                 b"write /Volumes/NVMe/sh_vfat_note.txt SHELL-FAT32-WRITE-OK\nmv /Volumes/NVMe/sh_vfat_note.txt /Volumes/NVMe/sh_vfat_moved.txt\ncat /Volumes/NVMe/sh_vfat_moved.txt\n"
                 b"cat /Volumes/SATA/hello.txt\ncat /Volumes/SATA/arm64/ext2_persist.txt\n"
-                b"write /Volumes/SATA/sh_ext2.txt SHELL-EXT2-WRITE-OK\nmv /Volumes/SATA/sh_ext2.txt /Volumes/SATA/sh_ext2_moved.txt\ncat /Volumes/SATA/sh_ext2_moved.txt\n"
+                b"write /Volumes/SATA/sh_ext2.txt SHELL-EXT2-WRITE-OK\nmv /Volumes/SATA/sh_ext2.txt /Volumes/SATA/sh_ext2_moved.txt\nsync\ncat /Volumes/SATA/sh_ext2_moved.txt\n"
                 b"cat /tmp/persist.txt\npoweroff\n"
             ),
             stdout=subprocess.PIPE,
@@ -696,7 +747,9 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "/Volumes/NVMe (fat32, rw, gpt, virtio-mmio-blk)",
             "/Volumes/SATA (ext2, rw, virtio-mmio-blk)",
             "bcache_hits=",
-            "free_sectors=24484/24576  inodes=14/256  groups=2",
+            "bcache_flushes=",
+            "VFS block cache synced",
+            "free_sectors=23878/24576  inodes=15/256  groups=2",
             "Hello_VFAT_LongDemo.xu",
             "XU-OS-NVME-FAT32-OK",
             "CLUSTER2-TAIL-OK",
