@@ -21,7 +21,7 @@ PYTHON ?= python3
 KERNEL_ENTRY_SRCS  := main.xu
 KERNEL_HAL_CPU     := hal/cpu/serial.xu hal/cpu/idt.xu hal/cpu/smp.xu hal/cpu/xsave.xu hal/cpu/harden.xu hal/cpu/rtc.xu hal/cpu/substrate.xu
 KERNEL_HAL_MM      := hal/mm/pmm.xu hal/mm/vmm.xu hal/mm/heap.xu hal/mm/slab.xu hal/mm/vm_compress.xu
-KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu
+KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu drivers/bus/board_x64.xu
 KERNEL_DRV_STORAGE := drivers/storage/blk.xu drivers/storage/nvme.xu drivers/storage/ahci.xu
 KERNEL_DRV_DISPLAY := drivers/display/fb.xu drivers/display/vgpu.xu drivers/display/font.xu
 KERNEL_DRV_INPUT   := drivers/input/input.xu
@@ -33,10 +33,10 @@ KERNEL_HAL_FS      := hal/fs/fs.xu hal/fs/v9p.xu
 KERNEL_HAL_NET     := hal/net/dhcp_dns.xu hal/net/http_client.xu hal/net/socket.xu
 KERNEL_PROC_SRCS   := proc/sched.xu proc/ipc.xu proc/exec_vfs.xu proc/user_core.xu proc/user_vfs_mm.xu proc/user_syscall.xu proc/user_loader.xu proc/user_xapp.xu
 KERNEL_BRIDGE_MAC  := bridge/macos/commpage.xu bridge/macos/mach.xu bridge/macos/kqueue.xu bridge/macos/gcd.xu bridge/macos/iokit.xu bridge/macos/apfs.xu bridge/macos/codesign.xu bridge/macos/sandbox.xu bridge/macos/launchd.xu bridge/macos/darwin_notify.xu bridge/macos/oslog.xu
-KERNEL_BRIDGE_WIN  := bridge/windows/win_bridge.xu
+KERNEL_BRIDGE_WIN  := bridge/windows/nt_env.xu bridge/windows/win_bridge.xu
 KERNEL_SHELL_SRCS  := shell/shell.xu shell/user_selftest.xu
 SURFACE_PKG_SRCS   := surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
-KERNEL_PKG_SRCS    := kmeta/mod.xu drivers/mod.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu $(SURFACE_PKG_SRCS) xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/selftest.xu
+KERNEL_PKG_SRCS    := kmeta/mod.xu drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu $(SURFACE_PKG_SRCS) xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/selftest.xu
 KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_HAL_FS) $(KERNEL_HAL_NET) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_SRCS)
 XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_PKG_SRCS)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/xdf_sw.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun
@@ -252,7 +252,7 @@ ESP32P4_FLAGS := -march=rv32imafc_zicsr_zifencei -mabi=ilp32f
 ESP32P4_PIE_FLAGS := -march=rv32imafcb_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv -mabi=ilp32f
 XUMOS_ROOT ?= $(abspath ../xumos)
 ESP32P4_XU_SRCS := $(filter-out arch/esp32p4/shell_p4.xu arch/esp32p4/fb_p4.xu,$(wildcard arch/esp32p4/*.xu))
-EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(wildcard xkernel/*.xu) drivers/mod.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu
+EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(wildcard xkernel/*.xu) drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu
 XUMOS_XU_SRCS := $(wildcard $(XUMOS_ROOT)/shell/*.xu) $(wildcard $(XUMOS_ROOT)/xu/*.xu)
 XUOS_LATTICE_XU_SRC := $(XUMOS_ROOT)/components/xuos_lattice/xuos_lattice_gfx.xu
 
@@ -434,7 +434,7 @@ build/arm64/xudesktop_arm64.xex: $(DESKTOP_SRCS) $(wildcard $(XU)) | build/arm64
 
 build/arm64/xubrowser_arm64.xex: $(BROWSER_SRCS) $(wildcard $(XU)) | build/arm64
 	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
-	$(XU) build --target=xuos-arm64 $(BROWSER_DIR) -o $@
+	$(XU) build --fast --target=xuos-arm64 $(BROWSER_DIR) -o $@
 
 build/arm64/xuscope_arm64.xex: $(SCOPE_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 apps/scope -o $@
@@ -487,7 +487,7 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) apps/native/manifest.xun apps/hosted/man
 build/arm64/gen_xex_arm64.xu: build/arm64/app_arm64.xex scripts/embed_xex32.py | build/arm64
 	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64'
 
-ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu hal/fs/fs.xu drivers/net/virtio_net.xu hal/net/dhcp_dns.xu hal/net/http_client.xu hal/net/socket.xu $(wildcard xkernel/*.xu) drivers/mod.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
+ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu hal/fs/fs.xu drivers/net/virtio_net.xu hal/net/dhcp_dns.xu hal/net/http_client.xu hal/net/socket.xu $(wildcard xkernel/*.xu) drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
 ARM64_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/xex_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/shell_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
 
 build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(wildcard $(XU)) | build/arm64

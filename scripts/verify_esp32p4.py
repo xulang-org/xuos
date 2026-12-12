@@ -45,7 +45,7 @@ def compile_xu_esp32p4_objects() -> None:
         xu = str(XU_BIN) if XU_BIN.exists() else (shutil.which("xu") or "xu")
     emb_srcs = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "arch" / "embedded").glob("*.xu"))
     xk_srcs = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "xkernel").glob("*.xu"))
-    arch_layer_srcs = ["drivers/mod.xu", "drivers/power_match.xu", "drivers/dma_fence.xu", "drivers/iommu_msix.xu", "drivers/suspend_dirty.xu", "drivers/qos_telemetry.xu", "drivers/clk_ras.xu", "drivers/pmu_opp.xu", "drivers/pcie_sriov.xu", "drivers/cxl_mem.xu", "drivers/ufshci_mcq.xu", "drivers/nvme_zns.xu", "drivers/virtio_fs.xu", "drivers/virtio_vsock.xu", "drivers/virtio_iommu.xu", "drivers/virtio_crypto.xu", "drivers/virtio_mem.xu", "drivers/virtio_pmem.xu", "drivers/virtio_snd.xu", "drivers/virtio_gpio.xu", "drivers/virtio_i2c.xu", "drivers/virtio_can.xu", "drivers/virtio_spi.xu", "surfaces/mod.xu", "surfaces/embedded_ui/mod.xu"]
+    arch_layer_srcs = ["drivers/mod.xu", "drivers/class_ops.xu", "drivers/devmgr.xu", "drivers/drvhost.xu", "drivers/power_match.xu", "drivers/dma_fence.xu", "drivers/iommu_msix.xu", "drivers/suspend_dirty.xu", "drivers/qos_telemetry.xu", "drivers/clk_ras.xu", "drivers/pmu_opp.xu", "drivers/pcie_sriov.xu", "drivers/cxl_mem.xu", "drivers/ufshci_mcq.xu", "drivers/nvme_zns.xu", "drivers/virtio_fs.xu", "drivers/virtio_vsock.xu", "drivers/virtio_iommu.xu", "drivers/virtio_crypto.xu", "drivers/virtio_mem.xu", "drivers/virtio_pmem.xu", "drivers/virtio_snd.xu", "drivers/virtio_gpio.xu", "drivers/virtio_i2c.xu", "drivers/virtio_can.xu", "drivers/virtio_spi.xu", "drivers/virtio_rtc.xu", "drivers/virtio_scmi.xu", "surfaces/mod.xu", "surfaces/embedded_ui/mod.xu"]
     bridge_cmd = [
         xu,
         "build",

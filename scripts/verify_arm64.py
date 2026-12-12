@@ -601,6 +601,9 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "tuple_ff1=OK",
             "kt256_ff3=OK",
             "aegis_drbg=OK",
+            "hashdrbg_kbkdf=OK",
+            "asconcxof_kdm56c=OK",
+            "h2c9380_hpkekdf=OK",
             "XUOS-ARM64 COW+XEX: PASS",
             "XUOS-ARM64 BLK+XUFS: PASS",
             "XUOS-ARM64 EXT-VOLUMES: PASS (fat32=/Volumes/NVMe vfat+rw+rename=OK ext2=/Volumes/SATA multi-bg+dblind300k+bfs_dirs+rename=OK bcache_wb+pdflush+sync=OK)",
@@ -727,7 +730,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         shell_run = subprocess.run(
             shell_cmd,
             input=(
-                b"uname\ndrvinfo\nsurfinfo\nfree\nmount\ndf\n"
+                b"uname\ndrvinfo\ndrvctl tree\ndrvctl classes\ndrvctl hosts\ndrvctl test\nsurfinfo\nfree\nmount\ndf\n"
                 b"ls /Volumes\nls /Volumes/NVMe/ARM64\ncat /Volumes/NVMe/HELLO.TXT\ncat /Volumes/NVMe/ARM64/PERSIST.TXT\n"
                 b"write /Volumes/NVMe/sh_vfat_note.txt SHELL-FAT32-WRITE-OK\nmv /Volumes/NVMe/sh_vfat_note.txt /Volumes/NVMe/sh_vfat_moved.txt\ncat /Volumes/NVMe/sh_vfat_moved.txt\n"
                 b"cat /Volumes/SATA/hello.txt\ncat /Volumes/SATA/arm64/ext2_persist.txt\n"
@@ -741,8 +744,15 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         sh_out = shell_run.stdout.decode("utf-8", errors="replace")
         for tok in (
             "xuos-arm64>",
-            "XUOS v0.55.0 aarch64",
+            "XUOS v0.57.0 aarch64",
             "Registered drivers:",
+            "[DRV-MGR] tree_nodes=",
+            "arm64-virt",
+            "virtio-mmio-blk0",
+            "vda",
+            "hwrng0",
+            "host-vblk0",
+            "[DRVCTL] PASS",
             "XUFS-PERSIST-OK",
             "/Volumes/NVMe (fat32, rw, gpt, virtio-mmio-blk)",
             "/Volumes/SATA (ext2, rw, virtio-mmio-blk)",

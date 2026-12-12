@@ -13,7 +13,7 @@ MACHINES = (
     ("Cortex-M4 AN386", ["qemu-system-arm", "-M", "mps2-an386"], "thumb"),
 )
 PASS_XEX = b"XUOS32 XEX PASS"
-PASS_COW = b"shm_ring=8x8 xunp=24x24_FULL_PROTO crc32c=RFC3720_OK json_swar=OK hex_swar=OK b64_swar=OK adler32_utf8=OK xxh_swar=OK chacha20_swar=OK poly1305_swar=OK blake3_swar=OK x25519_ecdh=OK ed25519_sig=OK aes128gcm=OK sha3=OK mlkem=OK mldsa=OK sm3_sm4=OK zuc=OK sm2=OK secp256k1=OK p256=OK p384=OK p521=OK x448=OK ed448=OK ristretto255=OK blake2b=OK xchacha20=OK hkdf_pbkdf2=OK cshake_kmac=OK cmac_siv=OK gcmsiv_kw=OK blake2s_ocb3=OK siphash_eax=OK ascon=OK xts_rmd160=OK xsalsa_sha512t=OK kt128_drbg=OK tuple_ff1=OK kt256_ff3=OK aegis_drbg=OK hashdrbg_kbkdf=OK cow=OK swar_scan=OK cap=OK"
+PASS_COW = b"shm_ring=8x8 xunp=24x24_FULL_PROTO crc32c=RFC3720_OK json_swar=OK hex_swar=OK b64_swar=OK adler32_utf8=OK xxh_swar=OK chacha20_swar=OK poly1305_swar=OK blake3_swar=OK x25519_ecdh=OK ed25519_sig=OK aes128gcm=OK sha3=OK mlkem=OK mldsa=OK sm3_sm4=OK zuc=OK sm2=OK secp256k1=OK p256=OK p384=OK p521=OK x448=OK ed448=OK ristretto255=OK blake2b=OK xchacha20=OK hkdf_pbkdf2=OK cshake_kmac=OK cmac_siv=OK gcmsiv_kw=OK blake2s_ocb3=OK siphash_eax=OK ascon=OK xts_rmd160=OK xsalsa_sha512t=OK kt128_drbg=OK tuple_ff1=OK kt256_ff3=OK aegis_drbg=OK hashdrbg_kbkdf=OK asconcxof_kdm56c=OK h2c9380_hpkekdf=OK cow=OK swar_scan=OK cap=OK"
 PASS_SCHED = b"XUOS32 SCHEDULER PASS"
 
 

@@ -474,7 +474,10 @@ def main() -> int:
                 "xuv53test",
                 "xuv54test",
                 "xuv55test",
+                "xuv56test",
+                "xuv57test",
                 "drvinfo",
+                "drvctl",
                 "surfinfo",
                 "wintest",
                 "launchctl",
@@ -485,29 +488,31 @@ def main() -> int:
             out_self = sess.send_cmd("selftest")
             must_contain(out_self, "[PASS] 96/100", "selftest")
             must_contain(out_self, "[PASS] 98/100", "selftest")
-            must_contain(out_self, "[PASS] 99/120", "selftest")
-            must_contain(out_self, "[PASS] 100/120", "selftest")
-            must_contain(out_self, "[PASS] 101/120", "selftest")
-            must_contain(out_self, "[PASS] 102/120", "selftest")
-            must_contain(out_self, "[PASS] 103/120", "selftest")
-            must_contain(out_self, "[PASS] 104/120", "selftest")
-            must_contain(out_self, "[PASS] 105/120", "selftest")
-            must_contain(out_self, "[PASS] 106/120", "selftest")
-            must_contain(out_self, "[PASS] 107/120", "selftest")
-            must_contain(out_self, "[PASS] 108/120", "selftest")
-            must_contain(out_self, "[PASS] 109/120", "selftest")
-            must_contain(out_self, "[PASS] 110/120", "selftest")
-            must_contain(out_self, "[PASS] 111/120", "selftest")
-            must_contain(out_self, "[PASS] 112/120", "selftest")
-            must_contain(out_self, "[PASS] 113/120", "selftest")
-            must_contain(out_self, "[PASS] 114/120", "selftest")
-            must_contain(out_self, "[PASS] 115/120", "selftest")
-            must_contain(out_self, "[PASS] 116/120", "selftest")
-            must_contain(out_self, "[PASS] 117/120", "selftest")
-            must_contain(out_self, "[PASS] 118/120", "selftest")
-            must_contain(out_self, "[PASS] 119/120", "selftest")
-            must_contain(out_self, "[PASS] 120/120", "selftest")
-            must_contain(out_self, "[SELFTEST] ALL 120 CHECKS PASSED", "selftest")
+            must_contain(out_self, "[PASS] 99/122", "selftest")
+            must_contain(out_self, "[PASS] 100/122", "selftest")
+            must_contain(out_self, "[PASS] 101/122", "selftest")
+            must_contain(out_self, "[PASS] 102/122", "selftest")
+            must_contain(out_self, "[PASS] 103/122", "selftest")
+            must_contain(out_self, "[PASS] 104/122", "selftest")
+            must_contain(out_self, "[PASS] 105/122", "selftest")
+            must_contain(out_self, "[PASS] 106/122", "selftest")
+            must_contain(out_self, "[PASS] 107/122", "selftest")
+            must_contain(out_self, "[PASS] 108/122", "selftest")
+            must_contain(out_self, "[PASS] 109/122", "selftest")
+            must_contain(out_self, "[PASS] 110/122", "selftest")
+            must_contain(out_self, "[PASS] 111/122", "selftest")
+            must_contain(out_self, "[PASS] 112/122", "selftest")
+            must_contain(out_self, "[PASS] 113/122", "selftest")
+            must_contain(out_self, "[PASS] 114/122", "selftest")
+            must_contain(out_self, "[PASS] 115/122", "selftest")
+            must_contain(out_self, "[PASS] 116/122", "selftest")
+            must_contain(out_self, "[PASS] 117/122", "selftest")
+            must_contain(out_self, "[PASS] 118/122", "selftest")
+            must_contain(out_self, "[PASS] 119/122", "selftest")
+            must_contain(out_self, "[PASS] 120/122", "selftest")
+            must_contain(out_self, "[PASS] 121/122", "selftest")
+            must_contain(out_self, "[PASS] 122/122", "selftest")
+            must_contain(out_self, "[SELFTEST] ALL 122 CHECKS PASSED", "selftest")
 
             out_info = sess.send_cmd("info")
             must_contain(out_info, "CPU Vendor     :", "info")
@@ -1034,7 +1039,27 @@ def main() -> int:
             must_contain(out_drv, "vsnd=", "drvinfo")
             must_contain(out_drv, "vgpio=", "drvinfo")
             must_contain(out_drv, "vi2c=", "drvinfo")
+            must_contain(out_drv, "[DRV-MGR] tree_nodes=", "drvinfo")
             must_contain(out_drv, "[DRV] selftest=OK", "drvinfo")
+
+            out_dt = sess.send_cmd("drvctl tree")
+            for tok in ("x86_64-pc", "pci-host-bridge", "virtio-blk-pci", "nvme-pcie", "ahci-sata", "virtio-net-pci"):
+                must_contain(out_dt, tok, "drvctl tree")
+
+            out_dc = sess.send_cmd("drvctl classes")
+            for tok in ("vda", "nvme0n1", "sda", "eth0", "hwrng0", "ttyS0"):
+                must_contain(out_dc, tok, "drvctl classes")
+
+            out_di = sess.send_cmd("drvctl irqs")
+            for tok in ("vec=36", "vec=33", "vec=44"):
+                must_contain(out_di, tok, "drvctl irqs")
+
+            out_dh = sess.send_cmd("drvctl hosts")
+            for tok in ("host-vblk0", "host-vnet0"):
+                must_contain(out_dh, tok, "drvctl hosts")
+
+            out_dtest = sess.send_cmd("drvctl test")
+            must_contain(out_dtest, "[DRVCTL] PASS", "drvctl test")
 
             out_surf = sess.send_cmd("surfinfo")
             must_contain(out_surf, "[SURF] embedded=OK mobile=OK desktop=OK server=OK contract=OK handoff=4WAY_OK input_bus=4SURF_A11Y_OK frame_ime=4SURF_UTF8_OK share_dpi=4SURF_CAP_Q8_OK persist_theme=4SURF_CRC32C_OK a11y_multitouch=4SURF_Q8_OK damage_vrr=4SURF_ADAPTIVE_OK color_hdr=4SURF_PQ_8PLANE_OK haptics_capture=4SURF_LRA_DRM_OK audio_occlusion=4SURF_DUCK_CULL_OK clip_cursor=4SURF_OK gesture_ime=4SURF_PALM_CAND_OK dnd_pip=4SURF_CAP_SNAP_OK toast_split=4SURF_DND_SNAP_OK shortcut_inset=4SURF_CHORD_SAFE_OK focus_tooltip=4SURF_RING_CLAMP_OK ctxmenu_scroll=4SURF_FLIP_Q8_OK", "surfinfo")
@@ -1285,6 +1310,24 @@ def main() -> int:
             m_v55_sys = re.search(r"syscalls=(\d+)", out_xuv55)
             if not m_v55_sys or int(m_v55_sys.group(1)) != 0:
                 raise AssertionError(f"[xuv55test] Expected literal 0 syscalls, got:\n{out_xuv55}")
+
+            out_xuv56 = sess.send_cmd("xuv56test")
+            must_contain(out_xuv56, "[XUV56] vrtc_posix232_0sys=OK syscalls=0 exit_ipi=", "xuv56test")
+            must_contain(out_xuv56, "asconcxof_kdm56c=OK drv_vrtc_stepper_sparkline=4SURF_OK vfs_writes=", "xuv56test")
+            must_contain(out_xuv56, "reclaim=OK", "xuv56test")
+            must_contain(out_xuv56, "[XUV56] PASS", "xuv56test")
+            m_v56_sys = re.search(r"syscalls=(\d+)", out_xuv56)
+            if not m_v56_sys or int(m_v56_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv56test] Expected literal 0 syscalls, got:\n{out_xuv56}")
+
+            out_xuv57 = sess.send_cmd("xuv57test")
+            must_contain(out_xuv57, "[XUV57] vscmi_posix240_0sys=OK syscalls=0 exit_ipi=", "xuv57test")
+            must_contain(out_xuv57, "h2c9380_hpkekdf=OK drv_vscmi_accordion_colorpicker=4SURF_OK vfs_writes=", "xuv57test")
+            must_contain(out_xuv57, "reclaim=OK", "xuv57test")
+            must_contain(out_xuv57, "[XUV57] PASS", "xuv57test")
+            m_v57_sys = re.search(r"syscalls=(\d+)", out_xuv57)
+            if not m_v57_sys or int(m_v57_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv57test] Expected literal 0 syscalls, got:\n{out_xuv57}")
 
             out_win = sess.send_cmd("wintest")
             must_contain(out_win, "[GUEST-WINDOWS] abi=2 sum=89440 map=600 motd=39 OK", "wintest")

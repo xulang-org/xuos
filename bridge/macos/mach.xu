@@ -123,7 +123,15 @@ struct MachPort {
 
 static $g_mach_ready int
 static $g_mach_lock sync.IrqSpinlock
-static $g_mach_ports [MACH_MAX_PORTS]MachPort
+fn mach_port_at(idx int) *raw MachPort {
+    << (usize(0x01080000) + usize(idx * sizeof(MachPort))) as *raw MachPort
+}
+fn mach_port_queue_at(idx int, slot int) *raw MachQueuedMsg {
+    << ((mach_port_at(idx) as usize) + usize(offsetof(MachPort, queue)) + usize(slot * sizeof(MachQueuedMsg))) as *raw MachQueuedMsg
+}
+fn mach_port_inline_buf_ptr(idx int, slot int) *raw u8 {
+    << ((mach_port_queue_at(idx, slot) as usize) + usize(offsetof(MachQueuedMsg, inline_buf))) as *raw u8
+}
 static $g_mach_msgs_sent u64
 static $g_mach_msgs_rcvd u64
 static $g_mach_ool_cow_pages u64
@@ -134,15 +142,16 @@ fn mach_ensure_init() {
         if g_mach_ready != 0 {
             <<
         }
-        mem.memset((($&g_mach_ports[0]) as *raw MachPort) as *raw u8, u8(0), sizeof([MACH_MAX_PORTS]MachPort))
+        mem.memset(usize(0x01080000) as *raw u8, u8(0), MACH_MAX_PORTS * sizeof(MachPort))
         g_mach_lock = sync.irq_spinlock_new()
         // Reserve system ports 1 (task_self), 2 (thread_self), 3 (host_self) at indices 0..2
         $si := 0
         while si < 3 {
-            g_mach_ports[si].active = u8(1)
-            g_mach_ports[si].is_system = u8(1)
-            g_mach_ports[si].has_receive = u8(1)
-            g_mach_ports[si].send_refs = u16(1)
+            mp := mach_port_at(si)
+            (*mp).active = u8(1)
+            (*mp).is_system = u8(1)
+            (*mp).has_receive = u8(1)
+            (*mp).send_refs = u16(1)
             si += 1
         }
         g_mach_ready = 1
@@ -173,12 +182,13 @@ pub fn mach_port_allocate_kernel(is_user bool) u32 {
         _g := g_mach_lock.acquire()
         $i := 3
         while i < MACH_MAX_PORTS {
-            if g_mach_ports[i].active == u8(0) {
-                mem.memset((($&g_mach_ports[i]) as *raw MachPort) as *raw u8, u8(0), sizeof(MachPort))
-                g_mach_ports[i].active = u8(1)
-                g_mach_ports[i].has_receive = u8(1)
+            mp := mach_port_at(i)
+            if (*mp).active == u8(0) {
+                mem.memset(mp as *raw u8, u8(0), sizeof(MachPort))
+                (*mp).active = u8(1)
+                (*mp).has_receive = u8(1)
                 if is_user {
-                    g_mach_ports[i].owner_user = u8(1)
+                    (*mp).owner_user = u8(1)
                 }
                 << u32(i + 1)
             }
@@ -196,14 +206,15 @@ pub fn mach_port_insert_right_kernel(name u32, right u32) bool {
     }
     unsafe {
         _g := g_mach_lock.acquire()
-        if g_mach_ports[idx].active == u8(0) {
+        mp := mach_port_at(idx)
+        if (*mp).active == u8(0) {
             << false
         }
         if (right & u32(MACH_PORT_RIGHT_SEND)) != u32(0) {
-            g_mach_ports[idx].send_refs += u16(1)
+            (*mp).send_refs += u16(1)
         }
         if (right & u32(MACH_PORT_RIGHT_SEND_ONCE)) != u32(0) {
-            g_mach_ports[idx].send_once_refs += u16(1)
+            (*mp).send_once_refs += u16(1)
         }
         << true
     }
@@ -217,15 +228,16 @@ pub fn mach_port_destroy_kernel(name u32) bool {
     }
     unsafe {
         _g := g_mach_lock.acquire()
-        if g_mach_ports[idx].active == u8(0) {
+        mp := mach_port_at(idx)
+        if (*mp).active == u8(0) {
             << false
         }
         $qi := 0
         while qi < MACH_QUEUE_CAP {
-            mach_free_queued_msg(($&g_mach_ports[idx].queue[qi]) as *raw MachQueuedMsg)
+            mach_free_queued_msg(mach_port_queue_at(idx, qi))
             qi += 1
         }
-        mem.memset((($&g_mach_ports[idx]) as *raw MachPort) as *raw u8, u8(0), sizeof(MachPort))
+        mem.memset(mp as *raw u8, u8(0), sizeof(MachPort))
     }
     << true
 }
@@ -236,13 +248,14 @@ pub fn mach_cleanup_user_ports() {
         _g := g_mach_lock.acquire()
         $i := 3
         while i < MACH_MAX_PORTS {
-            if g_mach_ports[i].active != u8(0) && g_mach_ports[i].owner_user != u8(0) {
+            mp := mach_port_at(i)
+            if (*mp).active != u8(0) && (*mp).owner_user != u8(0) {
                 $qi := 0
                 while qi < MACH_QUEUE_CAP {
-                    mach_free_queued_msg(($&g_mach_ports[i].queue[qi]) as *raw MachQueuedMsg)
+                    mach_free_queued_msg(mach_port_queue_at(i, qi))
                     qi += 1
                 }
-                mem.memset((($&g_mach_ports[i]) as *raw MachPort) as *raw u8, u8(0), sizeof(MachPort))
+                mem.memset(mp as *raw u8, u8(0), sizeof(MachPort))
             }
             i += 1
         }
@@ -251,14 +264,15 @@ pub fn mach_cleanup_user_ports() {
 
 fn mach_enqueue_locked(dst_idx int, bits u32, reply_port u32, msg_id i32, payload *raw u8, payload_len u32, has_ool bool, ool_pa u64, ool_sz u32, copy_mode u8) u64 {
     unsafe {
-        if g_mach_ports[dst_idx].active == u8(0) || g_mach_ports[dst_idx].has_receive == u8(0) {
+        mp := mach_port_at(dst_idx)
+        if (*mp).active == u8(0) || (*mp).has_receive == u8(0) {
             << MACH_SEND_INVALID_DEST
         }
-        if int(g_mach_ports[dst_idx].q_count) >= MACH_QUEUE_CAP {
+        if int((*mp).q_count) >= MACH_QUEUE_CAP {
             << MACH_SEND_NO_BUFFER
         }
-        slot := int(g_mach_ports[dst_idx].q_tail) % MACH_QUEUE_CAP
-        qm := ($&g_mach_ports[dst_idx].queue[slot]) as *raw MachQueuedMsg
+        slot := int((*mp).q_tail) % MACH_QUEUE_CAP
+        qm := mach_port_queue_at(dst_idx, slot)
         mem.memset(qm as *raw u8, u8(0), sizeof(MachQueuedMsg))
         (*qm).used = u8(1)
         (*qm).bits = bits
@@ -270,7 +284,7 @@ fn mach_enqueue_locked(dst_idx int, bits u32, reply_port u32, msg_id i32, payloa
         }
         (*qm).inline_len = plen
         if plen > u32(0) && (payload as usize) != usize(0) {
-            mem.memcpy(($&g_mach_ports[dst_idx].queue[slot].inline_buf[0]) as *raw u8, payload, int(plen))
+            mem.memcpy(mach_port_inline_buf_ptr(dst_idx, slot), payload, int(plen))
         }
         if has_ool {
             (*qm).has_ool = u8(1)
@@ -278,9 +292,9 @@ fn mach_enqueue_locked(dst_idx int, bits u32, reply_port u32, msg_id i32, payloa
             (*qm).ool_pa = ool_pa
             (*qm).ool_size = ool_sz
         }
-        g_mach_ports[dst_idx].q_tail = u16((slot + 1) % MACH_QUEUE_CAP)
-        g_mach_ports[dst_idx].q_count += u16(1)
-        g_mach_ports[dst_idx].seqno += u16(1)
+        (*mp).q_tail = u16((slot + 1) % MACH_QUEUE_CAP)
+        (*mp).q_count += u16(1)
+        (*mp).seqno += u16(1)
         g_mach_msgs_sent += u64(1)
         << KERN_SUCCESS
     }
@@ -288,33 +302,34 @@ fn mach_enqueue_locked(dst_idx int, bits u32, reply_port u32, msg_id i32, payloa
 
 fn mach_check_and_consume_send_locked(dst_idx int, remote_disp u32) bool {
     unsafe {
-        if g_mach_ports[dst_idx].active == u8(0) {
+        mp := mach_port_at(dst_idx)
+        if (*mp).active == u8(0) {
             << false
         }
-        if g_mach_ports[dst_idx].is_system != u8(0) {
+        if (*mp).is_system != u8(0) {
             << true
         }
         if remote_disp == u32(MACH_MSG_TYPE_MOVE_SEND_ONCE) {
-            if g_mach_ports[dst_idx].send_once_refs == u16(0) {
+            if (*mp).send_once_refs == u16(0) {
                 << false
             }
-            g_mach_ports[dst_idx].send_once_refs -= u16(1)
+            (*mp).send_once_refs -= u16(1)
             << true
         }
         if remote_disp == u32(MACH_MSG_TYPE_MOVE_SEND) {
-            if g_mach_ports[dst_idx].send_refs == u16(0) {
+            if (*mp).send_refs == u16(0) {
                 << false
             }
-            g_mach_ports[dst_idx].send_refs -= u16(1)
+            (*mp).send_refs -= u16(1)
             << true
         }
         if remote_disp == u32(MACH_MSG_TYPE_COPY_SEND) {
-            << g_mach_ports[dst_idx].send_refs > u16(0)
+            << (*mp).send_refs > u16(0)
         }
         if remote_disp == u32(MACH_MSG_TYPE_MAKE_SEND) || remote_disp == u32(MACH_MSG_TYPE_MAKE_SEND_ONCE) {
-            << g_mach_ports[dst_idx].has_receive != u8(0)
+            << (*mp).has_receive != u8(0)
         }
-        << g_mach_ports[dst_idx].send_refs > u16(0) || g_mach_ports[dst_idx].send_once_refs > u16(0) || g_mach_ports[dst_idx].has_receive != u8(0)
+        << (*mp).send_refs > u16(0) || (*mp).send_once_refs > u16(0) || (*mp).has_receive != u8(0)
     }
 }
 
@@ -327,13 +342,14 @@ fn mach_grant_reply_right_locked(reply_port u32, local_disp u32) {
         <<
     }
     unsafe {
-        if g_mach_ports[ridx].active == u8(0) {
+        mp := mach_port_at(ridx)
+        if (*mp).active == u8(0) {
             <<
         }
         if local_disp == u32(MACH_MSG_TYPE_MAKE_SEND_ONCE) {
-            g_mach_ports[ridx].send_once_refs += u16(1)
+            (*mp).send_once_refs += u16(1)
         } else if local_disp == u32(MACH_MSG_TYPE_MAKE_SEND) {
-            g_mach_ports[ridx].send_refs += u16(1)
+            (*mp).send_refs += u16(1)
         }
     }
 }
@@ -488,8 +504,9 @@ fn mach_msg_trap_impl(msg_va u64, option u64, send_size u32, rcv_size u32, rcv_n
                             $rep_buf := [16]u8{}
                             *(($&rep_buf[0]) as *raw u64) = 0x584E555F4D414348u64 // "XNU_MACH"
                             *((($&rep_buf[8]) as *raw u64)) = commpage_tsc_khz()
-                            if g_mach_ports[ridx].send_once_refs > u16(0) {
-                                g_mach_ports[ridx].send_once_refs -= u16(1)
+                            rmp := mach_port_at(ridx)
+                            if (*rmp).send_once_refs > u16(0) {
+                                (*rmp).send_once_refs -= u16(1)
                             }
                             send_rc = mach_enqueue_locked(ridx, u32(0), u32(MACH_PORT_NULL), msg_id + i32(100), ($&rep_buf[0]) as *raw u8, u32(16), false, u64(0), u32(0), u8(0))
                             g_mach_rpc_calls += u64(1)
@@ -497,14 +514,16 @@ fn mach_msg_trap_impl(msg_va u64, option u64, send_size u32, rcv_size u32, rcv_n
                             $rep_b := [8]u8{}
                             *(($&rep_b[0]) as *raw u32) = boot_lookup_port
                             *(($&rep_b[4]) as *raw u32) = u32(launchd_service_count())
-                            if g_mach_ports[ridx].send_once_refs > u16(0) {
-                                g_mach_ports[ridx].send_once_refs -= u16(1)
+                            rmp := mach_port_at(ridx)
+                            if (*rmp).send_once_refs > u16(0) {
+                                (*rmp).send_once_refs -= u16(1)
                             }
                             send_rc = mach_enqueue_locked(ridx, u32(0), u32(MACH_PORT_NULL), msg_id + i32(100), ($&rep_b[0]) as *raw u8, u32(8), false, u64(0), u32(0), u8(0))
                             g_mach_rpc_calls += u64(1)
                         } else if msg_id == i32(MACH_RPC_OOL_COW_ECHO) && has_ool {
-                            if g_mach_ports[ridx].send_once_refs > u16(0) {
-                                g_mach_ports[ridx].send_once_refs -= u16(1)
+                            rmp := mach_port_at(ridx)
+                            if (*rmp).send_once_refs > u16(0) {
+                                (*rmp).send_once_refs -= u16(1)
                             }
                             send_rc = mach_enqueue_locked(ridx, u32(MACH_MSGH_BITS_COMPLEX), u32(MACH_PORT_NULL), msg_id + i32(100), payload_ptr, payload_len, true, ool_pa, ool_sz, copy_mode)
                             if send_rc == KERN_SUCCESS {
@@ -551,22 +570,24 @@ fn mach_msg_trap_impl(msg_va u64, option u64, send_size u32, rcv_size u32, rcv_n
         unsafe {
             if true {
                 _g := g_mach_lock.acquire()
-                if g_mach_ports[ridx].active == u8(0) || g_mach_ports[ridx].has_receive == u8(0) {
+                rmp := mach_port_at(ridx)
+                if (*rmp).active == u8(0) || (*rmp).has_receive == u8(0) {
                     rcv_err = MACH_RCV_INVALID_NAME
-                } else if g_mach_ports[ridx].q_count == u16(0) {
+                } else if (*rmp).q_count == u16(0) {
                     rcv_err = MACH_RCV_TIMED_OUT
                 } else {
-                    total_sz := u32(24) + g_mach_ports[ridx].queue[int(g_mach_ports[ridx].q_head)].inline_len
+                    h := int((*rmp).q_head)
+                    hqm := mach_port_queue_at(ridx, h)
+                    total_sz := u32(24) + (*hqm).inline_len
                     if total_sz > rcv_size {
                         rcv_err = MACH_RCV_TOO_LARGE
                     } else {
-                        h := int(g_mach_ports[ridx].q_head)
-                        dq = g_mach_ports[ridx].queue[h]
-                        g_mach_ports[ridx].queue[h].used = u8(0)
-                        g_mach_ports[ridx].queue[h].has_ool = u8(0)
-                        g_mach_ports[ridx].queue[h].ool_pa = u64(0)
-                        g_mach_ports[ridx].q_head = u16((h + 1) % MACH_QUEUE_CAP)
-                        g_mach_ports[ridx].q_count -= u16(1)
+                        mem.memcpy(($&dq) as *raw u8, hqm as *raw u8, sizeof(MachQueuedMsg))
+                        (*hqm).used = u8(0)
+                        (*hqm).has_ool = u8(0)
+                        (*hqm).ool_pa = u64(0)
+                        (*rmp).q_head = u16((h + 1) % MACH_QUEUE_CAP)
+                        (*rmp).q_count -= u16(1)
                         g_mach_msgs_rcvd += u64(1)
                     }
                 }
@@ -642,7 +663,7 @@ pub fn mach_format_proc(buf *raw u8, cap int) int {
         $active_ports := 0
         $i := 0
         while i < MACH_MAX_PORTS {
-            if g_mach_ports[i].active != u8(0) {
+            if (*mach_port_at(i)).active != u8(0) {
                 active_ports += 1
             }
             i += 1

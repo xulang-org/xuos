@@ -1,0 +1,709 @@
+@xuos/drivers
+$freestanding
+
+// Capability-Isolated Driver Host & Fault-Containment Supervisor (`#xuos/drivers`).
+// Bridges kernel-inproc, MCU PMP/MPU sandboxes, and XuCore user-space DriverHost
+// processes (`MmioVmoHandle` + `IrqHandle` + `XuChannel`), enforcing strict fail-closed
+// MMIO/IRQ capability bounds, heartbeat watchdogs, and restart-budget quarantine.
+
+pub const MAX_DRV_HOSTS = 8
+
+pub const DRV_ISOLATION_KERNEL_INPROC = u8(0)
+pub const DRV_ISOLATION_PMP_SANDBOX = u8(1)
+pub const DRV_ISOLATION_USER_HOST = u8(2)
+
+pub const HOST_STOPPED = u8(0)
+pub const HOST_STARTING = u8(1)
+pub const HOST_RUNNING = u8(2)
+pub const HOST_CRASHED = u8(3)
+pub const HOST_QUARANTINED = u8(4)
+
+pub const DRV_CAP_RIGHT_MMIO_RW = u32(1)
+pub const DRV_CAP_RIGHT_IRQ_WAIT = u32(2)
+pub const DRV_CAP_RIGHT_DMA_MAP = u32(4)
+pub const DRV_CAP_RIGHT_IPC_SERVE = u32(8)
+pub const DRV_CAP_RIGHT_POWER_CTL = u32(16)
+pub const DRV_CAP_RIGHT_PCI_CFG = u32(32)
+pub const MAX_USER_CLASS_PROXIES = 8
+
+pub const HOST_FAULT_NONE = u8(0)
+pub const HOST_FAULT_MMIO_VIOLATION = u8(1)
+pub const HOST_FAULT_WATCHDOG = u8(2)
+pub const HOST_FAULT_CRASH = u8(3)
+
+pub struct DriverCapGrant {
+    pub mmio_base u64
+    pub mmio_size u64
+    pub rights u32
+    pub irq_vec u16
+    pub irq_domain u8
+    pub active bool
+}
+
+pub struct DriverHostEntry {
+    pub grant DriverCapGrant
+    pub last_heartbeat_tick u64
+    pub pid u32
+    pub chan_h u32
+    pub host_id u16
+    pub dev_id u16
+    pub restart_count u16
+    pub max_restarts u16
+    pub isolation u8
+    pub state u8
+    pub last_fault_reason u8
+    pub name_len u8
+    pub active bool
+    pub pad0 u8
+    pub pad1 u16
+    pub name [24]u8
+}
+
+pub struct DrvHostTable {
+    pub entries [8]DriverHostEntry
+    pub count int
+    pub next_host_id u16
+    pub pad0 u16
+}
+
+pub struct UserClassProxy {
+    pub chan_h u32
+    pub host_id u16
+    pub dev_id u16
+    pub dev_class u8
+    pub instance_id u8
+    pub active bool
+    pub quarantined bool
+    pub name_len u8
+    pub pad0 u8
+    pub pad1 u16
+    pub name [24]u8
+}
+
+static $g_drvhost DrvHostTable
+static $g_drvhost_inited bool = false
+static $g_drvhost_st DrvHostTable
+static $g_user_proxies [8]UserClassProxy
+static $g_user_proxy_inited bool = false
+
+fn clear_host_entry(e $&DriverHostEntry) {
+    e.grant.mmio_base = u64(0)
+    e.grant.mmio_size = u64(0)
+    e.grant.rights = u32(0)
+    e.grant.irq_vec = u16(0)
+    e.grant.irq_domain = IRQ_DOMAIN_NONE
+    e.grant.active = false
+    e.last_heartbeat_tick = u64(0)
+    e.pid = u32(0)
+    e.chan_h = u32(0)
+    e.host_id = u16(0)
+    e.dev_id = u16(0)
+    e.restart_count = u16(0)
+    e.max_restarts = u16(0)
+    e.isolation = DRV_ISOLATION_KERNEL_INPROC
+    e.state = HOST_STOPPED
+    e.last_fault_reason = HOST_FAULT_NONE
+    e.name_len = u8(0)
+    e.active = false
+    e.pad0 = u8(0)
+    e.pad1 = u16(0)
+    for i in 0:24 { e.name[i] = u8(0) }
+}
+
+pub fn empty_host_entry() DriverHostEntry {
+    << DriverHostEntry{
+        grant: DriverCapGrant{
+            mmio_base: u64(0), mmio_size: u64(0), rights: u32(0),
+            irq_vec: u16(0), irq_domain: IRQ_DOMAIN_NONE, active: false
+        },
+        last_heartbeat_tick: u64(0), pid: u32(0), chan_h: u32(0),
+        host_id: u16(0), dev_id: u16(0), restart_count: u16(0), max_restarts: u16(0),
+        isolation: DRV_ISOLATION_KERNEL_INPROC, state: HOST_STOPPED,
+        last_fault_reason: HOST_FAULT_NONE, name_len: u8(0),
+        active: false, pad0: u8(0), pad1: u16(0), name: [24]u8{}
+    }
+}
+
+pub fn drvhost_init(tbl $&DrvHostTable) {
+    for i in 0:MAX_DRV_HOSTS {
+        clear_host_entry($&tbl.entries[i])
+    }
+    tbl.count = 0
+    tbl.next_host_id = u16(1)
+    tbl.pad0 = u16(0)
+}
+
+fn find_host_idx(tbl &DrvHostTable, host_id u16) int {
+    if host_id == u16(0) {
+        << -1
+    }
+    for i in 0:MAX_DRV_HOSTS {
+        if tbl.entries[i].active && tbl.entries[i].host_id == host_id {
+            << i
+        }
+    }
+    << -1
+}
+
+fn range_within(inner_base u64, inner_size u64, outer_base u64, outer_size u64) bool {
+    if inner_size == u64(0) {
+        << true
+    }
+    if outer_size == u64(0) || inner_base < outer_base {
+        << false
+    }
+    // Overflow-safe containment check: inner_base + inner_size <= outer_base + outer_size
+    if inner_base - outer_base > outer_size {
+        << false
+    }
+    << inner_size <= (outer_size - (inner_base - outer_base))
+}
+
+pub fn drvhost_register(tbl $&DrvHostTable, mgr &DevMgr, dev_id u16, name &string, isolation u8, pid u32, chan_h u32, rights u32, mmio_base u64, mmio_size u64, irq_domain u8, irq_vec u16, max_restarts u16) u16 {
+    if dev_id == u16(0) || isolation > DRV_ISOLATION_USER_HOST {
+        << u16(0)
+    }
+    dev_idx := devmgr_find_idx_by_id(mgr, dev_id)
+    if dev_idx < 0 || mgr.devices[dev_idx].state == DEV_STATE_REMOVED {
+        << u16(0)
+    }
+    dev := &mgr.devices[dev_idx]
+    // Fail-closed capability validation against the hardware DeviceNode's assigned resources
+    if (rights & DRV_CAP_RIGHT_MMIO_RW) != u32(0) && mmio_size > u64(0) {
+        if !range_within(mmio_base, mmio_size, dev.res_base, dev.res_size) {
+            << u16(0)
+        }
+    }
+    if (rights & DRV_CAP_RIGHT_IRQ_WAIT) != u32(0) && irq_vec != u16(0) {
+        if dev.irq_line != u16(0) && dev.irq_line != irq_vec {
+            << u16(0)
+        }
+    }
+    for i in 0:MAX_DRV_HOSTS {
+        if !tbl.entries[i].active {
+            clear_host_entry($&tbl.entries[i])
+            hid := tbl.next_host_id
+            tbl.next_host_id = hid + u16(1)
+            tbl.entries[i].active = true
+            tbl.entries[i].host_id = hid
+            tbl.entries[i].dev_id = dev_id
+            tbl.entries[i].isolation = isolation
+            tbl.entries[i].pid = pid
+            tbl.entries[i].chan_h = chan_h
+            tbl.entries[i].max_restarts = max_restarts
+            tbl.entries[i].state = HOST_RUNNING
+            tbl.entries[i].grant.active = true
+            tbl.entries[i].grant.rights = rights
+            tbl.entries[i].grant.mmio_base = mmio_base
+            tbl.entries[i].grant.mmio_size = mmio_size
+            tbl.entries[i].grant.irq_domain = irq_domain
+            tbl.entries[i].grant.irq_vec = irq_vec
+            tbl.entries[i].name_len = copy_name24($&tbl.entries[i].name, name)
+            $cnt := 0
+            for k in 0:MAX_DRV_HOSTS {
+                if tbl.entries[k].active { cnt += 1 }
+            }
+            tbl.count = cnt
+            << hid
+        }
+    }
+    << u16(0)
+}
+
+pub fn drvhost_validate_mmio(tbl &DrvHostTable, host_id u16, addr u64, len u64) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state != HOST_RUNNING {
+        << false
+    }
+    g := &tbl.entries[idx].grant
+    if !g.active || (g.rights & DRV_CAP_RIGHT_MMIO_RW) == u32(0) || len == u64(0) {
+        << false
+    }
+    << range_within(addr, len, g.mmio_base, g.mmio_size)
+}
+
+pub fn drvhost_validate_dma(tbl &DrvHostTable, host_id u16, len u64) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state != HOST_RUNNING {
+        << false
+    }
+    g := &tbl.entries[idx].grant
+    if !g.active || (g.rights & DRV_CAP_RIGHT_DMA_MAP) == u32(0) {
+        << false
+    }
+    << len > u64(0) && len <= u64(1048576)
+}
+
+pub fn drvhost_validate_irq(tbl &DrvHostTable, host_id u16, vec u16) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state != HOST_RUNNING {
+        << false
+    }
+    g := &tbl.entries[idx].grant
+    if !g.active || (g.rights & DRV_CAP_RIGHT_IRQ_WAIT) == u32(0) || vec == u16(0) {
+        << false
+    }
+    << g.irq_vec == vec
+}
+
+pub fn drvhost_validate_pci_bdf(tbl &DrvHostTable, mgr &DevMgr, host_id u16, bdf u32) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state != HOST_RUNNING {
+        << false
+    }
+    g := &tbl.entries[idx].grant
+    if !g.active || (g.rights & DRV_CAP_RIGHT_PCI_CFG) == u32(0) {
+        << false
+    }
+    dev_idx := devmgr_find_idx_by_id(mgr, tbl.entries[idx].dev_id)
+    if dev_idx < 0 {
+        << false
+    }
+    dev := &mgr.devices[dev_idx]
+    if dev.state == DEV_STATE_REMOVED || (dev.bus != BUS_PCI_PCIE && dev.bus != BUS_VIRTIO) {
+        << false
+    }
+    << dev.bus_addr == bdf
+}
+
+pub fn drvhost_unregister(tbl $&DrvHostTable, host_id u16) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 {
+        << false
+    }
+    clear_host_entry($&tbl.entries[idx])
+    $cnt := 0
+    for k in 0:MAX_DRV_HOSTS {
+        if tbl.entries[k].active { cnt += 1 }
+    }
+    tbl.count = cnt
+    << true
+}
+
+pub fn drvhost_heartbeat(tbl $&DrvHostTable, host_id u16, tick u64) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state != HOST_RUNNING {
+        << false
+    }
+    tbl.entries[idx].last_heartbeat_tick = tick
+    << true
+}
+
+pub fn drvhost_report_crash(tbl $&DrvHostTable, mgr $&DevMgr, reg $&DriverRegistry, cls $&ClassOpsTable, host_id u16, reason u8) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state == HOST_QUARANTINED {
+        << false
+    }
+    tbl.entries[idx].last_fault_reason = reason
+    _ := devmgr_fault_device(mgr, reg, cls, tbl.entries[idx].dev_id)
+    if tbl.entries[idx].restart_count >= tbl.entries[idx].max_restarts {
+        tbl.entries[idx].state = HOST_QUARANTINED
+        tbl.entries[idx].grant.active = false
+        tbl.entries[idx].grant.rights = u32(0)
+    } else {
+        tbl.entries[idx].state = HOST_CRASHED
+    }
+    << true
+}
+
+pub fn drvhost_check_watchdog(tbl $&DrvHostTable, mgr $&DevMgr, reg $&DriverRegistry, cls $&ClassOpsTable, now u64, timeout u64) int {
+    if timeout == u64(0) {
+        << 0
+    }
+    $tripped := 0
+    for i in 0:MAX_DRV_HOSTS {
+        if tbl.entries[i].active && tbl.entries[i].state == HOST_RUNNING &&
+           tbl.entries[i].last_heartbeat_tick > u64(0) &&
+           now > tbl.entries[i].last_heartbeat_tick &&
+           (now - tbl.entries[i].last_heartbeat_tick) > timeout {
+            if drvhost_report_crash(tbl, mgr, reg, cls, tbl.entries[i].host_id, HOST_FAULT_WATCHDOG) {
+                tripped += 1
+            }
+        }
+    }
+    << tripped
+}
+
+pub fn drvhost_complete_restart(tbl $&DrvHostTable, mgr $&DevMgr, reg $&DriverRegistry, cls $&ClassOpsTable, host_id u16, new_pid u32, new_chan u32) bool {
+    idx := find_host_idx(tbl, host_id)
+    if idx < 0 || tbl.entries[idx].state == HOST_QUARANTINED || tbl.entries[idx].state != HOST_CRASHED {
+        << false
+    }
+    if tbl.entries[idx].restart_count >= tbl.entries[idx].max_restarts {
+        tbl.entries[idx].state = HOST_QUARANTINED
+        tbl.entries[idx].grant.active = false
+        tbl.entries[idx].grant.rights = u32(0)
+        << false
+    }
+    if !devmgr_recover_device(mgr, reg, cls, tbl.entries[idx].dev_id) {
+        << false
+    }
+    tbl.entries[idx].restart_count += u16(1)
+    tbl.entries[idx].pid = new_pid
+    tbl.entries[idx].chan_h = new_chan
+    tbl.entries[idx].state = HOST_RUNNING
+    << true
+}
+
+// ===== Global DrvHost Singleton =====
+
+fn ensure_global_drvhost() {
+    ensure_global_devmgr()
+    unsafe {
+        if !g_drvhost_inited {
+            drvhost_init($&g_drvhost)
+            g_drvhost_inited = true
+        }
+    }
+}
+
+fn clear_user_proxy(p $&UserClassProxy) {
+    p.chan_h = u32(0)
+    p.host_id = u16(0)
+    p.dev_id = u16(0)
+    p.dev_class = u8(0)
+    p.instance_id = u8(0)
+    p.active = false
+    p.quarantined = false
+    p.name_len = u8(0)
+    p.pad0 = u8(0)
+    p.pad1 = u16(0)
+    for k in 0:24 { p.name[k] = u8(0) }
+}
+
+fn ensure_user_proxies() {
+    unsafe {
+        if !g_user_proxy_inited {
+            for i in 0:MAX_USER_CLASS_PROXIES {
+                clear_user_proxy($&g_user_proxies[i])
+            }
+            g_user_proxy_inited = true
+        }
+    }
+}
+
+pub fn global_drvhost_proxy_reset() {
+    unsafe {
+        for i in 0:MAX_USER_CLASS_PROXIES {
+            clear_user_proxy($&g_user_proxies[i])
+        }
+        g_user_proxy_inited = true
+    }
+}
+
+pub fn global_drvhost_reset() {
+    unsafe {
+        drvhost_init($&g_drvhost)
+        g_drvhost_inited = true
+    }
+    global_drvhost_proxy_reset()
+}
+
+pub fn global_drvhost_register(dev_id u16, name &string, isolation u8, pid u32, chan_h u32, rights u32, mmio_base u64, mmio_size u64, irq_domain u8, irq_vec u16, max_restarts u16) u16 {
+    ensure_global_drvhost()
+    unsafe {
+        << drvhost_register($&g_drvhost, &g_devmgr, dev_id, name, isolation, pid, chan_h, rights, mmio_base, mmio_size, irq_domain, irq_vec, max_restarts)
+    }
+}
+
+pub fn global_drvhost_unregister(host_id u16) bool {
+    ensure_global_drvhost()
+    ensure_user_proxies()
+    unsafe {
+        ok := drvhost_unregister($&g_drvhost, host_id)
+        if ok {
+            for i in 0:MAX_USER_CLASS_PROXIES {
+                if g_user_proxies[i].host_id == host_id {
+                    clear_user_proxy($&g_user_proxies[i])
+                }
+            }
+        }
+        << ok
+    }
+}
+
+pub fn global_drvhost_validate_mmio(host_id u16, addr u64, len u64) bool {
+    ensure_global_drvhost()
+    unsafe { << drvhost_validate_mmio(&g_drvhost, host_id, addr, len) }
+}
+
+pub fn global_drvhost_validate_dma(host_id u16, len u64) bool {
+    ensure_global_drvhost()
+    unsafe { << drvhost_validate_dma(&g_drvhost, host_id, len) }
+}
+
+pub fn global_drvhost_validate_irq(host_id u16, vec u16) bool {
+    ensure_global_drvhost()
+    unsafe { << drvhost_validate_irq(&g_drvhost, host_id, vec) }
+}
+
+pub fn global_drvhost_validate_pci_bdf(host_id u16, bdf u32) bool {
+    ensure_global_drvhost()
+    unsafe { << drvhost_validate_pci_bdf(&g_drvhost, &g_devmgr, host_id, bdf) }
+}
+
+pub fn global_drvhost_heartbeat(host_id u16, tick u64) bool {
+    ensure_global_drvhost()
+    unsafe { << drvhost_heartbeat($&g_drvhost, host_id, tick) }
+}
+
+pub fn global_drvhost_proxy_quarantine_for_host(host_id u16) int {
+    ensure_user_proxies()
+    $cnt := 0
+    unsafe {
+        for i in 0:MAX_USER_CLASS_PROXIES {
+            if g_user_proxies[i].host_id == host_id && (g_user_proxies[i].active || !g_user_proxies[i].quarantined) {
+                g_user_proxies[i].active = false
+                g_user_proxies[i].quarantined = true
+                cnt += 1
+            }
+        }
+    }
+    << cnt
+}
+
+pub fn global_drvhost_report_crash(host_id u16, reason u8) bool {
+    ensure_global_drvhost()
+    unsafe {
+        ok := drvhost_report_crash($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, host_id, reason)
+        if ok {
+            _ := global_drvhost_proxy_quarantine_for_host(host_id)
+        }
+        << ok
+    }
+}
+
+pub fn global_drvhost_proxy_register(host_id u16, dev_class u8, chan_h u32, name &string) int {
+    ensure_global_drvhost()
+    ensure_user_proxies()
+    unsafe {
+        hidx := find_host_idx(&g_drvhost, host_id)
+        if hidx < 0 || g_drvhost.entries[hidx].state != HOST_RUNNING || chan_h == u32(0) {
+            << -1
+        }
+        if (g_drvhost.entries[hidx].grant.rights & DRV_CAP_RIGHT_IPC_SERVE) == u32(0) {
+            << -1
+        }
+        for i in 0:MAX_USER_CLASS_PROXIES {
+            if !g_user_proxies[i].active && !g_user_proxies[i].quarantined {
+                clear_user_proxy($&g_user_proxies[i])
+                g_user_proxies[i].active = true
+                g_user_proxies[i].host_id = host_id
+                g_user_proxies[i].dev_id = g_drvhost.entries[hidx].dev_id
+                g_user_proxies[i].dev_class = dev_class
+                g_user_proxies[i].chan_h = chan_h
+                g_user_proxies[i].instance_id = u8(i)
+                g_user_proxies[i].name_len = copy_name24($&g_user_proxies[i].name, name)
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+pub fn global_drvhost_proxy_count() int {
+    ensure_user_proxies()
+    $cnt := 0
+    unsafe {
+        for i in 0:MAX_USER_CLASS_PROXIES {
+            if g_user_proxies[i].active { cnt += 1 }
+        }
+    }
+    << cnt
+}
+
+pub fn global_drvhost_proxy_get(idx int, out $&UserClassProxy) bool {
+    ensure_user_proxies()
+    if idx < 0 || idx >= MAX_USER_CLASS_PROXIES { << false }
+    unsafe {
+        src := &g_user_proxies[idx]
+        if !src.active && !src.quarantined { << false }
+        out.chan_h = src.chan_h
+        out.host_id = src.host_id
+        out.dev_id = src.dev_id
+        out.dev_class = src.dev_class
+        out.instance_id = src.instance_id
+        out.active = src.active
+        out.quarantined = src.quarantined
+        out.name_len = src.name_len
+        out.pad0 = src.pad0
+        out.pad1 = src.pad1
+        for k in 0:24 { out.name[k] = src.name[k] }
+        << true
+    }
+}
+
+pub fn global_drvhost_check_watchdog(now u64, timeout u64) int {
+    ensure_global_drvhost()
+    unsafe { << drvhost_check_watchdog($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, now, timeout) }
+}
+
+pub fn global_drvhost_complete_restart(host_id u16, new_pid u32, new_chan u32) bool {
+    ensure_global_drvhost()
+    unsafe { << drvhost_complete_restart($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, host_id, new_pid, new_chan) }
+}
+
+pub fn global_drvhost_count() int {
+    ensure_global_drvhost()
+    unsafe { << g_drvhost.count }
+}
+
+pub fn global_drvhost_running_count() int {
+    ensure_global_drvhost()
+    $n := 0
+    unsafe {
+        for i in 0:MAX_DRV_HOSTS {
+            if g_drvhost.entries[i].active && g_drvhost.entries[i].state == HOST_RUNNING {
+                n += 1
+            }
+        }
+    }
+    << n
+}
+
+fn copy_host_entry(src &DriverHostEntry, out $&DriverHostEntry) {
+    out.grant.mmio_base = src.grant.mmio_base
+    out.grant.mmio_size = src.grant.mmio_size
+    out.grant.rights = src.grant.rights
+    out.grant.irq_vec = src.grant.irq_vec
+    out.grant.irq_domain = src.grant.irq_domain
+    out.grant.active = src.grant.active
+    out.last_heartbeat_tick = src.last_heartbeat_tick
+    out.pid = src.pid
+    out.chan_h = src.chan_h
+    out.host_id = src.host_id
+    out.dev_id = src.dev_id
+    out.restart_count = src.restart_count
+    out.max_restarts = src.max_restarts
+    out.isolation = src.isolation
+    out.state = src.state
+    out.last_fault_reason = src.last_fault_reason
+    out.name_len = src.name_len
+    out.active = src.active
+    out.pad0 = src.pad0
+    out.pad1 = src.pad1
+    for k in 0:24 { out.name[k] = src.name[k] }
+}
+
+pub fn global_drvhost_get(idx int, out $&DriverHostEntry) bool {
+    ensure_global_drvhost()
+    if idx < 0 || idx >= MAX_DRV_HOSTS { << false }
+    unsafe {
+        if !g_drvhost.entries[idx].active { << false }
+        copy_host_entry(&g_drvhost.entries[idx], out)
+        << true
+    }
+}
+
+pub fn global_drvhost_get_by_id(host_id u16, out $&DriverHostEntry) bool {
+    ensure_global_drvhost()
+    unsafe {
+        idx := find_host_idx(&g_drvhost, host_id)
+        if idx < 0 { << false }
+        copy_host_entry(&g_drvhost.entries[idx], out)
+        << true
+    }
+}
+
+pub fn host_state_label(st u8) string {
+    if st == HOST_STARTING { << "starting" }
+    if st == HOST_RUNNING { << "running" }
+    if st == HOST_CRASHED { << "crashed" }
+    if st == HOST_QUARANTINED { << "quarantined" }
+    << "stopped"
+}
+
+pub fn isolation_label(iso u8) string {
+    if iso == DRV_ISOLATION_PMP_SANDBOX { << "pmp-sandbox" }
+    if iso == DRV_ISOLATION_USER_HOST { << "user-host" }
+    << "kernel-inproc"
+}
+
+// ===== Isolated Self-Test =====
+
+fn st_dh_probe(dev *raw DeviceNode) int {
+    unsafe { << int((*dev).id) }
+}
+
+fn st_dh_reset(dev *raw DeviceNode) bool {
+    _ := dev
+    << true
+}
+
+pub fn drvhost_self_test() bool {
+    unsafe {
+        drvhost_init($&g_drvhost_st)
+        devmgr_init($&g_devmgr_st)
+        class_ops_init($&g_class_ops_st)
+        g_selftest_pr = registry_new()
+        pwr_tree_init($&g_selftest_pt)
+        bus_aperture_init($&g_selftest_ap)
+
+        n_root := "dh-board"
+        root_id := devmgr_add_root($&g_devmgr_st, &n_root)
+        $dn := empty_device_node()
+        dn.bus = BUS_PCI_PCIE
+        dn.dev_class = DRV_CLASS_NET
+        dn.vendor_id = u16(0x1AF4)
+        dn.device_id = u16(0x1041)
+        dn.res_base = u64(0xFE200000)
+        dn.res_size = u64(0x4000)
+        dn.irq_line = u16(11)
+        n_net := "virtio-net-dh"
+        devmgr_set_node_name($&dn, &n_net)
+        dev_id := devmgr_add_device($&g_devmgr_st, root_id, &dn)
+
+        $dm := empty_driver_module()
+        dm.bus = BUS_PCI_PCIE
+        dm.dev_class = DRV_CLASS_NET
+        dm.match_kind = MATCH_PCI_VEN_DEV
+        dm.vendor_id = u16(0x1AF4)
+        dm.device_id = u16(0x1041)
+        dm.priority = u8(50)
+        dm.probe_fn = (st_dh_probe) as *raw u8
+        dm.reset_fn = (st_dh_reset) as *raw u8
+        devmgr_set_driver_name($&dm, &n_net)
+        _ := devmgr_register_driver($&g_devmgr_st, &dm)
+        if !devmgr_probe_device($&g_devmgr_st, $&g_selftest_pr, $&g_selftest_pt, $&g_selftest_ap, dev_id) {
+            << false
+        }
+
+        // Reject out-of-bounds MMIO grant & wrong IRQ vector
+        n_host := "host-net0"
+        if drvhost_register($&g_drvhost_st, &g_devmgr_st, dev_id, &n_host, DRV_ISOLATION_USER_HOST, u32(10), u32(0x10), DRV_CAP_RIGHT_MMIO_RW | DRV_CAP_RIGHT_IRQ_WAIT, u64(0xFE200000), u64(0x8000), IRQ_DOMAIN_PIC_APIC, u16(11), u16(1)) != u16(0) {
+            << false
+        }
+        if drvhost_register($&g_drvhost_st, &g_devmgr_st, dev_id, &n_host, DRV_ISOLATION_USER_HOST, u32(10), u32(0x10), DRV_CAP_RIGHT_MMIO_RW | DRV_CAP_RIGHT_IRQ_WAIT, u64(0xFE200000), u64(0x4000), IRQ_DOMAIN_PIC_APIC, u16(12), u16(1)) != u16(0) {
+            << false
+        }
+        hid := drvhost_register($&g_drvhost_st, &g_devmgr_st, dev_id, &n_host, DRV_ISOLATION_USER_HOST, u32(10), u32(0x10), DRV_CAP_RIGHT_MMIO_RW | DRV_CAP_RIGHT_IRQ_WAIT | DRV_CAP_RIGHT_IPC_SERVE, u64(0xFE200000), u64(0x4000), IRQ_DOMAIN_PIC_APIC, u16(11), u16(1))
+        if hid == u16(0) { << false }
+        if !drvhost_validate_mmio(&g_drvhost_st, hid, u64(0xFE201000), u64(256)) ||
+           drvhost_validate_mmio(&g_drvhost_st, hid, u64(0xFE203F00), u64(512)) {
+            << false
+        }
+
+        // Watchdog trips crash -> device faulted -> restart 1 recovers -> second crash exceeds budget -> permanent quarantine
+        if !drvhost_heartbeat($&g_drvhost_st, hid, u64(100)) ||
+           drvhost_check_watchdog($&g_drvhost_st, $&g_devmgr_st, $&g_selftest_pr, $&g_class_ops_st, u64(350), u64(200)) != 1 {
+            << false
+        }
+        if g_drvhost_st.entries[0].state != HOST_CRASHED || g_devmgr_st.devices[1].state != DEV_STATE_FAULTED {
+            << false
+        }
+        if !drvhost_complete_restart($&g_drvhost_st, $&g_devmgr_st, $&g_selftest_pr, $&g_class_ops_st, hid, u32(11), u32(0x11)) {
+            << false
+        }
+        if g_drvhost_st.entries[0].state != HOST_RUNNING || g_devmgr_st.devices[1].state != DEV_STATE_ACTIVE {
+            << false
+        }
+        if !drvhost_report_crash($&g_drvhost_st, $&g_devmgr_st, $&g_selftest_pr, $&g_class_ops_st, hid, HOST_FAULT_CRASH) {
+            << false
+        }
+        if g_drvhost_st.entries[0].state != HOST_QUARANTINED || g_drvhost_st.entries[0].grant.active ||
+           drvhost_complete_restart($&g_drvhost_st, $&g_devmgr_st, $&g_selftest_pr, $&g_class_ops_st, hid, u32(12), u32(0x12)) {
+            << false
+        }
+        << true
+    }
+}
