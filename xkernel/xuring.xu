@@ -1,0 +1,2775 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Zero-Copy Shared-Memory Async Submission/Completion Ring (XuRing):
+// Inspired by Demikernel PDPIX, SkyBridge, and Linux io_uring (including SQPOLL).
+// Backed by a single 4 KiB VMO page shared directly between Ring 3 and XuCore:
+//   [0x000..0x040)  XuRingHeader (64 B: magic, SQ/CQ head/tail indices & counters)
+//   [0x040..0x540)  XuSqe[32]    (1280 B: 32 x 40 B submission queue entries)
+//   [0x540..0x840)  XuCqe[32]    (768 B:  32 x 24 B completion queue entries)
+//   [0x880..0x1000) Arena        (1920 B: in-VMO zero-copy payload arena)
+// Supports both batched 1-syscall submission (`xuring_enter`) and dual-core
+// zero-syscall submission (`XURING_FLAG_SQPOLL` serviced asynchronously on the AP core).
+
+#core/mem
+#core/sync
+
+pub const XURING_MAGIC = 0x474E495255583031u64 // "01XURING"
+pub const XURING_VMAR_CTL_MAGIC = 0x52414D56474E5258u64 // "XRNGVMAR"
+pub const XURING_VERSION = u32(1)
+pub const XURING_MAX = 16
+pub const XURING_SQ_CAP = 32
+pub const XURING_CQ_CAP = 32
+
+pub const XURING_SQ_OFF = 64
+pub const XURING_CQ_OFF = 1344       // 64 + 32 * 40
+pub const XURING_VMAR_CTL_OFF = 2112 // 64B dedicated cache line [2112..2176) for 0-syscall VMAR bump
+pub const XURING_ARENA_OFF = 2176    // 64-byte aligned above 1344 + 32 * 24 + 64 = 2176
+pub const XURING_ARENA_END = 4096
+
+// XuRingHeader.flags / XU_SYS_RING_SETUP flags
+pub const XURING_FLAG_SQPOLL = u64(1)
+pub const XURING_FLAG_SQPOLL_ACTIVE = u64(2)
+pub const XURING_FLAG_REG_VMO = u64(4)
+
+// XuRing Submission Opcodes
+pub const XURING_OP_NOP = u8(1)
+pub const XURING_OP_CHAN_SEND = u8(2)
+pub const XURING_OP_CHAN_RECV = u8(3)
+pub const XURING_OP_CLOCK_NOW = u8(4)
+pub const XURING_OP_WAITSET_POLL = u8(5)
+pub const XURING_OP_BLK_READ = u8(6)
+pub const XURING_OP_BLK_WRITE = u8(7)
+pub const XURING_OP_VFS_READ = u8(8)
+pub const XURING_OP_NET_TCP = u8(9)
+pub const XURING_OP_UI_STEP = u8(10)
+pub const XURING_OP_VFS_WRITE = u8(11)
+pub const XURING_OP_TIMEOUT = u8(12)
+pub const XURING_OP_TIMEOUT_REMOVE = u8(13)
+pub const XURING_OP_CAP_CTL = u8(14)
+pub const XURING_OP_CONSOLE_WRITE = u8(15)
+
+// XURING_OP_TIMEOUT / XURING_OP_TIMEOUT_REMOVE flags in `sqe.pad0`
+pub const XURING_TIMEOUT_ABS = u16(1)
+pub const XURING_TIMEOUT_TICKS = u16(2)
+pub const XURING_TIMEOUT_REMOVE_ALL = u16(1)
+pub const XURING_TIMER_SLOTS = 8
+const XURING_DEFERRED_CQE = i64(-900000001)
+
+// XuSqe.flags
+pub const XURING_SQE_RING_BUF = u8(1) // `addr` is byte offset inside [XURING_ARENA_OFF, 4096) of the Ring VMO
+pub const XURING_SQE_VMO_IO = u8(2)   // `attach_h` is target VMO handle; `addr` is byte offset inside target VMO
+pub const XURING_SQE_IO_LINK = u8(4)  // Links SQEs and propagates output byte count into downstream `len`
+pub const XURING_SQE_HARD_LINK = u8(8) // Links SQEs in strict order (fail-fast) while preserving explicit downstream `len`
+pub const XURING_SQE_FIXED_VMO = u8(16) // Uses pre-registered `XuRingSlot.reg_vmo_id` with 0 HandleTable spinlocks
+
+// XURING_OP_VFS_READ / XURING_OP_VFS_WRITE metadata & directory sub-op bits in `sqe.arg0`
+pub const XURING_VFS_LISTDIR_BIT = u64(0x40000000)
+pub const XURING_VFS_STAT_BIT = u64(0x80000000)
+pub const XURING_VFS_UNLINK_BIT = u64(0x80000000)
+pub const XURING_VFS_MKDIR_BIT = u64(0x40000000)
+pub const XURING_VFS_NO_TRUNC_BIT = u64(0x20000000)
+pub const XURING_VFS_RENAME_BIT = u64(0x10000000)
+pub const XURING_VFS_OFF_MASK = u64(0x0FFFFFFF)
+
+// XURING_OP_NET_TCP / UDPv4 / DNS sub-opcodes (`sqe.arg0 & 0xFF`)
+pub const XURING_TCP_CLOSE = u8(0)
+pub const XURING_TCP_OPEN = u8(1)
+pub const XURING_TCP_READ = u8(2)
+pub const XURING_TCP_WRITE = u8(3)
+pub const XURING_TCP_HANDLE = u8(4)
+pub const XURING_TCP_LISTEN = u8(5)
+pub const XURING_TCP_ACCEPT = u8(6)
+pub const XURING_TCP_LISTEN_CLOSE = u8(7)
+pub const XURING_TCP_POLL = u8(8)
+pub const XURING_UDP_BIND = u8(9)
+pub const XURING_UDP_CLOSE = u8(10)
+pub const XURING_UDP_SENDTO = u8(11)
+pub const XURING_UDP_RECVFROM = u8(12)
+pub const XURING_DNS_RESOLVE = u8(13)
+pub const XURING_TCP_WRITEV = u8(14)
+
+// XURING_OP_UI_STEP sub-opcodes (`sqe.arg0 & 0xFF`)
+pub const XURING_UI_PRESENT = u8(0)
+pub const XURING_UI_INPUT_POLL = u8(1)
+
+// XURING_OP_CAP_CTL sub-opcodes (`sqe.arg0 & 0xFF`)
+pub const XURING_CAP_CLOSE = u8(0)
+pub const XURING_CAP_CLOSE_BATCH = u8(1)
+pub const XURING_CAP_DUP = u8(2)
+pub const XURING_CAP_CHAN_CREATE = u8(3)
+pub const XURING_CAP_VMO_READ = u8(4)
+pub const XURING_CAP_VMO_WRITE = u8(5)
+pub const XURING_CAP_VMO_CLONE_COW = u8(6)
+pub const XURING_CAP_VMO_CREATE = u8(7)
+pub const XURING_CAP_VMAR_REMAP = u8(8)
+pub const XURING_CAP_VMAR_FREE = u8(9)
+pub const XURING_CAP_VMO_MAP = u8(10)
+pub const XURING_CAP_PROC_EXIT = u8(11)
+
+@repr("C")
+pub struct XuRingHeader {
+    pub magic u64
+    pub version u32
+    pub sq_entries u32
+    pub cq_entries u32
+    pub sq_head u32
+    pub sq_tail u32
+    pub cq_head u32
+    pub cq_tail u32
+    pub pad0 u32
+    pub submitted u64
+    pub completed u64
+    pub flags u64
+}
+
+@repr("C")
+pub struct XuSqe {
+    pub opcode u8
+    pub flags u8
+    pub pad0 u16
+    pub handle i32
+    pub arg0 u64
+    pub addr u64
+    pub len u32
+    pub attach_h i32
+    pub user_data u64
+}
+
+@repr("C")
+pub struct XuCqe {
+    pub user_data u64
+    pub res i64
+    pub aux u64
+}
+
+@repr("C")
+pub struct XuRingVmarCtl {
+    pub magic u64
+    pub vmar_cur u64
+    pub vmar_end u64
+    pub vmar_base u64
+    pub alloc_hits u64
+    pub inplace_syncs u64
+    pub pad0 u64
+    pub pad1 u64
+}
+
+static_assert(sizeof(XuRingHeader) == 64 && sizeof(XuSqe) == 40 && sizeof(XuCqe) == 24 && sizeof(XuRingVmarCtl) == 64, "XuRing ABI layout mismatch")
+
+struct XuRingTimer {
+    active u8
+    pad0 u8
+    pad1 u16
+    pad2 u32
+    deadline_tick u64
+    user_data u64
+}
+
+struct XuRingSlot {
+    active u8
+    sqpoll u8
+    busy u8
+    closing u8
+    sandboxed u8
+    reg_vmo_rights u8
+    reg_vmo_pages u16
+    refs u32
+    vmo_id u32
+    bound_ht_id u32
+    cap_mask u32
+    reg_vmo_id u32
+    timer_count u8
+    tpad0 u8
+    tpad1 u16
+    timers [XURING_TIMER_SLOTS]XuRingTimer
+}
+
+static $g_xuring_lock sync.IrqSpinlock
+static $g_xurings [XURING_MAX]XuRingSlot
+static $g_xuring_active_count u32 = u32(0)
+static $g_xuring_sqpoll_rings sync.AtomicU32
+static $g_xuring_sqpoll_completions sync.AtomicU64
+static $g_xuring_sqpoll_batches sync.AtomicU64
+static $g_xuring_fixed_vmo_hits sync.AtomicU64
+static $g_xuring_timer_fires sync.AtomicU64
+static $g_xuring_timer_cancels sync.AtomicU64
+static $g_xuring_cap_ops sync.AtomicU64
+static $g_xuring_console_bytes sync.AtomicU64
+
+pub fn xuring_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_xurings[0]) as *raw XuRingSlot) as *raw u8, u8(0), sizeof([XURING_MAX]XuRingSlot))
+        g_xuring_lock = sync.irq_spinlock_new()
+        g_xuring_active_count = u32(0)
+        g_xuring_sqpoll_rings = sync.atomic_u32_new(u32(0))
+        g_xuring_sqpoll_completions = sync.atomic_u64_new(u64(0))
+        g_xuring_sqpoll_batches = sync.atomic_u64_new(u64(0))
+        g_xuring_fixed_vmo_hits = sync.atomic_u64_new(u64(0))
+        g_xuring_timer_fires = sync.atomic_u64_new(u64(0))
+        g_xuring_timer_cancels = sync.atomic_u64_new(u64(0))
+        g_xuring_cap_ops = sync.atomic_u64_new(u64(0))
+        g_xuring_console_bytes = sync.atomic_u64_new(u64(0))
+    }
+}
+
+pub fn xuring_active_count() u32 {
+    unsafe {
+        _g := g_xuring_lock.acquire()
+        << g_xuring_active_count
+    }
+}
+
+pub fn xuring_sqpoll_completed_total() u64 {
+    unsafe {
+        << g_xuring_sqpoll_completions.load()
+    }
+}
+
+pub fn xuring_sqpoll_batches_total() u64 {
+    unsafe {
+        << g_xuring_sqpoll_batches.load()
+    }
+}
+
+pub fn xuring_fixed_vmo_total() u64 {
+    unsafe {
+        << g_xuring_fixed_vmo_hits.load()
+    }
+}
+
+pub fn xuring_timer_fires_total() u64 {
+    unsafe {
+        << g_xuring_timer_fires.load()
+    }
+}
+
+pub fn xuring_timer_cancels_total() u64 {
+    unsafe {
+        << g_xuring_timer_cancels.load()
+    }
+}
+
+pub fn xuring_cap_ops_total() u64 {
+    unsafe {
+        << g_xuring_cap_ops.load()
+    }
+}
+
+pub fn xuring_console_bytes_total() u64 {
+    unsafe {
+        << g_xuring_console_bytes.load()
+    }
+}
+
+pub fn xuring_retain_id(id u32) bool {
+    if id == u32(0) || id > u32(XURING_MAX) {
+        << false
+    }
+    idx := int(id) - 1
+    unsafe {
+        _g := g_xuring_lock.acquire()
+        if g_xurings[idx].active == u8(0) || g_xurings[idx].closing != u8(0) || g_xurings[idx].refs == u32(0) {
+            << false
+        }
+        g_xurings[idx].refs += u32(1)
+        << true
+    }
+}
+
+/// Disarms any SQPOLL rings bound to `ht_id` and waits for any in-flight AP worker pass to drain
+/// before `HandleTable.drop()` tears down handle entries.
+pub fn xuring_detach_ht(ht_id u32) {
+    if ht_id == u32(0) || !is_ready() {
+        <<
+    }
+    while true {
+        $still_busy := false
+        unsafe {
+            if true {
+                _g := g_xuring_lock.acquire()
+                $i := 0
+                while i < XURING_MAX {
+                    if g_xurings[i].active != u8(0) && g_xurings[i].bound_ht_id == ht_id {
+                        if g_xurings[i].sqpoll != u8(0) {
+                            g_xurings[i].sqpoll = u8(0)
+                            if g_xuring_sqpoll_rings.load() > u32(0) {
+                                _ := g_xuring_sqpoll_rings.fetch_sub(u32(1))
+                            }
+                        }
+                        g_xurings[i].bound_ht_id = u32(0)
+                        if g_xurings[i].busy != u8(0) {
+                            still_busy = true
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        if !still_busy {
+            <-
+        }
+        sync.compiler_fence()
+    }
+}
+
+pub fn xuring_release_id(id u32) {
+    if id == u32(0) || id > u32(XURING_MAX) {
+        <<
+    }
+    idx := int(id) - 1
+    $need_drain := false
+    unsafe {
+        if true {
+            _g := g_xuring_lock.acquire()
+            if g_xurings[idx].active == u8(0) {
+                <<
+            }
+            if g_xurings[idx].refs > u32(1) {
+                g_xurings[idx].refs -= u32(1)
+                <<
+            }
+            g_xurings[idx].closing = u8(1)
+            if g_xurings[idx].sqpoll != u8(0) {
+                g_xurings[idx].sqpoll = u8(0)
+                if g_xuring_sqpoll_rings.load() > u32(0) {
+                    _ := g_xuring_sqpoll_rings.fetch_sub(u32(1))
+                }
+            }
+            g_xurings[idx].bound_ht_id = u32(0)
+            need_drain = g_xurings[idx].busy != u8(0)
+        }
+    }
+    while need_drain {
+        sync.compiler_fence()
+        unsafe {
+            _g := g_xuring_lock.acquire()
+            need_drain = g_xurings[idx].busy != u8(0)
+        }
+    }
+    $vmo_to_rel := u32(0)
+    $reg_vmo_to_rel := u32(0)
+    unsafe {
+        if true {
+            _g := g_xuring_lock.acquire()
+            if g_xurings[idx].active != u8(0) {
+                vmo_to_rel = g_xurings[idx].vmo_id
+                reg_vmo_to_rel = g_xurings[idx].reg_vmo_id
+                mem.memset((($&g_xurings[idx]) as *raw XuRingSlot) as *raw u8, u8(0), sizeof(XuRingSlot))
+                if g_xuring_active_count > u32(0) {
+                    g_xuring_active_count -= u32(1)
+                }
+            }
+        }
+    }
+    if reg_vmo_to_rel != u32(0) {
+        vmo_release_id(reg_vmo_to_rel)
+    }
+    if vmo_to_rel != u32(0) {
+        vmo_release_id(vmo_to_rel)
+    }
+}
+
+/// Allocates a new XuRing backed by a 1-page shared VMO.
+/// Outputs `out_ring_id` (1 ref owned by caller) and `out_vmo_id` (1 extra VMO ref owned by caller for mapping).
+pub fn xuring_create_raw(out_ring_id *raw u32, out_vmo_id *raw u32) int {
+    if (out_ring_id as usize) == usize(0) || (out_vmo_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    $v := vmo_create(1)
+    if !v.is_valid() {
+        << KERR_NO_MEM
+    }
+    pa := v.page_pa(0)
+    if pa == u64(0) {
+        << KERR_NO_MEM
+    }
+    // Retain a second VMO ref so both the XuRingSlot and the caller's VMO handle hold independent ownership
+    $v_caller := v.clone_ref()
+    if !v_caller.is_valid() {
+        << KERR_NO_MEM
+    }
+
+    unsafe {
+        hdr := usize(pa) as *raw XuRingHeader
+        mem.memset(usize(pa) as *raw u8, u8(0), PAGE_BYTES)
+        (*hdr).magic = XURING_MAGIC
+        (*hdr).version = XURING_VERSION
+        (*hdr).sq_entries = u32(XURING_SQ_CAP)
+        (*hdr).cq_entries = u32(XURING_CQ_CAP)
+    }
+
+    $slot := -1
+    unsafe {
+        if true {
+            _g := g_xuring_lock.acquire()
+            $i := 0
+            while i < XURING_MAX {
+                if g_xurings[i].active == u8(0) {
+                    mem.memset((($&g_xurings[i]) as *raw XuRingSlot) as *raw u8, u8(0), sizeof(XuRingSlot))
+                    g_xurings[i].active = u8(1)
+                    if syscall_session_is_sandboxed() {
+                        g_xurings[i].sandboxed = u8(1)
+                    }
+                    g_xurings[i].refs = u32(1)
+                    g_xurings[i].vmo_id = v.into_raw()
+                    g_xurings[i].cap_mask = syscall_session_cap_mask()
+                    g_xuring_active_count += u32(1)
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+    }
+    if slot < 0 {
+        << KERR_NO_SPACE
+    }
+    unsafe {
+        *out_ring_id = u32(slot + 1)
+        *out_vmo_id = v_caller.into_raw()
+    }
+    << KERR_OK
+}
+
+pub fn xuring_vmo_pa(ring_id u32) u64 {
+    if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+        << u64(0)
+    }
+    idx := int(ring_id) - 1
+    $vid := u32(0)
+    unsafe {
+        if true {
+            _g := g_xuring_lock.acquire()
+            if g_xurings[idx].active == u8(0) || g_xurings[idx].closing != u8(0) {
+                << u64(0)
+            }
+            vid = g_xurings[idx].vmo_id
+        }
+    }
+    << vmo_page_pa_by_id(vid, 0)
+}
+
+/// Arms or disarms kernel-side SQPOLL (`XURING_FLAG_SQPOLL`) and optional pre-registered
+/// I/O VMO (`XURING_FLAG_REG_VMO`) on `ring_id` bound to `ht_id`.
+pub fn xuring_setup_ex(ring_id u32, ht_id u32, flags u64, reg_vmo_h int) int {
+    if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+        << KERR_BAD_HANDLE
+    }
+    allowed_mask := XURING_FLAG_SQPOLL | XURING_FLAG_REG_VMO
+    if (flags & (allowed_mask ^ 0xFFFFFFFFFFFFFFFFu64)) != u64(0) {
+        << KERR_INVALID_ARG
+    }
+    enable_sqpoll := (flags & XURING_FLAG_SQPOLL) != u64(0)
+    want_reg_vmo := (flags & XURING_FLAG_REG_VMO) != u64(0)
+    $new_reg_vid := u32(0)
+    $new_reg_pages := 0
+    $new_reg_rights := u8(0)
+    if enable_sqpoll || want_reg_vmo {
+        ht := handle_table_ref(ht_id)
+        if !ht.is_valid() {
+            << KERR_BAD_HANDLE
+        }
+        if want_reg_vmo {
+            $vk := OBJ_NONE
+            $rc_v := KERR_OK
+            unsafe {
+                rc_v = ht.resolve_full(reg_vmo_h, OBJ_VMO, RIGHT_READ,
+                                       ($&vk) as *raw u8, ($&new_reg_rights) as *raw u8, ($&new_reg_vid) as *raw u32)
+            }
+            if rc_v != KERR_OK {
+                << rc_v
+            }
+            new_reg_pages = vmo_page_count_by_id(new_reg_vid)
+            if new_reg_pages <= 0 || new_reg_pages > 65535 {
+                << KERR_INVALID_ARG
+            }
+            if !cap_retain_object(OBJ_VMO, new_reg_vid) {
+                << KERR_BAD_HANDLE
+            }
+        }
+    }
+    idx := int(ring_id) - 1
+    $vid := u32(0)
+    $old_reg_vid := u32(0)
+    $has_reg_after := false
+    while true {
+        $applied := false
+        $bad := false
+        unsafe {
+            if true {
+                _g := g_xuring_lock.acquire()
+                if g_xurings[idx].active == u8(0) || g_xurings[idx].closing != u8(0) {
+                    bad = true
+                } else if g_xurings[idx].busy == u8(0) {
+                    vid = g_xurings[idx].vmo_id
+                    if want_reg_vmo {
+                        old_reg_vid = g_xurings[idx].reg_vmo_id
+                        g_xurings[idx].reg_vmo_id = new_reg_vid
+                        g_xurings[idx].reg_vmo_rights = new_reg_rights
+                        g_xurings[idx].reg_vmo_pages = u16(new_reg_pages)
+                    } else if !enable_sqpoll {
+                        old_reg_vid = g_xurings[idx].reg_vmo_id
+                        g_xurings[idx].reg_vmo_id = u32(0)
+                        g_xurings[idx].reg_vmo_rights = u8(0)
+                        g_xurings[idx].reg_vmo_pages = u16(0)
+                    }
+                    has_reg_after = g_xurings[idx].reg_vmo_id != u32(0)
+                    if enable_sqpoll {
+                        if g_xurings[idx].sqpoll == u8(0) {
+                            _ := g_xuring_sqpoll_rings.fetch_add(u32(1))
+                        }
+                        g_xurings[idx].sqpoll = u8(1)
+                        if syscall_session_is_sandboxed() {
+                            g_xurings[idx].sandboxed = u8(1)
+                        } else {
+                            g_xurings[idx].sandboxed = u8(0)
+                        }
+                        g_xurings[idx].cap_mask = syscall_session_cap_mask()
+                        g_xurings[idx].bound_ht_id = ht_id
+                    } else {
+                        if g_xurings[idx].sqpoll != u8(0) {
+                            g_xurings[idx].sqpoll = u8(0)
+                            if g_xuring_sqpoll_rings.load() > u32(0) {
+                                _ := g_xuring_sqpoll_rings.fetch_sub(u32(1))
+                            }
+                        }
+                        g_xurings[idx].bound_ht_id = u32(0)
+                    }
+                    applied = true
+                }
+            }
+        }
+        if bad {
+            if new_reg_vid != u32(0) {
+                vmo_release_id(new_reg_vid)
+            }
+            << KERR_BAD_HANDLE
+        }
+        if applied {
+            <-
+        }
+        sync.compiler_fence()
+    }
+    if old_reg_vid != u32(0) {
+        vmo_release_id(old_reg_vid)
+    }
+    pa := vmo_page_pa_by_id(vid, 0)
+    if pa != u64(0) {
+        unsafe {
+            hdr := usize(pa) as *raw XuRingHeader
+            $hfl := (*hdr).flags
+            if enable_sqpoll {
+                hfl = hfl | XURING_FLAG_SQPOLL | XURING_FLAG_SQPOLL_ACTIVE
+            } else {
+                hfl = hfl & ((XURING_FLAG_SQPOLL | XURING_FLAG_SQPOLL_ACTIVE) ^ 0xFFFFFFFFFFFFFFFFu64)
+            }
+            if has_reg_after {
+                hfl = hfl | XURING_FLAG_REG_VMO
+            } else {
+                hfl = hfl & (XURING_FLAG_REG_VMO ^ 0xFFFFFFFFFFFFFFFFu64)
+            }
+            (*hdr).flags = hfl
+            sync.fence(sync.ORDER_RELEASE)
+        }
+    }
+    << KERR_OK
+}
+
+pub fn xuring_setup(ring_id u32, ht_id u32, flags u64) int {
+    << xuring_setup_ex(ring_id, ht_id, flags, 0)
+}
+
+/// Queries readiness signals (`SIG_READABLE` when CQEs are queued, `SIG_WRITABLE` when SQ has space)
+/// for polymorphic `WaitSet` multiplexing.
+pub fn xuring_query_signals(ring_id u32, out_pending *raw u32) u32 {
+    pa := xuring_vmo_pa(ring_id)
+    if pa == u64(0) {
+        if (out_pending as usize) != usize(0) {
+            unsafe { *out_pending = u32(0) }
+        }
+        << u32(0)
+    }
+    unsafe {
+        hdr := usize(pa) as *raw XuRingHeader
+        if (*hdr).magic != XURING_MAGIC {
+            if (out_pending as usize) != usize(0) {
+                *out_pending = u32(0)
+            }
+            << u32(0)
+        }
+        cq_t := volatile_read((&(*hdr).cq_tail) as *raw u32)
+        cq_h := volatile_read((&(*hdr).cq_head) as *raw u32)
+        sq_t := volatile_read((&(*hdr).sq_tail) as *raw u32)
+        sq_h := volatile_read((&(*hdr).sq_head) as *raw u32)
+        sync.fence(sync.ORDER_ACQUIRE)
+        cq_pending := cq_t - cq_h
+        sq_inflight := sq_t - sq_h
+        if (out_pending as usize) != usize(0) {
+            *out_pending = cq_pending
+        }
+        $sigs := u32(0)
+        if cq_pending > u32(0) {
+            sigs = sigs | SIG_READABLE
+        }
+        if sq_inflight < u32(XURING_SQ_CAP) {
+            sigs = sigs | SIG_WRITABLE
+        }
+        << sigs
+    }
+}
+
+fn xuring_arena_slice_ok(off u64, len int) bool {
+    if len < 0 {
+        << false
+    }
+    if len == 0 {
+        << true
+    }
+    if off < u64(XURING_ARENA_OFF) || off >= u64(XURING_ARENA_END) {
+        << false
+    }
+    << u64(len) <= (u64(XURING_ARENA_END) - off)
+}
+
+fn xuring_resolve_io_vmo(ht &HandleTableRef, vmo_h int, byte_off u64, byte_len int, kernel_writes bool, out_vmo_id *raw u32) int {
+    if byte_len < 0 || (out_vmo_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    $need := RIGHT_READ
+    if kernel_writes {
+        need = RIGHT_WRITE
+    }
+    $vid := u32(0)
+    $rc := KERR_OK
+    unsafe {
+        rc = ht.resolve(vmo_h, OBJ_VMO, need, ($&vid) as *raw u32)
+    }
+    if rc != KERR_OK {
+        << rc
+    }
+    pages := vmo_page_count_by_id(vid)
+    if pages <= 0 {
+        << KERR_BAD_HANDLE
+    }
+    total_bytes := u64(pages) * u64(PAGE_BYTES)
+    if byte_off > total_bytes || u64(byte_len) > (total_bytes - byte_off) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        *out_vmo_id = vid
+    }
+    << KERR_OK
+}
+
+fn xuring_resolve_sqe_vmo(ring_id u32, sqe &XuSqe, ht &HandleTableRef, byte_len int, kernel_writes bool, out_vmo_id *raw u32) int {
+    if (sqe.flags & XURING_SQE_FIXED_VMO) != u8(0) {
+        if byte_len < 0 || (out_vmo_id as usize) == usize(0) {
+            << KERR_INVALID_ARG
+        }
+        if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+            << KERR_BAD_HANDLE
+        }
+        ridx := int(ring_id) - 1
+        $vid := u32(0)
+        $vpages := 0
+        $vrights := u8(0)
+        unsafe {
+            vid = g_xurings[ridx].reg_vmo_id
+            vpages = int(g_xurings[ridx].reg_vmo_pages)
+            vrights = g_xurings[ridx].reg_vmo_rights
+        }
+        if vid == u32(0) || vpages <= 0 {
+            << KERR_BAD_HANDLE
+        }
+        $need := RIGHT_READ
+        if kernel_writes {
+            need = RIGHT_WRITE
+        }
+        if (vrights & need) != need {
+            << KERR_ACCESS_DENIED
+        }
+        total_bytes := u64(vpages) * u64(PAGE_BYTES)
+        if sqe.addr > total_bytes || u64(byte_len) > (total_bytes - sqe.addr) {
+            << KERR_INVALID_ARG
+        }
+        unsafe {
+            _ := g_xuring_fixed_vmo_hits.fetch_add(u64(1))
+            *out_vmo_id = vid
+        }
+        << KERR_OK
+    }
+    << xuring_resolve_io_vmo(ht, int(sqe.attach_h), sqe.addr, byte_len, kernel_writes, out_vmo_id)
+}
+
+fn xuring_exec_blk_io(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, phys_only bool, is_write bool) i64 {
+    if !phys_only && syscall_session_is_sandboxed() {
+        if is_write {
+            if !syscall_session_has_cap(XAPP_CAP_VFS_TMP_RW) {
+                << i64(KERR_ACCESS_DENIED)
+            }
+        } else {
+            if !syscall_session_has_cap(XAPP_CAP_VFS_RO) {
+                << i64(KERR_ACCESS_DENIED)
+            }
+        }
+    }
+    len := int(sqe.len)
+    if len <= 0 || (len & 511) != 0 || len > 1048576 {
+        << i64(KERR_INVALID_ARG)
+    }
+    sector0 := sqe.arg0
+    if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+        if (sqe.addr & u64(511)) != u64(0) {
+            << i64(KERR_INVALID_ARG)
+        }
+        $vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, len, !is_write, ($&vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $done := 0
+        while done < len {
+            cur_off := sqe.addr + u64(done)
+            pidx := int(cur_off / u64(PAGE_BYTES))
+            poff := int(cur_off & u64(PAGE_BYTES - 1))
+            $pa := u64(0)
+            if !is_write {
+                pa = vmo_ensure_unique_page(vid, pidx)
+            } else {
+                pa = vmo_page_pa_by_id(vid, pidx)
+            }
+            if pa == u64(0) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $chunk := PAGE_BYTES - poff
+            if chunk > len - done {
+                chunk = len - done
+            }
+            brc := hal_blk_io(is_write, sector0 + u64(done / 512), usize(pa + u64(poff)) as *raw u8, chunk)
+            if brc < 0 {
+                << i64(brc)
+            }
+            done += chunk
+        }
+        << i64(done)
+    }
+    if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+        if !xuring_arena_slice_ok(sqe.addr, len) {
+            << i64(KERR_BAD_ADDRESS)
+        }
+        << i64(hal_blk_io(is_write, sector0, usize(ring_pa + sqe.addr) as *raw u8, len))
+    }
+    if phys_only {
+        << i64(KERR_INVALID_ARG)
+    }
+    $sbuf := [512]u8{}
+    $done := 0
+    while done < len {
+        if is_write {
+            unsafe {
+                if !hal_copy_from_user(($&sbuf[0]) as *raw u8, sqe.addr + u64(done), usize(512)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        brc := hal_blk_io(is_write, sector0 + u64(done / 512), ($&sbuf[0]) as *raw u8, 512)
+        if brc < 0 {
+            << i64(brc)
+        }
+        if !is_write {
+            unsafe {
+                if !hal_copy_to_user(sqe.addr + u64(done), ($&sbuf[0]) as *raw u8, usize(512)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        done += 512
+    }
+    << i64(done)
+}
+
+fn xuring_exec_vfs_read(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, phys_only bool, eff_sandboxed bool, eff_caps u32) i64 {
+    if eff_sandboxed && (eff_caps & XAPP_CAP_VFS_RO) == u32(0) {
+        _ := syscall_session_has_cap(XAPP_CAP_VFS_RO)
+        << i64(KERR_ACCESS_DENIED)
+    }
+    plen := int(sqe.pad0)
+    p_off := u64(int(sqe.handle))
+    if plen <= 0 || plen > 104 || !xuring_arena_slice_ok(p_off, plen) {
+        << i64(KERR_INVALID_ARG)
+    }
+    $kpath := [112]u8{}
+    unsafe {
+        mem.memcpy(($&kpath[0]) as *raw u8, usize(ring_pa + p_off) as *raw u8, plen)
+        kpath[plen] = u8(0)
+    }
+    is_listdir := (sqe.arg0 & XURING_VFS_LISTDIR_BIT) != u64(0)
+    file_off := int(sqe.arg0 & u64(0x3FFFFFFF))
+    max_len := int(sqe.len)
+    if max_len < 0 || max_len > 8388608 {
+        << i64(KERR_INVALID_ARG)
+    }
+    if max_len == 0 {
+        if (sqe.arg0 & XURING_VFS_STAT_BIT) != u64(0) {
+            << i64(hal_vfs_read_at(($&kpath[0]) as *raw u8, plen, -2147483648, 0 as *raw u8, 0))
+        }
+        << i64(0)
+    }
+    if is_listdir {
+        $ld_max := max_len
+        if ld_max > PAGE_BYTES {
+            ld_max = PAGE_BYTES
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe {
+                rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, ld_max, true, ($&vid) as *raw u32)
+            }
+            if rc != KERR_OK {
+                << i64(rc)
+            }
+            pidx := int(sqe.addr / u64(PAGE_BYTES))
+            poff := int(sqe.addr & u64(PAGE_BYTES - 1))
+            pa := vmo_ensure_unique_page(vid, pidx)
+            if pa == u64(0) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $chunk := PAGE_BYTES - poff
+            if chunk > ld_max {
+                chunk = ld_max
+            }
+            << i64(hal_vfs_read_at(($&kpath[0]) as *raw u8, plen, 1073741824, usize(pa + u64(poff)) as *raw u8, chunk))
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, ld_max) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            << i64(hal_vfs_read_at(($&kpath[0]) as *raw u8, plen, 1073741824, usize(ring_pa + sqe.addr) as *raw u8, ld_max))
+        }
+        << i64(KERR_INVALID_ARG)
+    }
+    if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+        $vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, max_len, true, ($&vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $done := 0
+        while done < max_len {
+            cur_off := sqe.addr + u64(done)
+            pidx := int(cur_off / u64(PAGE_BYTES))
+            poff := int(cur_off & u64(PAGE_BYTES - 1))
+            pa := vmo_ensure_unique_page(vid, pidx)
+            if pa == u64(0) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $chunk := PAGE_BYTES - poff
+            if chunk > max_len - done {
+                chunk = max_len - done
+            }
+            got := hal_vfs_read_at(($&kpath[0]) as *raw u8, plen, file_off + done, usize(pa + u64(poff)) as *raw u8, chunk)
+            if got < 0 {
+                if done > 0 { <- }
+                << i64(got)
+            }
+            done += got
+            if got < chunk {
+                <-
+            }
+        }
+        << i64(done)
+    }
+    if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+        if !xuring_arena_slice_ok(sqe.addr, max_len) {
+            << i64(KERR_BAD_ADDRESS)
+        }
+        << i64(hal_vfs_read_at(($&kpath[0]) as *raw u8, plen, file_off, usize(ring_pa + sqe.addr) as *raw u8, max_len))
+    }
+    if phys_only {
+        << i64(KERR_INVALID_ARG)
+    }
+    $fbuf := [512]u8{}
+    $done := 0
+    while done < max_len {
+        $chunk := max_len - done
+        if chunk > 512 { chunk = 512 }
+        got := hal_vfs_read_at(($&kpath[0]) as *raw u8, plen, file_off + done, ($&fbuf[0]) as *raw u8, chunk)
+        if got < 0 {
+            if done > 0 { <- }
+            << i64(got)
+        }
+        if got > 0 {
+            unsafe {
+                if !hal_copy_to_user(sqe.addr + u64(done), ($&fbuf[0]) as *raw u8, usize(got)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        done += got
+        if got < chunk {
+            <-
+        }
+    }
+    << i64(done)
+}
+
+fn xuring_exec_vfs_write(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, phys_only bool, eff_sandboxed bool, eff_caps u32) i64 {
+    plen := int(sqe.pad0)
+    p_off := u64(int(sqe.handle))
+    if plen <= 0 || plen > 104 || !xuring_arena_slice_ok(p_off, plen) {
+        << i64(KERR_INVALID_ARG)
+    }
+    $kpath := [112]u8{}
+    unsafe {
+        mem.memcpy(($&kpath[0]) as *raw u8, usize(ring_pa + p_off) as *raw u8, plen)
+        kpath[plen] = u8(0)
+    }
+    if eff_sandboxed {
+        if (eff_caps & XAPP_CAP_VFS_TMP_RW) == u32(0) {
+            _ := syscall_session_has_cap(XAPP_CAP_VFS_TMP_RW)
+            << i64(KERR_ACCESS_DENIED)
+        }
+        if plen <= 5 || kpath[0] != u8(47) || kpath[1] != u8(116) || kpath[2] != u8(109) || kpath[3] != u8(112) || kpath[4] != u8(47) {
+            << i64(KERR_ACCESS_DENIED)
+        }
+    }
+    raw_sub := sqe.arg0 & u64(0xFFFFFFFF)
+    is_unlink := (raw_sub & XURING_VFS_UNLINK_BIT) != u64(0)
+    is_mkdir := (raw_sub & XURING_VFS_MKDIR_BIT) != u64(0)
+    is_no_trunc := (raw_sub & XURING_VFS_NO_TRUNC_BIT) != u64(0)
+    is_rename := (raw_sub & XURING_VFS_RENAME_BIT) != u64(0)
+    file_off := int(raw_sub & XURING_VFS_OFF_MASK)
+    $nt_flag := 0
+    if is_no_trunc {
+        nt_flag = 536870912
+    }
+    wlen := int(sqe.len)
+    if wlen < 0 || wlen > 262144 {
+        << i64(KERR_INVALID_ARG)
+    }
+    if wlen == 0 {
+        if is_unlink {
+            if plen <= 5 || kpath[0] != u8(47) || kpath[1] != u8(116) || kpath[2] != u8(109) || kpath[3] != u8(112) || kpath[4] != u8(47) {
+                << i64(KERR_ACCESS_DENIED)
+            }
+            << i64(hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, -2147483648, 0 as *raw u8, 0))
+        }
+        if is_mkdir {
+            if plen <= 5 || kpath[0] != u8(47) || kpath[1] != u8(116) || kpath[2] != u8(109) || kpath[3] != u8(112) || kpath[4] != u8(47) {
+                << i64(KERR_ACCESS_DENIED)
+            }
+            << i64(hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, 1073741824, 0 as *raw u8, 0))
+        }
+        << i64(hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, nt_flag | file_off, 0 as *raw u8, 0))
+    }
+    if is_rename {
+        if plen <= 5 || kpath[0] != u8(47) || kpath[1] != u8(116) || kpath[2] != u8(109) || kpath[3] != u8(112) || kpath[4] != u8(47) {
+            << i64(KERR_ACCESS_DENIED)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) == u8(0) || wlen <= 5 || wlen > 63 || !xuring_arena_slice_ok(sqe.addr, wlen) {
+            << i64(KERR_INVALID_ARG)
+        }
+        << i64(hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, 268435456, usize(ring_pa + sqe.addr) as *raw u8, wlen))
+    }
+    if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+        $vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, wlen, false, ($&vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $done := 0
+        while done < wlen {
+            cur_off := sqe.addr + u64(done)
+            pidx := int(cur_off / u64(PAGE_BYTES))
+            poff := int(cur_off & u64(PAGE_BYTES - 1))
+            pa := vmo_page_pa_by_id(vid, pidx)
+            if pa == u64(0) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $chunk := PAGE_BYTES - poff
+            if chunk > wlen - done {
+                chunk = wlen - done
+            }
+            wrote := hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, nt_flag | (file_off + done), usize(pa + u64(poff)) as *raw u8, chunk)
+            if wrote < 0 {
+                if done > 0 { <- }
+                << i64(wrote)
+            }
+            done += wrote
+            if wrote < chunk { <- }
+        }
+        << i64(done)
+    }
+    if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+        if !xuring_arena_slice_ok(sqe.addr, wlen) {
+            << i64(KERR_BAD_ADDRESS)
+        }
+        << i64(hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, nt_flag | file_off, usize(ring_pa + sqe.addr) as *raw u8, wlen))
+    }
+    if phys_only {
+        << i64(KERR_INVALID_ARG)
+    }
+    $wbuf := [512]u8{}
+    $done := 0
+    while done < wlen {
+        $chunk := wlen - done
+        if chunk > 512 { chunk = 512 }
+        unsafe {
+            if !hal_copy_from_user(($&wbuf[0]) as *raw u8, sqe.addr + u64(done), usize(chunk)) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+        }
+        wrote := hal_vfs_write_at(($&kpath[0]) as *raw u8, plen, nt_flag | (file_off + done), ($&wbuf[0]) as *raw u8, chunk)
+        if wrote < 0 {
+            if done > 0 { <- }
+            << i64(wrote)
+        }
+        done += wrote
+        if wrote < chunk { <- }
+    }
+    << i64(done)
+}
+
+fn xuring_exec_net_tcp(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, out_aux *raw u64, phys_only bool, eff_caps u32) i64 {
+    if (eff_caps & XAPP_CAP_NET) == u32(0) {
+        if !phys_only { _ := syscall_session_has_cap(XAPP_CAP_NET) }
+        << i64(KERR_ACCESS_DENIED)
+    }
+    sub_op := u8(sqe.arg0 & u64(0xFF))
+    tcp_slot := u8((sqe.arg0 >> u64(8)) & u64(0x0F))
+    packed_op := (tcp_slot << u8(4)) | (sub_op & u8(0x0F))
+    if sub_op == XURING_TCP_CLOSE || sub_op == XURING_TCP_HANDLE || sub_op == XURING_TCP_LISTEN_CLOSE || sub_op == XURING_UDP_CLOSE {
+        << i64(hal_net_tcp_io(packed_op, 0 as *raw u8, 0, 0 as *raw u32))
+    }
+    len := int(sqe.len)
+    if sub_op == XURING_UDP_BIND {
+        port_u := len & 0xFFFF
+        $bind_u := u32(sqe.addr & u64(0xFFFFFFFF))
+        $ubrc := 0
+        unsafe {
+            ubrc = hal_net_tcp_io(packed_op, 0 as *raw u8, port_u, ($&bind_u) as *raw u32)
+            *out_aux = u64(bind_u)
+        }
+        << i64(ubrc)
+    }
+    if sub_op == XURING_TCP_LISTEN {
+        port := len & 0xFFFF
+        if port <= 0 || port > 65535 {
+            << i64(KERR_INVALID_ARG)
+        }
+        $bind_ip := u32(sqe.addr & u64(0xFFFFFFFF))
+        $lrc := 0
+        unsafe {
+            lrc = hal_net_tcp_io(packed_op, 0 as *raw u8, port, ($&bind_ip) as *raw u32)
+            *out_aux = u64(bind_ip)
+        }
+        << i64(lrc)
+    }
+    if sub_op == XURING_TCP_ACCEPT {
+        $peer_ip := u32(0)
+        $arc := 0
+        unsafe {
+            arc = hal_net_tcp_io(packed_op, 0 as *raw u8, 0, ($&peer_ip) as *raw u32)
+            *out_aux = u64(peer_ip)
+        }
+        << i64(arc)
+    }
+    if sub_op == XURING_TCP_POLL {
+        $aux_w := u32(0)
+        $prc := 0
+        unsafe {
+            prc = hal_net_tcp_io(packed_op, 0 as *raw u8, 0, ($&aux_w) as *raw u32)
+            *out_aux = u64(aux_w)
+        }
+        << i64(prc)
+    }
+    if sub_op == XURING_TCP_OPEN {
+        if len < 3 || len > 256 {
+            << i64(KERR_INVALID_ARG)
+        }
+        $hp := [260]u8{}
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, len) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            unsafe { mem.memcpy(($&hp[0]) as *raw u8, usize(ring_pa + sqe.addr) as *raw u8, len) }
+        } else if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, len, false, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            pidx := int(sqe.addr / u64(PAGE_BYTES))
+            poff := int(sqe.addr & u64(PAGE_BYTES - 1))
+            if poff + len > PAGE_BYTES { << i64(KERR_INVALID_ARG) }
+            pa := vmo_page_pa_by_id(vid, pidx)
+            if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+            unsafe { mem.memcpy(($&hp[0]) as *raw u8, usize(pa + u64(poff)) as *raw u8, len) }
+        } else if phys_only {
+            << i64(KERR_INVALID_ARG)
+        } else {
+            unsafe {
+                if !hal_copy_from_user(($&hp[0]) as *raw u8, sqe.addr, usize(len)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        $ip := u32(0)
+        $orc := 0
+        unsafe {
+            orc = hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_OPEN, ($&hp[0]) as *raw u8, len, ($&ip) as *raw u32)
+            *out_aux = u64(ip)
+        }
+        if orc < 0 {
+            << i64(KERR_IO_ERROR)
+        }
+        << i64(0)
+    }
+    if sub_op == XURING_TCP_READ {
+        if len <= 0 || len > 1048576 {
+            << i64(0)
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, len, true, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            $done := 0
+            while done < len {
+                cur_off := sqe.addr + u64(done)
+                pidx := int(cur_off / u64(PAGE_BYTES))
+                poff := int(cur_off & u64(PAGE_BYTES - 1))
+                pa := vmo_ensure_unique_page(vid, pidx)
+                if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+                $chunk := PAGE_BYTES - poff
+                if chunk > len - done { chunk = len - done }
+                got := hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_READ, usize(pa + u64(poff)) as *raw u8, chunk, 0 as *raw u32)
+                if got < 0 {
+                    if done > 0 { <- }
+                    << i64(got)
+                }
+                done += got
+                if got < chunk { <- }
+            }
+            << i64(done)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, len) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            << i64(hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_READ, usize(ring_pa + sqe.addr) as *raw u8, len, 0 as *raw u32))
+        }
+        if phys_only {
+            << i64(KERR_INVALID_ARG)
+        }
+        $nbuf := [512]u8{}
+        $done := 0
+        while done < len {
+            $chunk := len - done
+            if chunk > 512 { chunk = 512 }
+            got := hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_READ, ($&nbuf[0]) as *raw u8, chunk, 0 as *raw u32)
+            if got < 0 {
+                if done > 0 { <- }
+                << i64(got)
+            }
+            if got > 0 {
+                unsafe {
+                    if !hal_copy_to_user(sqe.addr + u64(done), ($&nbuf[0]) as *raw u8, usize(got)) {
+                        << i64(KERR_BAD_ADDRESS)
+                    }
+                }
+            }
+            done += got
+            if got < chunk { <- }
+        }
+        << i64(done)
+    }
+    if sub_op == XURING_TCP_WRITE {
+        if len <= 0 || len > 1048576 {
+            << i64(0)
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, len, false, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            $done := 0
+            while done < len {
+                cur_off := sqe.addr + u64(done)
+                pidx := int(cur_off / u64(PAGE_BYTES))
+                poff := int(cur_off & u64(PAGE_BYTES - 1))
+                pa := vmo_page_pa_by_id(vid, pidx)
+                if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+                $chunk := PAGE_BYTES - poff
+                if chunk > len - done { chunk = len - done }
+                wrote := hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_WRITE, usize(pa + u64(poff)) as *raw u8, chunk, 0 as *raw u32)
+                if wrote == KERR_WOULD_BLOCK {
+                    if done > 0 { <- }
+                    << i64(KERR_WOULD_BLOCK)
+                }
+                if wrote <= 0 {
+                    if done > 0 { <- }
+                    << i64(KERR_IO_ERROR)
+                }
+                done += wrote
+                if wrote < chunk { <- }
+            }
+            << i64(done)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, len) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            << i64(hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_WRITE, usize(ring_pa + sqe.addr) as *raw u8, len, 0 as *raw u32))
+        }
+        if phys_only {
+            << i64(KERR_INVALID_ARG)
+        }
+        $nbuf := [512]u8{}
+        $done := 0
+        while done < len {
+            $chunk := len - done
+            if chunk > 512 { chunk = 512 }
+            unsafe {
+                if !hal_copy_from_user(($&nbuf[0]) as *raw u8, sqe.addr + u64(done), usize(chunk)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+            wrote := hal_net_tcp_io((tcp_slot << u8(4)) | XURING_TCP_WRITE, ($&nbuf[0]) as *raw u8, chunk, 0 as *raw u32)
+            if wrote == KERR_WOULD_BLOCK {
+                if done > 0 { <- }
+                << i64(KERR_WOULD_BLOCK)
+            }
+            if wrote <= 0 {
+                if done > 0 { <- }
+                << i64(KERR_IO_ERROR)
+            }
+            done += wrote
+        }
+        << i64(done)
+    }
+    if sub_op == XURING_UDP_SENDTO {
+        if len < 6 || len > 1478 {
+            << i64(KERR_INVALID_ARG)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, len) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            << i64(hal_net_tcp_io(packed_op, usize(ring_pa + sqe.addr) as *raw u8, len, 0 as *raw u32))
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, len, false, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            pidx := int(sqe.addr / u64(PAGE_BYTES))
+            poff := int(sqe.addr & u64(PAGE_BYTES - 1))
+            if poff + len > PAGE_BYTES { << i64(KERR_INVALID_ARG) }
+            pa := vmo_page_pa_by_id(vid, pidx)
+            if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+            << i64(hal_net_tcp_io(packed_op, usize(pa + u64(poff)) as *raw u8, len, 0 as *raw u32))
+        }
+        if phys_only {
+            << i64(KERR_INVALID_ARG)
+        }
+        $ubuf := [1488]u8{}
+        unsafe {
+            if !hal_copy_from_user(($&ubuf[0]) as *raw u8, sqe.addr, usize(len)) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+        }
+        << i64(hal_net_tcp_io(packed_op, ($&ubuf[0]) as *raw u8, len, 0 as *raw u32))
+    }
+    if sub_op == XURING_UDP_RECVFROM {
+        if len < 6 || len > 1478 {
+            << i64(KERR_INVALID_ARG)
+        }
+        $upeer := u32(0)
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, len) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $grc := 0
+            unsafe {
+                grc = hal_net_tcp_io(packed_op, usize(ring_pa + sqe.addr) as *raw u8, len, ($&upeer) as *raw u32)
+                *out_aux = u64(upeer)
+            }
+            << i64(grc)
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, len, true, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            pidx := int(sqe.addr / u64(PAGE_BYTES))
+            poff := int(sqe.addr & u64(PAGE_BYTES - 1))
+            if poff + len > PAGE_BYTES { << i64(KERR_INVALID_ARG) }
+            pa := vmo_ensure_unique_page(vid, pidx)
+            if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+            $grc2 := 0
+            unsafe {
+                grc2 = hal_net_tcp_io(packed_op, usize(pa + u64(poff)) as *raw u8, len, ($&upeer) as *raw u32)
+                *out_aux = u64(upeer)
+            }
+            << i64(grc2)
+        }
+        if phys_only {
+            << i64(KERR_INVALID_ARG)
+        }
+        $rbuf := [1488]u8{}
+        $grc3 := 0
+        unsafe {
+            grc3 = hal_net_tcp_io(packed_op, ($&rbuf[0]) as *raw u8, len, ($&upeer) as *raw u32)
+            *out_aux = u64(upeer)
+            if grc3 >= 0 {
+                if !hal_copy_to_user(sqe.addr, ($&rbuf[0]) as *raw u8, usize(6 + grc3)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        << i64(grc3)
+    }
+    if sub_op == XURING_DNS_RESOLVE {
+        if len <= 0 || len > 120 {
+            << i64(KERR_INVALID_ARG)
+        }
+        $hname := [128]u8{}
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, len) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            unsafe { mem.memcpy(($&hname[0]) as *raw u8, usize(ring_pa + sqe.addr) as *raw u8, len) }
+        } else if phys_only {
+            << i64(KERR_INVALID_ARG)
+        } else {
+            unsafe {
+                if !hal_copy_from_user(($&hname[0]) as *raw u8, sqe.addr, usize(len)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        $resolved_ip := u32(0)
+        $drc := 0
+        unsafe {
+            drc = hal_net_tcp_io(packed_op, ($&hname[0]) as *raw u8, len, ($&resolved_ip) as *raw u32)
+            *out_aux = u64(resolved_ip)
+        }
+        << i64(drc)
+    }
+    if sub_op == XURING_TCP_WRITEV {
+        hdr_len := int(sqe.pad0)
+        hdr_off := u64(int(sqe.handle))
+        body_len := len
+        if hdr_len < 0 || hdr_len > 240 || body_len < 0 || body_len > 262144 || !xuring_arena_slice_ok(hdr_off, hdr_len) {
+            << i64(KERR_INVALID_ARG)
+        }
+        if hdr_len == 0 && body_len == 0 {
+            << i64(0)
+        }
+        write_op := (tcp_slot << u8(4)) | XURING_TCP_WRITE
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, body_len) || hdr_len + body_len > 1460 {
+                << i64(KERR_INVALID_ARG)
+            }
+            $cbuf := [1472]u8{}
+            unsafe {
+                if hdr_len > 0 {
+                    mem.memcpy(($&cbuf[0]) as *raw u8, usize(ring_pa + hdr_off) as *raw u8, hdr_len)
+                }
+                if body_len > 0 {
+                    mem.memcpy((($&cbuf[0]) as *raw u8) + hdr_len, usize(ring_pa + sqe.addr) as *raw u8, body_len)
+                }
+            }
+            << i64(hal_net_tcp_io(write_op, ($&cbuf[0]) as *raw u8, hdr_len + body_len, 0 as *raw u32))
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, body_len, false, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            if hdr_len + body_len <= 1460 {
+                $cbuf2 := [1472]u8{}
+                unsafe {
+                    if hdr_len > 0 {
+                        mem.memcpy(($&cbuf2[0]) as *raw u8, usize(ring_pa + hdr_off) as *raw u8, hdr_len)
+                    }
+                }
+                $copied_b := 0
+                while copied_b < body_len {
+                    cur_off := sqe.addr + u64(copied_b)
+                    pidx := int(cur_off / u64(PAGE_BYTES))
+                    poff := int(cur_off & u64(PAGE_BYTES - 1))
+                    pa := vmo_page_pa_by_id(vid, pidx)
+                    if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+                    $chunk := PAGE_BYTES - poff
+                    if chunk > body_len - copied_b { chunk = body_len - copied_b }
+                    unsafe {
+                        mem.memcpy((($&cbuf2[0]) as *raw u8) + hdr_len + copied_b, usize(pa + u64(poff)) as *raw u8, chunk)
+                    }
+                    copied_b += chunk
+                }
+                << i64(hal_net_tcp_io(write_op, ($&cbuf2[0]) as *raw u8, hdr_len + body_len, 0 as *raw u32))
+            }
+            $total_sent := 0
+            if hdr_len > 0 {
+                hw := hal_net_tcp_io(write_op, usize(ring_pa + hdr_off) as *raw u8, hdr_len, 0 as *raw u32)
+                if hw == KERR_WOULD_BLOCK { << i64(KERR_WOULD_BLOCK) }
+                if hw != hdr_len { << i64(KERR_IO_ERROR) }
+                total_sent += hw
+            }
+            $done_b := 0
+            while done_b < body_len {
+                cur_off := sqe.addr + u64(done_b)
+                pidx := int(cur_off / u64(PAGE_BYTES))
+                poff := int(cur_off & u64(PAGE_BYTES - 1))
+                pa := vmo_page_pa_by_id(vid, pidx)
+                if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+                $chunk := PAGE_BYTES - poff
+                if chunk > body_len - done_b { chunk = body_len - done_b }
+                bw := hal_net_tcp_io(write_op, usize(pa + u64(poff)) as *raw u8, chunk, 0 as *raw u32)
+                if bw <= 0 {
+                    if total_sent > 0 { <- }
+                    if bw == KERR_WOULD_BLOCK { << i64(KERR_WOULD_BLOCK) }
+                    << i64(KERR_IO_ERROR)
+                }
+                total_sent += bw
+                done_b += bw
+                if bw < chunk { <- }
+            }
+            << i64(total_sent)
+        }
+        << i64(KERR_INVALID_ARG)
+    }
+    << i64(KERR_NOT_SUPPORTED)
+}
+
+fn xuring_exec_ui_step(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, phys_only bool, eff_caps u32) i64 {
+    sub_op := u8(sqe.arg0 & u64(0xFF))
+    if sub_op == XURING_UI_PRESENT {
+        if (eff_caps & XAPP_CAP_DISPLAY) == u32(0) {
+            if !phys_only { _ := syscall_session_has_cap(XAPP_CAP_DISPLAY) }
+            << i64(KERR_ACCESS_DENIED)
+        }
+        y0 := (sqe.arg0 >> u64(16)) & u64(0xFFFF)
+        y1 := (sqe.arg0 >> u64(32)) & u64(0xFFFF)
+        << i64(hal_ui_step(XURING_UI_PRESENT, y0, y1, 0 as *raw u8, 0))
+    }
+    if sub_op == XURING_UI_INPUT_POLL {
+        if (eff_caps & XAPP_CAP_INPUT) == u32(0) {
+            if !phys_only { _ := syscall_session_has_cap(XAPP_CAP_INPUT) }
+            << i64(KERR_ACCESS_DENIED)
+        }
+        max_b := int(sqe.len)
+        if max_b <= 0 || max_b > 4096 {
+            << i64(0)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, max_b) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            << i64(hal_ui_step(XURING_UI_INPUT_POLL, u64(0), u64(0), usize(ring_pa + sqe.addr) as *raw u8, max_b))
+        }
+        if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $vid := u32(0)
+            $rc := KERR_OK
+            unsafe { rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, max_b, true, ($&vid) as *raw u32) }
+            if rc != KERR_OK { << i64(rc) }
+            pidx := int(sqe.addr / u64(PAGE_BYTES))
+            poff := int(sqe.addr & u64(PAGE_BYTES - 1))
+            if poff + max_b > PAGE_BYTES { << i64(KERR_INVALID_ARG) }
+            pa := vmo_ensure_unique_page(vid, pidx)
+            if pa == u64(0) { << i64(KERR_BAD_ADDRESS) }
+            << i64(hal_ui_step(XURING_UI_INPUT_POLL, u64(0), u64(0), usize(pa + u64(poff)) as *raw u8, max_b))
+        }
+        if phys_only {
+            << i64(KERR_INVALID_ARG)
+        }
+        $ibuf := [512]u8{}
+        $req := max_b
+        if req > 512 { req = 512 }
+        got := hal_ui_step(XURING_UI_INPUT_POLL, u64(0), u64(0), ($&ibuf[0]) as *raw u8, req)
+        if got > 0 {
+            unsafe {
+                if !hal_copy_to_user(sqe.addr, ($&ibuf[0]) as *raw u8, usize(got)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        << i64(got)
+    }
+    << i64(KERR_NOT_SUPPORTED)
+}
+
+fn xuring_is_protected_cap(ring_id u32, ht &HandleTableRef, h int) bool {
+    if h <= 0 || ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+        << false
+    }
+    ridx := int(ring_id) - 1
+    $ring_vid := u32(0)
+    $reg_vid := u32(0)
+    $oid := u32(0)
+    unsafe {
+        ring_vid = g_xurings[ridx].vmo_id
+        reg_vid = g_xurings[ridx].reg_vmo_id
+        if ht.resolve(h, OBJ_XURING, u8(0), ($&oid) as *raw u32) == KERR_OK && oid == ring_id {
+            << true
+        }
+        if ht.resolve(h, OBJ_VMO, u8(0), ($&oid) as *raw u32) == KERR_OK {
+            if oid == ring_vid || (reg_vid != u32(0) && oid == reg_vid) {
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, out_aux *raw u64) i64 {
+    sub_op := u8(sqe.arg0 & u64(0xFF))
+    if sub_op == XURING_CAP_CLOSE {
+        h := int(sqe.handle)
+        if xuring_is_protected_cap(ring_id, ht, h) {
+            << i64(KERR_BUSY)
+        }
+        rc := ht.close(h)
+        if rc == KERR_OK {
+            unsafe { _ := g_xuring_cap_ops.fetch_add(u64(1)) }
+        }
+        << i64(rc)
+    }
+    if sub_op == XURING_CAP_CLOSE_BATCH {
+        $hs := [4]int{
+            int(sqe.handle),
+            int(sqe.attach_h),
+            int(i32(u32(sqe.addr & u64(0xFFFFFFFF)))),
+            int(i32(u32((sqe.addr >> u64(32)) & u64(0xFFFFFFFF))))
+        }
+        $k := 0
+        while k < 4 {
+            if hs[k] > 0 && xuring_is_protected_cap(ring_id, ht, hs[k]) {
+                << i64(KERR_BUSY)
+            }
+            k += 1
+        }
+        $closed_cnt := 0
+        $closed_mask := u64(0)
+        $first_err := 0
+        k = 0
+        while k < 4 {
+            hk := hs[k]
+            if hk > 0 {
+                rc := ht.close(hk)
+                if rc == KERR_OK {
+                    closed_cnt += 1
+                    closed_mask = closed_mask | (u64(1) << u64(k))
+                } else if first_err == 0 {
+                    first_err = rc
+                }
+            }
+            k += 1
+        }
+        if closed_cnt > 0 {
+            unsafe { _ := g_xuring_cap_ops.fetch_add(u64(closed_cnt)) }
+        }
+        unsafe { *out_aux = closed_mask }
+        if closed_cnt == 0 && first_err < 0 {
+            << i64(first_err)
+        }
+        << i64(closed_cnt)
+    }
+    if sub_op == XURING_CAP_DUP {
+        new_rights := u8((sqe.arg0 >> u64(8)) & u64(0xFF))
+        nh := ht.dup_with_rights(int(sqe.handle), new_rights)
+        if nh >= 0 {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = u64(new_rights)
+            }
+        }
+        << i64(nh)
+    }
+    if sub_op == XURING_CAP_CHAN_CREATE {
+        $ea := u32(0)
+        $eb := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = chan_create_pair_raw(($&ea) as *raw u32, ($&eb) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        ha := ht.insert(OBJ_CHANNEL, ea, RIGHT_ALL)
+        if ha < 0 {
+            chan_release_ep(ea)
+            chan_release_ep(eb)
+            << i64(ha)
+        }
+        hb := ht.insert(OBJ_CHANNEL, eb, RIGHT_ALL)
+        if hb < 0 {
+            _ := ht.close(ha)
+            chan_release_ep(eb)
+            << i64(hb)
+        }
+        unsafe {
+            _ := g_xuring_cap_ops.fetch_add(u64(1))
+            *out_aux = u64(u32(ha)) | (u64(u32(hb)) << u64(32))
+        }
+        << i64(ha)
+    }
+    if sub_op == XURING_CAP_VMO_READ {
+        n := int(sqe.len)
+        if n < 0 || n > 262144 {
+            << i64(KERR_INVALID_ARG)
+        }
+        src_off := sqe.arg0 >> u64(8)
+        $src_vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = xuring_resolve_io_vmo(ht, int(sqe.handle), src_off, n, false, ($&src_vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        if n == 0 {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = u64(0)
+            }
+            << i64(0)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, n) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $done := 0
+            while done < n {
+                cur_src := src_off + u64(done)
+                spidx := int(cur_src / u64(PAGE_BYTES))
+                spoff := int(cur_src & u64(PAGE_BYTES - 1))
+                spa := vmo_page_pa_by_id(src_vid, spidx)
+                if spa == u64(0) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                $chunk := PAGE_BYTES - spoff
+                if chunk > n - done {
+                    chunk = n - done
+                }
+                unsafe {
+                    mem.memcpy(usize(ring_pa + sqe.addr + u64(done)) as *raw u8, usize(spa + u64(spoff)) as *raw u8, chunk)
+                }
+                done += chunk
+            }
+        } else if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $dst_vid := u32(0)
+            unsafe {
+                rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, n, true, ($&dst_vid) as *raw u32)
+            }
+            if rc != KERR_OK {
+                << i64(rc)
+            }
+            $done := 0
+            while done < n {
+                cur_src := src_off + u64(done)
+                cur_dst := sqe.addr + u64(done)
+                spidx := int(cur_src / u64(PAGE_BYTES))
+                spoff := int(cur_src & u64(PAGE_BYTES - 1))
+                dpidx := int(cur_dst / u64(PAGE_BYTES))
+                dpoff := int(cur_dst & u64(PAGE_BYTES - 1))
+                dpa := vmo_ensure_unique_page(dst_vid, dpidx)
+                spa := vmo_page_pa_by_id(src_vid, spidx)
+                if spa == u64(0) || dpa == u64(0) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                $chunk := PAGE_BYTES - spoff
+                if PAGE_BYTES - dpoff < chunk {
+                    chunk = PAGE_BYTES - dpoff
+                }
+                if chunk > n - done {
+                    chunk = n - done
+                }
+                unsafe {
+                    mem.memcpy(usize(dpa + u64(dpoff)) as *raw u8, usize(spa + u64(spoff)) as *raw u8, chunk)
+                }
+                done += chunk
+            }
+        } else {
+            << i64(KERR_INVALID_ARG)
+        }
+        unsafe {
+            _ := g_xuring_cap_ops.fetch_add(u64(1))
+            *out_aux = u64(n)
+        }
+        << i64(n)
+    }
+    if sub_op == XURING_CAP_VMO_WRITE {
+        n := int(sqe.len)
+        if n < 0 || n > 262144 {
+            << i64(KERR_INVALID_ARG)
+        }
+        dst_off := sqe.arg0 >> u64(8)
+        $dst_vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = xuring_resolve_io_vmo(ht, int(sqe.handle), dst_off, n, true, ($&dst_vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        if n == 0 {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = u64(0)
+            }
+            << i64(0)
+        }
+        if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, n) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $done := 0
+            while done < n {
+                cur_dst := dst_off + u64(done)
+                dpidx := int(cur_dst / u64(PAGE_BYTES))
+                dpoff := int(cur_dst & u64(PAGE_BYTES - 1))
+                dpa := vmo_ensure_unique_page(dst_vid, dpidx)
+                if dpa == u64(0) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                $chunk := PAGE_BYTES - dpoff
+                if chunk > n - done {
+                    chunk = n - done
+                }
+                unsafe {
+                    mem.memcpy(usize(dpa + u64(dpoff)) as *raw u8, usize(ring_pa + sqe.addr + u64(done)) as *raw u8, chunk)
+                }
+                done += chunk
+            }
+        } else if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+            $src_vid := u32(0)
+            unsafe {
+                rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, n, false, ($&src_vid) as *raw u32)
+            }
+            if rc != KERR_OK {
+                << i64(rc)
+            }
+            $done := 0
+            while done < n {
+                cur_src := sqe.addr + u64(done)
+                cur_dst := dst_off + u64(done)
+                spidx := int(cur_src / u64(PAGE_BYTES))
+                spoff := int(cur_src & u64(PAGE_BYTES - 1))
+                dpidx := int(cur_dst / u64(PAGE_BYTES))
+                dpoff := int(cur_dst & u64(PAGE_BYTES - 1))
+                dpa := vmo_ensure_unique_page(dst_vid, dpidx)
+                spa := vmo_page_pa_by_id(src_vid, spidx)
+                if spa == u64(0) || dpa == u64(0) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                $chunk := PAGE_BYTES - spoff
+                if PAGE_BYTES - dpoff < chunk {
+                    chunk = PAGE_BYTES - dpoff
+                }
+                if chunk > n - done {
+                    chunk = n - done
+                }
+                unsafe {
+                    mem.memcpy(usize(dpa + u64(dpoff)) as *raw u8, usize(spa + u64(spoff)) as *raw u8, chunk)
+                }
+                done += chunk
+            }
+        } else {
+            << i64(KERR_INVALID_ARG)
+        }
+        unsafe {
+            _ := g_xuring_cap_ops.fetch_add(u64(1))
+            *out_aux = u64(n)
+        }
+        << i64(n)
+    }
+    if sub_op == XURING_CAP_VMO_CLONE_COW {
+        $vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(sqe.handle), OBJ_VMO, RIGHT_READ, ($&vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        vref := vmo_ref(vid)
+        $cloned := vref.clone_cow()
+        if !cloned.is_valid() {
+            << i64(KERR_NO_MEM)
+        }
+        raw_cid := cloned.into_raw()
+        nh := ht.insert(OBJ_VMO, raw_cid, RIGHT_ALL)
+        if nh < 0 {
+            vmo_release_id(raw_cid)
+            << i64(nh)
+        }
+        unsafe {
+            _ := g_xuring_cap_ops.fetch_add(u64(1))
+            *out_aux = u64(raw_cid)
+        }
+        << i64(nh)
+    }
+    if sub_op == XURING_CAP_VMO_CREATE {
+        pages := int((sqe.arg0 >> u64(8)) & u64(0xFFFF))
+        n := int(sqe.len)
+        if pages <= 0 || pages > 64 || n < 0 || n > pages * PAGE_BYTES {
+            << i64(KERR_INVALID_ARG)
+        }
+        $src_vid := u32(0)
+        $seed_ring := false
+        $seed_vmo := false
+        if n > 0 {
+            if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+                if !xuring_arena_slice_ok(sqe.addr, n) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                seed_ring = true
+            } else if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+                $rc := KERR_OK
+                unsafe {
+                    rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, n, false, ($&src_vid) as *raw u32)
+                }
+                if rc != KERR_OK {
+                    << i64(rc)
+                }
+                seed_vmo = true
+            } else {
+                << i64(KERR_INVALID_ARG)
+            }
+        }
+        $v := vmo_create(pages)
+        if !v.is_valid() {
+            << i64(KERR_NO_MEM)
+        }
+        raw_vid := v.into_raw()
+        if seed_ring {
+            $done := 0
+            while done < n {
+                dpidx := done / PAGE_BYTES
+                dpoff := done & (PAGE_BYTES - 1)
+                dpa := vmo_page_pa_by_id(raw_vid, dpidx)
+                if dpa == u64(0) {
+                    vmo_release_id(raw_vid)
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                $chunk := PAGE_BYTES - dpoff
+                if chunk > n - done {
+                    chunk = n - done
+                }
+                unsafe {
+                    mem.memcpy(usize(dpa + u64(dpoff)) as *raw u8, usize(ring_pa + sqe.addr + u64(done)) as *raw u8, chunk)
+                }
+                done += chunk
+            }
+        } else if seed_vmo {
+            $done := 0
+            while done < n {
+                cur_src := sqe.addr + u64(done)
+                spidx := int(cur_src / u64(PAGE_BYTES))
+                spoff := int(cur_src & u64(PAGE_BYTES - 1))
+                dpidx := done / PAGE_BYTES
+                dpoff := done & (PAGE_BYTES - 1)
+                spa := vmo_page_pa_by_id(src_vid, spidx)
+                dpa := vmo_page_pa_by_id(raw_vid, dpidx)
+                if spa == u64(0) || dpa == u64(0) {
+                    vmo_release_id(raw_vid)
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                $chunk := PAGE_BYTES - spoff
+                if PAGE_BYTES - dpoff < chunk {
+                    chunk = PAGE_BYTES - dpoff
+                }
+                if chunk > n - done {
+                    chunk = n - done
+                }
+                unsafe {
+                    mem.memcpy(usize(dpa + u64(dpoff)) as *raw u8, usize(spa + u64(spoff)) as *raw u8, chunk)
+                }
+                done += chunk
+            }
+        }
+        nh := ht.insert(OBJ_VMO, raw_vid, RIGHT_ALL)
+        if nh < 0 {
+            vmo_release_id(raw_vid)
+            << i64(nh)
+        }
+        unsafe {
+            _ := g_xuring_cap_ops.fetch_add(u64(1))
+            *out_aux = u64(raw_vid)
+        }
+        << i64(nh)
+    }
+    if sub_op == XURING_CAP_VMAR_REMAP {
+        old_len := u64(sqe.len)
+        new_len := u64(u32(sqe.attach_h))
+        if sqe.addr < u64(4096) || old_len == u64(0) || new_len == u64(0) || old_len > u64(268435456) || new_len > u64(268435456) {
+            << i64(KERR_INVALID_ARG)
+        }
+        res := hal_vmar_ctl(XURING_CAP_VMAR_REMAP, sqe.addr, old_len, new_len)
+        if res > i64(4096) {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = new_len
+            }
+        }
+        << res
+    }
+    if sub_op == XURING_CAP_VMAR_FREE {
+        byte_len := u64(sqe.len)
+        if sqe.addr < u64(4096) || byte_len == u64(0) || byte_len > u64(268435456) {
+            << i64(KERR_INVALID_ARG)
+        }
+        res := hal_vmar_ctl(XURING_CAP_VMAR_FREE, sqe.addr, byte_len, u64(0))
+        if res == i64(0) {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = byte_len
+            }
+        }
+        << res
+    }
+    if sub_op == XURING_CAP_VMO_MAP {
+        rights := u8((sqe.arg0 >> u64(8)) & u64(0xFF))
+        if (rights & RIGHT_MAP) == u8(0) {
+            << i64(KERR_ACCESS_DENIED)
+        }
+        start_page := int(sqe.addr)
+        page_count := int(sqe.len)
+        if start_page < 0 || page_count <= 0 || start_page + page_count > VMO_MAX_PAGES {
+            << i64(KERR_INVALID_ARG)
+        }
+        req_w := (rights & RIGHT_WRITE) != u8(0)
+        $need := RIGHT_MAP | RIGHT_READ
+        if req_w {
+            need = need | RIGHT_WRITE
+        }
+        $vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(sqe.handle), OBJ_VMO, need, ($&vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        if start_page + page_count > vmo_page_count_by_id(vid) {
+            << i64(KERR_INVALID_ARG)
+        }
+        packed_a0 := u64(vid) | (u64(rights) << u64(32))
+        res := hal_vmar_ctl(XURING_CAP_VMO_MAP, packed_a0, u64(start_page), u64(page_count))
+        if res > i64(4096) {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = u64(page_count) * u64(PAGE_BYTES)
+            }
+        }
+        << res
+    }
+    if sub_op == XURING_CAP_PROC_EXIT {
+        res := hal_vmar_ctl(XURING_CAP_PROC_EXIT, sqe.addr, u64(0), u64(0))
+        if res == i64(0) {
+            unsafe {
+                _ := g_xuring_cap_ops.fetch_add(u64(1))
+                *out_aux = sqe.addr
+            }
+        }
+        << res
+    }
+    << i64(KERR_NOT_SUPPORTED)
+}
+
+fn xuring_exec_console_write(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, out_aux *raw u64, phys_only bool) i64 {
+    fd := int(sqe.handle)
+    if fd != 1 && fd != 2 {
+        << i64(KERR_BAD_HANDLE)
+    }
+    n := int(sqe.len)
+    if n < 0 || n > 65536 {
+        << i64(KERR_INVALID_ARG)
+    }
+    if n == 0 {
+        unsafe { *out_aux = u64(fd) }
+        << i64(0)
+    }
+    if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+        if !xuring_arena_slice_ok(sqe.addr, n) {
+            << i64(KERR_BAD_ADDRESS)
+        }
+        hal_log_buf(usize(ring_pa + sqe.addr) as *raw u8, n)
+    } else if (sqe.flags & XURING_SQE_VMO_IO) != u8(0) {
+        $src_vid := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = xuring_resolve_sqe_vmo(ring_id, sqe, ht, n, false, ($&src_vid) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $done := 0
+        while done < n {
+            cur_src := sqe.addr + u64(done)
+            spidx := int(cur_src / u64(PAGE_BYTES))
+            spoff := int(cur_src & u64(PAGE_BYTES - 1))
+            spa := vmo_page_pa_by_id(src_vid, spidx)
+            if spa == u64(0) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            $chunk := PAGE_BYTES - spoff
+            if chunk > n - done {
+                chunk = n - done
+            }
+            hal_log_buf(usize(spa + u64(spoff)) as *raw u8, chunk)
+            done += chunk
+        }
+    } else if !phys_only {
+        $cbuf := [256]u8{}
+        $done := 0
+        while done < n {
+            $chunk := n - done
+            if chunk > 256 {
+                chunk = 256
+            }
+            unsafe {
+                if !hal_copy_from_user(($&cbuf[0]) as *raw u8, sqe.addr + u64(done), usize(chunk)) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                hal_log_buf(($&cbuf[0]) as *raw u8, chunk)
+            }
+            done += chunk
+        }
+    } else {
+        << i64(KERR_INVALID_ARG)
+    }
+    unsafe {
+        _ := g_xuring_console_bytes.fetch_add(u64(n))
+        *out_aux = u64(fd)
+    }
+    << i64(n)
+}
+
+fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, out_aux *raw u64, phys_only bool, eff_sandboxed bool, eff_caps u32, batch_now u64) i64 {
+    unsafe {
+        *out_aux = u64(0)
+    }
+    op := sqe.opcode
+    if op == XURING_OP_NOP {
+        unsafe { *out_aux = sqe.arg0 }
+        << i64(0)
+    }
+    if op == XURING_OP_CLOCK_NOW {
+        << i64(hal_ticks())
+    }
+    if op == XURING_OP_TIMEOUT {
+        if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+            << i64(KERR_BAD_HANDLE)
+        }
+        $now_t := batch_now
+        if (sqe.pad0 & XURING_TIMEOUT_ABS) != u16(0) || now_t == u64(0) {
+            now_t = hal_ticks()
+        }
+        $dl_t := now_t
+        if (sqe.pad0 & XURING_TIMEOUT_TICKS) != u16(0) {
+            if (sqe.pad0 & XURING_TIMEOUT_ABS) != u16(0) {
+                dl_t = sqe.arg0
+            } else {
+                dl_t = now_t + sqe.arg0
+            }
+        } else {
+            $t_ms := u64(0)
+            if sqe.arg0 > u64(0) {
+                t_ms = (sqe.arg0 + u64(999999)) / u64(1000000)
+                if t_ms == u64(0) { t_ms = u64(1) }
+            }
+            if (sqe.pad0 & XURING_TIMEOUT_ABS) != u16(0) {
+                dl_t = t_ms
+            } else {
+                dl_t = now_t + t_ms
+            }
+        }
+        if now_t >= dl_t {
+            unsafe {
+                _ := g_xuring_timer_fires.fetch_add(u64(1))
+                *out_aux = now_t
+            }
+            << i64(0)
+        }
+        ridx := int(ring_id) - 1
+        unsafe {
+            if int(g_xurings[ridx].timer_count) >= XURING_TIMER_SLOTS {
+                << i64(KERR_NO_SPACE)
+            }
+            $ti := 0
+            while ti < XURING_TIMER_SLOTS {
+                if g_xurings[ridx].timers[ti].active == u8(0) {
+                    g_xurings[ridx].timers[ti].active = u8(1)
+                    g_xurings[ridx].timers[ti].deadline_tick = dl_t
+                    g_xurings[ridx].timers[ti].user_data = sqe.user_data
+                    g_xurings[ridx].timer_count += u8(1)
+                    << XURING_DEFERRED_CQE
+                }
+                ti += 1
+            }
+        }
+        << i64(KERR_NO_SPACE)
+    }
+    if op == XURING_OP_CHAN_SEND {
+        len := int(sqe.len)
+        if len < 0 || len > CHAN_INLINE_MAX {
+            << i64(KERR_INVALID_ARG)
+        }
+        $ep_id := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(sqe.handle), OBJ_CHANNEL, RIGHT_WRITE, ($&ep_id) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $cap_kind := OBJ_NONE
+        $cap_rights := u8(0)
+        $cap_obj := u32(0)
+        if sqe.attach_h > i32(0) {
+            unsafe {
+                rc2 := ht.resolve_full(int(sqe.attach_h), OBJ_NONE, RIGHT_TRANSFER,
+                                       ($&cap_kind) as *raw u8, ($&cap_rights) as *raw u8, ($&cap_obj) as *raw u32)
+                if rc2 != KERR_OK {
+                    << i64(rc2)
+                }
+            }
+        }
+        $kbuf := [128]u8{}
+        $src_ptr := 0 as *raw u8
+        if len > 0 {
+            if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+                if !xuring_arena_slice_ok(sqe.addr, len) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                src_ptr = usize(ring_pa + sqe.addr) as *raw u8
+            } else if phys_only {
+                << i64(KERR_INVALID_ARG)
+            } else {
+                unsafe {
+                    if !hal_copy_from_user(($&kbuf[0]) as *raw u8, sqe.addr, usize(len)) {
+                        << i64(KERR_BAD_ADDRESS)
+                    }
+                    src_ptr = ($&kbuf[0]) as *raw u8
+                }
+            }
+        }
+        if cap_kind != OBJ_NONE && cap_obj != u32(0) {
+            if !cap_retain_object(cap_kind, cap_obj) {
+                << i64(KERR_BAD_HANDLE)
+            }
+        }
+        send_rc := chan_send_cap_raw(ep_id, u32(sqe.arg0), src_ptr, len, cap_kind, cap_rights, cap_obj)
+        if send_rc != KERR_OK {
+            if cap_kind != OBJ_NONE && cap_obj != u32(0) {
+                cap_release_object(cap_kind, cap_obj)
+            }
+            << i64(send_rc)
+        }
+        << i64(len)
+    }
+
+    if op == XURING_OP_CHAN_RECV {
+        cap := int(sqe.len)
+        if cap < 0 || cap > CHAN_INLINE_MAX {
+            << i64(KERR_INVALID_ARG)
+        }
+        $ep_id := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(sqe.handle), OBJ_CHANNEL, RIGHT_READ, ($&ep_id) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $dst_ring := false
+        if cap > 0 && (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+            if !xuring_arena_slice_ok(sqe.addr, cap) {
+                << i64(KERR_BAD_ADDRESS)
+            }
+            dst_ring = true
+        } else if cap > 0 && phys_only {
+            << i64(KERR_INVALID_ARG)
+        }
+        $kbuf := [128]u8{}
+        $rx_tag := u32(0)
+        $rx_len := 0
+        $rx_kind := OBJ_NONE
+        $rx_rights := u8(0)
+        $rx_obj := u32(0)
+        $out_ptr := 0 as *raw u8
+        unsafe {
+            if dst_ring {
+                out_ptr = usize(ring_pa + sqe.addr) as *raw u8
+            } else {
+                out_ptr = ($&kbuf[0]) as *raw u8
+            }
+            rc = chan_recv_cap_raw(ep_id, ($&rx_tag) as *raw u32, out_ptr, cap, ($&rx_len) as *raw int,
+                                   ($&rx_kind) as *raw u8, ($&rx_rights) as *raw u8, ($&rx_obj) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        $new_h := 0
+        if rx_kind != OBJ_NONE && rx_obj != u32(0) {
+            new_h = ht.insert(rx_kind, rx_obj, rx_rights)
+            if new_h < 0 {
+                cap_release_object(rx_kind, rx_obj)
+                << i64(new_h)
+            }
+        }
+        if rx_len > 0 && !dst_ring {
+            unsafe {
+                if !hal_copy_to_user(sqe.addr, ($&kbuf[0]) as *raw u8, usize(rx_len)) {
+                    if new_h > 0 {
+                        _ := ht.close(new_h)
+                    }
+                    << i64(KERR_BAD_ADDRESS)
+                }
+            }
+        }
+        unsafe {
+            *out_aux = u64(rx_tag) | (u64(u32(new_h)) << u64(32))
+        }
+        << i64(rx_len)
+    }
+
+    if op == XURING_OP_WAITSET_POLL {
+        max_ev := int(sqe.arg0)
+        if max_ev <= 0 || max_ev > 16 {
+            << i64(KERR_INVALID_ARG)
+        }
+        if phys_only && sqe.addr != u64(0) && (sqe.flags & XURING_SQE_RING_BUF) == u8(0) {
+            << i64(KERR_INVALID_ARG)
+        }
+        $ws_id := u32(0)
+        $rc := KERR_OK
+        unsafe {
+            rc = ht.resolve(int(sqe.handle), OBJ_WAITSET, RIGHT_WAIT, ($&ws_id) as *raw u32)
+        }
+        if rc != KERR_OK {
+            << i64(rc)
+        }
+        ws := waitset_ref(ws_id)
+        $evs := [16]WaitEvent{}
+        $got := 0
+        unsafe {
+            got = ws.poll(($&evs[0]) as *raw WaitEvent, max_ev)
+        }
+        if got < 0 {
+            << i64(got)
+        }
+        if got > 0 {
+            bytes := got * sizeof(WaitEvent)
+            if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
+                if !xuring_arena_slice_ok(sqe.addr, bytes) {
+                    << i64(KERR_BAD_ADDRESS)
+                }
+                unsafe {
+                    mem.memcpy(usize(ring_pa + sqe.addr) as *raw u8, ($&evs[0]) as *raw u8, bytes)
+                }
+            } else if sqe.addr != u64(0) {
+                unsafe {
+                    if !hal_copy_to_user(sqe.addr, ($&evs[0]) as *raw u8, usize(bytes)) {
+                        << i64(KERR_BAD_ADDRESS)
+                    }
+                }
+            }
+            unsafe {
+                *out_aux = evs[0].key
+            }
+        }
+        << i64(got)
+    }
+
+    if op == XURING_OP_BLK_READ || op == XURING_OP_BLK_WRITE {
+        << xuring_exec_blk_io(ring_id, ring_pa, ht, sqe, phys_only, op == XURING_OP_BLK_WRITE)
+    }
+
+    if op == XURING_OP_VFS_READ {
+        << xuring_exec_vfs_read(ring_id, ring_pa, ht, sqe, phys_only, eff_sandboxed, eff_caps)
+    }
+
+    if op == XURING_OP_VFS_WRITE {
+        << xuring_exec_vfs_write(ring_id, ring_pa, ht, sqe, phys_only, eff_sandboxed, eff_caps)
+    }
+
+    if op == XURING_OP_NET_TCP {
+        << xuring_exec_net_tcp(ring_id, ring_pa, ht, sqe, out_aux, phys_only, eff_caps)
+    }
+
+    if op == XURING_OP_UI_STEP {
+        << xuring_exec_ui_step(ring_id, ring_pa, ht, sqe, phys_only, eff_caps)
+    }
+
+    if op == XURING_OP_CAP_CTL {
+        << xuring_exec_cap_ctl(ring_id, ring_pa, ht, sqe, out_aux)
+    }
+
+    if op == XURING_OP_CONSOLE_WRITE {
+        << xuring_exec_console_write(ring_id, ring_pa, ht, sqe, out_aux, phys_only)
+    }
+
+    << i64(KERR_NOT_SUPPORTED)
+}
+
+fn xuring_claim_slot(ring_id u32, wait_if_busy bool, out_vmo_id *raw u32, out_ht_id *raw u32) int {
+    if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+        << KERR_BAD_HANDLE
+    }
+    idx := int(ring_id) - 1
+    while true {
+        $claimed := false
+        unsafe {
+            if true {
+                _g := g_xuring_lock.acquire()
+                if g_xurings[idx].active == u8(0) || g_xurings[idx].closing != u8(0) {
+                    << KERR_BAD_HANDLE
+                }
+                if g_xurings[idx].busy == u8(0) {
+                    g_xurings[idx].busy = u8(1)
+                    if (out_vmo_id as usize) != usize(0) {
+                        *out_vmo_id = g_xurings[idx].vmo_id
+                    }
+                    if (out_ht_id as usize) != usize(0) {
+                        *out_ht_id = g_xurings[idx].bound_ht_id
+                    }
+                    claimed = true
+                }
+            }
+        }
+        if claimed {
+            << KERR_OK
+        }
+        if !wait_if_busy {
+            << KERR_WOULD_BLOCK
+        }
+        sync.compiler_fence()
+    }
+    << KERR_BAD_HANDLE
+}
+
+fn xuring_unclaim_slot(ring_id u32) {
+    if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+        <<
+    }
+    idx := int(ring_id) - 1
+    unsafe {
+        _g := g_xuring_lock.acquire()
+        g_xurings[idx].busy = u8(0)
+    }
+}
+
+fn xuring_fire_expired_claimed(ring_id u32, pa u64, phys_only bool) int {
+    if ring_id == u32(0) || ring_id > u32(XURING_MAX) || pa == u64(0) {
+        << 0
+    }
+    ridx := int(ring_id) - 1
+    $fired := 0
+    unsafe {
+        if g_xurings[ridx].timer_count == u8(0) {
+            << 0
+        }
+        hdr := usize(pa) as *raw XuRingHeader
+        if (*hdr).magic != XURING_MAGIC {
+            << 0
+        }
+        now_t := hal_ticks()
+        $cq_t := volatile_read((&(*hdr).cq_tail) as *raw u32)
+        cq_h := volatile_read((&(*hdr).cq_head) as *raw u32)
+        while g_xurings[ridx].timer_count > u8(0) && (cq_t - cq_h) < u32(XURING_CQ_CAP) {
+            $best := -1
+            $best_dl := 0xFFFFFFFFFFFFFFFFu64
+            $ti := 0
+            while ti < XURING_TIMER_SLOTS {
+                if g_xurings[ridx].timers[ti].active != u8(0) {
+                    dl := g_xurings[ridx].timers[ti].deadline_tick
+                    if dl <= now_t && (best < 0 || dl < best_dl) {
+                        best = ti
+                        best_dl = dl
+                    }
+                }
+                ti += 1
+            }
+            if best < 0 {
+                <-
+            }
+            ud := g_xurings[ridx].timers[best].user_data
+            g_xurings[ridx].timers[best].active = u8(0)
+            g_xurings[ridx].timers[best].deadline_tick = u64(0)
+            g_xurings[ridx].timers[best].user_data = u64(0)
+            g_xurings[ridx].timer_count -= u8(1)
+
+            cq_idx := int(cq_t & u32(XURING_CQ_CAP - 1))
+            cqe_ptr := usize(pa + u64(XURING_CQ_OFF + cq_idx * sizeof(XuCqe))) as *raw XuCqe
+            (*cqe_ptr).user_data = ud
+            (*cqe_ptr).res = i64(0)
+            (*cqe_ptr).aux = now_t
+            cq_t += u32(1)
+            fired += 1
+        }
+        if fired > 0 {
+            (*hdr).completed += u64(fired)
+            _ := g_xuring_timer_fires.fetch_add(u64(fired))
+            if phys_only {
+                _ := g_xuring_sqpoll_completions.fetch_add(u64(fired))
+                _ := g_xuring_sqpoll_batches.fetch_add(u64(1))
+            }
+            sync.fence(sync.ORDER_RELEASE)
+            volatile_write((&(*hdr).cq_tail) as *raw u32, cq_t)
+        }
+    }
+    if fired > 0 {
+        _ := waitset_notify_ring(ring_id, SIG_READABLE)
+    }
+    << fired
+}
+
+fn xuring_has_due_timer_peek(ridx int, now_t u64) bool {
+    unsafe {
+        if volatile_read(($&g_xurings[ridx].timer_count) as *raw u8) == u8(0) {
+            << false
+        }
+        $ti := 0
+        while ti < XURING_TIMER_SLOTS {
+            if volatile_read(($&g_xurings[ridx].timers[ti].active) as *raw u8) != u8(0) &&
+               volatile_read(($&g_xurings[ridx].timers[ti].deadline_tick) as *raw u64) <= now_t {
+                << true
+            }
+            ti += 1
+        }
+    }
+    << false
+}
+
+fn xuring_drain_claimed(ring_id u32, pa u64, ht &HandleTableRef, max_submit u32, phys_only bool) int {
+    $limit := max_submit
+    if limit == u32(0) || limit > u32(XURING_SQ_CAP) {
+        limit = u32(XURING_SQ_CAP)
+    }
+    $eff_sandboxed := syscall_session_is_sandboxed()
+    $eff_caps := syscall_session_cap_mask()
+    if phys_only && ring_id > u32(0) && ring_id <= u32(XURING_MAX) {
+        ridx := int(ring_id) - 1
+        unsafe {
+            eff_sandboxed = g_xurings[ridx].sandboxed != u8(0)
+            eff_caps = g_xurings[ridx].cap_mask
+        }
+    }
+    $sub_cnt := 0
+    $cqe_cnt := 0
+    unsafe {
+        hdr := usize(pa) as *raw XuRingHeader
+        if (*hdr).magic != XURING_MAGIC {
+            << KERR_INVALID_ARG
+        }
+        $sq_h := volatile_read((&(*hdr).sq_head) as *raw u32)
+        sq_t := volatile_read((&(*hdr).sq_tail) as *raw u32)
+        if sq_h == sq_t {
+            << 0
+        }
+        sync.fence(sync.ORDER_ACQUIRE)
+        $cq_t := volatile_read((&(*hdr).cq_tail) as *raw u32)
+        cq_h := volatile_read((&(*hdr).cq_head) as *raw u32)
+        $link_active := false
+        $link_prop_len := false
+        $link_failed := false
+        $link_last_res := i64(0)
+        batch_now := hal_ticks()
+
+        while sq_h != sq_t && u32(sub_cnt) < limit {
+            sq_idx := int(sq_h & u32(XURING_SQ_CAP - 1))
+            sqe_ptr := usize(pa + u64(XURING_SQ_OFF + sq_idx * sizeof(XuSqe))) as *raw XuSqe
+            $need_cqes := u32(1)
+            if !(link_active && link_failed) && (*sqe_ptr).opcode == XURING_OP_TIMEOUT_REMOVE &&
+               ring_id > u32(0) && ring_id <= u32(XURING_MAX) {
+                ridx_chk := int(ring_id) - 1
+                if ((*sqe_ptr).pad0 & XURING_TIMEOUT_REMOVE_ALL) != u16(0) {
+                    need_cqes = u32(1) + u32(g_xurings[ridx_chk].timer_count)
+                } else {
+                    need_cqes = u32(2)
+                }
+            }
+            if (cq_t - cq_h) + need_cqes > u32(XURING_CQ_CAP) {
+                <-
+            }
+            $sqe_copy := *sqe_ptr
+            sq_h += u32(1)
+            sub_cnt += 1
+
+            was_linked := link_active
+            was_prop_len := link_prop_len
+            has_io_link := (sqe_copy.flags & XURING_SQE_IO_LINK) != u8(0)
+            has_hard_link := (sqe_copy.flags & XURING_SQE_HARD_LINK) != u8(0)
+            $aux := u64(0)
+            $res := i64(0)
+            if was_linked && link_failed {
+                res = i64(KERR_PEER_CLOSED)
+            } else if was_linked && sqe_copy.opcode == XURING_OP_TIMEOUT {
+                // Linked Deadline Auto-Cancel: upstream linked SQE completed before deadline
+                aux = hal_ticks()
+                res = i64(KERR_CANCELED)
+                _ := g_xuring_timer_cancels.fetch_add(u64(1))
+                link_last_res = i64(0)
+            } else if sqe_copy.opcode == XURING_OP_TIMEOUT_REMOVE {
+                if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+                    res = i64(KERR_BAD_HANDLE)
+                    link_failed = true
+                } else {
+                    ridx_rm := int(ring_id) - 1
+                    now_rm := hal_ticks()
+                    if (sqe_copy.pad0 & XURING_TIMEOUT_REMOVE_ALL) != u16(0) {
+                        $cancelled_cnt := 0
+                        $ti := 0
+                        while ti < XURING_TIMER_SLOTS {
+                            if g_xurings[ridx_rm].timers[ti].active != u8(0) {
+                                t_ud := g_xurings[ridx_rm].timers[ti].user_data
+                                g_xurings[ridx_rm].timers[ti].active = u8(0)
+                                g_xurings[ridx_rm].timers[ti].deadline_tick = u64(0)
+                                g_xurings[ridx_rm].timers[ti].user_data = u64(0)
+                                if g_xurings[ridx_rm].timer_count > u8(0) {
+                                    g_xurings[ridx_rm].timer_count -= u8(1)
+                                }
+                                tcq_idx := int(cq_t & u32(XURING_CQ_CAP - 1))
+                                tcqe_ptr := usize(pa + u64(XURING_CQ_OFF + tcq_idx * sizeof(XuCqe))) as *raw XuCqe
+                                (*tcqe_ptr).user_data = t_ud
+                                (*tcqe_ptr).res = i64(KERR_CANCELED)
+                                (*tcqe_ptr).aux = now_rm
+                                cq_t += u32(1)
+                                cqe_cnt += 1
+                                cancelled_cnt += 1
+                            }
+                            ti += 1
+                        }
+                        if cancelled_cnt > 0 {
+                            _ := g_xuring_timer_cancels.fetch_add(u64(cancelled_cnt))
+                        }
+                        aux = u64(cancelled_cnt)
+                        res = i64(cancelled_cnt)
+                        link_last_res = res
+                    } else {
+                        target_ud := sqe_copy.arg0
+                        $found_ti := -1
+                        $ti := 0
+                        while ti < XURING_TIMER_SLOTS {
+                            if g_xurings[ridx_rm].timers[ti].active != u8(0) &&
+                               g_xurings[ridx_rm].timers[ti].user_data == target_ud {
+                                found_ti = ti
+                                <-
+                            }
+                            ti += 1
+                        }
+                        if found_ti >= 0 {
+                            g_xurings[ridx_rm].timers[found_ti].active = u8(0)
+                            g_xurings[ridx_rm].timers[found_ti].deadline_tick = u64(0)
+                            g_xurings[ridx_rm].timers[found_ti].user_data = u64(0)
+                            if g_xurings[ridx_rm].timer_count > u8(0) {
+                                g_xurings[ridx_rm].timer_count -= u8(1)
+                            }
+                            _ := g_xuring_timer_cancels.fetch_add(u64(1))
+                            tcq_idx := int(cq_t & u32(XURING_CQ_CAP - 1))
+                            tcqe_ptr := usize(pa + u64(XURING_CQ_OFF + tcq_idx * sizeof(XuCqe))) as *raw XuCqe
+                            (*tcqe_ptr).user_data = target_ud
+                            (*tcqe_ptr).res = i64(KERR_CANCELED)
+                            (*tcqe_ptr).aux = now_rm
+                            cq_t += u32(1)
+                            cqe_cnt += 1
+                            aux = target_ud
+                            res = i64(0)
+                            link_last_res = i64(0)
+                        } else {
+                            aux = target_ud
+                            res = i64(KERR_NOT_FOUND)
+                            link_failed = true
+                        }
+                    }
+                }
+            } else {
+                if was_linked && was_prop_len && link_last_res >= i64(0) && link_last_res <= i64(0x7FFFFFFF) {
+                    if sqe_copy.len == u32(0) || i64(sqe_copy.len) > link_last_res {
+                        sqe_copy.len = u32(link_last_res)
+                    }
+                }
+                res = xuring_exec_sqe_mode(ring_id, pa, ht, &sqe_copy, ($&aux) as *raw u64, phys_only, eff_sandboxed, eff_caps, batch_now)
+                if res == XURING_DEFERRED_CQE {
+                    link_last_res = i64(0)
+                } else if res < i64(0) {
+                    link_failed = true
+                } else {
+                    link_last_res = res
+                }
+            }
+            if has_io_link || has_hard_link {
+                link_active = true
+                link_prop_len = has_io_link && !has_hard_link
+            } else {
+                link_active = false
+                link_prop_len = false
+                link_failed = false
+                link_last_res = i64(0)
+            }
+
+            if res != XURING_DEFERRED_CQE {
+                cq_idx := int(cq_t & u32(XURING_CQ_CAP - 1))
+                cqe_ptr := usize(pa + u64(XURING_CQ_OFF + cq_idx * sizeof(XuCqe))) as *raw XuCqe
+                (*cqe_ptr).user_data = sqe_copy.user_data
+                (*cqe_ptr).res = res
+                (*cqe_ptr).aux = aux
+                cq_t += u32(1)
+                cqe_cnt += 1
+            }
+        }
+        if sub_cnt > 0 {
+            (*hdr).submitted += u64(sub_cnt)
+            if phys_only {
+                _ := g_xuring_sqpoll_batches.fetch_add(u64(1))
+            }
+            volatile_write((&(*hdr).sq_head) as *raw u32, sq_h)
+        }
+        if cqe_cnt > 0 {
+            (*hdr).completed += u64(cqe_cnt)
+            if phys_only {
+                _ := g_xuring_sqpoll_completions.fetch_add(u64(cqe_cnt))
+            }
+            sync.fence(sync.ORDER_RELEASE)
+            volatile_write((&(*hdr).cq_tail) as *raw u32, cq_t)
+        }
+    }
+    if cqe_cnt > 0 {
+        _ := waitset_notify_ring(ring_id, SIG_READABLE)
+    }
+    << sub_cnt
+}
+
+/// Processes up to `max_submit` queued SQEs in a single batched pass and posts CQEs into the shared VMO.
+pub fn xuring_enter(ring_id u32, ht_id u32, max_submit u32) int {
+    ht := handle_table_ref(ht_id)
+    if !ht.is_valid() {
+        << KERR_BAD_HANDLE
+    }
+    $vmo_id := u32(0)
+    $rc := KERR_OK
+    unsafe {
+        rc = xuring_claim_slot(ring_id, true, ($&vmo_id) as *raw u32, 0 as *raw u32)
+    }
+    if rc != KERR_OK {
+        << rc
+    }
+    pa := vmo_page_pa_by_id(vmo_id, 0)
+    if pa == u64(0) {
+        xuring_unclaim_slot(ring_id)
+        << KERR_BAD_HANDLE
+    }
+    done := xuring_drain_claimed(ring_id, pa, &ht, max_submit, false)
+    fired := xuring_fire_expired_claimed(ring_id, pa, false)
+    xuring_unclaim_slot(ring_id)
+    << done + fired
+}
+
+/// Lock-free S-state fast scan + claimed batch execution for all `XURING_FLAG_SQPOLL` rings.
+/// Designed to run continuously on the secondary AP core (`smp_ap_main`) with zero Ring 3 syscalls!
+pub fn xuring_poll_sqpoll_once() int {
+    if !is_ready() {
+        << 0
+    }
+    unsafe {
+        if g_xuring_sqpoll_rings.load_ordered(sync.ORDER_RELAXED) == u32(0) {
+            << 0
+        }
+    }
+    now_t := hal_ticks()
+    $total_done := 0
+    $i := 0
+    while i < XURING_MAX {
+        $cand_vmo := u32(0)
+        $cand_ht := u32(0)
+        unsafe {
+            if volatile_read(($&g_xurings[i].sqpoll) as *raw u8) != u8(0) &&
+               volatile_read(($&g_xurings[i].busy) as *raw u8) == u8(0) {
+                cand_vmo = volatile_read(($&g_xurings[i].vmo_id) as *raw u32)
+                cand_ht = volatile_read(($&g_xurings[i].bound_ht_id) as *raw u32)
+            }
+        }
+        if cand_vmo != u32(0) && cand_ht != u32(0) {
+            peek_pa := vmo_page_pa_by_id(cand_vmo, 0)
+            $has_sq := false
+            if peek_pa != u64(0) {
+                unsafe {
+                    hdr := usize(peek_pa) as *raw XuRingHeader
+                    has_sq = volatile_read((&(*hdr).sq_head) as *raw u32) != volatile_read((&(*hdr).sq_tail) as *raw u32)
+                }
+            }
+            has_timer := peek_pa != u64(0) && xuring_has_due_timer_peek(i, now_t)
+            if has_sq || has_timer {
+                ring_id := u32(i + 1)
+                $vmo_id := u32(0)
+                $ht_id := u32(0)
+                $crc := KERR_OK
+                unsafe {
+                    crc = xuring_claim_slot(ring_id, false, ($&vmo_id) as *raw u32, ($&ht_id) as *raw u32)
+                }
+                if crc == KERR_OK {
+                    pa := vmo_page_pa_by_id(vmo_id, 0)
+                    ht := handle_table_ref(ht_id)
+                    if pa != u64(0) && ht.is_valid() {
+                        if has_sq {
+                            done := xuring_drain_claimed(ring_id, pa, &ht, u32(XURING_SQ_CAP), true)
+                            if done > 0 {
+                                total_done += done
+                            }
+                        }
+                        fired := xuring_fire_expired_claimed(ring_id, pa, true)
+                        if fired > 0 {
+                            total_done += fired
+                        }
+                    }
+                    xuring_unclaim_slot(ring_id)
+                }
+            }
+        }
+        i += 1
+    }
+    << total_done
+}
+
+// ===== Zero-GC RAII XuRing Wrapper =====
+
+pub struct XuRing {
+    pub id u64
+}
+
+pub fn xuring_from_raw(id u32) XuRing {
+    << XuRing{id: u64(id)}
+}
+
+pub fn (r &XuRing) is_valid() bool {
+    << r.id != u64(0) && r.id <= u64(XURING_MAX)
+}
+
+pub fn (r $&XuRing) into_raw() u32 {
+    raw := u32(r.id)
+    r.id = u64(0)
+    << raw
+}
+
+pub fn (r $&XuRing) drop() {
+    if r.id != u64(0) {
+        raw := u32(r.id)
+        r.id = u64(0)
+        xuring_release_id(raw)
+    }
+}

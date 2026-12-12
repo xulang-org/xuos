@@ -1,0 +1,476 @@
+@xuos/drivers
+$freestanding
+
+// v0.39.0 Pillar 4A: Unified Zero-Heap Hardware Driver Clock/Reset Gate Tree,
+// PCIe AER / ECC Memory RAS Fault Containment (`CE` vs `UE`), and Dual-Slot (`A`/`B`)
+// Atomic Firmware Hot-Staging & Anti-Rollback Guard (`#xuos/drivers`).
+// Coordinates hierarchical PLL/divider clock gating, hardware reset line sequencing,
+// deterministic bus/peripheral quarantine on uncorrectable AER/EDAC errors, and
+// fail-closed dual-slot firmware activation — strictly freestanding, zero-heap,
+// and zero-coupled to `hal/` or `surfaces/*`.
+
+pub const MAX_CLK_GATES = 8
+
+pub const RAS_SEVERITY_CE = u8(1)
+pub const RAS_SEVERITY_UE = u8(2)
+
+pub const RAS_ACTION_INVALID = u8(0)
+pub const RAS_ACTION_CE_LOGGED = u8(1)
+pub const RAS_ACTION_CE_SCRUB_WARN = u8(2)
+pub const RAS_ACTION_UE_CONTAINED = u8(3)
+
+pub const FW_SLOT_A = u8(0)
+pub const FW_SLOT_B = u8(1)
+
+pub const FW_STATE_EMPTY = u8(0)
+pub const FW_STATE_STAGED = u8(1)
+pub const FW_STATE_ACTIVE_VERIFIED = u8(2)
+pub const FW_STATE_ROLLED_BACK = u8(3)
+
+pub struct DriverClkGate {
+    pub active bool
+    pub enabled bool
+    pub in_reset bool
+    pub isolated_ue bool
+    pub parent_idx i8
+    pub pad0 u8
+    pub drv_id u16
+    pub divider u16
+    pub ref_count u16
+    pub ce_threshold u16
+    pub pad1 u16
+    pub rate_khz u32
+    pub ce_count u32
+    pub ue_count u32
+    pub last_syndrome u32
+}
+
+pub struct DriverFwSlotPair {
+    pub active bool
+    pub active_slot u8
+    pub slot_a_state u8
+    pub slot_b_state u8
+    pub drv_id u16
+    pub rollback_count u16
+    pub slot_a_ver u32
+    pub slot_b_ver u32
+    pub slot_a_crc u32
+    pub slot_b_crc u32
+}
+
+pub struct DriverClkRasTable {
+    pub gate_count int
+    pub enabled_clocks int
+    pub fw_pair_count int
+    pub ras_ce_total u32
+    pub ras_ue_isolated u16
+    pub pad0 u16
+    pub gates [8]DriverClkGate
+    pub fw_pairs [8]DriverFwSlotPair
+}
+
+static $g_clk_ras_inited bool = false
+static $g_clk_ras_tbl DriverClkRasTable
+
+fn empty_clk_gate() DriverClkGate {
+    << DriverClkGate{
+        active: false,
+        enabled: false,
+        in_reset: true,
+        isolated_ue: false,
+        parent_idx: i8(-1),
+        pad0: u8(0),
+        drv_id: u16(0),
+        divider: u16(1),
+        ref_count: u16(0),
+        ce_threshold: u16(0),
+        pad1: u16(0),
+        rate_khz: u32(0),
+        ce_count: u32(0),
+        ue_count: u32(0),
+        last_syndrome: u32(0)
+    }
+}
+
+fn empty_fw_pair() DriverFwSlotPair {
+    << DriverFwSlotPair{
+        active: false,
+        active_slot: FW_SLOT_A,
+        slot_a_state: FW_STATE_EMPTY,
+        slot_b_state: FW_STATE_EMPTY,
+        drv_id: u16(0),
+        rollback_count: u16(0),
+        slot_a_ver: u32(0),
+        slot_b_ver: u32(0),
+        slot_a_crc: u32(0),
+        slot_b_crc: u32(0)
+    }
+}
+
+pub fn clk_ras_table_new() DriverClkRasTable {
+    << DriverClkRasTable{
+        gate_count: 0,
+        enabled_clocks: 0,
+        fw_pair_count: 0,
+        ras_ce_total: u32(0),
+        ras_ue_isolated: u16(0),
+        pad0: u16(0),
+        gates: [8]DriverClkGate{
+            empty_clk_gate(), empty_clk_gate(), empty_clk_gate(), empty_clk_gate(),
+            empty_clk_gate(), empty_clk_gate(), empty_clk_gate(), empty_clk_gate()
+        },
+        fw_pairs: [8]DriverFwSlotPair{
+            empty_fw_pair(), empty_fw_pair(), empty_fw_pair(), empty_fw_pair(),
+            empty_fw_pair(), empty_fw_pair(), empty_fw_pair(), empty_fw_pair()
+        }
+    }
+}
+
+fn clk_ras_has_bound_driver(reg &DriverRegistry, drv_id int) bool {
+    if drv_id <= 0 {
+        << false
+    }
+    for i in 0:reg.count {
+        if int(reg.entries[i].id) == drv_id && reg.entries[i].state != DRV_STATE_UNBOUND {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn clk_register_gate(reg &DriverRegistry, tbl $&DriverClkRasTable, drv_id int, parent_idx int, src_rate_khz u32, divider u16, ce_threshold u16) int {
+    if divider == u16(0) || ce_threshold == u16(0) || !clk_ras_has_bound_driver(reg, drv_id) {
+        << -1
+    }
+    $in_khz := src_rate_khz
+    if parent_idx >= 0 {
+        if parent_idx >= MAX_CLK_GATES || !tbl.gates[parent_idx].active {
+            << -1
+        }
+        in_khz = tbl.gates[parent_idx].rate_khz
+    } else if parent_idx != -1 {
+        << -1
+    }
+    eff_khz := in_khz / u32(divider)
+    if eff_khz == u32(0) {
+        << -1
+    }
+    for i in 0:MAX_CLK_GATES {
+        if tbl.gates[i].active && int(tbl.gates[i].drv_id) == drv_id {
+            << -1
+        }
+    }
+    for i in 0:MAX_CLK_GATES {
+        if !tbl.gates[i].active {
+            tbl.gates[i] = DriverClkGate{
+                active: true,
+                enabled: false,
+                in_reset: true,
+                isolated_ue: false,
+                parent_idx: i8(parent_idx),
+                pad0: u8(0),
+                drv_id: u16(drv_id),
+                divider: divider,
+                ref_count: u16(0),
+                ce_threshold: ce_threshold,
+                pad1: u16(0),
+                rate_khz: eff_khz,
+                ce_count: u32(0),
+                ue_count: u32(0),
+                last_syndrome: u32(0)
+            }
+            tbl.gate_count += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn clk_enable_and_deassert_reset(tbl $&DriverClkRasTable, gate_idx int) bool {
+    if gate_idx < 0 || gate_idx >= MAX_CLK_GATES || !tbl.gates[gate_idx].active || tbl.gates[gate_idx].isolated_ue {
+        << false
+    }
+    if tbl.gates[gate_idx].enabled && !tbl.gates[gate_idx].in_reset {
+        << true
+    }
+    p := int(tbl.gates[gate_idx].parent_idx)
+    if p >= 0 {
+        if p >= MAX_CLK_GATES || !tbl.gates[p].active || tbl.gates[p].isolated_ue {
+            << false
+        }
+        if !tbl.gates[p].enabled {
+            if !clk_enable_and_deassert_reset(tbl, p) {
+                << false
+            }
+        }
+        tbl.gates[p].ref_count += u16(1)
+    }
+    if !tbl.gates[gate_idx].enabled {
+        tbl.gates[gate_idx].enabled = true
+        tbl.gates[gate_idx].ref_count += u16(1)
+        tbl.enabled_clocks += 1
+    }
+    tbl.gates[gate_idx].in_reset = false
+    << true
+}
+
+pub fn clk_gate_off(tbl $&DriverClkRasTable, gate_idx int) bool {
+    if gate_idx < 0 || gate_idx >= MAX_CLK_GATES || !tbl.gates[gate_idx].active || !tbl.gates[gate_idx].enabled {
+        << false
+    }
+    // Refuse gating off a parent PLL/branch while child clock leaves still hold references
+    if tbl.gates[gate_idx].ref_count > u16(1) {
+        << false
+    }
+    tbl.gates[gate_idx].enabled = false
+    tbl.gates[gate_idx].in_reset = true
+    tbl.gates[gate_idx].ref_count = u16(0)
+    if tbl.enabled_clocks > 0 {
+        tbl.enabled_clocks -= 1
+    }
+    p := int(tbl.gates[gate_idx].parent_idx)
+    if p >= 0 && p < MAX_CLK_GATES && tbl.gates[p].ref_count > u16(1) {
+        tbl.gates[p].ref_count -= u16(1)
+    }
+    << true
+}
+
+pub fn ras_report_aer_ecc(reg $&DriverRegistry, tbl $&DriverClkRasTable, gate_idx int, severity u8, syndrome u32) u8 {
+    if gate_idx < 0 || gate_idx >= MAX_CLK_GATES || !tbl.gates[gate_idx].active || syndrome == u32(0) {
+        << RAS_ACTION_INVALID
+    }
+    tbl.gates[gate_idx].last_syndrome = syndrome
+    if severity == RAS_SEVERITY_CE {
+        tbl.gates[gate_idx].ce_count += u32(1)
+        tbl.ras_ce_total += u32(1)
+        if tbl.gates[gate_idx].ce_count >= u32(tbl.gates[gate_idx].ce_threshold) {
+            << RAS_ACTION_CE_SCRUB_WARN
+        }
+        << RAS_ACTION_CE_LOGGED
+    }
+    if severity == RAS_SEVERITY_UE {
+        tbl.gates[gate_idx].ue_count += u32(1)
+        if !tbl.gates[gate_idx].isolated_ue {
+            tbl.gates[gate_idx].isolated_ue = true
+            tbl.ras_ue_isolated += u16(1)
+        }
+        tbl.gates[gate_idx].in_reset = true
+        if tbl.gates[gate_idx].enabled && tbl.gates[gate_idx].ref_count <= u16(1) {
+            _ := clk_gate_off(tbl, gate_idx)
+        }
+        _ := reg_mark_fault(reg, int(tbl.gates[gate_idx].drv_id))
+        << RAS_ACTION_UE_CONTAINED
+    }
+    << RAS_ACTION_INVALID
+}
+
+pub fn ras_clear_and_recover(reg $&DriverRegistry, tbl $&DriverClkRasTable, gate_idx int) bool {
+    if gate_idx < 0 || gate_idx >= MAX_CLK_GATES || !tbl.gates[gate_idx].active || !tbl.gates[gate_idx].isolated_ue {
+        << false
+    }
+    if !reg_recover_fault(reg, int(tbl.gates[gate_idx].drv_id)) {
+        << false
+    }
+    tbl.gates[gate_idx].isolated_ue = false
+    if tbl.ras_ue_isolated > u16(0) {
+        tbl.ras_ue_isolated -= u16(1)
+    }
+    << clk_enable_and_deassert_reset(tbl, gate_idx)
+}
+
+pub fn fw_bind_ab_slots(reg &DriverRegistry, tbl $&DriverClkRasTable, drv_id int, boot_ver u32, boot_crc u32) int {
+    if boot_ver == u32(0) || boot_crc == u32(0) || !clk_ras_has_bound_driver(reg, drv_id) {
+        << -1
+    }
+    for i in 0:MAX_CLK_GATES {
+        if tbl.fw_pairs[i].active && int(tbl.fw_pairs[i].drv_id) == drv_id {
+            << -1
+        }
+    }
+    for i in 0:MAX_CLK_GATES {
+        if !tbl.fw_pairs[i].active {
+            tbl.fw_pairs[i] = DriverFwSlotPair{
+                active: true,
+                active_slot: FW_SLOT_A,
+                slot_a_state: FW_STATE_ACTIVE_VERIFIED,
+                slot_b_state: FW_STATE_EMPTY,
+                drv_id: u16(drv_id),
+                rollback_count: u16(0),
+                slot_a_ver: boot_ver,
+                slot_b_ver: u32(0),
+                slot_a_crc: boot_crc,
+                slot_b_crc: u32(0)
+            }
+            tbl.fw_pair_count += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn fw_stage_and_activate_atomic(tbl $&DriverClkRasTable, pair_idx int, new_ver u32, payload_crc u32, expected_crc u32, post_health_ok bool) bool {
+    if pair_idx < 0 || pair_idx >= MAX_CLK_GATES || !tbl.fw_pairs[pair_idx].active || payload_crc == u32(0) || payload_crc != expected_crc {
+        << false
+    }
+    $cur_ver := tbl.fw_pairs[pair_idx].slot_a_ver
+    if tbl.fw_pairs[pair_idx].active_slot == FW_SLOT_B {
+        cur_ver = tbl.fw_pairs[pair_idx].slot_b_ver
+    }
+    // Strict anti-rollback enforcement
+    if new_ver <= cur_ver {
+        << false
+    }
+    if tbl.fw_pairs[pair_idx].active_slot == FW_SLOT_A {
+        tbl.fw_pairs[pair_idx].slot_b_ver = new_ver
+        tbl.fw_pairs[pair_idx].slot_b_crc = payload_crc
+        if post_health_ok {
+            tbl.fw_pairs[pair_idx].slot_b_state = FW_STATE_ACTIVE_VERIFIED
+            tbl.fw_pairs[pair_idx].slot_a_state = FW_STATE_STAGED
+            tbl.fw_pairs[pair_idx].active_slot = FW_SLOT_B
+            << true
+        }
+        tbl.fw_pairs[pair_idx].slot_b_state = FW_STATE_ROLLED_BACK
+        tbl.fw_pairs[pair_idx].rollback_count += u16(1)
+        << false
+    }
+    tbl.fw_pairs[pair_idx].slot_a_ver = new_ver
+    tbl.fw_pairs[pair_idx].slot_a_crc = payload_crc
+    if post_health_ok {
+        tbl.fw_pairs[pair_idx].slot_a_state = FW_STATE_ACTIVE_VERIFIED
+        tbl.fw_pairs[pair_idx].slot_b_state = FW_STATE_STAGED
+        tbl.fw_pairs[pair_idx].active_slot = FW_SLOT_A
+        << true
+    }
+    tbl.fw_pairs[pair_idx].slot_a_state = FW_STATE_ROLLED_BACK
+    tbl.fw_pairs[pair_idx].rollback_count += u16(1)
+    << false
+}
+
+pub fn global_clk_ras_reset() {
+    unsafe {
+        g_clk_ras_tbl = clk_ras_table_new()
+        g_clk_ras_inited = true
+    }
+}
+
+fn ensure_global_clk_ras() {
+    unsafe {
+        if !g_clk_ras_inited {
+            g_clk_ras_tbl = clk_ras_table_new()
+            g_clk_ras_inited = true
+        }
+    }
+}
+
+pub fn global_register_clk_gate(drv_id int, parent_idx int, src_rate_khz u32, divider u16, ce_threshold u16) int {
+    ensure_global_clk_ras()
+    unsafe {
+        if !g_drv_inited {
+            << -1
+        }
+        idx := clk_register_gate(&g_drv_reg, $&g_clk_ras_tbl, drv_id, parent_idx, src_rate_khz, divider, ce_threshold)
+        if idx >= 0 {
+            _ := clk_enable_and_deassert_reset($&g_clk_ras_tbl, idx)
+        }
+        << idx
+    }
+}
+
+pub fn global_bind_fw_ab_slots(drv_id int, boot_ver u32, boot_crc u32) int {
+    ensure_global_clk_ras()
+    unsafe {
+        if !g_drv_inited {
+            << -1
+        }
+        << fw_bind_ab_slots(&g_drv_reg, $&g_clk_ras_tbl, drv_id, boot_ver, boot_crc)
+    }
+}
+
+pub fn global_clk_gate_count() int {
+    unsafe {
+        if !g_clk_ras_inited {
+            << 0
+        }
+        << g_clk_ras_tbl.gate_count
+    }
+}
+
+pub fn global_ras_ue_isolated_count() int {
+    unsafe {
+        if !g_clk_ras_inited {
+            << 0
+        }
+        << int(g_clk_ras_tbl.ras_ue_isolated)
+    }
+}
+
+pub fn global_fw_ab_pair_count() int {
+    unsafe {
+        if !g_clk_ras_inited {
+            << 0
+        }
+        << g_clk_ras_tbl.fw_pair_count
+    }
+}
+
+pub fn clk_ras_self_test(reg $&DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    $tbl := clk_ras_table_new()
+    // Build parent-child PLL/divider tree: blk root PLL 400 MHz -> net leaf /2 (200 MHz), dsi root 600 MHz -> tch leaf /6 (100 MHz)
+    g_blk := clk_register_gate(reg, $&tbl, id_blk, -1, u32(400000), u16(1), u16(2))
+    g_net := clk_register_gate(reg, $&tbl, id_net, g_blk, u32(0), u16(2), u16(2))
+    g_dsi := clk_register_gate(reg, $&tbl, id_dsi, -1, u32(600000), u16(1), u16(3))
+    g_tch := clk_register_gate(reg, $&tbl, id_tch, g_dsi, u32(0), u16(6), u16(3))
+    if g_blk != 0 || g_net != 1 || g_dsi != 2 || g_tch != 3 ||
+       tbl.gates[g_net].rate_khz != u32(200000) || tbl.gates[g_tch].rate_khz != u32(100000) {
+        << false
+    }
+    // Enabling leaf `g_net` auto-enables parent `g_blk` and prevents `g_blk` from gating off while child is active
+    if !clk_enable_and_deassert_reset($&tbl, g_net) || !tbl.gates[g_blk].enabled ||
+       tbl.gates[g_blk].ref_count != u16(2) || tbl.enabled_clocks != 2 {
+        << false
+    }
+    if clk_gate_off($&tbl, g_blk) {
+        << false
+    }
+    if !clk_enable_and_deassert_reset($&tbl, g_tch) || tbl.enabled_clocks != 4 {
+        << false
+    }
+    // Correctable AER/ECC errors count up to scrub warning without halting DMA
+    if ras_report_aer_ecc(reg, $&tbl, g_net, RAS_SEVERITY_CE, u32(0x1101)) != RAS_ACTION_CE_LOGGED ||
+       ras_report_aer_ecc(reg, $&tbl, g_net, RAS_SEVERITY_CE, u32(0x1102)) != RAS_ACTION_CE_SCRUB_WARN ||
+       tbl.ras_ce_total != u32(2) {
+        << false
+    }
+    // Uncorrectable AER/ECC error quarantines peripheral, asserts reset, gates leaf clock, and blocks DMA ring!
+    if ras_report_aer_ecc(reg, $&tbl, g_net, RAS_SEVERITY_UE, u32(0xDEAD0001)) != RAS_ACTION_UE_CONTAINED ||
+       tbl.ras_ue_isolated != u16(1) || !tbl.gates[g_net].in_reset || tbl.gates[g_net].enabled ||
+       reg_submit_dma_batch(reg, id_net, u16(2), u32(1024)) {
+        << false
+    }
+    if !ras_clear_and_recover(reg, $&tbl, g_net) || tbl.ras_ue_isolated != u16(0) ||
+       !tbl.gates[g_net].enabled || tbl.gates[g_net].in_reset ||
+       !reg_submit_dma_batch(reg, id_net, u16(2), u32(1024)) {
+        << false
+    }
+    // Dual-slot A/B atomic firmware update: rejects bad CRC & rollback version, rolls back failed post-health, commits verified B
+    fw_idx := fw_bind_ab_slots(reg, $&tbl, id_blk, u32(3800), u32(0xA380C0DE))
+    if fw_idx != 0 || tbl.fw_pairs[fw_idx].active_slot != FW_SLOT_A {
+        << false
+    }
+    // Bad CRC rejected; anti-rollback (3800 <= 3800) rejected
+    if fw_stage_and_activate_atomic($&tbl, fw_idx, u32(3900), u32(0xBAD00000), u32(0xB390C0DE), true) ||
+       fw_stage_and_activate_atomic($&tbl, fw_idx, u32(3800), u32(0xB390C0DE), u32(0xB390C0DE), true) {
+        << false
+    }
+    // Failed post-activation health check rolls back to verified Slot A automatically
+    if fw_stage_and_activate_atomic($&tbl, fw_idx, u32(3900), u32(0xB390C0DE), u32(0xB390C0DE), false) ||
+       tbl.fw_pairs[fw_idx].active_slot != FW_SLOT_A || tbl.fw_pairs[fw_idx].rollback_count != u16(1) {
+        << false
+    }
+    // Verified post-activation health check atomically flips active slot to Slot B
+    if !fw_stage_and_activate_atomic($&tbl, fw_idx, u32(3901), u32(0xB391C0DE), u32(0xB391C0DE), true) ||
+       tbl.fw_pairs[fw_idx].active_slot != FW_SLOT_B || tbl.fw_pairs[fw_idx].slot_b_state != FW_STATE_ACTIVE_VERIFIED {
+        << false
+    }
+    << true
+}

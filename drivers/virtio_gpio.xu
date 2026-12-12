@@ -1,0 +1,475 @@
+@xuos/drivers
+
+$freestanding
+
+// ===== v0.52.0 Pillar 4A: VirtIO 1.2 GPIO Line & IRQ Eventq Controller (VIRTIO_ID_GPIO = 41) =====
+// Freestanding, zero-heap, architecture-independent VirtIO 1.2 Section 5.41 GPIO device
+// dual-virtqueue (requestq, eventq) direction/value & armed-once edge/level interrupt latch controller:
+//   - 4 VirtIO-GPIO device instances x 32 GPIO lines (128 lines total),
+//   - Strict VirtIO 1.2 §5.41.6 requestq/eventq protocol (DIRECTION_NONE/OUT/IN, IRQ_TYPE edge/level),
+//   - Fail-closed rejection of invalid vq depth, direction mismatch on GET/SET_VALUE, output transition
+//     while IRQ enabled, double-arming eventq on the same line, and hot-detach while eventq buffers armed.
+
+pub const VIRTIO_ID_GPIO = u16(41)
+pub const VIRTIO_GPIO_MAX_INSTANCES = 4
+pub const VIRTIO_GPIO_MAX_LINES = 32
+
+pub const VIRTIO_GPIO_F_IRQ = u32(1)
+
+pub const VIRTIO_GPIO_MSG_GET_NAMES = u16(0x0001)
+pub const VIRTIO_GPIO_MSG_GET_DIRECTION = u16(0x0002)
+pub const VIRTIO_GPIO_MSG_SET_DIRECTION = u16(0x0003)
+pub const VIRTIO_GPIO_MSG_GET_VALUE = u16(0x0004)
+pub const VIRTIO_GPIO_MSG_SET_VALUE = u16(0x0005)
+pub const VIRTIO_GPIO_MSG_IRQ_TYPE = u16(0x0006)
+
+pub const VIRTIO_GPIO_DIRECTION_NONE = u8(0x00)
+pub const VIRTIO_GPIO_DIRECTION_OUT = u8(0x01)
+pub const VIRTIO_GPIO_DIRECTION_IN = u8(0x02)
+
+pub const VIRTIO_GPIO_STATUS_OK = u8(0x00)
+pub const VIRTIO_GPIO_STATUS_ERR = u8(0x01)
+
+pub const VIRTIO_GPIO_IRQ_TYPE_NONE = u8(0x00)
+pub const VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING = u8(0x01)
+pub const VIRTIO_GPIO_IRQ_TYPE_EDGE_FALLING = u8(0x02)
+pub const VIRTIO_GPIO_IRQ_TYPE_EDGE_BOTH = u8(0x03)
+pub const VIRTIO_GPIO_IRQ_TYPE_LEVEL_HIGH = u8(0x04)
+pub const VIRTIO_GPIO_IRQ_TYPE_LEVEL_LOW = u8(0x08)
+
+pub const VIRTIO_GPIO_IRQ_STATUS_INVALID = u8(0x00)
+pub const VIRTIO_GPIO_IRQ_STATUS_VALID = u8(0x01)
+
+pub struct VirtioGpioLine {
+    pub direction u8
+    pub value u8
+    pub irq_type u8
+    pub irq_armed bool
+    pub irq_latched bool
+    pub active_low bool
+    pub pad0 u16
+    pub toggle_count u32
+    pub irq_events u32
+}
+
+pub struct VirtioGpioInstance {
+    pub active bool
+    pub ngpio u8
+    pub irq_enabled bool
+    pub pad0 u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub vq_depth u16
+    pub armed_lines u16
+    pub req_cmds u32
+    pub eventq_deliveries u32
+    pub guard_rejects u32
+    pub detach_rejects u32
+    pub lines [32]VirtioGpioLine
+}
+
+pub struct VirtioGpioTable {
+    pub instances [4]VirtioGpioInstance
+    pub active_count int
+}
+
+static $g_vgpio_table VirtioGpioTable
+static $g_vgpio_inited bool = false
+
+fn vgpio_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+fn vgpio_valid_direction(dir u8) bool {
+    << dir == VIRTIO_GPIO_DIRECTION_NONE || dir == VIRTIO_GPIO_DIRECTION_OUT || dir == VIRTIO_GPIO_DIRECTION_IN
+}
+
+fn vgpio_valid_irq_type(it u8) bool {
+    << it == VIRTIO_GPIO_IRQ_TYPE_NONE ||
+       it == VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING ||
+       it == VIRTIO_GPIO_IRQ_TYPE_EDGE_FALLING ||
+       it == VIRTIO_GPIO_IRQ_TYPE_EDGE_BOTH ||
+       it == VIRTIO_GPIO_IRQ_TYPE_LEVEL_HIGH ||
+       it == VIRTIO_GPIO_IRQ_TYPE_LEVEL_LOW
+}
+
+fn vgpio_inst_init(inst $&VirtioGpioInstance, active bool, drv_id u16, vq_depth u16, ngpio u8, irq_enabled bool) {
+    inst.active = active
+    inst.ngpio = ngpio
+    inst.irq_enabled = irq_enabled
+    inst.pad0 = u8(0)
+    inst.drv_id = drv_id
+    inst.virtio_dev_id = VIRTIO_ID_GPIO
+    inst.vq_depth = vq_depth
+    inst.armed_lines = u16(0)
+    inst.req_cmds = u32(0)
+    inst.eventq_deliveries = u32(0)
+    inst.guard_rejects = u32(0)
+    inst.detach_rejects = u32(0)
+    for ln in 0:VIRTIO_GPIO_MAX_LINES {
+        inst.lines[ln].direction = VIRTIO_GPIO_DIRECTION_NONE
+        inst.lines[ln].value = u8(0)
+        inst.lines[ln].irq_type = VIRTIO_GPIO_IRQ_TYPE_NONE
+        inst.lines[ln].irq_armed = false
+        inst.lines[ln].irq_latched = false
+        inst.lines[ln].active_low = ln < int(ngpio) && (ln & 3) == 0
+        inst.lines[ln].pad0 = u16(0)
+        inst.lines[ln].toggle_count = u32(0)
+        inst.lines[ln].irq_events = u32(0)
+    }
+}
+
+pub fn virtio_gpio_table_init(tbl $&VirtioGpioTable) {
+    tbl.active_count = 0
+    for i in 0:VIRTIO_GPIO_MAX_INSTANCES {
+        vgpio_inst_init($&tbl.instances[i], false, u16(0), u16(0), u8(0), false)
+    }
+}
+
+pub fn virtio_gpio_register(tbl $&VirtioGpioTable, drv_id u16, vq_depth u16, ngpio u8, irq_enabled bool) int {
+    if drv_id == u16(0) || !vgpio_valid_vq_depth(vq_depth) ||
+       ngpio == u8(0) || int(ngpio) > VIRTIO_GPIO_MAX_LINES {
+        << -1
+    }
+    for i in 0:VIRTIO_GPIO_MAX_INSTANCES {
+        if tbl.instances[i].active && tbl.instances[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_GPIO_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            vgpio_inst_init($&tbl.instances[i], true, drv_id, vq_depth, ngpio, irq_enabled)
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_gpio_set_direction(tbl $&VirtioGpioTable, idx int, line u16, dir u8, init_val u8) u8 {
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) || !vgpio_valid_direction(dir) || init_val > u8(1) {
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    li := int(line)
+    // VirtIO 1.2 §5.41.6.3: cannot switch away from IN while IRQ is unmasked or eventq buffer armed
+    if dir != VIRTIO_GPIO_DIRECTION_IN &&
+       (tbl.instances[idx].lines[li].irq_type != VIRTIO_GPIO_IRQ_TYPE_NONE || tbl.instances[idx].lines[li].irq_armed) {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    tbl.instances[idx].lines[li].direction = dir
+    if dir == VIRTIO_GPIO_DIRECTION_OUT {
+        tbl.instances[idx].lines[li].value = init_val
+    } else if dir == VIRTIO_GPIO_DIRECTION_NONE {
+        tbl.instances[idx].lines[li].value = u8(0)
+    }
+    tbl.instances[idx].req_cmds = tbl.instances[idx].req_cmds + u32(1)
+    << VIRTIO_GPIO_STATUS_OK
+}
+
+pub fn virtio_gpio_get_direction(tbl &VirtioGpioTable, idx int, line u16, out_dir $&u8) u8 {
+    *out_dir = VIRTIO_GPIO_DIRECTION_NONE
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) {
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    *out_dir = tbl.instances[idx].lines[int(line)].direction
+    << VIRTIO_GPIO_STATUS_OK
+}
+
+pub fn virtio_gpio_set_value(tbl $&VirtioGpioTable, idx int, line u16, val u8) u8 {
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) || val > u8(1) {
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    li := int(line)
+    if tbl.instances[idx].lines[li].direction != VIRTIO_GPIO_DIRECTION_OUT {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    if tbl.instances[idx].lines[li].value != val {
+        tbl.instances[idx].lines[li].toggle_count = tbl.instances[idx].lines[li].toggle_count + u32(1)
+    }
+    tbl.instances[idx].lines[li].value = val
+    tbl.instances[idx].req_cmds = tbl.instances[idx].req_cmds + u32(1)
+    << VIRTIO_GPIO_STATUS_OK
+}
+
+pub fn virtio_gpio_get_value(tbl $&VirtioGpioTable, idx int, line u16, out_val $&u8) u8 {
+    *out_val = u8(0)
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) {
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    li := int(line)
+    if tbl.instances[idx].lines[li].direction == VIRTIO_GPIO_DIRECTION_NONE {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    *out_val = tbl.instances[idx].lines[li].value
+    tbl.instances[idx].req_cmds = tbl.instances[idx].req_cmds + u32(1)
+    << VIRTIO_GPIO_STATUS_OK
+}
+
+pub fn virtio_gpio_set_irq_type(tbl $&VirtioGpioTable, idx int, line u16, irq_type u8, out_ev_status $&u8) u8 {
+    *out_ev_status = VIRTIO_GPIO_IRQ_STATUS_INVALID
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) || !vgpio_valid_irq_type(irq_type) {
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    li := int(line)
+    if !tbl.instances[idx].irq_enabled || tbl.instances[idx].lines[li].direction != VIRTIO_GPIO_DIRECTION_IN {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    if irq_type == VIRTIO_GPIO_IRQ_TYPE_NONE {
+        if tbl.instances[idx].lines[li].irq_armed {
+            tbl.instances[idx].lines[li].irq_armed = false
+            if tbl.instances[idx].armed_lines > u16(0) {
+                tbl.instances[idx].armed_lines = tbl.instances[idx].armed_lines - u16(1)
+            }
+            *out_ev_status = VIRTIO_GPIO_IRQ_STATUS_INVALID
+        }
+        tbl.instances[idx].lines[li].irq_type = VIRTIO_GPIO_IRQ_TYPE_NONE
+        tbl.instances[idx].lines[li].irq_latched = false
+        tbl.instances[idx].req_cmds = tbl.instances[idx].req_cmds + u32(1)
+        << VIRTIO_GPIO_STATUS_OK
+    }
+    // VirtIO 1.2 §5.41.6.6: must disarm/mask to NONE before changing trigger mode while armed
+    if tbl.instances[idx].lines[li].irq_armed {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_GPIO_STATUS_ERR
+    }
+    tbl.instances[idx].lines[li].irq_type = irq_type
+    tbl.instances[idx].lines[li].irq_latched = false
+    tbl.instances[idx].req_cmds = tbl.instances[idx].req_cmds + u32(1)
+    << VIRTIO_GPIO_STATUS_OK
+}
+
+pub fn virtio_gpio_arm_eventq(tbl $&VirtioGpioTable, idx int, line u16, out_immediate_fire $&bool) bool {
+    *out_immediate_fire = false
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) {
+        << false
+    }
+    li := int(line)
+    it := tbl.instances[idx].lines[li].irq_type
+    if !tbl.instances[idx].irq_enabled ||
+       tbl.instances[idx].lines[li].direction != VIRTIO_GPIO_DIRECTION_IN ||
+       it == VIRTIO_GPIO_IRQ_TYPE_NONE ||
+       tbl.instances[idx].lines[li].irq_armed {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << false
+    }
+    cur_v := tbl.instances[idx].lines[li].value
+    if (it == VIRTIO_GPIO_IRQ_TYPE_LEVEL_HIGH && cur_v == u8(1)) ||
+       (it == VIRTIO_GPIO_IRQ_TYPE_LEVEL_LOW && cur_v == u8(0)) {
+        tbl.instances[idx].lines[li].irq_latched = true
+        tbl.instances[idx].lines[li].irq_events = tbl.instances[idx].lines[li].irq_events + u32(1)
+        tbl.instances[idx].eventq_deliveries = tbl.instances[idx].eventq_deliveries + u32(1)
+        *out_immediate_fire = true
+        << true
+    }
+    tbl.instances[idx].lines[li].irq_armed = true
+    tbl.instances[idx].lines[li].irq_latched = false
+    tbl.instances[idx].armed_lines = tbl.instances[idx].armed_lines + u16(1)
+    << true
+}
+
+pub fn virtio_gpio_inject_input(tbl $&VirtioGpioTable, idx int, line u16, new_val u8, out_ev_status $&u8) bool {
+    *out_ev_status = VIRTIO_GPIO_IRQ_STATUS_INVALID
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active ||
+       line >= u16(tbl.instances[idx].ngpio) || new_val > u8(1) {
+        << false
+    }
+    li := int(line)
+    if tbl.instances[idx].lines[li].direction != VIRTIO_GPIO_DIRECTION_IN {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << false
+    }
+    old_val := tbl.instances[idx].lines[li].value
+    if old_val != new_val {
+        tbl.instances[idx].lines[li].toggle_count = tbl.instances[idx].lines[li].toggle_count + u32(1)
+    }
+    tbl.instances[idx].lines[li].value = new_val
+    if tbl.instances[idx].lines[li].irq_armed {
+        it := tbl.instances[idx].lines[li].irq_type
+        $fire := false
+        if it == VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING && old_val == u8(0) && new_val == u8(1) {
+            fire = true
+        } else if it == VIRTIO_GPIO_IRQ_TYPE_EDGE_FALLING && old_val == u8(1) && new_val == u8(0) {
+            fire = true
+        } else if it == VIRTIO_GPIO_IRQ_TYPE_EDGE_BOTH && old_val != new_val {
+            fire = true
+        } else if it == VIRTIO_GPIO_IRQ_TYPE_LEVEL_HIGH && new_val == u8(1) {
+            fire = true
+        } else if it == VIRTIO_GPIO_IRQ_TYPE_LEVEL_LOW && new_val == u8(0) {
+            fire = true
+        }
+        if fire {
+            tbl.instances[idx].lines[li].irq_armed = false
+            tbl.instances[idx].lines[li].irq_latched = true
+            if tbl.instances[idx].armed_lines > u16(0) {
+                tbl.instances[idx].armed_lines = tbl.instances[idx].armed_lines - u16(1)
+            }
+            tbl.instances[idx].lines[li].irq_events = tbl.instances[idx].lines[li].irq_events + u32(1)
+            tbl.instances[idx].eventq_deliveries = tbl.instances[idx].eventq_deliveries + u32(1)
+            *out_ev_status = VIRTIO_GPIO_IRQ_STATUS_VALID
+        }
+    }
+    << true
+}
+
+pub fn virtio_gpio_detach(tbl $&VirtioGpioTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_GPIO_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].armed_lines != u16(0) {
+        tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].active = false
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_gpio() {
+    unsafe {
+        if !g_vgpio_inited {
+            virtio_gpio_table_init($&g_vgpio_table)
+            g_vgpio_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_gpio_reset() {
+    unsafe {
+        virtio_gpio_table_init($&g_vgpio_table)
+        g_vgpio_inited = true
+    }
+}
+
+pub fn global_virtio_gpio_register(drv_id u16, vq_depth u16, ngpio u8, irq_enabled bool) int {
+    ensure_global_virtio_gpio()
+    $idx := -1
+    unsafe {
+        idx = virtio_gpio_register($&g_vgpio_table, drv_id, vq_depth, ngpio, irq_enabled)
+    }
+    << idx
+}
+
+pub fn global_virtio_gpio_seed_lines(idx int) bool {
+    ensure_global_virtio_gpio()
+    $ok := false
+    $evs := u8(0)
+    $imm := false
+    unsafe {
+        if virtio_gpio_set_direction($&g_vgpio_table, idx, u16(0), VIRTIO_GPIO_DIRECTION_IN, u8(0)) == VIRTIO_GPIO_STATUS_OK &&
+           virtio_gpio_inject_input($&g_vgpio_table, idx, u16(0), u8(1), $&evs) &&
+           virtio_gpio_set_irq_type($&g_vgpio_table, idx, u16(0), VIRTIO_GPIO_IRQ_TYPE_EDGE_FALLING, $&evs) == VIRTIO_GPIO_STATUS_OK &&
+           virtio_gpio_arm_eventq($&g_vgpio_table, idx, u16(0), $&imm) &&
+           virtio_gpio_inject_input($&g_vgpio_table, idx, u16(0), u8(0), $&evs) &&
+           evs == VIRTIO_GPIO_IRQ_STATUS_VALID &&
+           virtio_gpio_set_direction($&g_vgpio_table, idx, u16(1), VIRTIO_GPIO_DIRECTION_OUT, u8(1)) == VIRTIO_GPIO_STATUS_OK &&
+           virtio_gpio_set_direction($&g_vgpio_table, idx, u16(2), VIRTIO_GPIO_DIRECTION_IN, u8(0)) == VIRTIO_GPIO_STATUS_OK &&
+           virtio_gpio_set_direction($&g_vgpio_table, idx, u16(3), VIRTIO_GPIO_DIRECTION_OUT, u8(0)) == VIRTIO_GPIO_STATUS_OK {
+            ok = true
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_gpio_active_instances() int {
+    ensure_global_virtio_gpio()
+    $n := 0
+    unsafe {
+        n = g_vgpio_table.active_count
+    }
+    << n
+}
+
+pub fn global_virtio_gpio_total_events() u32 {
+    ensure_global_virtio_gpio()
+    $tot := u32(0)
+    unsafe {
+        for i in 0:VIRTIO_GPIO_MAX_INSTANCES {
+            if g_vgpio_table.instances[i].active {
+                tot = tot + g_vgpio_table.instances[i].eventq_deliveries
+            }
+        }
+    }
+    << tot
+}
+
+static $g_vgpio_st VirtioGpioTable
+
+pub fn virtio_gpio_self_test() bool {
+    $ok := false
+    unsafe {
+        virtio_gpio_table_init($&g_vgpio_st)
+        ok = virtio_gpio_self_test_on($&g_vgpio_st)
+    }
+    << ok
+}
+
+fn virtio_gpio_self_test_on(tbl $&VirtioGpioTable) bool {
+    // Reject drv_id=0, non-pow2 vq_depth, ngpio=0, or ngpio>32
+    if virtio_gpio_register(tbl, u16(0), u16(64), u8(32), true) >= 0 ||
+       virtio_gpio_register(tbl, u16(70), u16(48), u8(32), true) >= 0 ||
+       virtio_gpio_register(tbl, u16(70), u16(64), u8(0), true) >= 0 ||
+       virtio_gpio_register(tbl, u16(70), u16(64), u8(33), true) >= 0 {
+        << false
+    }
+    gi := virtio_gpio_register(tbl, u16(70), u16(64), u8(32), true)
+    if gi != 0 || virtio_gpio_register(tbl, u16(70), u16(32), u8(16), true) >= 0 {
+        << false
+    }
+    $val := u8(0)
+    $dir := u8(0)
+    $evs := u8(0)
+    $imm := false
+    // Reading/writing DIRECTION_NONE line 0 MUST fail closed
+    if virtio_gpio_get_value(tbl, gi, u16(0), $&val) != VIRTIO_GPIO_STATUS_ERR ||
+       virtio_gpio_set_value(tbl, gi, u16(0), u8(1)) != VIRTIO_GPIO_STATUS_ERR {
+        << false
+    }
+    // Configure line 1 as OUTPUT=1, toggle to 0 -> 1, reject IRQ setup on OUTPUT line
+    if virtio_gpio_set_direction(tbl, gi, u16(1), VIRTIO_GPIO_DIRECTION_OUT, u8(1)) != VIRTIO_GPIO_STATUS_OK ||
+       virtio_gpio_get_direction(tbl, gi, u16(1), $&dir) != VIRTIO_GPIO_STATUS_OK || dir != VIRTIO_GPIO_DIRECTION_OUT ||
+       virtio_gpio_get_value(tbl, gi, u16(1), $&val) != VIRTIO_GPIO_STATUS_OK || val != u8(1) ||
+       virtio_gpio_set_value(tbl, gi, u16(1), u8(0)) != VIRTIO_GPIO_STATUS_OK ||
+       virtio_gpio_set_value(tbl, gi, u16(1), u8(1)) != VIRTIO_GPIO_STATUS_OK ||
+       tbl.instances[gi].lines[1].toggle_count != u32(2) ||
+       virtio_gpio_set_irq_type(tbl, gi, u16(1), VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING, $&evs) != VIRTIO_GPIO_STATUS_ERR {
+        << false
+    }
+    // Configure line 2 as INPUT, arm EDGE_RISING, reject double-arm, reject SET_VALUE & SET_DIRECTION(OUT) & hot-detach while armed
+    if virtio_gpio_set_direction(tbl, gi, u16(2), VIRTIO_GPIO_DIRECTION_IN, u8(0)) != VIRTIO_GPIO_STATUS_OK ||
+       virtio_gpio_set_value(tbl, gi, u16(2), u8(1)) != VIRTIO_GPIO_STATUS_ERR ||
+       virtio_gpio_set_irq_type(tbl, gi, u16(2), VIRTIO_GPIO_IRQ_TYPE_EDGE_RISING, $&evs) != VIRTIO_GPIO_STATUS_OK ||
+       !virtio_gpio_arm_eventq(tbl, gi, u16(2), $&imm) || imm ||
+       virtio_gpio_arm_eventq(tbl, gi, u16(2), $&imm) ||
+       virtio_gpio_set_direction(tbl, gi, u16(2), VIRTIO_GPIO_DIRECTION_OUT, u8(0)) != VIRTIO_GPIO_STATUS_ERR ||
+       virtio_gpio_detach(tbl, gi) || tbl.instances[gi].detach_rejects != u32(1) {
+        << false
+    }
+    // Inject 0 -> 0 (no fire), then 0 -> 1 (EDGE_RISING fires eventq & disarms armed-once buffer!)
+    if !virtio_gpio_inject_input(tbl, gi, u16(2), u8(0), $&evs) || evs != VIRTIO_GPIO_IRQ_STATUS_INVALID ||
+       !tbl.instances[gi].lines[2].irq_armed ||
+       !virtio_gpio_inject_input(tbl, gi, u16(2), u8(1), $&evs) || evs != VIRTIO_GPIO_IRQ_STATUS_VALID ||
+       tbl.instances[gi].lines[2].irq_armed || !tbl.instances[gi].lines[2].irq_latched ||
+       tbl.instances[gi].armed_lines != u16(0) || tbl.instances[gi].eventq_deliveries != u32(1) {
+        << false
+    }
+    // Level-triggered immediate latch on LEVEL_HIGH when line 2 is already 1, then mask to NONE & detach cleanly!
+    if virtio_gpio_set_irq_type(tbl, gi, u16(2), VIRTIO_GPIO_IRQ_TYPE_LEVEL_HIGH, $&evs) != VIRTIO_GPIO_STATUS_OK ||
+       !virtio_gpio_arm_eventq(tbl, gi, u16(2), $&imm) || !imm ||
+       tbl.instances[gi].eventq_deliveries != u32(2) ||
+       virtio_gpio_set_irq_type(tbl, gi, u16(2), VIRTIO_GPIO_IRQ_TYPE_NONE, $&evs) != VIRTIO_GPIO_STATUS_OK ||
+       !virtio_gpio_detach(tbl, gi) || tbl.active_count != 0 {
+        << false
+    }
+    << true
+}

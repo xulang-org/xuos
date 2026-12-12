@@ -1,0 +1,345 @@
+@xuos/drivers
+$freestanding
+
+// v0.35.0 Pillar 4A: Cross-Device Zero-Copy DMA-BUF Sync Timeline & Fence Table.
+// Coordinates monotonic producer->consumer VMO handoff fences (e.g., Storage/Camera/Net
+// DMA producer -> Display/GPU/XUNP consumer) without heap allocations, raw pointer leaks,
+// or cross-layer coupling to ISA HAL (`hal/`) or platform UI surfaces (`surfaces/*`).
+
+pub const MAX_DMA_TIMELINES = 8
+pub const MAX_DMA_FENCES = 16
+
+pub const DMA_FENCE_IDLE = u8(0)
+pub const DMA_FENCE_PENDING = u8(1)
+pub const DMA_FENCE_SIGNALED = u8(2)
+pub const DMA_FENCE_ABORTED = u8(3)
+
+pub struct DmaSyncTimeline {
+    pub id u8
+    pub active bool
+    pub dev_class u8
+    pub pad0 u8
+    pub drv_id u16
+    pub pad1 u16
+    pub current_seq u32
+    pub issued_seq u32
+    pub signaled_fences u32
+}
+
+pub struct DmaFenceToken {
+    pub fence_id u16
+    pub timeline_id u8
+    pub state u8
+    pub producer_drv u16
+    pub consumer_drv u16
+    pub vmo_h u32
+    pub target_seq u32
+    pub byte_len u32
+}
+
+pub struct DmaFenceTable {
+    pub timeline_count int
+    pub active_fences int
+    pub total_signaled u32
+    pub timelines [8]DmaSyncTimeline
+    pub fences [16]DmaFenceToken
+}
+
+static $g_dma_fences DmaFenceTable
+static $g_dma_fence_inited bool = false
+
+pub fn dma_fence_table_init(tbl $&DmaFenceTable) {
+    tbl.timeline_count = 0
+    tbl.active_fences = 0
+    tbl.total_signaled = u32(0)
+    for i in 0:MAX_DMA_TIMELINES {
+        tbl.timelines[i] = DmaSyncTimeline{
+            id: u8(i + 1),
+            active: false,
+            dev_class: u8(0),
+            pad0: u8(0),
+            drv_id: u16(0),
+            pad1: u16(0),
+            current_seq: u32(0),
+            issued_seq: u32(0),
+            signaled_fences: u32(0)
+        }
+    }
+    for j in 0:MAX_DMA_FENCES {
+        tbl.fences[j] = DmaFenceToken{
+            fence_id: u16(j + 1),
+            timeline_id: u8(0),
+            state: DMA_FENCE_IDLE,
+            producer_drv: u16(0),
+            consumer_drv: u16(0),
+            vmo_h: u32(0),
+            target_seq: u32(0),
+            byte_len: u32(0)
+        }
+    }
+}
+
+pub fn dma_timeline_create(reg &DriverRegistry, tbl $&DmaFenceTable, drv_id int) u8 {
+    if drv_id < 1 || drv_id > reg.count {
+        << u8(0)
+    }
+    d_idx := drv_id - 1
+    d := &reg.entries[d_idx]
+    if d.state != DRV_STATE_ACTIVE || (d.caps & (DRV_CAP_DMA | DRV_CAP_ZERO_COPY_VMO)) == u32(0) {
+        << u8(0)
+    }
+    for i in 0:MAX_DMA_TIMELINES {
+        if tbl.timelines[i].active && int(tbl.timelines[i].drv_id) == drv_id {
+            << u8(0)
+        }
+    }
+    for slot in 0:MAX_DMA_TIMELINES {
+        if !tbl.timelines[slot].active {
+            tbl.timelines[slot] = DmaSyncTimeline{
+                id: u8(slot + 1),
+                active: true,
+                dev_class: d.dev_class,
+                pad0: u8(0),
+                drv_id: u16(drv_id),
+                pad1: u16(0),
+                current_seq: u32(0),
+                issued_seq: u32(0),
+                signaled_fences: u32(0)
+            }
+            tbl.timeline_count += 1
+            << u8(slot + 1)
+        }
+    }
+    << u8(0)
+}
+
+pub fn dma_fence_issue(reg &DriverRegistry, tbl $&DmaFenceTable, timeline_id u8, consumer_drv int, vmo_h u32, byte_len u32, out_seq $&u32) u16 {
+    *out_seq = u32(0)
+    tl_idx := int(timeline_id) - 1
+    if tl_idx < 0 || tl_idx >= MAX_DMA_TIMELINES || vmo_h == u32(0) || byte_len == u32(0) {
+        << u16(0)
+    }
+    if !tbl.timelines[tl_idx].active {
+        << u16(0)
+    }
+    prod_id := int(tbl.timelines[tl_idx].drv_id)
+    if consumer_drv < 1 || consumer_drv > reg.count || consumer_drv == prod_id {
+        << u16(0)
+    }
+    c_idx := consumer_drv - 1
+    cd := &reg.entries[c_idx]
+    if cd.state != DRV_STATE_ACTIVE {
+        << u16(0)
+    }
+    for k in 0:MAX_DMA_FENCES {
+        st := tbl.fences[k].state
+        if st != DMA_FENCE_PENDING {
+            next_seq := tbl.timelines[tl_idx].issued_seq + u32(1)
+            tbl.timelines[tl_idx].issued_seq = next_seq
+            tbl.fences[k] = DmaFenceToken{
+                fence_id: u16(k + 1),
+                timeline_id: timeline_id,
+                state: DMA_FENCE_PENDING,
+                producer_drv: u16(prod_id),
+                consumer_drv: u16(consumer_drv),
+                vmo_h: vmo_h,
+                target_seq: next_seq,
+                byte_len: byte_len
+            }
+            tbl.active_fences += 1
+            *out_seq = next_seq
+            << u16(k + 1)
+        }
+    }
+    << u16(0)
+}
+
+pub fn dma_timeline_advance(tbl $&DmaFenceTable, timeline_id u8, completed_seq u32) int {
+    tl_idx := int(timeline_id) - 1
+    if tl_idx < 0 || tl_idx >= MAX_DMA_TIMELINES || !tbl.timelines[tl_idx].active {
+        << -1
+    }
+    cur := tbl.timelines[tl_idx].current_seq
+    if completed_seq <= cur || completed_seq > tbl.timelines[tl_idx].issued_seq {
+        << -1
+    }
+    tbl.timelines[tl_idx].current_seq = completed_seq
+    $woken := 0
+    for k in 0:MAX_DMA_FENCES {
+        if tbl.fences[k].state == DMA_FENCE_PENDING &&
+           tbl.fences[k].timeline_id == timeline_id &&
+           tbl.fences[k].target_seq <= completed_seq {
+            tbl.fences[k].state = DMA_FENCE_SIGNALED
+            if tbl.active_fences > 0 {
+                tbl.active_fences -= 1
+            }
+            tbl.timelines[tl_idx].signaled_fences += u32(1)
+            tbl.total_signaled += u32(1)
+            woken += 1
+        }
+    }
+    << woken
+}
+
+pub fn dma_fence_is_ready(tbl &DmaFenceTable, fence_id u16) bool {
+    idx := int(fence_id) - 1
+    if idx < 0 || idx >= MAX_DMA_FENCES {
+        << false
+    }
+    << tbl.fences[idx].state == DMA_FENCE_SIGNALED
+}
+
+pub fn dma_fence_abort_driver(tbl $&DmaFenceTable, drv_id int) int {
+    if drv_id < 1 {
+        << 0
+    }
+    $aborted := 0
+    for k in 0:MAX_DMA_FENCES {
+        if tbl.fences[k].state == DMA_FENCE_PENDING &&
+           (int(tbl.fences[k].producer_drv) == drv_id || int(tbl.fences[k].consumer_drv) == drv_id) {
+            tbl.fences[k].state = DMA_FENCE_ABORTED
+            if tbl.active_fences > 0 {
+                tbl.active_fences -= 1
+            }
+            aborted += 1
+        }
+    }
+    for i in 0:MAX_DMA_TIMELINES {
+        if tbl.timelines[i].active && int(tbl.timelines[i].drv_id) == drv_id {
+            tbl.timelines[i].active = false
+            if tbl.timeline_count > 0 {
+                tbl.timeline_count -= 1
+            }
+        }
+    }
+    << aborted
+}
+
+pub fn global_dma_fence_reset() {
+    unsafe {
+        dma_fence_table_init($&g_dma_fences)
+        g_dma_fence_inited = true
+    }
+}
+
+pub fn global_create_dma_timeline(drv_id int) u8 {
+    unsafe {
+        if !g_drv_inited {
+            << u8(0)
+        }
+        if !g_dma_fence_inited {
+            global_dma_fence_reset()
+        }
+        << dma_timeline_create(&g_drv_reg, $&g_dma_fences, drv_id)
+    }
+}
+
+pub fn global_issue_dma_fence(timeline_id u8, consumer_drv int, vmo_h u32, byte_len u32, out_seq $&u32) u16 {
+    unsafe {
+        if !g_drv_inited || !g_dma_fence_inited {
+            *out_seq = u32(0)
+            << u16(0)
+        }
+        << dma_fence_issue(&g_drv_reg, $&g_dma_fences, timeline_id, consumer_drv, vmo_h, byte_len, out_seq)
+    }
+}
+
+pub fn global_signal_dma_timeline(timeline_id u8, completed_seq u32) int {
+    unsafe {
+        if !g_dma_fence_inited {
+            << -1
+        }
+        << dma_timeline_advance($&g_dma_fences, timeline_id, completed_seq)
+    }
+}
+
+pub fn global_abort_driver_dma_fences(drv_id int) int {
+    unsafe {
+        if !g_dma_fence_inited {
+            << 0
+        }
+        << dma_fence_abort_driver($&g_dma_fences, drv_id)
+    }
+}
+
+pub fn global_dma_timeline_count() int {
+    unsafe {
+        if !g_dma_fence_inited {
+            << 0
+        }
+        << g_dma_fences.timeline_count
+    }
+}
+
+pub fn global_active_dma_fences() int {
+    unsafe {
+        if !g_dma_fence_inited {
+            << 0
+        }
+        << g_dma_fences.active_fences
+    }
+}
+
+pub fn global_signaled_dma_fences() u32 {
+    unsafe {
+        if !g_dma_fence_inited {
+            << u32(0)
+        }
+        << g_dma_fences.total_signaled
+    }
+}
+
+pub fn dma_fence_self_test(reg &DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    $ft := DmaFenceTable{
+        timeline_count: 0,
+        active_fences: 0,
+        total_signaled: u32(0),
+        timelines: [8]DmaSyncTimeline{},
+        fences: [16]DmaFenceToken{}
+    }
+    dma_fence_table_init($&ft)
+
+    // Non-DMA touch input driver cannot own a DMA sync timeline
+    if dma_timeline_create(reg, $&ft, id_tch) != u8(0) {
+        << false
+    }
+    tl_blk := dma_timeline_create(reg, $&ft, id_blk)
+    tl_net := dma_timeline_create(reg, $&ft, id_net)
+    if tl_blk == u8(0) || tl_net == u8(0) || ft.timeline_count != 2 {
+        << false
+    }
+    // Duplicate timeline for same driver & self-loop producer==consumer fence must be rejected
+    if dma_timeline_create(reg, $&ft, id_blk) != u8(0) {
+        << false
+    }
+    $seq0 := u32(0)
+    if dma_fence_issue(reg, $&ft, tl_blk, id_blk, u32(0xD001), u32(4096), $&seq0) != u16(0) {
+        << false
+    }
+    // Issue two cross-device zero-copy fences: Storage -> Display (seq 1 & seq 2) and Net -> Storage (seq 1)
+    $s1 := u32(0)
+    $s2 := u32(0)
+    $sn := u32(0)
+    f1 := dma_fence_issue(reg, $&ft, tl_blk, id_dsi, u32(0xFB10), u32(65536), $&s1)
+    f2 := dma_fence_issue(reg, $&ft, tl_blk, id_dsi, u32(0xFB11), u32(65536), $&s2)
+    fn1 := dma_fence_issue(reg, $&ft, tl_net, id_blk, u32(0xC510), u32(1536), $&sn)
+    if f1 == u16(0) || f2 == u16(0) || fn1 == u16(0) || s1 != u32(1) || s2 != u32(2) || sn != u32(1) || ft.active_fences != 3 {
+        << false
+    }
+    if dma_fence_is_ready(&ft, f1) || dma_fence_is_ready(&ft, f2) {
+        << false
+    }
+    // Batch timeline advance to seq 2 wakes both Storage->Display fences atomically
+    if dma_timeline_advance($&ft, tl_blk, u32(2)) != 2 || !dma_fence_is_ready(&ft, f1) || !dma_fence_is_ready(&ft, f2) || ft.active_fences != 1 {
+        << false
+    }
+    // Non-monotonic or out-of-range sequence advance must fail closed
+    if dma_timeline_advance($&ft, tl_blk, u32(2)) >= 0 || dma_timeline_advance($&ft, tl_blk, u32(99)) >= 0 {
+        << false
+    }
+    // Detach/abort cleanup transitions pending Net->Storage fence to ABORTED and frees timeline
+    if dma_fence_abort_driver($&ft, id_net) != 1 || ft.active_fences != 0 || ft.timeline_count != 1 || dma_fence_is_ready(&ft, fn1) {
+        << false
+    }
+    << ft.total_signaled == u32(2)
+}

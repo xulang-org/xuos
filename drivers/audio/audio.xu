@@ -1,0 +1,311 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/pci
+#core/sync
+
+// Intel 82801AA AC'97 PCI Audio Driver (48000 Hz stereo PCM16 via DMA BDL ring).
+
+const AC97_VENDOR_ID = u16(0x8086)
+const AC97_DEVICE_ID = u16(0x2415)
+
+// Native Audio Mixer BAR (NAMBAR) register offsets
+const NAM_RESET = u16(0x00)
+const NAM_MASTER_VOL = u16(0x02)
+const NAM_PCM_OUT_VOL = u16(0x18)
+const NAM_EXT_AUDIO_ID = u16(0x28)
+const NAM_EXT_AUDIO_CTL = u16(0x2A)
+const NAM_PCM_FRONT_RATE = u16(0x2C)
+
+// Native Audio Bus Master BAR (NABMBAR) register offsets (PCM Out channel at +0x10)
+const NABM_PO_BDBAR = u16(0x10)
+const NABM_PO_CIV = u16(0x14)
+const NABM_PO_LVI = u16(0x15)
+const NABM_PO_SR = u16(0x16)
+const NABM_PO_CR = u16(0x1B)
+const NABM_GLOB_CNT = u16(0x2C)
+
+const AC97_BDL_SLOTS = 32
+const AC97_BUF_BYTES = 4096
+
+pub const AUDIO_CTL_STATUS = 0
+pub const AUDIO_CTL_SET_VOLUME = 1
+pub const AUDIO_CTL_PAUSE = 2
+pub const AUDIO_CTL_FLUSH = 3
+pub const AUDIO_CTL_SAMPLE_RATE = 4
+
+@repr("C")
+struct Ac97State {
+    ready u8
+    started u8
+    paused u8
+    pad0 u8
+    nambar u16
+    nabmbar u16
+    volume_pct int
+    sample_rate int
+    bdl_phys u64
+    bufs_phys [32]u64
+    lock sync.IrqSpinlock
+}
+
+static $g_audio Ac97State
+static $g_audio_bufs [32]u64
+
+fn audio_st() *raw Ac97State {
+    unsafe {
+        << ($&g_audio) as *raw Ac97State
+    }
+}
+
+fn ac97_write_bdl(st *raw Ac97State, idx int, samples u16) {
+    unsafe {
+        entry := (*st).bdl_phys + u64(idx * 8)
+        buf_pa := g_audio_bufs[idx]
+        volatile_write(usize(entry) as *raw u32, u32(buf_pa))
+        volatile_write(usize(entry + u64(4)) as *raw u16, samples)
+        volatile_write(usize(entry + u64(6)) as *raw u16, u16(0))
+    }
+}
+
+fn ac97_hw_reset_po(st *raw Ac97State) {
+    unsafe {
+        po_cr := (*st).nabmbar + NABM_PO_CR
+        arch.out8(po_cr, u8(0x02))
+        $spins := 0
+        while spins < 1000 {
+            if (int(arch.in8(po_cr)) & 2) == 0 {
+                <-
+            }
+            arch.out8(u16(0x80), u8(0))
+            spins = spins + 1
+        }
+        arch.out32((*st).nabmbar + NABM_PO_BDBAR, u32((*st).bdl_phys))
+        arch.out16((*st).nabmbar + NABM_PO_SR, u16(0x1C))
+        (*st).started = u8(0)
+    }
+}
+
+fn ac97_apply_volume(st *raw Ac97State, pct int) {
+    $v := pct
+    if v < 0 {
+        v = 0
+    }
+    if v > 100 {
+        v = 100
+    }
+    unsafe {
+        (*st).volume_pct = v
+        if v == 0 {
+            arch.out16((*st).nambar + NAM_MASTER_VOL, u16(0x8000))
+            arch.out16((*st).nambar + NAM_PCM_OUT_VOL, u16(0x8000))
+            <<
+        }
+        // AC'97 attenuation: 0 = max (0dB), 31 = min (-46.5dB)
+        atten := ((100 - v) * 31) / 100
+        reg := u16((atten << 8) | atten)
+        arch.out16((*st).nambar + NAM_MASTER_VOL, u16(0x0000))
+        arch.out16((*st).nambar + NAM_PCM_OUT_VOL, reg)
+    }
+}
+
+/// Probes Intel AC'97 PCI (0x8086:0x2415) and initializes 48kHz stereo PCM16 DMA ring.
+pub fn audio_init() bool {
+    $dev := pci_empty_dev()
+    $found := false
+    unsafe {
+        found = pci.pci_find_device(AC97_VENDOR_ID, AC97_DEVICE_ID, ($&dev) as *raw pci.PciDevice)
+    }
+    if !found {
+        << false
+    }
+
+    // Enable PCI I/O Space (bit 0) and Bus Master DMA (bit 2).
+    cmd := pci.pci_read16(dev.bus, dev.dev, dev.func, u8(0x04))
+    pci.pci_write16(dev.bus, dev.dev, dev.func, u8(0x04), u16(u32(cmd) | u32(0x05)))
+
+    bar0 := pci.pci_read32(dev.bus, dev.dev, dev.func, u8(0x10))
+    bar1 := pci.pci_read32(dev.bus, dev.dev, dev.func, u8(0x14))
+    if (bar0 & u32(1)) == u32(0) || (bar1 & u32(1)) == u32(0) {
+        << false
+    }
+    nambar := u16(bar0 & u32(0xFFFE))
+    nabmbar := u16(bar1 & u32(0xFFFE))
+    if nambar == u16(0) || nabmbar == u16(0) {
+        << false
+    }
+
+    bdl_pa := pmm_alloc_frame()
+    if bdl_pa == u64(0) {
+        << false
+    }
+
+    st := audio_st()
+    unsafe {
+        mem.memset(usize(bdl_pa) as *raw u8, u8(0), 4096)
+        $i := 0
+        while i < AC97_BDL_SLOTS {
+            pa := pmm_alloc_frame()
+            if pa == u64(0) {
+                << false
+            }
+            mem.memset(usize(pa) as *raw u8, u8(0), 4096)
+            g_audio_bufs[i] = pa
+            i = i + 1
+        }
+        (*st).nambar = nambar
+        (*st).nabmbar = nabmbar
+        (*st).bdl_phys = bdl_pa
+        (*st).sample_rate = 48000
+        (*st).volume_pct = 90
+        (*st).paused = u8(0)
+        (*st).started = u8(0)
+        (*st).lock = sync.irq_spinlock_new()
+
+        // Cold reset AC'97 link + reset mixer registers
+        arch.out32(nabmbar + NABM_GLOB_CNT, u32(0x02))
+        $w := 0
+        while w < 2000 {
+            arch.out8(u16(0x80), u8(0))
+            w = w + 1
+        }
+        arch.out16(nambar + NAM_RESET, u16(1))
+
+        // Configure Variable Rate Audio at 48000 Hz when supported
+        ext_id := arch.in16(nambar + NAM_EXT_AUDIO_ID)
+        if (ext_id & u16(1)) != u16(0) {
+            ext_ctl := arch.in16(nambar + NAM_EXT_AUDIO_CTL)
+            arch.out16(nambar + NAM_EXT_AUDIO_CTL, u16(ext_ctl | u16(1)))
+            arch.out16(nambar + NAM_PCM_FRONT_RATE, u16(48000))
+        }
+        ac97_apply_volume(st, 90)
+        ac97_hw_reset_po(st)
+        (*st).ready = u8(1)
+    }
+    << true
+}
+
+pub fn audio_is_ready() bool {
+    unsafe {
+        << (*audio_st()).ready != u8(0)
+    }
+}
+
+/// Enqueues interleaved stereo PCM16 samples from kernel memory into AC'97 BDL ring.
+/// Returns bytes actually queued (non-blocking).
+pub fn audio_write_pcm16(buf_ptr u64, byte_len int) int {
+    if buf_ptr == u64(0) || byte_len < 4 {
+        << 0
+    }
+    unsafe {
+        st := audio_st()
+        if (*st).ready == u8(0) {
+            << 0
+        }
+        guard := (*st).lock.acquire()
+        _ := guard
+
+        sr := arch.in16((*st).nabmbar + NABM_PO_SR)
+        dch := (sr & u16(1)) != u16(0)
+        civ := int(arch.in8((*st).nabmbar + NABM_PO_CIV)) & 31
+        lvi := int(arch.in8((*st).nabmbar + NABM_PO_LVI)) & 31
+
+        $next_idx := 0
+        $free_slots := 31
+        if (*st).started != u8(0) {
+            next_idx = (lvi + 1) & 31
+            if dch {
+                next_idx = (civ + 1) & 31
+                free_slots = 30
+            } else {
+                active := ((lvi - civ) & 31) + 1
+                free_slots = 31 - active
+            }
+        }
+        if free_slots <= 0 {
+            << 0
+        }
+
+        $total_bytes := byte_len & -4
+        $written := 0
+        $slot := next_idx
+        $last_valid := lvi
+        $did_write := false
+
+        while written < total_bytes && free_slots > 0 {
+            $chunk := total_bytes - written
+            if chunk > AC97_BUF_BYTES {
+                chunk = AC97_BUF_BYTES
+            }
+            chunk = chunk & -4
+            if chunk <= 0 {
+                <-
+            }
+            dst_pa := g_audio_bufs[slot]
+            src_p := (buf_ptr + u64(written)) as *raw u8
+            mem.memcpy(usize(dst_pa) as *raw u8, src_p, chunk)
+            // AC'97 PCM Out BDL sample count is 16-bit PCM samples (chunk / 2)
+            ac97_write_bdl(st, slot, u16(chunk / 2))
+            last_valid = slot
+            did_write = true
+            written = written + chunk
+            slot = (slot + 1) & 31
+            free_slots = free_slots - 1
+        }
+
+        if did_write {
+            arch.wmb()
+            arch.out16((*st).nabmbar + NABM_PO_SR, u16(0x1C))
+            arch.out8((*st).nabmbar + NABM_PO_LVI, u8(last_valid))
+            (*st).started = u8(1)
+            if (*st).paused == u8(0) {
+                arch.out8((*st).nabmbar + NABM_PO_CR, u8(0x01))
+            }
+        }
+        << written
+    }
+}
+
+/// Controls mixer/playback state (`0`=status, `1`=volume 0..100, `2`=pause 0|1, `3`=flush, `4`=rate).
+pub fn audio_ctl(cmd int, arg int) int {
+    unsafe {
+        st := audio_st()
+        if (*st).ready == u8(0) {
+            << -19 // -ENODEV
+        }
+        guard := (*st).lock.acquire()
+        _ := guard
+
+        if cmd == AUDIO_CTL_STATUS {
+            << (*st).volume_pct
+        }
+        if cmd == AUDIO_CTL_SET_VOLUME {
+            ac97_apply_volume(st, arg)
+            << (*st).volume_pct
+        }
+        if cmd == AUDIO_CTL_PAUSE {
+            if arg != 0 {
+                (*st).paused = u8(1)
+            } else {
+                (*st).paused = u8(0)
+            }
+            if (*st).paused != u8(0) {
+                arch.out8((*st).nabmbar + NABM_PO_CR, u8(0x00))
+            } else if (*st).started != u8(0) {
+                arch.out8((*st).nabmbar + NABM_PO_CR, u8(0x01))
+            }
+            << 0
+        }
+        if cmd == AUDIO_CTL_FLUSH {
+            ac97_hw_reset_po(st)
+            (*st).paused = u8(0)
+            << 0
+        }
+        if cmd == AUDIO_CTL_SAMPLE_RATE {
+            << (*st).sample_rate
+        }
+        << -22 // -EINVAL
+    }
+}

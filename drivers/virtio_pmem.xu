@@ -1,0 +1,313 @@
+@xuos/drivers
+
+$freestanding
+
+// ===== v0.50.0 Pillar 4A: VirtIO 1.2 Persistent Memory DAX Flush Controller (VIRTIO_ID_PMEM = 27) =====
+// Freestanding, zero-heap, architecture-independent VirtIO 1.2 Section 5.13 persistent memory
+// DAX region & asynchronous req_vq persistence flush state machine:
+//   - 4 VirtIO-PMEM device instances x up to 64 power-of-two DAX blocks (2 MiB..64 MiB),
+//   - req_vq VIRTIO_PMEM_REQ_TYPE_FLUSH (0) persistence barrier with monotonic flush_epoch,
+//   - Fail-closed rejection of low-memory (< 1 MiB) overlap, unaligned GPA, or non-pow2 vq depth,
+//   - Read-only freeze guard (ro_frozen) & dirty-block anti-detach data-loss guard.
+
+pub const VIRTIO_ID_PMEM = u16(27)
+pub const VIRTIO_PMEM_MAX_INSTANCES = 4
+pub const VIRTIO_PMEM_MAX_BLOCKS = 64
+
+pub const VIRTIO_PMEM_REQ_TYPE_FLUSH = u32(0)
+pub const VIRTIO_PMEM_RESP_OK = u32(0)
+pub const VIRTIO_PMEM_RESP_EIO = u32(1)
+
+pub struct VirtioPmemInstance {
+    pub active bool
+    pub ro_frozen bool
+    pub block_shift u8
+    pub total_blocks u8
+    pub dirty_count u8
+    pub pad0 u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub req_vq_depth u16
+    pub flush_epoch u32
+    pub flush_reqs u32
+    pub frozen_rejects u32
+    pub detach_rejects u32
+    pub start_gpa u64
+    pub region_size u64
+    pub dirty_bitmap u64
+    pub dax_mapped_bitmap u64
+}
+
+pub struct VirtioPmemTable {
+    pub instances [4]VirtioPmemInstance
+    pub active_count int
+}
+
+static $g_vpmem_table VirtioPmemTable
+static $g_vpmem_inited bool = false
+
+fn vpmem_range_mask(first_blk u8, nb u8) u64 {
+    if nb == u8(0) || nb > u8(64) || int(first_blk) + int(nb) > VIRTIO_PMEM_MAX_BLOCKS {
+        << u64(0)
+    }
+    if nb == u8(64) {
+        << u64(0) - u64(1)
+    }
+    << ((u64(1) << u64(nb)) - u64(1)) << u64(first_blk)
+}
+
+fn vpmem_popcnt64(x u64) u8 {
+    $v := x
+    $c := u8(0)
+    while v != u64(0) {
+        v = v & (v - u64(1))
+        c = c + u8(1)
+    }
+    << c
+}
+
+fn vpmem_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+pub fn virtio_pmem_table_new() VirtioPmemTable {
+    $tbl := VirtioPmemTable{
+        instances: [4]VirtioPmemInstance{},
+        active_count: 0
+    }
+    for i in 0:VIRTIO_PMEM_MAX_INSTANCES {
+        tbl.instances[i].virtio_dev_id = VIRTIO_ID_PMEM
+    }
+    << tbl
+}
+
+pub fn virtio_pmem_register(tbl $&VirtioPmemTable, drv_id u16, start_gpa u64, block_shift u8, total_blocks u8, req_vq_depth u16) int {
+    if drv_id == u16(0) || block_shift < u8(21) || block_shift > u8(26) ||
+       total_blocks == u8(0) || int(total_blocks) > VIRTIO_PMEM_MAX_BLOCKS ||
+       !vpmem_valid_vq_depth(req_vq_depth) || start_gpa < u64(0x100000) {
+        << -1
+    }
+    blk_bytes := u64(1) << u64(block_shift)
+    if (start_gpa & (blk_bytes - u64(1))) != u64(0) {
+        << -1
+    }
+    reg_sz := u64(total_blocks) << u64(block_shift)
+    new_end := start_gpa + reg_sz
+    if new_end <= start_gpa {
+        << -1
+    }
+    for i in 0:VIRTIO_PMEM_MAX_INSTANCES {
+        if tbl.instances[i].active {
+            if tbl.instances[i].drv_id == drv_id {
+                << -1
+            }
+            cur_base := tbl.instances[i].start_gpa
+            cur_end := cur_base + tbl.instances[i].region_size
+            if start_gpa < cur_end && new_end > cur_base {
+                << -1
+            }
+        }
+    }
+    for i in 0:VIRTIO_PMEM_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            tbl.instances[i] = VirtioPmemInstance{
+                active: true,
+                ro_frozen: false,
+                block_shift: block_shift,
+                total_blocks: total_blocks,
+                dirty_count: u8(0),
+                pad0: u8(0),
+                drv_id: drv_id,
+                virtio_dev_id: VIRTIO_ID_PMEM,
+                req_vq_depth: req_vq_depth,
+                flush_epoch: u32(0),
+                flush_reqs: u32(0),
+                frozen_rejects: u32(0),
+                detach_rejects: u32(0),
+                start_gpa: start_gpa,
+                region_size: reg_sz,
+                dirty_bitmap: u64(0),
+                dax_mapped_bitmap: u64(0)
+            }
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_pmem_map_dax_range(tbl $&VirtioPmemTable, idx int, first_blk u8, nb u8) bool {
+    if idx < 0 || idx >= VIRTIO_PMEM_MAX_INSTANCES || !tbl.instances[idx].active || nb == u8(0) ||
+       int(first_blk) + int(nb) > int(tbl.instances[idx].total_blocks) {
+        << false
+    }
+    mask := vpmem_range_mask(first_blk, nb)
+    if mask == u64(0) {
+        << false
+    }
+    tbl.instances[idx].dax_mapped_bitmap = tbl.instances[idx].dax_mapped_bitmap | mask
+    << true
+}
+
+pub fn virtio_pmem_set_frozen(tbl $&VirtioPmemTable, idx int, frozen bool) bool {
+    if idx < 0 || idx >= VIRTIO_PMEM_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    tbl.instances[idx].ro_frozen = frozen
+    << true
+}
+
+pub fn virtio_pmem_write_dirty_range(tbl $&VirtioPmemTable, idx int, first_blk u8, nb u8) bool {
+    if idx < 0 || idx >= VIRTIO_PMEM_MAX_INSTANCES || !tbl.instances[idx].active || nb == u8(0) ||
+       int(first_blk) + int(nb) > int(tbl.instances[idx].total_blocks) {
+        << false
+    }
+    if tbl.instances[idx].ro_frozen {
+        tbl.instances[idx].frozen_rejects = tbl.instances[idx].frozen_rejects + u32(1)
+        << false
+    }
+    mask := vpmem_range_mask(first_blk, nb)
+    if mask == u64(0) || (tbl.instances[idx].dax_mapped_bitmap & mask) != mask {
+        << false
+    }
+    next_bm := tbl.instances[idx].dirty_bitmap | mask
+    tbl.instances[idx].dirty_bitmap = next_bm
+    tbl.instances[idx].dirty_count = vpmem_popcnt64(next_bm)
+    << true
+}
+
+pub fn virtio_pmem_submit_flush(tbl $&VirtioPmemTable, idx int, req_type u32) u32 {
+    if idx < 0 || idx >= VIRTIO_PMEM_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_PMEM_RESP_EIO
+    }
+    if req_type != VIRTIO_PMEM_REQ_TYPE_FLUSH {
+        << VIRTIO_PMEM_RESP_EIO
+    }
+    tbl.instances[idx].flush_reqs = tbl.instances[idx].flush_reqs + u32(1)
+    if tbl.instances[idx].dirty_bitmap != u64(0) {
+        tbl.instances[idx].dirty_bitmap = u64(0)
+        tbl.instances[idx].dirty_count = u8(0)
+    }
+    tbl.instances[idx].flush_epoch = tbl.instances[idx].flush_epoch + u32(1)
+    << VIRTIO_PMEM_RESP_OK
+}
+
+pub fn virtio_pmem_detach(tbl $&VirtioPmemTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_PMEM_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].dirty_bitmap != u64(0) {
+        tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].active = false
+    tbl.instances[idx].dax_mapped_bitmap = u64(0)
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_pmem() {
+    unsafe {
+        if !g_vpmem_inited {
+            g_vpmem_table = virtio_pmem_table_new()
+            g_vpmem_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_pmem_reset() {
+    unsafe {
+        g_vpmem_table = virtio_pmem_table_new()
+        g_vpmem_inited = true
+    }
+}
+
+pub fn global_virtio_pmem_register(drv_id u16, start_gpa u64, block_shift u8, total_blocks u8, req_vq_depth u16) int {
+    ensure_global_virtio_pmem()
+    $idx := -1
+    unsafe {
+        idx = virtio_pmem_register($&g_vpmem_table, drv_id, start_gpa, block_shift, total_blocks, req_vq_depth)
+    }
+    << idx
+}
+
+pub fn global_virtio_pmem_seed_dax_and_flush(idx int, nb u8) bool {
+    ensure_global_virtio_pmem()
+    $ok := false
+    unsafe {
+        if virtio_pmem_map_dax_range($&g_vpmem_table, idx, u8(0), nb) &&
+           virtio_pmem_write_dirty_range($&g_vpmem_table, idx, u8(0), nb) {
+            ok = virtio_pmem_submit_flush($&g_vpmem_table, idx, VIRTIO_PMEM_REQ_TYPE_FLUSH) == VIRTIO_PMEM_RESP_OK
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_pmem_active_instances() int {
+    ensure_global_virtio_pmem()
+    $n := 0
+    unsafe {
+        n = g_vpmem_table.active_count
+    }
+    << n
+}
+
+pub fn global_virtio_pmem_total_flushes() u32 {
+    ensure_global_virtio_pmem()
+    $tot := u32(0)
+    unsafe {
+        for i in 0:VIRTIO_PMEM_MAX_INSTANCES {
+            if g_vpmem_table.instances[i].active {
+                tot = tot + g_vpmem_table.instances[i].flush_reqs
+            }
+        }
+    }
+    << tot
+}
+
+pub fn virtio_pmem_self_test() bool {
+    $tbl := virtio_pmem_table_new()
+    // Reject drv_id=0, low-memory (< 1 MiB), unaligned GPA, invalid block_shift (< 21), or non-pow2 vq depth
+    if virtio_pmem_register($&tbl, u16(0), u64(0x300000000), u8(21), u8(32), u16(64)) >= 0 ||
+       virtio_pmem_register($&tbl, u16(50), u64(0x40000), u8(21), u8(32), u16(64)) >= 0 ||
+       virtio_pmem_register($&tbl, u16(50), u64(0x300100000), u8(21), u8(32), u16(64)) >= 0 ||
+       virtio_pmem_register($&tbl, u16(50), u64(0x300000000), u8(20), u8(32), u16(64)) >= 0 ||
+       virtio_pmem_register($&tbl, u16(50), u64(0x300000000), u8(21), u8(32), u16(48)) >= 0 {
+        << false
+    }
+    // Register 64 MiB DAX PMEM region (32 x 2 MiB blocks, 64-entry req_vq) at 12 GiB GPA
+    pi := virtio_pmem_register($&tbl, u16(50), u64(0x300000000), u8(21), u8(32), u16(64))
+    // Reject duplicate drv_id or overlapping GPA window
+    if pi != 0 ||
+       virtio_pmem_register($&tbl, u16(50), u64(0x400000000), u8(21), u8(16), u16(32)) >= 0 ||
+       virtio_pmem_register($&tbl, u16(51), u64(0x302000000), u8(21), u8(16), u16(32)) >= 0 {
+        << false
+    }
+    // Dirty write to unmapped DAX range MUST fail closed; map [0..8) then dirty [2..6)
+    if virtio_pmem_write_dirty_range($&tbl, pi, u8(0), u8(4)) ||
+       !virtio_pmem_map_dax_range($&tbl, pi, u8(0), u8(8)) ||
+       !virtio_pmem_write_dirty_range($&tbl, pi, u8(2), u8(4)) ||
+       tbl.instances[pi].dirty_count != u8(4) {
+        << false
+    }
+    // Freeze guard rejects new writes while frozen; dirty blocks block hot-detach until flushed
+    if !virtio_pmem_set_frozen($&tbl, pi, true) ||
+       virtio_pmem_write_dirty_range($&tbl, pi, u8(0), u8(2)) ||
+       tbl.instances[pi].frozen_rejects != u32(1) ||
+       virtio_pmem_detach($&tbl, pi) ||
+       tbl.instances[pi].detach_rejects != u32(1) {
+        << false
+    }
+    // Invalid req_type MUST return EIO; VIRTIO_PMEM_REQ_TYPE_FLUSH persists dirty blocks & unblocks detach
+    if virtio_pmem_submit_flush($&tbl, pi, u32(99)) != VIRTIO_PMEM_RESP_EIO ||
+       virtio_pmem_submit_flush($&tbl, pi, VIRTIO_PMEM_REQ_TYPE_FLUSH) != VIRTIO_PMEM_RESP_OK ||
+       tbl.instances[pi].dirty_count != u8(0) ||
+       tbl.instances[pi].flush_epoch != u32(1) ||
+       !virtio_pmem_set_frozen($&tbl, pi, false) ||
+       !virtio_pmem_detach($&tbl, pi) ||
+       tbl.active_count != 0 {
+        << false
+    }
+    << true
+}

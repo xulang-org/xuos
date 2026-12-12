@@ -1,0 +1,382 @@
+@xuos/drivers
+$freestanding
+
+// v0.40.0 Pillar 4A: Unified Zero-Heap Hardware Driver DVFS Operating Performance
+// Points (`OPP`) Energy-Aware Governor (`schedutil`) & 4-Channel Hardware Performance
+// Monitoring Unit (`PMU`) Counter Bank (`#xuos/drivers`).
+// Coordinates per-peripheral frequency/voltage/energy-per-cycle OPP tables, thermal
+// ceiling clamping, utilization-driven DVFS transitions, and hardware PMU stall/IRQ
+// latency overflow auto-throttling — strictly freestanding, zero-heap, and zero-coupled
+// to `hal/` or `surfaces/*`.
+
+pub const MAX_OPP_DOMAINS = 8
+pub const MAX_OPP_LEVELS = 4
+
+pub const OPP_GOV_FIXED = u8(0)
+pub const OPP_GOV_SCHEDUTIL = u8(1)
+pub const OPP_GOV_POWERSAVE = u8(2)
+
+pub const PMU_EVT_NONE = u8(0)
+pub const PMU_EVT_NORMAL = u8(1)
+pub const PMU_EVT_OVERFLOW_THROTTLED = u8(2)
+
+pub struct DriverOppPoint {
+    pub freq_khz u32
+    pub volt_mv u16
+    pub pj_per_cycle u16
+}
+
+pub struct DriverPmuBank {
+    pub cycles u64
+    pub inst_retired u64
+    pub dma_stall_cycles u64
+    pub irq_latency_ticks u32
+    pub overflow_thresh u32
+    pub overflows u32
+    pub throttled bool
+    pub pad0 u8
+    pub pad1 u16
+}
+
+pub struct DriverOppDomain {
+    pub active bool
+    pub governor u8
+    pub opp_count u8
+    pub cur_idx u8
+    pub thermal_cap_idx u8
+    pub pad0 u8
+    pub drv_id u16
+    pub transitions u32
+    pub opps [4]DriverOppPoint
+    pub pmu DriverPmuBank
+}
+
+pub struct DriverPmuOppTable {
+    pub domain_count int
+    pub total_transitions u32
+    pub total_pmu_overflows u32
+    pub domains [8]DriverOppDomain
+}
+
+static $g_pmu_opp_inited bool = false
+static $g_pmu_opp_tbl DriverPmuOppTable
+
+fn empty_opp_point() DriverOppPoint {
+    << DriverOppPoint{
+        freq_khz: u32(0),
+        volt_mv: u16(0),
+        pj_per_cycle: u16(0)
+    }
+}
+
+fn empty_pmu_bank() DriverPmuBank {
+    << DriverPmuBank{
+        cycles: u64(0),
+        inst_retired: u64(0),
+        dma_stall_cycles: u64(0),
+        irq_latency_ticks: u32(0),
+        overflow_thresh: u32(0),
+        overflows: u32(0),
+        throttled: false,
+        pad0: u8(0),
+        pad1: u16(0)
+    }
+}
+
+fn empty_opp_domain() DriverOppDomain {
+    << DriverOppDomain{
+        active: false,
+        governor: OPP_GOV_FIXED,
+        opp_count: u8(0),
+        cur_idx: u8(0),
+        thermal_cap_idx: u8(0),
+        pad0: u8(0),
+        drv_id: u16(0),
+        transitions: u32(0),
+        opps: [4]DriverOppPoint{
+            empty_opp_point(), empty_opp_point(), empty_opp_point(), empty_opp_point()
+        },
+        pmu: empty_pmu_bank()
+    }
+}
+
+pub fn pmu_opp_table_new() DriverPmuOppTable {
+    << DriverPmuOppTable{
+        domain_count: 0,
+        total_transitions: u32(0),
+        total_pmu_overflows: u32(0),
+        domains: [8]DriverOppDomain{
+            empty_opp_domain(), empty_opp_domain(), empty_opp_domain(), empty_opp_domain(),
+            empty_opp_domain(), empty_opp_domain(), empty_opp_domain(), empty_opp_domain()
+        }
+    }
+}
+
+fn pmu_opp_driver_is_bound(reg &DriverRegistry, drv_id int) bool {
+    if drv_id <= 0 {
+        << false
+    }
+    for i in 0:reg.count {
+        if int(reg.entries[i].id) == drv_id && reg.entries[i].state != DRV_STATE_UNBOUND {
+            << true
+        }
+    }
+    << false
+}
+
+fn pmu_opp_driver_is_active_d0(reg &DriverRegistry, drv_id int) bool {
+    if drv_id <= 0 {
+        << false
+    }
+    for i in 0:reg.count {
+        if int(reg.entries[i].id) == drv_id {
+            << reg.entries[i].state == DRV_STATE_ACTIVE && reg.entries[i].power == PWR_D0_ACTIVE
+        }
+    }
+    << false
+}
+
+pub fn opp_register_domain(reg &DriverRegistry, tbl $&DriverPmuOppTable, drv_id int, governor u8, f0 u32, v0 u16, e0 u16, f1 u32, v1 u16, e1 u16, f2 u32, v2 u16, e2 u16, f3 u32, v3 u16, e3 u16, overflow_thresh u32) int {
+    if governor > OPP_GOV_POWERSAVE || overflow_thresh == u32(0) || !pmu_opp_driver_is_bound(reg, drv_id) {
+        << -1
+    }
+    if f0 == u32(0) || !(f0 < f1 && f1 < f2 && f2 < f3) {
+        << -1
+    }
+    if v0 == u16(0) || !(v0 <= v1 && v1 <= v2 && v2 <= v3) {
+        << -1
+    }
+    if e0 == u16(0) || !(e0 <= e1 && e1 <= e2 && e2 <= e3) {
+        << -1
+    }
+    for i in 0:MAX_OPP_DOMAINS {
+        if tbl.domains[i].active && int(tbl.domains[i].drv_id) == drv_id {
+            << -1
+        }
+    }
+    for i in 0:MAX_OPP_DOMAINS {
+        if !tbl.domains[i].active {
+            $init_idx := u8(1)
+            if governor == OPP_GOV_POWERSAVE {
+                init_idx = u8(0)
+            }
+            tbl.domains[i] = DriverOppDomain{
+                active: true,
+                governor: governor,
+                opp_count: u8(MAX_OPP_LEVELS),
+                cur_idx: init_idx,
+                thermal_cap_idx: u8(MAX_OPP_LEVELS - 1),
+                pad0: u8(0),
+                drv_id: u16(drv_id),
+                transitions: u32(0),
+                opps: [4]DriverOppPoint{
+                    DriverOppPoint{freq_khz: f0, volt_mv: v0, pj_per_cycle: e0},
+                    DriverOppPoint{freq_khz: f1, volt_mv: v1, pj_per_cycle: e1},
+                    DriverOppPoint{freq_khz: f2, volt_mv: v2, pj_per_cycle: e2},
+                    DriverOppPoint{freq_khz: f3, volt_mv: v3, pj_per_cycle: e3}
+                },
+                pmu: DriverPmuBank{
+                    cycles: u64(0),
+                    inst_retired: u64(0),
+                    dma_stall_cycles: u64(0),
+                    irq_latency_ticks: u32(0),
+                    overflow_thresh: overflow_thresh,
+                    overflows: u32(0),
+                    throttled: false,
+                    pad0: u8(0),
+                    pad1: u16(0)
+                }
+            }
+            tbl.domain_count += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn opp_set_thermal_cap(tbl $&DriverPmuOppTable, dom_idx int, cap_idx u8) bool {
+    if dom_idx < 0 || dom_idx >= MAX_OPP_DOMAINS || !tbl.domains[dom_idx].active || cap_idx >= tbl.domains[dom_idx].opp_count {
+        << false
+    }
+    tbl.domains[dom_idx].thermal_cap_idx = cap_idx
+    if tbl.domains[dom_idx].cur_idx > cap_idx {
+        tbl.domains[dom_idx].cur_idx = cap_idx
+        tbl.domains[dom_idx].transitions += u32(1)
+        tbl.total_transitions += u32(1)
+    }
+    << true
+}
+
+pub fn schedutil_select_opp(reg &DriverRegistry, tbl $&DriverPmuOppTable, dom_idx int, util_permille u16) int {
+    if dom_idx < 0 || dom_idx >= MAX_OPP_DOMAINS || !tbl.domains[dom_idx].active {
+        << -1
+    }
+    if !pmu_opp_driver_is_active_d0(reg, int(tbl.domains[dom_idx].drv_id)) {
+        << -1
+    }
+    $target := tbl.domains[dom_idx].cur_idx
+    if tbl.domains[dom_idx].pmu.throttled || tbl.domains[dom_idx].governor == OPP_GOV_POWERSAVE {
+        target = u8(0)
+    } else if tbl.domains[dom_idx].governor == OPP_GOV_SCHEDUTIL {
+        $u := util_permille
+        if u > u16(1000) {
+            u = u16(1000)
+        }
+        if u < u16(250) {
+            target = u8(0)
+        } else if u < u16(550) {
+            target = u8(1)
+        } else if u < u16(820) {
+            target = u8(2)
+        } else {
+            target = u8(3)
+        }
+    }
+    if target > tbl.domains[dom_idx].thermal_cap_idx {
+        target = tbl.domains[dom_idx].thermal_cap_idx
+    }
+    if target != tbl.domains[dom_idx].cur_idx {
+        tbl.domains[dom_idx].cur_idx = target
+        tbl.domains[dom_idx].transitions += u32(1)
+        tbl.total_transitions += u32(1)
+    }
+    << int(target)
+}
+
+pub fn pmu_record_sample(reg &DriverRegistry, tbl $&DriverPmuOppTable, dom_idx int, cycles_delta u32, inst_delta u32, dma_stall_delta u32, irq_lat_ticks u32) u8 {
+    if dom_idx < 0 || dom_idx >= MAX_OPP_DOMAINS || !tbl.domains[dom_idx].active {
+        << PMU_EVT_NONE
+    }
+    if !pmu_opp_driver_is_active_d0(reg, int(tbl.domains[dom_idx].drv_id)) {
+        << PMU_EVT_NONE
+    }
+    tbl.domains[dom_idx].pmu.cycles += u64(cycles_delta)
+    tbl.domains[dom_idx].pmu.inst_retired += u64(inst_delta)
+    tbl.domains[dom_idx].pmu.dma_stall_cycles += u64(dma_stall_delta)
+    tbl.domains[dom_idx].pmu.irq_latency_ticks = irq_lat_ticks
+    thresh := tbl.domains[dom_idx].pmu.overflow_thresh
+    if dma_stall_delta >= thresh || irq_lat_ticks >= thresh {
+        tbl.domains[dom_idx].pmu.overflows += u32(1)
+        tbl.total_pmu_overflows += u32(1)
+        tbl.domains[dom_idx].pmu.throttled = true
+        if tbl.domains[dom_idx].cur_idx != u8(0) {
+            tbl.domains[dom_idx].cur_idx = u8(0)
+            tbl.domains[dom_idx].transitions += u32(1)
+            tbl.total_transitions += u32(1)
+        }
+        << PMU_EVT_OVERFLOW_THROTTLED
+    }
+    << PMU_EVT_NORMAL
+}
+
+pub fn pmu_clear_overflow_and_recover(reg &DriverRegistry, tbl $&DriverPmuOppTable, dom_idx int, restore_idx u8) bool {
+    if dom_idx < 0 || dom_idx >= MAX_OPP_DOMAINS || !tbl.domains[dom_idx].active || !tbl.domains[dom_idx].pmu.throttled {
+        << false
+    }
+    if !pmu_opp_driver_is_active_d0(reg, int(tbl.domains[dom_idx].drv_id)) {
+        << false
+    }
+    tbl.domains[dom_idx].pmu.throttled = false
+    $tgt := restore_idx
+    if tgt >= tbl.domains[dom_idx].opp_count {
+        tgt = tbl.domains[dom_idx].opp_count - u8(1)
+    }
+    if tgt > tbl.domains[dom_idx].thermal_cap_idx {
+        tgt = tbl.domains[dom_idx].thermal_cap_idx
+    }
+    if tgt != tbl.domains[dom_idx].cur_idx {
+        tbl.domains[dom_idx].cur_idx = tgt
+        tbl.domains[dom_idx].transitions += u32(1)
+        tbl.total_transitions += u32(1)
+    }
+    << true
+}
+
+pub fn global_pmu_opp_reset() {
+    unsafe {
+        g_pmu_opp_tbl = pmu_opp_table_new()
+        g_pmu_opp_inited = true
+    }
+}
+
+fn ensure_global_pmu_opp() {
+    unsafe {
+        if !g_pmu_opp_inited {
+            g_pmu_opp_tbl = pmu_opp_table_new()
+            g_pmu_opp_inited = true
+        }
+    }
+}
+
+pub fn global_register_opp_domain(drv_id int, governor u8, f0 u32, v0 u16, e0 u16, f1 u32, v1 u16, e1 u16, f2 u32, v2 u16, e2 u16, f3 u32, v3 u16, e3 u16, overflow_thresh u32) int {
+    ensure_global_pmu_opp()
+    unsafe {
+        if !g_drv_inited {
+            << -1
+        }
+        << opp_register_domain(&g_drv_reg, $&g_pmu_opp_tbl, drv_id, governor, f0, v0, e0, f1, v1, e1, f2, v2, e2, f3, v3, e3, overflow_thresh)
+    }
+}
+
+pub fn global_opp_domain_count() int {
+    unsafe {
+        if !g_pmu_opp_inited {
+            << 0
+        }
+        << g_pmu_opp_tbl.domain_count
+    }
+}
+
+pub fn global_pmu_overflow_count() u32 {
+    unsafe {
+        if !g_pmu_opp_inited {
+            << u32(0)
+        }
+        << g_pmu_opp_tbl.total_pmu_overflows
+    }
+}
+
+pub fn pmu_opp_self_test(reg $&DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    _ := id_tch
+    $tbl := pmu_opp_table_new()
+    // Non-monotonic OPP frequencies or unbound driver IDs must be rejected fail-closed
+    if opp_register_domain(reg, $&tbl, id_blk, OPP_GOV_SCHEDUTIL, u32(200000), u16(850), u16(12), u32(150000), u16(900), u16(15), u32(300000), u16(950), u16(19), u32(400000), u16(1050), u16(25), u32(5000)) >= 0 ||
+       opp_register_domain(reg, $&tbl, 999, OPP_GOV_SCHEDUTIL, u32(100000), u16(800), u16(10), u32(200000), u16(850), u16(13), u32(300000), u16(920), u16(17), u32(400000), u16(1000), u16(22), u32(5000)) >= 0 {
+        << false
+    }
+    d_blk := opp_register_domain(reg, $&tbl, id_blk, OPP_GOV_SCHEDUTIL, u32(100000), u16(800), u16(10), u32(200000), u16(860), u16(13), u32(300000), u16(940), u16(18), u32(400000), u16(1020), u16(24), u32(4000))
+    d_dsi := opp_register_domain(reg, $&tbl, id_dsi, OPP_GOV_SCHEDUTIL, u32(150000), u16(820), u16(11), u32(300000), u16(880), u16(15), u32(450000), u16(950), u16(20), u32(600000), u16(1050), u16(27), u32(3000))
+    d_net := opp_register_domain(reg, $&tbl, id_net, OPP_GOV_POWERSAVE, u32(125000), u16(800), u16(9), u32(250000), u16(870), u16(14), u32(375000), u16(940), u16(19), u32(500000), u16(1010), u16(25), u32(4000))
+    if d_blk != 0 || d_dsi != 1 || d_net != 2 || tbl.domain_count != 3 || tbl.domains[d_net].cur_idx != u8(0) {
+        << false
+    }
+    // schedutil scales storage domain up to peak OPP 3 on 92% utilization, then thermal cap 2 clamps immediately
+    if schedutil_select_opp(reg, $&tbl, d_blk, u16(920)) != 3 || tbl.domains[d_blk].opps[3].freq_khz != u32(400000) {
+        << false
+    }
+    if !opp_set_thermal_cap($&tbl, d_blk, u8(2)) || tbl.domains[d_blk].cur_idx != u8(2) ||
+       schedutil_select_opp(reg, $&tbl, d_blk, u16(960)) != 2 {
+        << false
+    }
+    // Faulted driver rejects DVFS & PMU updates until recovered
+    if !reg_mark_fault(reg, id_dsi) || schedutil_select_opp(reg, $&tbl, d_dsi, u16(700)) != -1 ||
+       pmu_record_sample(reg, $&tbl, d_dsi, u32(10000), u32(8000), u32(100), u32(20)) != PMU_EVT_NONE {
+        << false
+    }
+    if !reg_recover_fault(reg, id_dsi) || schedutil_select_opp(reg, $&tbl, d_dsi, u16(880)) != 3 {
+        << false
+    }
+    // Hardware PMU normal sample vs DMA-stall overflow auto-throttling to safe OPP 0 & clean recovery
+    if pmu_record_sample(reg, $&tbl, d_blk, u32(50000), u32(42000), u32(600), u32(45)) != PMU_EVT_NORMAL ||
+       tbl.domains[d_blk].cur_idx != u8(2) {
+        << false
+    }
+    if pmu_record_sample(reg, $&tbl, d_blk, u32(50000), u32(31000), u32(4500), u32(120)) != PMU_EVT_OVERFLOW_THROTTLED ||
+       tbl.domains[d_blk].cur_idx != u8(0) || tbl.total_pmu_overflows != u32(1) ||
+       schedutil_select_opp(reg, $&tbl, d_blk, u16(900)) != 0 {
+        << false
+    }
+    << pmu_clear_overflow_and_recover(reg, $&tbl, d_blk, u8(3)) &&
+       tbl.domains[d_blk].cur_idx == u8(2) &&
+       !tbl.domains[d_blk].pmu.throttled
+}

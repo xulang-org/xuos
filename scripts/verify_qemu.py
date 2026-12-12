@@ -74,7 +74,15 @@ class QemuSession:
         timeout: float = 15.0,
     ):
         self.timeout = timeout
-        self.echo_worker = PipeEchoWorker(pipe_base)
+        self.pipe_bases = [f"{pipe_base}_{i}" for i in range(4)]
+        self.echo_workers = [PipeEchoWorker(pb) for pb in self.pipe_bases]
+        netdev_opts = ",".join(
+            ["user,id=n0"]
+            + [f"guestfwd=tcp:10.0.2.100:{8080 + i}-chardev:tcpecho{i}" for i in range(4)]
+        )
+        chardev_args = []
+        for i, pb in enumerate(self.pipe_bases):
+            chardev_args.extend(["-chardev", f"pipe,id=tcpecho{i},path={pb}"])
         self.proc = subprocess.Popen(
             [
                 "qemu-system-x86_64",
@@ -112,10 +120,9 @@ class QemuSession:
                 f"local,id=fsdev0,path={hostshare_dir},security_model=none",
                 "-device",
                 "virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare",
-                "-chardev",
-                f"pipe,id=tcpecho,path={pipe_base}",
+                *chardev_args,
                 "-netdev",
-                "user,id=n0,guestfwd=tcp:10.0.2.100:8080-chardev:tcpecho",
+                netdev_opts,
                 "-device",
                 "virtio-net-pci,netdev=n0",
                 "-serial",
@@ -129,7 +136,8 @@ class QemuSession:
             stderr=subprocess.STDOUT,
             bufsize=0,
         )
-        self.echo_worker.start()
+        for w in self.echo_workers:
+            w.start()
         self.buf = ""
         self.full_log = ""
 
@@ -186,7 +194,8 @@ class QemuSession:
         raise TimeoutError(f"QEMU did not exit after poweroff.\n--- Captured output ---\n{self.full_log}")
 
     def close(self):
-        self.echo_worker.stop()
+        for w in self.echo_workers:
+            w.stop()
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
@@ -218,7 +227,8 @@ def main() -> int:
     xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
     xuhosted_manifest = os.path.join(root_dir, "apps", "hosted", "manifest.xun")
-    xubrowser_manifest = os.path.join(root_dir, "apps", "browser", "manifest.xun")
+    horizon_root = os.environ.get("HORIZON_ROOT", os.path.join(os.path.dirname(root_dir), "horizon"))
+    xubrowser_manifest = os.path.join(horizon_root, "manifest.xun")
     xuscope_manifest = os.path.join(root_dir, "apps", "scope", "manifest.xun")
     xuforge_manifest = os.path.join(root_dir, "apps", "forge", "manifest.xun")
     xuprompt_manifest = os.path.join(root_dir, "apps", "prompt", "manifest.xun")
@@ -346,7 +356,7 @@ def main() -> int:
             must_contain(boot_out, "[BOOT] XuCore native kernel foundation (RAII/VMO/Caps/Channel/WaitSet) ready.", "boot")
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
-            must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (65536 sectors) [Modern 1.0 MMIO].", "boot")
+            must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (131072 sectors) [Modern 1.0 MMIO].", "boot")
             must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (37 files).", "boot")
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
@@ -411,6 +421,61 @@ def main() -> int:
                 "xextest",
                 "xapptest",
                 "xapphostedtest",
+                "xuarchtest",
+                "xuiotest",
+                "xupolltest",
+                "xufasttest",
+                "xuv7test",
+                "xuv8test",
+                "xuv9test",
+                "xuv10test",
+                "xuv11test",
+                "xuv12test",
+                "xuv13test",
+                "xuv14test",
+                "xuv15test",
+                "xuv16test",
+                "xuv17test",
+                "xuv18test",
+                "xuv19test",
+                "xuv20test",
+                "xuv21test",
+                "xuv22test",
+                "xuv23test",
+                "xuv24test",
+                "xuv25test",
+                "xuv26test",
+                "xuv27test",
+                "xuv28test",
+                "xuv29test",
+                "xuv30test",
+                "xuv31test",
+                "xuv32test",
+                "xuv33test",
+                "xuv34test",
+                "xuv35test",
+                "xuv36test",
+                "xuv37test",
+                "xuv38test",
+                "xuv39test",
+                "xuv40test",
+                "xuv41test",
+                "xuv42test",
+                "xuv43test",
+                "xuv44test",
+                "xuv45test",
+                "xuv46test",
+                "xuv47test",
+                "xuv48test",
+                "xuv49test",
+                "xuv50test",
+                "xuv51test",
+                "xuv52test",
+                "xuv53test",
+                "xuv54test",
+                "xuv55test",
+                "drvinfo",
+                "surfinfo",
                 "wintest",
                 "launchctl",
                 "log",
@@ -418,8 +483,31 @@ def main() -> int:
                 must_contain(out_help, cmd_name, "help")
 
             out_self = sess.send_cmd("selftest")
-            must_contain(out_self, "[PASS] 67/67", "selftest")
-            must_contain(out_self, "[SELFTEST] ALL 67 CHECKS PASSED", "selftest")
+            must_contain(out_self, "[PASS] 96/100", "selftest")
+            must_contain(out_self, "[PASS] 98/100", "selftest")
+            must_contain(out_self, "[PASS] 99/120", "selftest")
+            must_contain(out_self, "[PASS] 100/120", "selftest")
+            must_contain(out_self, "[PASS] 101/120", "selftest")
+            must_contain(out_self, "[PASS] 102/120", "selftest")
+            must_contain(out_self, "[PASS] 103/120", "selftest")
+            must_contain(out_self, "[PASS] 104/120", "selftest")
+            must_contain(out_self, "[PASS] 105/120", "selftest")
+            must_contain(out_self, "[PASS] 106/120", "selftest")
+            must_contain(out_self, "[PASS] 107/120", "selftest")
+            must_contain(out_self, "[PASS] 108/120", "selftest")
+            must_contain(out_self, "[PASS] 109/120", "selftest")
+            must_contain(out_self, "[PASS] 110/120", "selftest")
+            must_contain(out_self, "[PASS] 111/120", "selftest")
+            must_contain(out_self, "[PASS] 112/120", "selftest")
+            must_contain(out_self, "[PASS] 113/120", "selftest")
+            must_contain(out_self, "[PASS] 114/120", "selftest")
+            must_contain(out_self, "[PASS] 115/120", "selftest")
+            must_contain(out_self, "[PASS] 116/120", "selftest")
+            must_contain(out_self, "[PASS] 117/120", "selftest")
+            must_contain(out_self, "[PASS] 118/120", "selftest")
+            must_contain(out_self, "[PASS] 119/120", "selftest")
+            must_contain(out_self, "[PASS] 120/120", "selftest")
+            must_contain(out_self, "[SELFTEST] ALL 120 CHECKS PASSED", "selftest")
 
             out_info = sess.send_cmd("info")
             must_contain(out_info, "CPU Vendor     :", "info")
@@ -450,7 +538,7 @@ def main() -> int:
             must_contain(out_user, "[USER] PASS", "usertest")
 
             out_blk = sess.send_cmd("blktest")
-            must_contain(out_blk, "[BLK] VirtIO-PCI DMA RW OK sectors=65536 (32768 KiB)", "blktest")
+            must_contain(out_blk, "[BLK] VirtIO-PCI DMA RW OK sectors=131072 (65536 KiB)", "blktest")
             must_contain(out_blk, "[BLK] PASS", "blktest")
 
             out_ls = sess.send_cmd("ls")
@@ -579,7 +667,7 @@ def main() -> int:
 
             out_fscrc = sess.send_cmd("fscrctest")
             must_contain(out_fscrc, "[FS-CRC] crc32c=0x", "fscrctest")
-            must_contain(out_fscrc, "unlink=OK remount=OK", "fscrctest")
+            must_contain(out_fscrc, "extents=OK dual_sb=OK pcache=OK", "fscrctest")
             must_contain(out_fscrc, "[FS-CRC] PASS", "fscrctest")
 
             out_ipc = sess.send_cmd("ipctest")
@@ -761,6 +849,442 @@ def main() -> int:
             must_contain(out_xapph, "[XUOS-HOSTED] runtime/core=OK host_xuos=OK vec_len=100 sum=5050 motd=39 rw=OK OK", "xapphostedtest")
             must_contain(out_xapph, "[XAPP-HOSTED] xuos_runtime_core=OK vmo_heap=OK debug_write=OK unified_launch=OK reclaim=OK", "xapphostedtest")
             must_contain(out_xapph, "[XAPP-HOSTED] PASS", "xapphostedtest")
+
+            out_xuarch = sess.send_cmd("xuarchtest")
+            must_contain(out_xuarch, "[XUARCH] pcp_mag=OK tlb_batch_20p=1_IPI pcid=", "xuarchtest")
+            must_contain(out_xuarch, "radix_vmo=OK cap_xfer=OK waitset_push=OK xuring_zc=OK reclaim=OK", "xuarchtest")
+            must_contain(out_xuarch, "[XUARCH] PASS", "xuarchtest")
+
+            out_xuio = sess.send_cmd("xuiotest")
+            must_contain(out_xuio, "[XUIO] asid_gen=OK fb_vmo_1000p=OK ring_blk_zc=OK ring_vfs_zc=OK ring_tcp_zc=OK desktop_ring=OK reclaim=OK", "xuiotest")
+            must_contain(out_xuio, "[XUIO] PASS", "xuiotest")
+
+            out_xupoll = sess.send_cmd("xupolltest")
+            must_contain(out_xupoll, "[XUPOLL] sqpoll_ap=OK waitset_ring=OK msix50_irq_push=OK irq_cap_sandbox=OK mpu_cap_dom=OK reclaim=OK", "xupolltest")
+            must_contain(out_xupoll, "[XUPOLL] PASS", "xupolltest")
+
+            out_xufast = sess.send_cmd("xufasttest")
+            must_contain(out_xufast, "[XUFAST] emit=SSE2+RDTSC+DIRECT", "xufasttest")
+            must_contain(out_xufast, "clk_1000=0_sys", "xufasttest")
+            must_contain(out_xufast, "reclaim=OK", "xufasttest")
+            must_contain(out_xufast, "[XUFAST] PASS", "xufasttest")
+            m_fast_sys = re.search(r"syscalls=(\d+)", out_xufast)
+            if not m_fast_sys or int(m_fast_sys.group(1)) != 0:
+                raise AssertionError(f"[xufasttest] Expected literal 0 syscalls, got:\n{out_xufast}")
+
+            out_xuv7 = sess.send_cmd("xuv7test")
+            must_contain(out_xuv7, "[XUV7] sqpoll_fibers=4 zero_sys=OK sqpoll_cqe=", "xuv7test")
+            must_contain(out_xuv7, "avx2_ymm=256b xex_sha256=OK reclaim=OK", "xuv7test")
+            must_contain(out_xuv7, "[XUV7] PASS", "xuv7test")
+
+            out_xuv8 = sess.send_cmd("xuv8test")
+            must_contain(out_xuv8, "[XUV8] sqpoll_tcp=22B boot_ipc=PONG vmo_atten=OK sqpoll_cap_deny=OK sqpoll_cqe=", "xuv8test")
+            must_contain(out_xuv8, "reclaim=OK", "xuv8test")
+            must_contain(out_xuv8, "[XUV8] PASS", "xuv8test")
+
+            out_xuv9 = sess.send_cmd("xuv9test")
+            must_contain(out_xuv9, "[XUV9] tcp_pool_4x=OK vmo_view_0sys=OK vmo_cow_split=OK ring_vmo_zc=OK sqpoll_cqe=", "xuv9test")
+            must_contain(out_xuv9, "reclaim=OK", "xuv9test")
+            must_contain(out_xuv9, "[XUV9] PASS", "xuv9test")
+
+            out_xuv10 = sess.send_cmd("xuv10test")
+            must_contain(out_xuv10, "[XUV10] tcp_listen_srv=OK shm_ring_0sys=OK sqe_io_link=OK sqpoll_cqe=", "xuv10test")
+            must_contain(out_xuv10, "reclaim=OK", "xuv10test")
+            must_contain(out_xuv10, "[XUV10] PASS", "xuv10test")
+
+            out_xuv11 = sess.send_cmd("xuv11test")
+            must_contain(out_xuv11, "[XUV11] eventset_0sys=OK http_keepalive=OK sendfile_vmo_zc=OK xunp_crc16=OK sqpoll_cqe=", "xuv11test")
+            must_contain(out_xuv11, "reclaim=OK", "xuv11test")
+            must_contain(out_xuv11, "[XUV11] PASS", "xuv11test")
+
+            out_xuv12 = sess.send_cmd("xuv12test")
+            must_contain(out_xuv12, "[XUV12] udp_0sys=OK fileserver_zc=OK eventset_udp_tcp=OK xunp_mux=OK sqpoll_cqe=", "xuv12test")
+            must_contain(out_xuv12, "reclaim=OK", "xuv12test")
+            must_contain(out_xuv12, "[XUV12] PASS", "xuv12test")
+
+            out_xuv13 = sess.send_cmd("xuv13test")
+            must_contain(out_xuv13, "[XUV13] dns_2tier_0sys=OK websocket_rfc6455=OK writev_hardlink_zc=OK xunp_tls_ctrl=OK sqpoll_cqe=", "xuv13test")
+            must_contain(out_xuv13, "reclaim=OK", "xuv13test")
+            must_contain(out_xuv13, "[XUV13] PASS", "xuv13test")
+
+            out_xuv14 = sess.send_cmd("xuv14test")
+            must_contain(out_xuv14, "[XUV14] fixed_vmo_0lock=OK ws_avx2_deflate=OK ws_writev_1sqe=OK xunp_wifi_ble_ota=OK fixed_hits=", "xuv14test")
+            must_contain(out_xuv14, "reclaim=OK", "xuv14test")
+            must_contain(out_xuv14, "[XUV14] PASS", "xuv14test")
+
+            out_xuv15 = sess.send_cmd("xuv15test")
+            must_contain(out_xuv15, "[XUV15] vfs_meta_0sys=OK avx2_find_any3=OK xunp_22op_pmp=OK fixed_hits=", "xuv15test")
+            must_contain(out_xuv15, "reclaim=OK", "xuv15test")
+            must_contain(out_xuv15, "[XUV15] PASS", "xuv15test")
+
+            out_xuv16 = sess.send_cmd("xuv16test")
+            must_contain(out_xuv16, "[XUV16] sqpoll_timer_0sys=OK sse42_crc32c=OK avx2_json_scan=OK timer_fires=", "xuv16test")
+            must_contain(out_xuv16, "reclaim=OK", "xuv16test")
+            must_contain(out_xuv16, "[XUV16] PASS", "xuv16test")
+
+            out_xuv17 = sess.send_cmd("xuv17test")
+            must_contain(out_xuv17, "[XUV17] timer_cancel_0sys=OK linked_deadline=OK avx2_hex_256b=OK timer_cancels=", "xuv17test")
+            must_contain(out_xuv17, "reclaim=OK", "xuv17test")
+            must_contain(out_xuv17, "[XUV17] PASS", "xuv17test")
+
+            out_xuv18 = sess.send_cmd("xuv18test")
+            must_contain(out_xuv18, "[XUV18] cap_ctl_0sys=OK batch_close_guard=OK avx2_b64_256b=OK cap_ops=", "xuv18test")
+            must_contain(out_xuv18, "reclaim=OK", "xuv18test")
+            must_contain(out_xuv18, "[XUV18] PASS", "xuv18test")
+
+            out_xuv19 = sess.send_cmd("xuv19test")
+            must_contain(out_xuv19, "[XUV19] vmo_create_0sys=OK console_ring_0sys=OK avx2_adler32_utf8=OK console_bytes=", "xuv19test")
+            must_contain(out_xuv19, "reclaim=OK", "xuv19test")
+            must_contain(out_xuv19, "[XUV19] PASS", "xuv19test")
+
+            out_xuv20 = sess.send_cmd("xuv20test")
+            must_contain(out_xuv20, "[XUV20] prewarm_0sys=OK si_v2=304B avx2_xxh64_swar32=OK cap_ops=", "xuv20test")
+            must_contain(out_xuv20, "reclaim=OK", "xuv20test")
+            must_contain(out_xuv20, "[XUV20] PASS", "xuv20test")
+
+            out_xuv21 = sess.send_cmd("xuv21test")
+            must_contain(out_xuv21, "[XUV21] vmar_arena_0sys=OK ctl=64B@2112 avx2_chacha20_aead=OK cap_ops=", "xuv21test")
+            must_contain(out_xuv21, "reclaim=OK", "xuv21test")
+            must_contain(out_xuv21, "[XUV21] PASS", "xuv21test")
+
+            out_xuv22 = sess.send_cmd("xuv22test")
+            must_contain(out_xuv22, "[XUV22] vfs_rw_0sys=OK poly1305_mul128=OK sha256_hw=OK fixed_hits=", "xuv22test")
+            must_contain(out_xuv22, "reclaim=OK", "xuv22test")
+            must_contain(out_xuv22, "[XUV22] PASS", "xuv22test")
+
+            out_xuv23 = sess.send_cmd("xuv23test")
+            must_contain(out_xuv23, "[XUV23] vmar_0sys=OK syscalls=", "xuv23test")
+            must_contain(out_xuv23, "blake2b_avx2=OK blake3_simd=OK moved_ptes=", "xuv23test")
+            must_contain(out_xuv23, "reclaim=OK", "xuv23test")
+            must_contain(out_xuv23, "[XUV23] PASS", "xuv23test")
+            m_v23_sys = re.search(r"syscalls=(\d+)", out_xuv23)
+            if not m_v23_sys or int(m_v23_sys.group(1)) > 1:
+                raise AssertionError(f"[xuv23test] Expected <=1 syscalls, got:\n{out_xuv23}")
+
+            out_xuv24 = sess.send_cmd("xuv24test")
+            must_contain(out_xuv24, "[XUV24] zero_syscall_lifecycle=OK syscalls=0 exit_ipi=", "xuv24test")
+            must_contain(out_xuv24, "vmo_map_0sys=OK sha512_x64=OK x25519_mulq=OK sqpoll_cqe=", "xuv24test")
+            must_contain(out_xuv24, "reclaim=OK", "xuv24test")
+            must_contain(out_xuv24, "[XUV24] PASS", "xuv24test")
+            m_v24_sys = re.search(r"syscalls=(\d+)", out_xuv24)
+            if not m_v24_sys or int(m_v24_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv24test] Expected literal 0 syscalls, got:\n{out_xuv24}")
+
+            out_xuv25 = sess.send_cmd("xuv25test")
+            must_contain(out_xuv25, "[XUV25] stream_vfs_0sys=OK syscalls=0 exit_ipi=", "xuv25test")
+            must_contain(out_xuv25, "dir_rename_0sys=OK sleep_0sys=OK ed25519_mulq=OK vfs_writes=", "xuv25test")
+            must_contain(out_xuv25, "reclaim=OK", "xuv25test")
+            must_contain(out_xuv25, "[XUV25] PASS", "xuv25test")
+            m_v25_sys = re.search(r"syscalls=(\d+)", out_xuv25)
+            if not m_v25_sys or int(m_v25_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv25test] Expected literal 0 syscalls, got:\n{out_xuv25}")
+
+            out_xuv26 = sess.send_cmd("xuv26test")
+            must_contain(out_xuv26, "[XUV26] cwd_pipe_0sys=OK syscalls=0 exit_ipi=", "xuv26test")
+            must_contain(out_xuv26, "dir_dup_trunc_0sys=OK aes_gcm_pclmul=OK vfs_writes=", "xuv26test")
+            must_contain(out_xuv26, "reclaim=OK", "xuv26test")
+            must_contain(out_xuv26, "[XUV26] PASS", "xuv26test")
+            m_v26_sys = re.search(r"syscalls=(\d+)", out_xuv26)
+            if not m_v26_sys or int(m_v26_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv26test] Expected literal 0 syscalls, got:\n{out_xuv26}")
+
+            out_xuv27 = sess.send_cmd("xuv27test")
+            must_contain(out_xuv27, "[XUV27] unix_symlink_0sys=OK syscalls=0 exit_ipi=", "xuv27test")
+            must_contain(out_xuv27, "eventset32_ppoll=OK sha3_keccak_x64=OK vfs_writes=", "xuv27test")
+            must_contain(out_xuv27, "reclaim=OK", "xuv27test")
+            must_contain(out_xuv27, "[XUV27] PASS", "xuv27test")
+            m_v27_sys = re.search(r"syscalls=(\d+)", out_xuv27)
+            if not m_v27_sys or int(m_v27_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv27test] Expected literal 0 syscalls, got:\n{out_xuv27}")
+
+            out_xuv28 = sess.send_cmd("xuv28test")
+            must_contain(out_xuv28, "[XUV28] mmap_ffi_fsnotify_0sys=OK syscalls=0 exit_ipi=", "xuv28test")
+            must_contain(out_xuv28, "mlkem_fips203=OK vfs_writes=", "xuv28test")
+            must_contain(out_xuv28, "reclaim=OK", "xuv28test")
+            must_contain(out_xuv28, "[XUV28] PASS", "xuv28test")
+            m_v28_sys = re.search(r"syscalls=(\d+)", out_xuv28)
+            if not m_v28_sys or int(m_v28_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv28test] Expected literal 0 syscalls, got:\n{out_xuv28}")
+
+            out_drv = sess.send_cmd("drvinfo")
+            must_contain(out_drv, "[DRV] Unified Hardware Driver Registry active=", "drvinfo")
+            must_contain(out_drv, "dma_rings=", "drvinfo")
+            must_contain(out_drv, "irq_routes=", "drvinfo")
+            must_contain(out_drv, "pwr_domains=", "drvinfo")
+            must_contain(out_drv, "match_rules=", "drvinfo")
+            must_contain(out_drv, "apertures=", "drvinfo")
+            must_contain(out_drv, "dma_timelines=", "drvinfo")
+            must_contain(out_drv, "iommu_domains=", "drvinfo")
+            must_contain(out_drv, "msix_groups=", "drvinfo")
+            must_contain(out_drv, "suspend_snaps=", "drvinfo")
+            must_contain(out_drv, "dirty_bitmaps=", "drvinfo")
+            must_contain(out_drv, "qos_policies=", "drvinfo")
+            must_contain(out_drv, "thermal_stage=", "drvinfo")
+            must_contain(out_drv, "clk_gates=", "drvinfo")
+            must_contain(out_drv, "fw_ab_pairs=", "drvinfo")
+            must_contain(out_drv, "opp_domains=", "drvinfo")
+            must_contain(out_drv, "pmu_overflows=", "drvinfo")
+            must_contain(out_drv, "cxl_devs=", "drvinfo")
+            must_contain(out_drv, "ufshci_ctrls=", "drvinfo")
+            must_contain(out_drv, "zns_ns=", "drvinfo")
+            must_contain(out_drv, "vfs_dax=", "drvinfo")
+            must_contain(out_drv, "vsock=", "drvinfo")
+            must_contain(out_drv, "viommu=", "drvinfo")
+            must_contain(out_drv, "pmem=", "drvinfo")
+            must_contain(out_drv, "vsnd=", "drvinfo")
+            must_contain(out_drv, "vgpio=", "drvinfo")
+            must_contain(out_drv, "vi2c=", "drvinfo")
+            must_contain(out_drv, "[DRV] selftest=OK", "drvinfo")
+
+            out_surf = sess.send_cmd("surfinfo")
+            must_contain(out_surf, "[SURF] embedded=OK mobile=OK desktop=OK server=OK contract=OK handoff=4WAY_OK input_bus=4SURF_A11Y_OK frame_ime=4SURF_UTF8_OK share_dpi=4SURF_CAP_Q8_OK persist_theme=4SURF_CRC32C_OK a11y_multitouch=4SURF_Q8_OK damage_vrr=4SURF_ADAPTIVE_OK color_hdr=4SURF_PQ_8PLANE_OK haptics_capture=4SURF_LRA_DRM_OK audio_occlusion=4SURF_DUCK_CULL_OK clip_cursor=4SURF_OK gesture_ime=4SURF_PALM_CAND_OK dnd_pip=4SURF_CAP_SNAP_OK toast_split=4SURF_DND_SNAP_OK shortcut_inset=4SURF_CHORD_SAFE_OK focus_tooltip=4SURF_RING_CLAMP_OK ctxmenu_scroll=4SURF_FLIP_Q8_OK", "surfinfo")
+            must_contain(out_surf, "tabs_undo=4SURF_8TAB_16RING_OK", "surfinfo")
+            must_contain(out_surf, "tree_bc=4SURF_16NODE_8CRUMB_OK", "surfinfo")
+            must_contain(out_surf, "insp_sb=4SURF_16KV_8SLOT_OK", "surfinfo")
+            must_contain(out_surf, "grid_dock=4SURF_16X6_8PANE_OK", "surfinfo")
+
+            out_xuv29 = sess.send_cmd("xuv29test")
+            must_contain(out_xuv29, "[XUV29] signal_user_iov_0sys=OK syscalls=0 exit_ipi=", "xuv29test")
+            must_contain(out_xuv29, "mldsa_fips204=OK drv_surfaces=4PLAT_OK vfs_writes=", "xuv29test")
+            must_contain(out_xuv29, "reclaim=OK", "xuv29test")
+            must_contain(out_xuv29, "[XUV29] PASS", "xuv29test")
+            m_v29_sys = re.search(r"syscalls=(\d+)", out_xuv29)
+            if not m_v29_sys or int(m_v29_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv29test] Expected literal 0 syscalls, got:\n{out_xuv29}")
+
+            out_xuv30 = sess.send_cmd("xuv30test")
+            must_contain(out_xuv30, "[XUV30] exec_0sys=OK syscalls=0 exit_ipi=", "xuv30test")
+            must_contain(out_xuv30, "sm3_sm4=OK drv_hotplug=EVT16_OK vfs_writes=", "xuv30test")
+            must_contain(out_xuv30, "reclaim=OK", "xuv30test")
+            must_contain(out_xuv30, "[XUV30] PASS", "xuv30test")
+            m_v30_sys = re.search(r"syscalls=(\d+)", out_xuv30)
+            if not m_v30_sys or int(m_v30_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv30test] Expected literal 0 syscalls, got:\n{out_xuv30}")
+
+            out_xuv31 = sess.send_cmd("xuv31test")
+            must_contain(out_xuv31, "[XUV31] posix_0sys=OK syscalls=0 exit_ipi=", "xuv31test")
+            must_contain(out_xuv31, "zuc_eia3=OK drv_dma_handoff=4SURF_OK vfs_writes=", "xuv31test")
+            must_contain(out_xuv31, "reclaim=OK", "xuv31test")
+            must_contain(out_xuv31, "[XUV31] PASS", "xuv31test")
+            m_v31_sys = re.search(r"syscalls=(\d+)", out_xuv31)
+            if not m_v31_sys or int(m_v31_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv31test] Expected literal 0 syscalls, got:\n{out_xuv31}")
+
+            out_xuv32 = sess.send_cmd("xuv32test")
+            must_contain(out_xuv32, "[XUV32] proc_posix40_0sys=OK syscalls=0 exit_ipi=", "xuv32test")
+            must_contain(out_xuv32, "sm2_solinas16=OK drv_irq_input_a11y=4SURF_OK vfs_writes=", "xuv32test")
+            must_contain(out_xuv32, "reclaim=OK", "xuv32test")
+            must_contain(out_xuv32, "[XUV32] PASS", "xuv32test")
+            m_v32_sys = re.search(r"syscalls=(\d+)", out_xuv32)
+            if not m_v32_sys or int(m_v32_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv32test] Expected literal 0 syscalls, got:\n{out_xuv32}")
+
+            out_xuv33 = sess.send_cmd("xuv33test")
+            must_contain(out_xuv33, "[XUV33] sysfs_posix48_0sys=OK syscalls=0 exit_ipi=", "xuv33test")
+            must_contain(out_xuv33, "secp256k1_solinas16=OK drv_pwr_frame_ime=4SURF_OK vfs_writes=", "xuv33test")
+            must_contain(out_xuv33, "reclaim=OK", "xuv33test")
+            must_contain(out_xuv33, "[XUV33] PASS", "xuv33test")
+            m_v33_sys = re.search(r"syscalls=(\d+)", out_xuv33)
+            if not m_v33_sys or int(m_v33_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv33test] Expected literal 0 syscalls, got:\n{out_xuv33}")
+
+            out_xuv34 = sess.send_cmd("xuv34test")
+            must_contain(out_xuv34, "[XUV34] bus_posix56_0sys=OK syscalls=0 exit_ipi=", "xuv34test")
+            must_contain(out_xuv34, "p256_solinas16=OK drv_probe_share_dpi=4SURF_OK vfs_writes=", "xuv34test")
+            must_contain(out_xuv34, "reclaim=OK", "xuv34test")
+            must_contain(out_xuv34, "[XUV34] PASS", "xuv34test")
+            m_v34_sys = re.search(r"syscalls=(\d+)", out_xuv34)
+            if not m_v34_sys or int(m_v34_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv34test] Expected literal 0 syscalls, got:\n{out_xuv34}")
+
+            out_xuv35 = sess.send_cmd("xuv35test")
+            must_contain(out_xuv35, "[XUV35] drv_posix64_0sys=OK syscalls=0 exit_ipi=", "xuv35test")
+            must_contain(out_xuv35, "p384_solinas24=OK drv_fence_theme_crc32c=4SURF_OK vfs_writes=", "xuv35test")
+            must_contain(out_xuv35, "reclaim=OK", "xuv35test")
+            must_contain(out_xuv35, "[XUV35] PASS", "xuv35test")
+            m_v35_sys = re.search(r"syscalls=(\d+)", out_xuv35)
+            if not m_v35_sys or int(m_v35_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv35test] Expected literal 0 syscalls, got:\n{out_xuv35}")
+
+            out_xuv36 = sess.send_cmd("xuv36test")
+            must_contain(out_xuv36, "[XUV36] iommu_posix72_0sys=OK syscalls=0 exit_ipi=", "xuv36test")
+            must_contain(out_xuv36, "p521_mersenne33=OK drv_iommu_msix_a11y_mt=4SURF_OK vfs_writes=", "xuv36test")
+            must_contain(out_xuv36, "reclaim=OK", "xuv36test")
+            must_contain(out_xuv36, "[XUV36] PASS", "xuv36test")
+            m_v36_sys = re.search(r"syscalls=(\d+)", out_xuv36)
+            if not m_v36_sys or int(m_v36_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv36test] Expected literal 0 syscalls, got:\n{out_xuv36}")
+
+            out_xuv37 = sess.send_cmd("xuv37test")
+            must_contain(out_xuv37, "[XUV37] suspend_posix80_0sys=OK syscalls=0 exit_ipi=", "xuv37test")
+            must_contain(out_xuv37, "x448_goldilocks28=OK drv_suspend_dirty_vrr=4SURF_OK vfs_writes=", "xuv37test")
+            must_contain(out_xuv37, "reclaim=OK", "xuv37test")
+            must_contain(out_xuv37, "[XUV37] PASS", "xuv37test")
+            m_v37_sys = re.search(r"syscalls=(\d+)", out_xuv37)
+            if not m_v37_sys or int(m_v37_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv37test] Expected literal 0 syscalls, got:\n{out_xuv37}")
+
+            out_xuv38 = sess.send_cmd("xuv38test")
+            must_contain(out_xuv38, "[XUV38] qos_posix88_0sys=OK syscalls=0 exit_ipi=", "xuv38test")
+            must_contain(out_xuv38, "ed448_goldilocks=OK drv_qos_color_hdr=4SURF_OK vfs_writes=", "xuv38test")
+            must_contain(out_xuv38, "reclaim=OK", "xuv38test")
+            must_contain(out_xuv38, "[XUV38] PASS", "xuv38test")
+            m_v38_sys = re.search(r"syscalls=(\d+)", out_xuv38)
+            if not m_v38_sys or int(m_v38_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv38test] Expected literal 0 syscalls, got:\n{out_xuv38}")
+
+            out_xuv39 = sess.send_cmd("xuv39test")
+            must_contain(out_xuv39, "[XUV39] ras_posix96_0sys=OK syscalls=0 exit_ipi=", "xuv39test")
+            must_contain(out_xuv39, "ristretto255_rfc9496=OK drv_clk_ras_haptics=4SURF_OK vfs_writes=", "xuv39test")
+            must_contain(out_xuv39, "reclaim=OK", "xuv39test")
+            must_contain(out_xuv39, "[XUV39] PASS", "xuv39test")
+            m_v39_sys = re.search(r"syscalls=(\d+)", out_xuv39)
+            if not m_v39_sys or int(m_v39_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv39test] Expected literal 0 syscalls, got:\n{out_xuv39}")
+
+            out_xuv40 = sess.send_cmd("xuv40test")
+            must_contain(out_xuv40, "[XUV40] pmu_posix104_0sys=OK syscalls=0 exit_ipi=", "xuv40test")
+            must_contain(out_xuv40, "blake2b_rfc7693=OK drv_pmu_opp_audio_occ=4SURF_OK vfs_writes=", "xuv40test")
+            must_contain(out_xuv40, "reclaim=OK", "xuv40test")
+            must_contain(out_xuv40, "[XUV40] PASS", "xuv40test")
+            m_v40_sys = re.search(r"syscalls=(\d+)", out_xuv40)
+            if not m_v40_sys or int(m_v40_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv40test] Expected literal 0 syscalls, got:\n{out_xuv40}")
+
+            out_xuv41 = sess.send_cmd("xuv41test")
+            must_contain(out_xuv41, "[XUV41] sriov_posix112_0sys=OK syscalls=0 exit_ipi=", "xuv41test")
+            must_contain(out_xuv41, "xchacha20_aead=OK drv_sriov_clip_cursor=4SURF_OK vfs_writes=", "xuv41test")
+            must_contain(out_xuv41, "reclaim=OK", "xuv41test")
+            must_contain(out_xuv41, "[XUV41] PASS", "xuv41test")
+            m_v41_sys = re.search(r"syscalls=(\d+)", out_xuv41)
+            if not m_v41_sys or int(m_v41_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv41test] Expected literal 0 syscalls, got:\n{out_xuv41}")
+
+            out_xuv42 = sess.send_cmd("xuv42test")
+            must_contain(out_xuv42, "[XUV42] cxl_posix120_0sys=OK syscalls=0 exit_ipi=", "xuv42test")
+            must_contain(out_xuv42, "hkdf_pbkdf2=OK drv_cxl_gesture_ime=4SURF_OK vfs_writes=", "xuv42test")
+            must_contain(out_xuv42, "reclaim=OK", "xuv42test")
+            must_contain(out_xuv42, "[XUV42] PASS", "xuv42test")
+            m_v42_sys = re.search(r"syscalls=(\d+)", out_xuv42)
+            if not m_v42_sys or int(m_v42_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv42test] Expected literal 0 syscalls, got:\n{out_xuv42}")
+
+            out_xuv43 = sess.send_cmd("xuv43test")
+            must_contain(out_xuv43, "[XUV43] ufs_posix128_0sys=OK syscalls=0 exit_ipi=", "xuv43test")
+            must_contain(out_xuv43, "cshake_kmac=OK drv_ufshci_dnd_pip=4SURF_OK vfs_writes=", "xuv43test")
+            must_contain(out_xuv43, "reclaim=OK", "xuv43test")
+            must_contain(out_xuv43, "[XUV43] PASS", "xuv43test")
+            m_v43_sys = re.search(r"syscalls=(\d+)", out_xuv43)
+            if not m_v43_sys or int(m_v43_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv43test] Expected literal 0 syscalls, got:\n{out_xuv43}")
+
+            out_xuv44 = sess.send_cmd("xuv44test")
+            must_contain(out_xuv44, "[XUV44] zns_posix136_0sys=OK syscalls=0 exit_ipi=", "xuv44test")
+            must_contain(out_xuv44, "cmac_siv=OK drv_zns_toast_split=4SURF_OK vfs_writes=", "xuv44test")
+            must_contain(out_xuv44, "reclaim=OK", "xuv44test")
+            must_contain(out_xuv44, "[XUV44] PASS", "xuv44test")
+            m_v44_sys = re.search(r"syscalls=(\d+)", out_xuv44)
+            if not m_v44_sys or int(m_v44_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv44test] Expected literal 0 syscalls, got:\n{out_xuv44}")
+
+            out_xuv45 = sess.send_cmd("xuv45test")
+            must_contain(out_xuv45, "[XUV45] vfsdax_posix144_0sys=OK syscalls=0 exit_ipi=", "xuv45test")
+            must_contain(out_xuv45, "gcmsiv_kw=OK drv_vfsdax_shortcut_inset=4SURF_OK vfs_writes=", "xuv45test")
+            must_contain(out_xuv45, "reclaim=OK", "xuv45test")
+            must_contain(out_xuv45, "[XUV45] PASS", "xuv45test")
+            m_v45_sys = re.search(r"syscalls=(\d+)", out_xuv45)
+            if not m_v45_sys or int(m_v45_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv45test] Expected literal 0 syscalls, got:\n{out_xuv45}")
+
+            out_xuv46 = sess.send_cmd("xuv46test")
+            must_contain(out_xuv46, "[XUV46] vsock_posix152_0sys=OK syscalls=0 exit_ipi=", "xuv46test")
+            must_contain(out_xuv46, "blake2s_ocb3=OK drv_vsock_focus_tooltip=4SURF_OK vfs_writes=", "xuv46test")
+            must_contain(out_xuv46, "reclaim=OK", "xuv46test")
+            must_contain(out_xuv46, "[XUV46] PASS", "xuv46test")
+            m_v46_sys = re.search(r"syscalls=(\d+)", out_xuv46)
+            if not m_v46_sys or int(m_v46_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv46test] Expected literal 0 syscalls, got:\n{out_xuv46}")
+
+            out_xuv47 = sess.send_cmd("xuv47test")
+            must_contain(out_xuv47, "[XUV47] viommu_posix160_0sys=OK syscalls=0 exit_ipi=", "xuv47test")
+            must_contain(out_xuv47, "siphash_eax=OK drv_viommu_ctxmenu_scroll=4SURF_OK vfs_writes=", "xuv47test")
+            must_contain(out_xuv47, "reclaim=OK", "xuv47test")
+            must_contain(out_xuv47, "[XUV47] PASS", "xuv47test")
+            m_v47_sys = re.search(r"syscalls=(\d+)", out_xuv47)
+            if not m_v47_sys or int(m_v47_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv47test] Expected literal 0 syscalls, got:\n{out_xuv47}")
+
+            out_xuv48 = sess.send_cmd("xuv48test")
+            must_contain(out_xuv48, "[XUV48] vcrypto_posix168_0sys=OK syscalls=0 exit_ipi=", "xuv48test")
+            must_contain(out_xuv48, "ascon_sp800_232=OK drv_vcrypto_cmdpal_popover=4SURF_OK vfs_writes=", "xuv48test")
+            must_contain(out_xuv48, "reclaim=OK", "xuv48test")
+            must_contain(out_xuv48, "[XUV48] PASS", "xuv48test")
+            m_v48_sys = re.search(r"syscalls=(\d+)", out_xuv48)
+            if not m_v48_sys or int(m_v48_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv48test] Expected literal 0 syscalls, got:\n{out_xuv48}")
+
+            out_xuv49 = sess.send_cmd("xuv49test")
+            must_contain(out_xuv49, "[XUV49] vmem_posix176_0sys=OK syscalls=0 exit_ipi=", "xuv49test")
+            must_contain(out_xuv49, "xts_rmd160=OK drv_vmem_vlist_modal=4SURF_OK vfs_writes=", "xuv49test")
+            must_contain(out_xuv49, "reclaim=OK", "xuv49test")
+            must_contain(out_xuv49, "[XUV49] PASS", "xuv49test")
+            m_v49_sys = re.search(r"syscalls=(\d+)", out_xuv49)
+            if not m_v49_sys or int(m_v49_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv49test] Expected literal 0 syscalls, got:\n{out_xuv49}")
+
+            out_xuv50 = sess.send_cmd("xuv50test")
+            must_contain(out_xuv50, "[XUV50] vpmem_posix184_0sys=OK syscalls=0 exit_ipi=", "xuv50test")
+            must_contain(out_xuv50, "xsalsa_sha512t=OK drv_vpmem_tabs_undo=4SURF_OK vfs_writes=", "xuv50test")
+            must_contain(out_xuv50, "reclaim=OK", "xuv50test")
+            must_contain(out_xuv50, "[XUV50] PASS", "xuv50test")
+            m_v50_sys = re.search(r"syscalls=(\d+)", out_xuv50)
+            if not m_v50_sys or int(m_v50_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv50test] Expected literal 0 syscalls, got:\n{out_xuv50}")
+
+            out_xuv51 = sess.send_cmd("xuv51test")
+            must_contain(out_xuv51, "[XUV51] vsnd_posix192_0sys=OK syscalls=0 exit_ipi=", "xuv51test")
+            must_contain(out_xuv51, "kt128_drbg=OK drv_vsnd_tree_bc=4SURF_OK vfs_writes=", "xuv51test")
+            must_contain(out_xuv51, "reclaim=OK", "xuv51test")
+            must_contain(out_xuv51, "[XUV51] PASS", "xuv51test")
+            m_v51_sys = re.search(r"syscalls=(\d+)", out_xuv51)
+            if not m_v51_sys or int(m_v51_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv51test] Expected literal 0 syscalls, got:\n{out_xuv51}")
+
+            out_xuv52 = sess.send_cmd("xuv52test")
+            must_contain(out_xuv52, "[XUV52] vgpio_posix200_0sys=OK syscalls=0 exit_ipi=", "xuv52test")
+            must_contain(out_xuv52, "tuple_ff1=OK drv_vgpio_insp_sb=4SURF_OK vfs_writes=", "xuv52test")
+            must_contain(out_xuv52, "reclaim=OK", "xuv52test")
+            must_contain(out_xuv52, "[XUV52] PASS", "xuv52test")
+            m_v52_sys = re.search(r"syscalls=(\d+)", out_xuv52)
+            if not m_v52_sys or int(m_v52_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv52test] Expected literal 0 syscalls, got:\n{out_xuv52}")
+
+            out_xuv53 = sess.send_cmd("xuv53test")
+            must_contain(out_xuv53, "[XUV53] vi2c_posix208_0sys=OK syscalls=0 exit_ipi=", "xuv53test")
+            must_contain(out_xuv53, "kt256_ff3=OK drv_vi2c_grid_dock=4SURF_OK vfs_writes=", "xuv53test")
+            must_contain(out_xuv53, "reclaim=OK", "xuv53test")
+            must_contain(out_xuv53, "[XUV53] PASS", "xuv53test")
+            m_v53_sys = re.search(r"syscalls=(\d+)", out_xuv53)
+            if not m_v53_sys or int(m_v53_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv53test] Expected literal 0 syscalls, got:\n{out_xuv53}")
+
+            out_xuv54 = sess.send_cmd("xuv54test")
+            must_contain(out_xuv54, "[XUV54] vcan_posix216_0sys=OK syscalls=0 exit_ipi=", "xuv54test")
+            must_contain(out_xuv54, "aegis_drbg=OK drv_vcan_tl_carousel=4SURF_OK vfs_writes=", "xuv54test")
+            must_contain(out_xuv54, "reclaim=OK", "xuv54test")
+            must_contain(out_xuv54, "[XUV54] PASS", "xuv54test")
+            m_v54_sys = re.search(r"syscalls=(\d+)", out_xuv54)
+            if not m_v54_sys or int(m_v54_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv54test] Expected literal 0 syscalls, got:\n{out_xuv54}")
+
+            out_xuv55 = sess.send_cmd("xuv55test")
+            must_contain(out_xuv55, "[XUV55] vspi_posix224_0sys=OK syscalls=0 exit_ipi=", "xuv55test")
+            must_contain(out_xuv55, "hashdrbg_kbkdf=OK drv_vspi_kanban_gauge=4SURF_OK vfs_writes=", "xuv55test")
+            must_contain(out_xuv55, "reclaim=OK", "xuv55test")
+            must_contain(out_xuv55, "[XUV55] PASS", "xuv55test")
+            m_v55_sys = re.search(r"syscalls=(\d+)", out_xuv55)
+            if not m_v55_sys or int(m_v55_sys.group(1)) != 0:
+                raise AssertionError(f"[xuv55test] Expected literal 0 syscalls, got:\n{out_xuv55}")
 
             out_win = sess.send_cmd("wintest")
             must_contain(out_win, "[GUEST-WINDOWS] abi=2 sum=89440 map=600 motd=39 OK", "wintest")

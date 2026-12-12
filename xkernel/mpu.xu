@@ -1,0 +1,367 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Capability-to-Hardware-Region Synthesizer (RISC-V PMP & ARMv7-M MPU):
+// Compiles a process's capability `HandleTable` (`OBJ_VMO` rights) into bounded,
+// power-of-two NAPOT hardware memory protection descriptors for MMU-less embedded
+// targets (RISC-V RV32IMAC/ESP32-P4 `pmpcfg`/`pmpaddr` CSRs & ARM Cortex-M4 PMSAv7 MPU),
+// strictly enforcing W^X and monotonic capability rights attenuation (`RIGHT_MAP`, `RIGHT_WRITE`).
+
+#core/mem
+
+pub const MPU_MAX_REGIONS = 8
+
+pub const MPU_PERM_R = u8(1)
+pub const MPU_PERM_W = u8(2)
+pub const MPU_PERM_X = u8(4)
+
+pub const MPU_MODE_OFF = u8(0)
+pub const MPU_MODE_TOR = u8(1)
+pub const MPU_MODE_NA4 = u8(2)
+pub const MPU_MODE_NAPOT = u8(3)
+
+@repr("C")
+pub struct MpuRegion {
+    pub base u64
+    pub size u64
+    pub perms u8
+    pub mode u8
+    pub rv32_pmpcfg u8
+    pub pad0 u8
+    pub vmo_id u32
+    pub rv32_pmpaddr u32
+    pub armv7m_rbar u32
+    pub armv7m_rasr u32
+    pub pad1 u32
+}
+
+@repr("C")
+pub struct MpuDomainTable {
+    pub pid u32
+    pub count u32
+    pub rv32_pmpcfg0 u32
+    pub rv32_pmpcfg1 u32
+    pub regions [MPU_MAX_REGIONS]MpuRegion
+}
+
+static_assert(sizeof(MpuRegion) == 40 && sizeof(MpuDomainTable) == 336, "MpuDomainTable ABI layout mismatch")
+
+pub fn mpu_is_napot_aligned(base u64, size u64) bool {
+    if size < u64(PAGE_BYTES) {
+        << false
+    }
+    if (size & (size - u64(1))) != u64(0) {
+        << false
+    }
+    << (base & (size - u64(1))) == u64(0)
+}
+
+fn mpu_log2_pow2(size u64) u32 {
+    $s := size
+    $lg := u32(0)
+    while s > u64(1) {
+        s = s >> u64(1)
+        lg += u32(1)
+    }
+    << lg
+}
+
+/// Encodes a validated power-of-two NAPOT region into both RISC-V RV32 PMP CSR format
+/// and ARMv7-M PMSAv7 MPU `RBAR`/`RASR` format while enforcing W^X (`!(W && X)`).
+pub fn mpu_encode_napot_region(base u64, size u64, perms u8, vmo_id u32, out *raw MpuRegion) int {
+    if (out as usize) == usize(0) || !mpu_is_napot_aligned(base, size) {
+        << KERR_INVALID_ARG
+    }
+    p := perms & u8(7)
+    if p == u8(0) {
+        << KERR_INVALID_ARG
+    }
+    // Enforce hardware W^X: a region may never be simultaneously writable and executable
+    if (p & MPU_PERM_W) != u8(0) && (p & MPU_PERM_X) != u8(0) {
+        << KERR_ACCESS_DENIED
+    }
+    // RISC-V Privileged Spec §3.7.1: NAPOT pmpaddr = (base >> 2) | ((size >> 3) - 1)
+    rv_addr := u32(((base >> u64(2)) | ((size >> u64(3)) - u64(1))) & u64(0xFFFFFFFF))
+    // pmpcfg byte: A = NAPOT (3 << 3 = 0x18) | X(4) | W(2) | R(1), L = 0 (U-mode enforced)
+    rv_cfg := u8(0x18) | p
+
+    // ARMv7-M PMSAv7 §B3.5: RBAR = base & ~0x1F; RASR = XN | AP | C | ((log2(size)-1)<<1) | ENABLE
+    lg2 := mpu_log2_pow2(size)
+    size_field := (lg2 - u32(1)) & u32(0x1F)
+    $ap_bits := u32(0)
+    if (p & MPU_PERM_W) != u8(0) {
+        ap_bits = u32(3) << u32(24) // P:RW, U:RW
+    } else if (p & MPU_PERM_R) != u8(0) {
+        ap_bits = u32(6) << u32(24) // P:RO, U:RO
+    }
+    $xn_bit := u32(0)
+    if (p & MPU_PERM_X) == u8(0) {
+        xn_bit = u32(1) << u32(28)
+    }
+    rbar := u32(base & u64(0xFFFFFFE0))
+    rasr := xn_bit | ap_bits | (u32(1) << u32(17)) | (size_field << u32(1)) | u32(1)
+
+    unsafe {
+        (*out).base = base
+        (*out).size = size
+        (*out).perms = p
+        (*out).mode = MPU_MODE_NAPOT
+        (*out).rv32_pmpcfg = rv_cfg
+        (*out).pad0 = u8(0)
+        (*out).vmo_id = vmo_id
+        (*out).rv32_pmpaddr = rv_addr
+        (*out).armv7m_rbar = rbar
+        (*out).armv7m_rasr = rasr
+        (*out).pad1 = u32(0)
+    }
+    << KERR_OK
+}
+
+fn mpu_region_ptr(tbl *raw MpuDomainTable, idx int) *raw MpuRegion {
+    << (((tbl as usize) + usize(offsetof(MpuDomainTable, regions) + idx * sizeof(MpuRegion))) as *raw MpuRegion)
+}
+
+fn mpu_pack_rv32_cfgs(tbl *raw MpuDomainTable) {
+    $cfg0 := u32(0)
+    $cfg1 := u32(0)
+    unsafe {
+        cnt := int((*tbl).count)
+        $i := 0
+        while i < cnt && i < MPU_MAX_REGIONS {
+            rp := mpu_region_ptr(tbl, i)
+            b := u32((*rp).rv32_pmpcfg)
+            if i < 4 {
+                cfg0 = cfg0 | (b << u32(i * 8))
+            } else {
+                cfg1 = cfg1 | (b << u32((i - 4) * 8))
+            }
+            i += 1
+        }
+        (*tbl).rv32_pmpcfg0 = cfg0
+        (*tbl).rv32_pmpcfg1 = cfg1
+    }
+}
+
+fn mpu_append_or_merge(tbl *raw MpuDomainTable, base u64, size u64, perms u8, vmo_id u32) int {
+    unsafe {
+        cnt := int((*tbl).count)
+        $i := 0
+        while i < cnt {
+            rp := mpu_region_ptr(tbl, i)
+            if (*rp).base == base && (*rp).size == size {
+                merged := (*rp).perms | perms
+                << mpu_encode_napot_region(base, size, merged, (*rp).vmo_id, rp)
+            }
+            i += 1
+        }
+        if cnt >= MPU_MAX_REGIONS {
+            << KERR_NO_SPACE
+        }
+        rc := mpu_encode_napot_region(base, size, perms, vmo_id, mpu_region_ptr(tbl, cnt))
+        if rc != KERR_OK {
+            << rc
+        }
+        (*tbl).count = u32(cnt + 1)
+    }
+    << KERR_OK
+}
+
+/// Synthesizes a hardware PMP/MPU domain protection table from `pid`'s live `HandleTable`.
+/// Only `OBJ_VMO` handles holding `RIGHT_MAP | RIGHT_READ` are admitted; read-only attenuated
+/// handles produce hardware read-only regions (`R`, `XN`), and contiguous power-of-two VMO frames
+/// are automatically coalesced into larger NAPOT entries to conserve scarce PMP/MPU slots.
+pub fn mpu_compile_process(pid u32, code_base u64, code_size u64, out *raw MpuDomainTable) int {
+    if (out as usize) == usize(0) || pid == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    ht := proc_handle_table_ref(pid)
+    if !ht.is_valid() {
+        << KERR_NOT_FOUND
+    }
+    unsafe {
+        mem.memset(out as *raw u8, u8(0), sizeof(MpuDomainTable))
+        (*out).pid = pid
+    }
+    if code_size != u64(0) {
+        rc0 := mpu_append_or_merge(out, code_base, code_size, MPU_PERM_R | MPU_PERM_X, u32(0))
+        if rc0 != KERR_OK {
+            << rc0
+        }
+    }
+
+    $slot := 0
+    while slot < HANDLE_SLOTS {
+        $kind := OBJ_NONE
+        $rights := u8(0)
+        $obj_id := u32(0)
+        $has := false
+        unsafe {
+            has = ht.inspect_slot(slot, ($&kind) as *raw u8, ($&rights) as *raw u8, ($&obj_id) as *raw u32)
+        }
+        if has && kind == OBJ_VMO {
+            req_map := RIGHT_MAP | RIGHT_READ
+            if (rights & req_map) == req_map {
+                $perms := MPU_PERM_R
+                if (rights & RIGHT_WRITE) != u8(0) {
+                    perms = perms | MPU_PERM_W
+                }
+                npages := vmo_page_count_by_id(obj_id)
+                $p := 0
+                while p < npages {
+                    pa0 := vmo_page_pa_by_id(obj_id, p)
+                    if pa0 == u64(0) {
+                        << KERR_BAD_ADDRESS
+                    }
+                    // Greedily find largest power-of-two NAPOT run starting at page `p`
+                    $run_pages := 1
+                    while (p + run_pages * 2) <= npages {
+                        cand := run_pages * 2
+                        cand_bytes := u64(cand) * u64(PAGE_BYTES)
+                        if !mpu_is_napot_aligned(pa0, cand_bytes) {
+                            <-
+                        }
+                        $contig := true
+                        $chk := run_pages
+                        while chk < cand {
+                            if vmo_page_pa_by_id(obj_id, p + chk) != pa0 + u64(chk) * u64(PAGE_BYTES) {
+                                contig = false
+                                <-
+                            }
+                            chk += 1
+                        }
+                        if !contig {
+                            <-
+                        }
+                        run_pages = cand
+                    }
+                    rc := mpu_append_or_merge(out, pa0, u64(run_pages) * u64(PAGE_BYTES), perms, obj_id)
+                    if rc != KERR_OK {
+                        << rc
+                    }
+                    p += run_pages
+                }
+            }
+        }
+        slot += 1
+    }
+
+    mpu_pack_rv32_cfgs(out)
+    << KERR_OK
+}
+
+/// Verifies whether `[addr, addr + len)` is authorized with `req_perms` under `tbl`.
+pub fn mpu_check_access(tbl &MpuDomainTable, addr u64, len u64, req_perms u8) bool {
+    if len == u64(0) || req_perms == u8(0) {
+        << false
+    }
+    end := addr + len
+    if end < addr {
+        << false
+    }
+    cnt := int(tbl.count)
+    $i := 0
+    while i < cnt && i < MPU_MAX_REGIONS {
+        r_base := tbl.regions[i].base
+        r_end := r_base + tbl.regions[i].size
+        if addr >= r_base && end <= r_end {
+            << (tbl.regions[i].perms & req_perms) == req_perms
+        }
+        i += 1
+    }
+    << false
+}
+
+/// Architecture-independent self-test of capability-to-PMP/MPU synthesis, W^X enforcement,
+/// monotonic capability attenuation, and zero-leak RAII teardown.
+pub fn xumpu_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+
+    if true {
+        $pid := u32(0)
+        $pname := [8]u8{u8(109), u8(112), u8(117), u8(95), u8(100), u8(111), u8(109), u8(0)}
+        $rc := KERR_OK
+        unsafe {
+            rc = proc_spawn(u32(0), PERSONALITY_XUCORE, ($&pname[0]) as *raw u8, 7, ($&pid) as *raw u32)
+        }
+        if rc != KERR_OK || pid == u32(0) {
+            << false
+        }
+        _guard_proc := owned_process_wrap(pid)
+
+        // 1. Writable 1-page stack/data VMO (RIGHT_ALL -> R|W, XN)
+        $v_rw := vmo_create(1)
+        // 2. Read-only attenuated 1-page config VMO (RIGHT_READ | RIGHT_MAP -> R only, XN!)
+        $v_ro := vmo_create(1)
+        // 3. Unmappable transfer-only VMO (RIGHT_READ | RIGHT_TRANSFER without RIGHT_MAP -> excluded!)
+        $v_nomap := vmo_create(1)
+        if !v_rw.is_valid() || !v_ro.is_valid() || !v_nomap.is_valid() {
+            << false
+        }
+        pa_rw := v_rw.page_pa(0)
+        pa_ro := v_ro.page_pa(0)
+        pa_nomap := v_nomap.page_pa(0)
+
+        h_rw := proc_grant_handle(pid, OBJ_VMO, v_rw.into_raw(), RIGHT_READ | RIGHT_WRITE | RIGHT_MAP)
+        h_ro := proc_grant_handle(pid, OBJ_VMO, v_ro.into_raw(), RIGHT_READ | RIGHT_MAP)
+        h_nm := proc_grant_handle(pid, OBJ_VMO, v_nomap.into_raw(), RIGHT_READ | RIGHT_TRANSFER)
+        if h_rw < 0 || h_ro < 0 || h_nm < 0 {
+            << false
+        }
+
+        // Reject W+X region synthesis (strict hardware W^X!)
+        $bad_reg := MpuRegion{
+            base: u64(0), size: u64(0), perms: u8(0), mode: u8(0), rv32_pmpcfg: u8(0), pad0: u8(0),
+            vmo_id: u32(0), rv32_pmpaddr: u32(0), armv7m_rbar: u32(0), armv7m_rasr: u32(0), pad1: u32(0)
+        }
+        unsafe {
+            if mpu_encode_napot_region(u64(0x20000000), u64(4096), MPU_PERM_R | MPU_PERM_W | MPU_PERM_X, u32(0), ($&bad_reg) as *raw MpuRegion) != KERR_ACCESS_DENIED {
+                << false
+            }
+        }
+
+        code_base := u64(0x08000000)
+        code_size := u64(16384) // 16 KiB aligned XIP code window
+        $tbl := MpuDomainTable{
+            pid: u32(0), count: u32(0), rv32_pmpcfg0: u32(0), rv32_pmpcfg1: u32(0),
+            regions: [8]MpuRegion{}
+        }
+        unsafe {
+            rc = mpu_compile_process(pid, code_base, code_size, ($&tbl) as *raw MpuDomainTable)
+        }
+        if rc != KERR_OK {
+            << false
+        }
+        // Expect exactly 3 regions: [0] code (R|X), [1] v_rw (R|W), [2] v_ro (R) -- v_nomap excluded!
+        if tbl.count != u32(3) {
+            << false
+        }
+        if !mpu_check_access(&tbl, code_base, u64(4096), MPU_PERM_R | MPU_PERM_X) {
+            << false
+        }
+        if mpu_check_access(&tbl, code_base, u64(64), MPU_PERM_W) {
+            << false
+        }
+        if !mpu_check_access(&tbl, pa_rw, u64(4096), MPU_PERM_R | MPU_PERM_W) {
+            << false
+        }
+        if mpu_check_access(&tbl, pa_rw, u64(64), MPU_PERM_X) {
+            << false
+        }
+        if !mpu_check_access(&tbl, pa_ro, u64(4096), MPU_PERM_R) {
+            << false
+        }
+        // Attenuated read-only VMO MUST deny write access!
+        if mpu_check_access(&tbl, pa_ro, u64(16), MPU_PERM_W) {
+            << false
+        }
+        // Unmappable VMO (lacking RIGHT_MAP) MUST be completely absent from PMP/MPU table!
+        if mpu_check_access(&tbl, pa_nomap, u64(16), MPU_PERM_R) {
+            << false
+        }
+    }
+
+    << hal_free_frames() == free_before
+}

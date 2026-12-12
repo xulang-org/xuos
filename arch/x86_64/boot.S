@@ -247,6 +247,14 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 
+/* Cross-core AP->BSP 0-syscall SQPOLL process retirement IPI (vector 0x85 = 133, DPL=0) */
+.globl sqpoll_exit_ipi_asm
+.align 8
+sqpoll_exit_ipi_asm:
+    pushq $0
+    pushq $133
+    jmp isr_common
+
 /* Matches #core/task.TrapFrame (176 bytes): r15..rax, vec, error_code, rip, cs, rflags, rsp, ss */
 isr_common:
     pushq %rax
@@ -307,6 +315,11 @@ enter_ring3:
 
     cli
     movq %cr3, %rax
+    movq %cr4, %r8
+    testq $(1 << 17), %r8
+    jz .Lsave_kcr3
+    btsq $63, %rax
+.Lsave_kcr3:
     movq %rax, 96(%rdx)
     movq %rcx, %cr3
 
@@ -500,6 +513,17 @@ os_wrpkru:
     xorl %ecx, %ecx
     xorl %edx, %edx
     wrpkru
+    ret
+
+.globl os_invpcid
+/* void os_invpcid(u64 kind, u64 pcid, u64 addr) */
+os_invpcid:
+    subq $16, %rsp
+    movq %rsi, 0(%rsp)
+    movq %rdx, 8(%rsp)
+    movq %rdi, %rax
+    .byte 0x66, 0x0f, 0x38, 0x82, 0x04, 0x24
+    addq $16, %rsp
     ret
 
 .globl vmmouse_cmd_asm

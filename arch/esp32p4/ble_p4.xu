@@ -1,0 +1,621 @@
+@main
+$freestanding
+
+#core/sync
+
+// Pure-Xu Bare-Metal BLE 5.0 HCI Host & Minimal L2CAP ATT/GATT Server
+// over ESP-Hosted H4 SDIO transport (`H_IF_HCI = 4`).
+
+const K_BLE_SVC_GAP   [2]u8 = [2]u8{ u8(0x00), u8(0x18) }
+const K_BLE_SVC_DIS   [2]u8 = [2]u8{ u8(0x0A), u8(0x18) }
+const K_BLE_CHR_NAME  [5]u8 = [5]u8{ u8(0x02), u8(0x03), u8(0x00), u8(0x00), u8(0x2A) }
+const K_BLE_CHR_APP   [5]u8 = [5]u8{ u8(0x02), u8(0x05), u8(0x00), u8(0x01), u8(0x2A) }
+const K_BLE_VAL_APP   [2]u8 = [2]u8{ u8(0xC0), u8(0x03) } // Generic Microphone
+const K_BLE_CHR_MFG   [5]u8 = [5]u8{ u8(0x02), u8(0x08), u8(0x00), u8(0x29), u8(0x2A) }
+const K_BLE_VAL_MFG   [6]u8 = [6]u8{ u8(0x58), u8(0x75), u8(0x6C), u8(0x61), u8(0x6E), u8(0x67) } // "Xulang"
+
+const K_BLE_EV_MASK   [8]u8 = [8]u8{ u8(0xFF), u8(0xFF), u8(0xFB), u8(0xFF), u8(0x07), u8(0xF8), u8(0xBF), u8(0x3D) }
+const K_BLE_LE_MASK   [8]u8 = [8]u8{ u8(0x1F), u8(0x02), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00) }
+const K_BLE_ADV_PARAM [15]u8 = [15]u8{
+    u8(0xA0), u8(0x00), u8(0xF0), u8(0x00),
+    u8(0x00), u8(0x00), u8(0x00),
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    u8(0x07), u8(0x00)
+}
+const K_BLE_DEF_NAME  [14]u8 = [14]u8{
+    u8(0x58), u8(0x75), u8(0x6C), u8(0x61), u8(0x6E), u8(0x67), u8(0x20),
+    u8(0x41), u8(0x69), u8(0x72), u8(0x4D), u8(0x69), u8(0x63), u8(0)
+}
+
+static $s_ble_lock            sync.AtomicU32
+static $s_ble_ready           i32 = i32(0)
+static $s_bt_state            i32 = i32(0) // 0=idle, 1=advertising, 2=connected
+static $s_bt_want_adv         i32 = i32(0)
+static $s_bt_name             [32]u8
+static $s_ble_addr            [6]u8
+static $s_ble_le_pkts         u8 = u8(0)
+static $s_ble_conn_handle     u16 = u16(0xFFFF)
+static $s_ble_req_toggle      i32 = i32(0)
+static $s_ble_req_rename      i32 = i32(0)
+static $s_ble_req_adv_restore i32 = i32(0)
+static $s_ble_pending_name    [32]u8
+
+static $s_hci_wait_op         u16 = u16(0)
+static $s_hci_got_ev          i32 = i32(0)
+static $s_hci_cc_status       u8 = u8(0xFF)
+static $s_hci_cc_buf          [64]u8
+static $s_hci_cc_len          u16 = u16(0)
+
+fn ble_p4_preinit_sync() {
+    unsafe {
+        s_ble_lock = sync.atomic_u32_new(u32(0))
+        wf_memcpy((($&s_bt_name[0]) as *raw u8) as usize, ((&K_BLE_DEF_NAME[0]) as *raw u8) as usize, u32(14))
+    }
+}
+
+fn hci_send_h4(h4 *raw u8, h4_len u16) i32 {
+    if (h4 as usize) == usize(0) || h4_len < u16(2) { << i32(-1) }
+    unsafe {
+        << hosted_send_pkt_hdr11(H_IF_HCI, u8(0), *(h4 + 0), (h4 + 1) as usize, h4_len - u16(1))
+    }
+}
+
+fn hci_cmd_sync(opcode u16, params usize, plen u8,
+                rsp_out usize, rsp_cap u16, rsp_len *raw u16, timeout_ms u32) i32 {
+    $pkt := [260]u8{}
+    unsafe {
+        p := ($&pkt[0]) as *raw u8
+        *(p + 0) = u8(0x01) // H4 Command
+        wf_wr16_le(p + 1, opcode)
+        *(p + 3) = plen
+        if plen > u8(0) && params != usize(0) {
+            wf_memcpy((p + 4) as usize, params, u32(plen))
+        }
+
+        s_hci_wait_op = opcode
+        s_hci_got_ev = i32(0)
+        s_hci_cc_status = u8(0xFF)
+        s_hci_cc_len = u16(0)
+
+        rc := hci_send_h4(p, u16(4) + u16(plen))
+        if rc != i32(0) {
+            s_hci_wait_op = u16(0)
+            << rc
+        }
+
+        t0 := wf_now_ms()
+        while s_hci_got_ev == i32(0) {
+            pr := essl_poll_rx_inner(u32(0), u32(0), usize(0) as *raw i32, usize(0) as *raw u8, u32(0), usize(0) as *raw u32)
+            if s_hci_got_ev != i32(0) { <- }
+            if (wf_now_ms() - t0) >= timeout_ms {
+                s_hci_wait_op = u16(0)
+                << i32(-2)
+            }
+            if pr <= i32(0) { wf_sleep_ms(u32(2)) }
+        }
+        s_hci_wait_op = u16(0)
+        if rsp_out != usize(0) && rsp_cap > u16(0) {
+            $cpy := s_hci_cc_len
+            if cpy > rsp_cap { cpy = rsp_cap }
+            if cpy > u16(0) {
+                wf_memcpy(rsp_out, (($&s_hci_cc_buf[0]) as *raw u8) as usize, u32(cpy))
+            }
+            if (rsp_len as usize) != usize(0) { *rsp_len = cpy }
+        } else if (rsp_len as usize) != usize(0) {
+            *rsp_len = u16(0)
+        }
+        if s_hci_cc_status == u8(0) { << i32(0) }
+        << -i32(s_hci_cc_status)
+    }
+}
+
+fn att_send_pdu(conn_hdl u16, pdu usize, pdu_len u16) {
+    if pdu == usize(0) || pdu_len == u16(0) || (u32(pdu_len) + u32(9)) > u32(128) { << }
+    $frame := [128]u8{}
+    unsafe {
+        fp := ($&frame[0]) as *raw u8
+        *(fp + 0) = u8(0x02) // H4 ACL
+        wf_wr16_le(fp + 1, (conn_hdl & u16(0x0FFF)) | (u16(2) << u16(12)))
+        wf_wr16_le(fp + 3, pdu_len + u16(4))
+        wf_wr16_le(fp + 5, pdu_len)
+        wf_wr16_le(fp + 7, u16(0x0004)) // L2CAP ATT CID
+        wf_memcpy((fp + 9) as usize, pdu, u32(pdu_len))
+        _ := hci_send_h4(fp, u16(9) + pdu_len)
+    }
+}
+
+fn att_send_err(conn_hdl u16, req_op u8, handle u16, err_code u8) {
+    $err := [5]u8{}
+    unsafe {
+        ep := ($&err[0]) as *raw u8
+        *(ep + 0) = u8(0x01)
+        *(ep + 1) = req_op
+        wf_wr16_le(ep + 2, handle)
+        *(ep + 4) = err_code
+        att_send_pdu(conn_hdl, ep as usize, u16(5))
+    }
+}
+
+fn att_get_attr_val(h u16, out_ptr *raw usize, out_len *raw u16, out_uuid *raw u16) bool {
+    unsafe {
+        if h == u16(1) {
+            *out_ptr = ((&K_BLE_SVC_GAP[0]) as *raw u8) as usize
+            *out_len = u16(2)
+            *out_uuid = u16(0x2800)
+            << true
+        } else if h == u16(2) {
+            *out_ptr = ((&K_BLE_CHR_NAME[0]) as *raw u8) as usize
+            *out_len = u16(5)
+            *out_uuid = u16(0x2803)
+            << true
+        } else if h == u16(3) {
+            na := (($&s_bt_name[0]) as *raw u8) as usize
+            *out_ptr = na
+            *out_len = u16(wf_strlen(na))
+            *out_uuid = u16(0x2A00)
+            << true
+        } else if h == u16(4) {
+            *out_ptr = ((&K_BLE_CHR_APP[0]) as *raw u8) as usize
+            *out_len = u16(5)
+            *out_uuid = u16(0x2803)
+            << true
+        } else if h == u16(5) {
+            *out_ptr = ((&K_BLE_VAL_APP[0]) as *raw u8) as usize
+            *out_len = u16(2)
+            *out_uuid = u16(0x2A01)
+            << true
+        } else if h == u16(6) {
+            *out_ptr = ((&K_BLE_SVC_DIS[0]) as *raw u8) as usize
+            *out_len = u16(2)
+            *out_uuid = u16(0x2800)
+            << true
+        } else if h == u16(7) {
+            *out_ptr = ((&K_BLE_CHR_MFG[0]) as *raw u8) as usize
+            *out_len = u16(5)
+            *out_uuid = u16(0x2803)
+            << true
+        } else if h == u16(8) {
+            *out_ptr = ((&K_BLE_VAL_MFG[0]) as *raw u8) as usize
+            *out_len = u16(6)
+            *out_uuid = u16(0x2A29)
+            << true
+        }
+    }
+    << false
+}
+
+fn handle_att_pdu(conn_hdl u16, att *raw u8, len u16) {
+    if len < u16(1) { << }
+    $rsp := [32]u8{}
+    unsafe {
+        op := *(att + 0)
+        rp := ($&rsp[0]) as *raw u8
+        ru := rp as usize
+        if op == u8(0x02) && len >= u16(3) { // Exchange MTU
+            *(rp + 0) = u8(0x03)
+            wf_wr16_le(rp + 1, u16(23))
+            att_send_pdu(conn_hdl, ru, u16(3))
+        } else if op == u8(0x10) && len >= u16(7) { // Read By Group Type
+            sh := wf_rd16_le(att + 1)
+            eh := wf_rd16_le(att + 3)
+            $uuid := u16(0)
+            if len == u16(7) { uuid = wf_rd16_le(att + 5) }
+            if uuid == u16(0x2800) {
+                if sh <= u16(1) && eh >= u16(1) {
+                    *(rp + 0) = u8(0x11)
+                    *(rp + 1) = u8(6)
+                    wf_wr16_le(rp + 2, u16(1))
+                    wf_wr16_le(rp + 4, u16(5))
+                    wf_wr16_le(rp + 6, u16(0x1800))
+                    if eh >= u16(6) {
+                        wf_wr16_le(rp + 8, u16(6))
+                        wf_wr16_le(rp + 10, u16(8))
+                        wf_wr16_le(rp + 12, u16(0x180A))
+                        att_send_pdu(conn_hdl, ru, u16(14))
+                    } else {
+                        att_send_pdu(conn_hdl, ru, u16(8))
+                    }
+                    <<
+                }
+                if sh <= u16(6) && eh >= u16(6) {
+                    *(rp + 0) = u8(0x11)
+                    *(rp + 1) = u8(6)
+                    wf_wr16_le(rp + 2, u16(6))
+                    wf_wr16_le(rp + 4, u16(8))
+                    wf_wr16_le(rp + 6, u16(0x180A))
+                    att_send_pdu(conn_hdl, ru, u16(8))
+                    <<
+                }
+            }
+            att_send_err(conn_hdl, op, sh, u8(0x0A))
+        } else if op == u8(0x08) && len >= u16(7) { // Read By Type
+            sh := wf_rd16_le(att + 1)
+            eh := wf_rd16_le(att + 3)
+            $uuid := u16(0)
+            if len == u16(7) { uuid = wf_rd16_le(att + 5) }
+            $h := sh
+            while h <= eh && h <= u16(8) {
+                $vp := usize(0)
+                $vl := u16(0)
+                $au := u16(0)
+                if att_get_attr_val(h, ($&vp) as *raw usize, ($&vl) as *raw u16, ($&au) as *raw u16) &&
+                   au == uuid && (u32(vl) + u32(4)) <= u32(23) {
+                    *(rp + 0) = u8(0x09)
+                    *(rp + 1) = u8(vl + u16(2))
+                    wf_wr16_le(rp + 2, h)
+                    wf_memcpy(ru + usize(4), vp, u32(vl))
+                    att_send_pdu(conn_hdl, ru, u16(4) + vl)
+                    <<
+                }
+                h += u16(1)
+            }
+            att_send_err(conn_hdl, op, sh, u8(0x0A))
+        } else if op == u8(0x04) && len >= u16(5) { // Find Information
+            sh := wf_rd16_le(att + 1)
+            eh := wf_rd16_le(att + 3)
+            $pos := u16(2)
+            $h := sh
+            while h <= eh && h <= u16(8) && (pos + u16(4)) <= u16(23) {
+                $vp := usize(0)
+                $vl := u16(0)
+                $au := u16(0)
+                if att_get_attr_val(h, ($&vp) as *raw usize, ($&vl) as *raw u16, ($&au) as *raw u16) {
+                    wf_wr16_le(rp + int(pos), h)
+                    wf_wr16_le(rp + int(pos + u16(2)), au)
+                    pos += u16(4)
+                }
+                h += u16(1)
+            }
+            if pos > u16(2) {
+                *(rp + 0) = u8(0x05)
+                *(rp + 1) = u8(0x01)
+                att_send_pdu(conn_hdl, ru, pos)
+            } else {
+                att_send_err(conn_hdl, op, sh, u8(0x0A))
+            }
+        } else if op == u8(0x0A) && len >= u16(3) { // Read Request
+            h := wf_rd16_le(att + 1)
+            $vp := usize(0)
+            $vl := u16(0)
+            $au := u16(0)
+            if att_get_attr_val(h, ($&vp) as *raw usize, ($&vl) as *raw u16, ($&au) as *raw u16) {
+                $cpy := vl
+                if cpy > u16(22) { cpy = u16(22) }
+                *(rp + 0) = u8(0x0B)
+                if cpy > u16(0) { wf_memcpy(ru + usize(1), vp, u32(cpy)) }
+                att_send_pdu(conn_hdl, ru, u16(1) + cpy)
+            } else {
+                att_send_err(conn_hdl, op, h, u8(0x0A))
+            }
+        } else {
+            att_send_err(conn_hdl, op, u16(0), u8(0x06))
+        }
+    }
+}
+
+fn handle_hci_rx(pkt *raw u8, len u16) {
+    if (pkt as usize) == usize(0) || len < u16(1) { << }
+    unsafe {
+        ptype := *(pkt + 0)
+        if ptype == u8(0x04) && len >= u16(3) {
+            ev := *(pkt + 1)
+            plen := u16(*(pkt + 2))
+            ep := pkt + 3
+            $elen := len - u16(3)
+            if plen < elen { elen = plen }
+            if ev == u8(0x0E) && elen >= u16(4) {
+                op := wf_rd16_le(ep + 1)
+                if op == s_hci_wait_op {
+                    $rlen := elen - u16(4)
+                    if rlen > u16(64) { rlen = u16(64) }
+                    if rlen > u16(0) {
+                        wf_memcpy((($&s_hci_cc_buf[0]) as *raw u8) as usize, (ep + 4) as usize, u32(rlen))
+                    }
+                    s_hci_cc_len = rlen
+                    s_hci_cc_status = *(ep + 3)
+                    s_hci_got_ev = i32(1)
+                }
+            } else if ev == u8(0x0F) && elen >= u16(4) {
+                op := wf_rd16_le(ep + 2)
+                if op == s_hci_wait_op {
+                    s_hci_cc_len = u16(0)
+                    s_hci_cc_status = *(ep + 0)
+                    s_hci_got_ev = i32(1)
+                }
+            } else if ev == u8(0x3E) && elen >= u16(1) {
+                sub := *(ep + 0)
+                if (sub == u8(0x01) || sub == u8(0x0A)) && elen >= u16(4) {
+                    st := *(ep + 1)
+                    hdl := wf_rd16_le(ep + 2) & u16(0x0FFF)
+                    if st == u8(0) {
+                        prev := wf_lock($&s_ble_lock)
+                        s_ble_conn_handle = hdl
+                        s_bt_state = i32(2)
+                        wf_unlock($&s_ble_lock, prev)
+
+                        $lbuf := [80]u8{}
+                        lp_p := ($&lbuf[0]) as *raw u8
+                        $lp := wf_app_str(lp_p, i32(0), i32(80), "[ble_p4] BLE connected handle=0x")
+                        lp = wf_app_hex8(lp_p, lp, i32(80), u8((hdl >> u16(8)) & u16(0xFF)))
+                        lp = wf_app_hex8(lp_p, lp, i32(80), u8(hdl & u16(0xFF)))
+                        lp = wf_app_str(lp_p, lp, i32(80), "\n")
+                        wf_log_cstr(lp_p as usize, lp)
+                    }
+                }
+            } else if ev == u8(0x05) && elen >= u16(4) {
+                reason := *(ep + 3)
+                prev := wf_lock($&s_ble_lock)
+                s_ble_conn_handle = u16(0xFFFF)
+                if s_bt_want_adv != i32(0) {
+                    s_ble_req_adv_restore = i32(1)
+                    s_bt_state = i32(1)
+                } else {
+                    s_bt_state = i32(0)
+                }
+                wf_unlock($&s_ble_lock, prev)
+
+                $lbuf := [80]u8{}
+                lp_p := ($&lbuf[0]) as *raw u8
+                $lp := wf_app_str(lp_p, i32(0), i32(80), "[ble_p4] BLE disconnected reason=0x")
+                lp = wf_app_hex8(lp_p, lp, i32(80), reason)
+                lp = wf_app_str(lp_p, lp, i32(80), "\n")
+                wf_log_cstr(lp_p as usize, lp)
+            }
+        } else if ptype == u8(0x02) && len >= u16(9) {
+            hdl := wf_rd16_le(pkt + 1) & u16(0x0FFF)
+            l2len := wf_rd16_le(pkt + 5)
+            cid := wf_rd16_le(pkt + 7)
+            if cid == u16(0x0004) && l2len >= u16(1) && (u32(l2len) + u32(9)) <= u32(len) {
+                handle_att_pdu(hdl, pkt + 9, l2len)
+            }
+        }
+    }
+}
+
+fn ble_update_adv_payloads(name *raw u8) {
+    $adv := [32]u8{}
+    $sr := [32]u8{}
+    unsafe {
+        ap := ($&adv[0]) as *raw u8
+        wf_memset(ap as usize, u32(0), u32(32))
+        $idx := 1
+        *(ap + idx) = u8(2)
+        *(ap + idx + 1) = u8(0x01)
+        *(ap + idx + 2) = u8(0x06)
+        idx += 3
+        $nlen := u32(0)
+        if (name as usize) != usize(0) { nlen = wf_strlen(name as usize) }
+        if nlen > u32(26) { nlen = u32(26) }
+        if nlen > u32(0) {
+            *(ap + idx) = u8(u32(1) + nlen)
+            *(ap + idx + 1) = u8(0x09)
+            idx += 2
+            wf_memcpy((ap + idx) as usize, name as usize, nlen)
+            idx += int(nlen)
+        }
+        *(ap + 0) = u8(idx - 1)
+        _ := hci_cmd_sync(u16(0x2008), ap as usize, u8(32), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+
+        sp := ($&sr[0]) as *raw u8
+        wf_memset(sp as usize, u32(0), u32(32))
+        *(sp + 0) = u8(6)
+        *(sp + 1) = u8(5)
+        *(sp + 2) = u8(0x03)
+        *(sp + 3) = u8(0x00)
+        *(sp + 4) = u8(0x18)
+        *(sp + 5) = u8(0x0A)
+        *(sp + 6) = u8(0x18)
+        _ := hci_cmd_sync(u16(0x2009), sp as usize, u8(32), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+    }
+}
+
+fn ble_set_adv_enable(enable i32) {
+    $p := [1]u8{ u8(0) }
+    if enable != i32(0) { p[0] = u8(1) }
+    unsafe {
+        _ := hci_cmd_sync(u16(0x200A), (($&p[0]) as *raw u8) as usize, u8(1), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+    }
+}
+
+fn ble_init_sequence() {
+    $nvs_bt := [32]u8{}
+    $ns := [6]u8{ u8(0x7A), u8(0x62), u8(0x5F), u8(0x62), u8(0x74), u8(0) } // "zb_bt"
+    $key := [5]u8{ u8(0x6E), u8(0x61), u8(0x6D), u8(0x65), u8(0) }          // "name"
+    unsafe {
+        nbt_p := ($&nvs_bt[0]) as *raw u8
+        if wifi_p4_nvs_get_str((($&ns[0]) as *raw u8) as usize, (($&key[0]) as *raw u8) as usize, nbt_p as usize, i32(32)) != i32(0) &&
+           *(nbt_p + 0) != u8(0) {
+            prev := wf_lock($&s_ble_lock)
+            _ := wf_strlcpy(($&s_bt_name[0]) as *raw u8, nbt_p, i32(27))
+            wf_unlock($&s_ble_lock, prev)
+        }
+
+        if (s_c5_caps & H_CAP_BT_SDIO) == u8(0) {
+            $ebuf := [80]u8{}
+            ep_p := ($&ebuf[0]) as *raw u8
+            $ep := wf_app_str(ep_p, i32(0), i32(80), "[ble_p4] C5 BT_SDIO unsupported cap=0x")
+            ep = wf_app_hex8(ep_p, ep, i32(80), s_c5_caps)
+            ep = wf_app_str(ep_p, ep, i32(80), "\n")
+            wf_log_cstr(ep_p as usize, ep)
+            <<
+        }
+
+        $brc := rpc_feature_control(u32(1), u32(1))
+        if brc == i32(0) {
+            brc = rpc_feature_control(u32(1), u32(3))
+        }
+        if brc != i32(0) {
+            $ebuf := [80]u8{}
+            ep_p := ($&ebuf[0]) as *raw u8
+            $ep := wf_app_str(ep_p, i32(0), i32(80), "[ble_p4] C5 BT FeatureControl failed rc=")
+            ep = wf_app_i32(ep_p, ep, i32(80), brc)
+            ep = wf_app_str(ep_p, ep, i32(80), "\n")
+            wf_log_cstr(ep_p as usize, ep)
+            <<
+        }
+        wf_sleep_ms(u32(50))
+
+        $rsp := [32]u8{}
+        $rlen := u16(0)
+        rsp_p := ($&rsp[0]) as *raw u8
+        rlen_p := ($&rlen) as *raw u16
+        rc := hci_cmd_sync(u16(0x0C03), usize(0), u8(0), rsp_p as usize, u16(32), rlen_p, u32(1500))
+        if rc != i32(0) {
+            $ebuf := [96]u8{}
+            ep_p := ($&ebuf[0]) as *raw u8
+            $ep := wf_app_str(ep_p, i32(0), i32(96), "[ble_p4] C5 HCI unavailable cap=0x")
+            ep = wf_app_hex8(ep_p, ep, i32(96), s_c5_caps)
+            ep = wf_app_str(ep_p, ep, i32(96), " rc=")
+            ep = wf_app_i32(ep_p, ep, i32(96), rc)
+            ep = wf_app_str(ep_p, ep, i32(96), "\n")
+            wf_log_cstr(ep_p as usize, ep)
+            <<
+        }
+
+        if hci_cmd_sync(u16(0x1009), usize(0), u8(0), rsp_p as usize, u16(32), rlen_p, u32(1000)) == i32(0) && rlen >= u16(6) {
+            $i := 0
+            while i < 6 {
+                s_ble_addr[i] = rsp[5 - i]
+                i += 1
+            }
+        }
+        _ := hci_cmd_sync(u16(0x0C01), ((&K_BLE_EV_MASK[0]) as *raw u8) as usize, u8(8), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+        _ := hci_cmd_sync(u16(0x2001), ((&K_BLE_LE_MASK[0]) as *raw u8) as usize, u8(8), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+
+        if hci_cmd_sync(u16(0x2002), usize(0), u8(0), rsp_p as usize, u16(32), rlen_p, u32(1000)) == i32(0) && rlen >= u16(3) {
+            s_ble_le_pkts = rsp[2]
+        }
+
+        _ := hci_cmd_sync(u16(0x2006), ((&K_BLE_ADV_PARAM[0]) as *raw u8) as usize, u8(15), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+
+        $cur_name := [32]u8{}
+        cur_p := ($&cur_name[0]) as *raw u8
+        prev := wf_lock($&s_ble_lock)
+        _ := wf_strlcpy(cur_p, ($&s_bt_name[0]) as *raw u8, i32(32))
+        s_ble_ready = i32(1)
+        wf_unlock($&s_ble_lock, prev)
+
+        ble_update_adv_payloads(cur_p)
+
+        $lbuf := [128]u8{}
+        lp_p := ($&lbuf[0]) as *raw u8
+        $lp := wf_app_str(lp_p, i32(0), i32(128), "[ble_p4] ESP32-C5 BLE 5.0 HCI ready bd_addr=")
+        lp = wf_app_mac(lp_p, lp, i32(128), ($&s_ble_addr[0]) as *raw u8)
+        lp = wf_app_str(lp_p, lp, i32(128), " le_pkts=")
+        lp = wf_app_u32(lp_p, lp, i32(128), u32(s_ble_le_pkts))
+        lp = wf_app_str(lp_p, lp, i32(128), " name=\"")
+        lp = wf_app_cstr(lp_p, lp, i32(128), cur_p)
+        lp = wf_app_str(lp_p, lp, i32(128), "\"\n")
+        wf_log_cstr(lp_p as usize, lp)
+    }
+}
+
+fn ble_process_pending() {
+    $do_toggle := i32(0)
+    $do_rename := i32(0)
+    $do_restore := i32(0)
+    $want_adv := i32(0)
+    $conn_hdl := u16(0xFFFF)
+    $new_name := [32]u8{}
+    unsafe {
+        nn_p := ($&new_name[0]) as *raw u8
+        prev := wf_lock($&s_ble_lock)
+        if s_ble_ready == i32(0) {
+            s_ble_req_toggle = i32(0)
+            s_ble_req_rename = i32(0)
+            s_ble_req_adv_restore = i32(0)
+            wf_unlock($&s_ble_lock, prev)
+            <<
+        }
+        if s_ble_req_rename != i32(0) {
+            s_ble_req_rename = i32(0)
+            do_rename = i32(1)
+            _ := wf_strlcpy(($&s_bt_name[0]) as *raw u8, ($&s_ble_pending_name[0]) as *raw u8, i32(27))
+            _ := wf_strlcpy(nn_p, ($&s_bt_name[0]) as *raw u8, i32(32))
+        }
+        if s_ble_req_toggle != i32(0) {
+            s_ble_req_toggle = i32(0)
+            do_toggle = i32(1)
+            want_adv = s_bt_want_adv
+            conn_hdl = s_ble_conn_handle
+        } else if s_ble_req_adv_restore != i32(0) {
+            s_ble_req_adv_restore = i32(0)
+            do_restore = i32(1)
+            want_adv = s_bt_want_adv
+        }
+        wf_unlock($&s_ble_lock, prev)
+
+        if do_rename != i32(0) {
+            ble_update_adv_payloads(nn_p)
+        }
+        if do_toggle != i32(0) {
+            if want_adv != i32(0) {
+                ble_set_adv_enable(i32(1))
+                wf_log_str("[ble_p4] BLE advertising started\n")
+            } else {
+                ble_set_adv_enable(i32(0))
+                if conn_hdl != u16(0xFFFF) {
+                    $dp := [3]u8{}
+                    dpp := ($&dp[0]) as *raw u8
+                    wf_wr16_le(dpp, conn_hdl)
+                    *(dpp + 2) = u8(0x13)
+                    _ := hci_cmd_sync(u16(0x0406), dpp as usize, u8(3), usize(0), u16(0), usize(0) as *raw u16, u32(1000))
+                }
+                wf_log_str("[ble_p4] BLE advertising stopped\n")
+            }
+        } else if do_restore != i32(0) && want_adv != i32(0) {
+            ble_set_adv_enable(i32(1))
+        }
+    }
+}
+
+pub fn ble_p4_get_snapshot(out_state usize, out_name usize, name_cap i32) {
+    unsafe {
+        prev := wf_lock($&s_ble_lock)
+        if out_state != usize(0) {
+            *(out_state as *raw i32) = s_bt_state
+        }
+        if out_name != usize(0) && name_cap > i32(0) {
+            _ := wf_strlcpy(out_name as *raw u8, ($&s_bt_name[0]) as *raw u8, name_cap)
+        }
+        wf_unlock($&s_ble_lock, prev)
+    }
+}
+
+pub fn ble_p4_toggle_pair() i32 {
+    unsafe {
+        prev := wf_lock($&s_ble_lock)
+        if s_ble_ready == i32(0) {
+            s_bt_want_adv = i32(0)
+            s_bt_state = i32(0)
+            wf_unlock($&s_ble_lock, prev)
+            << i32(0)
+        }
+        if s_bt_state != i32(0) {
+            s_bt_want_adv = i32(0)
+            s_bt_state = i32(0)
+        } else {
+            s_bt_want_adv = i32(1)
+            s_bt_state = i32(1)
+        }
+        s_ble_req_toggle = i32(1)
+        next := s_bt_state
+        wf_unlock($&s_ble_lock, prev)
+        << next
+    }
+}
+
+pub fn ble_p4_set_name(name usize, len i32) i32 {
+    if name == usize(0) || len <= i32(0) { << i32(0) }
+    $n := len
+    if n > i32(26) { n = i32(26) }
+    unsafe {
+        prev := wf_lock($&s_ble_lock)
+        wf_memcpy((($&s_ble_pending_name[0]) as *raw u8) as usize, name, u32(n))
+        s_ble_pending_name[int(n)] = u8(0)
+        _ := wf_strlcpy(($&s_bt_name[0]) as *raw u8, ($&s_ble_pending_name[0]) as *raw u8, i32(27))
+        s_ble_req_rename = i32(1)
+        wf_unlock($&s_ble_lock, prev)
+    }
+    << i32(1)
+}

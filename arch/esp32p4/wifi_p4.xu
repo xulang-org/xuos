@@ -1,0 +1,1488 @@
+@main
+$freestanding
+
+#core/sync
+
+// Pure-Xu Bare-Metal ESP32-C5 Wi-Fi 6 STA RPC Client, AP Scanner,
+// Thread-Safe UI Snapshot/Command Queue, and CPU1 Wi-Fi/Net/BLE Worker Loop.
+
+const P4_WIFI_MAX_AP = 6
+const K_RPC_EP_RSP [6]u8 = [6]u8{ u8(0x52), u8(0x50), u8(0x43), u8(0x52), u8(0x73), u8(0x70) } // "RPCRsp"
+const K_RPC_EP_EVT [6]u8 = [6]u8{ u8(0x52), u8(0x50), u8(0x43), u8(0x45), u8(0x76), u8(0x74) } // "RPCEvt"
+const K_ZERO_BYTE  [1]u8 = [1]u8{ u8(0) }
+
+@repr("C")
+pub struct P4WifiApEntry {
+    ssid [36]u8
+    rssi i8
+    band u8
+    reserved [2]u8
+}
+
+static_assert(sizeof(P4WifiApEntry) == 40, "P4WifiApEntry ABI mismatch")
+
+@repr("C")
+pub struct P4WifiUiState {
+    status i32
+    rssi i32
+    band i32
+    ap_count i32
+    ssid [64]u8
+    pass [64]u8
+    ip [32]u8
+    msg [64]u8
+    aps [P4_WIFI_MAX_AP]P4WifiApEntry
+}
+
+static_assert(sizeof(P4WifiUiState) == 480, "P4WifiUiState ABI mismatch")
+
+static $s_ui_lock          sync.AtomicU32
+static $s_cmd_lock         sync.AtomicU32
+static $s_wifi_ui          P4WifiUiState
+static $s_cmd_scan_pending i32 = i32(0)
+static $s_cmd_conn_pending i32 = i32(0)
+static $s_cmd_ssid         [64]u8
+static $s_cmd_pass         [64]u8
+
+static $s_rpc_tx_buf       [512]u8
+static $s_rpc_resp_buf     usize = usize(0)
+static $s_scan_raw         [20]P4WifiApEntry
+static $s_scan_dedup       [20]P4WifiApEntry
+
+pub fn wifi_p4_preinit_sync() {
+    nvs_sdio_preinit_sync()
+    net_preinit_sync()
+    ble_p4_preinit_sync()
+    unsafe {
+        s_ui_lock = sync.atomic_u32_new(u32(0))
+        s_cmd_lock = sync.atomic_u32_new(u32(0))
+    }
+}
+
+pub fn wifi_p4_set_rpc_resp_buf(buf8k usize) {
+    unsafe { s_rpc_resp_buf = buf8k }
+}
+
+/* ---------------- Thread-Safe UI State & Command Queue ---------------- */
+
+fn ui_init_defaults() {
+    unsafe {
+        prev := wf_lock($&s_ui_lock)
+        wf_memset((($&s_wifi_ui) as *raw P4WifiUiState) as usize, u32(0), u32(480))
+        s_wifi_ui.status = i32(0)
+        s_wifi_ui.rssi = i32(0)
+        s_wifi_ui.band = i32(2)
+        s_wifi_ui.ap_count = i32(0)
+        _ := wf_app_str(($&s_wifi_ui.ip[0]) as *raw u8, i32(0), i32(32), "0.0.0.0")
+        _ := wf_app_str(($&s_wifi_ui.msg[0]) as *raw u8, i32(0), i32(64), "正在初始化C5无线...")
+        wf_unlock($&s_ui_lock, prev)
+    }
+}
+
+fn ui_set_status(status i32, rssi i32, band i32, ip *raw u8, msg *raw u8) {
+    unsafe {
+        prev := wf_lock($&s_ui_lock)
+        if status >= i32(0) { s_wifi_ui.status = status }
+        if status == i32(2) || rssi != i32(0) { s_wifi_ui.rssi = rssi }
+        if band > i32(0) { s_wifi_ui.band = band }
+        if (ip as usize) != usize(0) {
+            _ := wf_strlcpy(($&s_wifi_ui.ip[0]) as *raw u8, ip, i32(32))
+        }
+        if (msg as usize) != usize(0) {
+            _ := wf_strlcpy(($&s_wifi_ui.msg[0]) as *raw u8, msg, i32(64))
+        }
+        wf_unlock($&s_ui_lock, prev)
+    }
+}
+
+fn ui_set_msg_xu(s string) {
+    $buf := [64]u8{}
+    unsafe {
+        bp := ($&buf[0]) as *raw u8
+        _ := wf_app_str(bp, i32(0), i32(64), s)
+        ui_set_status(i32(-1), i32(0), i32(0), usize(0) as *raw u8, bp)
+    }
+}
+
+fn ui_set_creds(ssid *raw u8, pass *raw u8, status i32, msg_xu string) {
+    $mb := [64]u8{}
+    unsafe {
+        mp := ($&mb[0]) as *raw u8
+        _ := wf_app_str(mp, i32(0), i32(64), msg_xu)
+        prev := wf_lock($&s_ui_lock)
+        if (ssid as usize) != usize(0) {
+            _ := wf_strlcpy(($&s_wifi_ui.ssid[0]) as *raw u8, ssid, i32(64))
+        }
+        if (pass as usize) != usize(0) {
+            _ := wf_strlcpy(($&s_wifi_ui.pass[0]) as *raw u8, pass, i32(64))
+        }
+        if status >= i32(0) { s_wifi_ui.status = status }
+        _ := wf_strlcpy(($&s_wifi_ui.msg[0]) as *raw u8, mp, i32(64))
+        wf_unlock($&s_ui_lock, prev)
+    }
+}
+
+fn ui_set_aps(aps usize, count_in i32, msg *raw u8) {
+    $count := count_in
+    if count < i32(0) { count = i32(0) }
+    if count > i32(P4_WIFI_MAX_AP) { count = i32(P4_WIFI_MAX_AP) }
+    unsafe {
+        prev := wf_lock($&s_ui_lock)
+        s_wifi_ui.ap_count = count
+        if aps != usize(0) && count > i32(0) {
+            dst := (($&s_wifi_ui.aps[0]) as *raw P4WifiApEntry) as usize
+            wf_memcpy(dst, aps, u32(int(count) * 40))
+        }
+        if (msg as usize) != usize(0) {
+            _ := wf_strlcpy(($&s_wifi_ui.msg[0]) as *raw u8, msg, i32(64))
+        }
+        wf_unlock($&s_ui_lock, prev)
+    }
+}
+
+pub fn wifi_p4_get_snapshot(out usize) {
+    if out == usize(0) { << }
+    unsafe {
+        prev := wf_lock($&s_ui_lock)
+        wf_memcpy(out, (($&s_wifi_ui) as *raw P4WifiUiState) as usize, u32(480))
+        wf_unlock($&s_ui_lock, prev)
+    }
+}
+
+pub fn wifi_p4_request_scan() {
+    unsafe {
+        prev := wf_lock($&s_cmd_lock)
+        s_cmd_scan_pending = i32(1)
+        wf_unlock($&s_cmd_lock, prev)
+    }
+}
+
+pub fn wifi_p4_request_connect(ssid_in usize, slen_in i32, pass_in usize, plen_in i32) {
+    if ssid_in == usize(0) || slen_in <= i32(0) { << }
+    $slen := slen_in
+    if slen >= i32(64) { slen = i32(63) }
+    $plen := plen_in
+    if plen < i32(0) { plen = i32(0) }
+    if plen >= i32(64) { plen = i32(63) }
+    unsafe {
+        prev := wf_lock($&s_cmd_lock)
+        wf_memcpy((($&s_cmd_ssid[0]) as *raw u8) as usize, ssid_in, u32(slen))
+        s_cmd_ssid[int(slen)] = u8(0)
+        if pass_in != usize(0) && plen > i32(0) {
+            wf_memcpy((($&s_cmd_pass[0]) as *raw u8) as usize, pass_in, u32(plen))
+        }
+        s_cmd_pass[int(plen)] = u8(0)
+        s_cmd_conn_pending = i32(1)
+        wf_unlock($&s_cmd_lock, prev)
+    }
+}
+
+/* ---------------- Async Event Decoder & Sync RPC Dispatcher ---------------- */
+
+fn parse_sta_connected_msg(p_in usize, end usize) {
+    $ch := u32(0)
+    $p := p_in
+    unsafe {
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(2) && wt == u32(2) {
+                $sp := usize(0)
+                $se := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&sp) as *raw usize, ($&se) as *raw usize) { <- }
+                while sp < se {
+                    $stag := u32(0)
+                    if !pb_get_varint_u32(($&sp) as *raw usize, se, ($&stag) as *raw u32) { <- }
+                    sfn := stag >> u32(3)
+                    swt := stag & u32(7)
+                    if sfn == u32(4) && swt == u32(0) {
+                        $v := u32(0)
+                        if !pb_get_varint_u32(($&sp) as *raw usize, se, ($&v) as *raw u32) { <- }
+                        ch = v
+                    } else if !pb_skip_field(($&sp) as *raw usize, se, swt) {
+                        <-
+                    }
+                }
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+
+        s_sta_associated = i32(1)
+        s_assoc_since_ms = wf_now_ms()
+        if ch > u32(14) { s_assoc_band = u8(2) } else { s_assoc_band = u8(1) }
+        s_ipv4 = u32(0)
+        s_netmask = u32(0)
+        s_gateway = u32(0)
+        s_dns = u32(0)
+        sntp_on_net_reset()
+        s_dhcp_state = DHCP_DISCOVERING
+        s_dhcp_xid += u32(1)
+        s_dhcp_next_ms = wf_now_ms()
+
+        $ipb := [16]u8{}
+        $msgb := [48]u8{}
+        ipp := ($&ipb[0]) as *raw u8
+        mp := ($&msgb[0]) as *raw u8
+        _ := wf_app_str(ipp, i32(0), i32(16), "0.0.0.0")
+        _ := wf_app_str(mp, i32(0), i32(48), "已关联AP，等待DHCP...")
+        ui_set_status(i32(1), i32(0), i32(s_assoc_band), ipp, mp)
+        wf_log_str("[wifi_p4] STA associated, starting DHCPv4\n")
+    }
+}
+
+fn parse_sta_disconnected_msg(p_in usize, end usize) {
+    $reason := u32(0)
+    $p := p_in
+    unsafe {
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(2) && wt == u32(2) {
+                $sp := usize(0)
+                $se := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&sp) as *raw usize, ($&se) as *raw usize) { <- }
+                while sp < se {
+                    $stag := u32(0)
+                    if !pb_get_varint_u32(($&sp) as *raw usize, se, ($&stag) as *raw u32) { <- }
+                    sfn := stag >> u32(3)
+                    swt := stag & u32(7)
+                    if sfn == u32(4) && swt == u32(0) {
+                        $v := u32(0)
+                        if !pb_get_varint_u32(($&sp) as *raw usize, se, ($&v) as *raw u32) { <- }
+                        reason = v
+                    } else if !pb_skip_field(($&sp) as *raw usize, se, swt) {
+                        <-
+                    }
+                }
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+
+        s_sta_associated = i32(0)
+        s_dhcp_state = DHCP_IDLE
+        s_ipv4 = u32(0)
+        s_netmask = u32(0)
+        s_gateway = u32(0)
+        s_dns = u32(0)
+        sntp_on_net_reset()
+        net_p4_dispatch_link_down()
+
+        $ipb := [16]u8{}
+        $msgb := [48]u8{}
+        ipp := ($&ipb[0]) as *raw u8
+        mp := ($&msgb[0]) as *raw u8
+        _ := wf_app_str(ipp, i32(0), i32(16), "0.0.0.0")
+        _ := wf_app_str(mp, i32(0), i32(48), "WiFi 已断开，准备重连...")
+        ui_set_status(i32(0), i32(0), i32(0), ipp, mp)
+        if s_want_connect != i32(0) && s_scanning == i32(0) {
+            s_next_reconn_ms = wf_now_ms() + s_backoff_ms
+            if s_backoff_ms < u32(15000) {
+                s_backoff_ms = s_backoff_ms * u32(2)
+                if s_backoff_ms > u32(15000) { s_backoff_ms = u32(15000) }
+            }
+        }
+
+        $line := [80]u8{}
+        lp_p := ($&line[0]) as *raw u8
+        $lp := wf_app_str(lp_p, i32(0), i32(80), "[wifi_p4] STA disconnected reason=")
+        lp = wf_app_u32(lp_p, lp, i32(80), reason)
+        lp = wf_app_str(lp_p, lp, i32(80), "\n")
+        wf_log_cstr(lp_p as usize, lp)
+    }
+}
+
+fn handle_rpc_event(msg_id u32, payload usize, len u32) {
+    end := payload + usize(len)
+    unsafe {
+        if msg_id == RPC_EVT_STA_SCAN_DONE {
+            $st := u32(0)
+            $num := u32(0)
+            $sid := u32(0)
+            $p := payload
+            while p < end {
+                $tag := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+                fnum := tag >> u32(3)
+                wt := tag & u32(7)
+                if fnum == u32(2) && wt == u32(2) {
+                    $sp := usize(0)
+                    $se := usize(0)
+                    if !pb_get_submsg(($&p) as *raw usize, end, ($&sp) as *raw usize, ($&se) as *raw usize) { <- }
+                    while sp < se {
+                        $stag := u32(0)
+                        if !pb_get_varint_u32(($&sp) as *raw usize, se, ($&stag) as *raw u32) { <- }
+                        sfn := stag >> u32(3)
+                        swt := stag & u32(7)
+                        if sfn >= u32(1) && sfn <= u32(3) && swt == u32(0) {
+                            $v := u32(0)
+                            if !pb_get_varint_u32(($&sp) as *raw usize, se, ($&v) as *raw u32) { <- }
+                            if sfn == u32(1) { st = v }
+                            else if sfn == u32(2) { num = v }
+                            else { sid = v }
+                        } else if !pb_skip_field(($&sp) as *raw usize, se, swt) {
+                            <-
+                        }
+                    }
+                } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                    <-
+                }
+            }
+            $ebuf := [96]u8{}
+            ep_p := ($&ebuf[0]) as *raw u8
+            $ep := wf_app_str(ep_p, i32(0), i32(96), "[wifi_p4] Event_StaScanDone status=")
+            ep = wf_app_u32(ep_p, ep, i32(96), st)
+            ep = wf_app_str(ep_p, ep, i32(96), " num=")
+            ep = wf_app_u32(ep_p, ep, i32(96), num)
+            ep = wf_app_str(ep_p, ep, i32(96), " id=")
+            ep = wf_app_u32(ep_p, ep, i32(96), sid)
+            ep = wf_app_str(ep_p, ep, i32(96), "\n")
+            wf_log_cstr(ep_p as usize, ep)
+            s_scan_done_pending = i32(1)
+        } else if msg_id == RPC_EVT_WIFI_NOARGS {
+            $p := payload
+            while p < end {
+                $tag := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+                fnum := tag >> u32(3)
+                wt := tag & u32(7)
+                if fnum == u32(2) && wt == u32(0) {
+                    $ev := u32(0)
+                    if !pb_get_varint_u32(($&p) as *raw usize, end, ($&ev) as *raw u32) { <- }
+                    if ev == u32(1) { s_scan_done_pending = i32(1) }
+                } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                    <-
+                }
+            }
+        } else if msg_id == RPC_EVT_STA_CONNECTED {
+            parse_sta_connected_msg(payload, end)
+        } else if msg_id == RPC_EVT_STA_DISCONN {
+            parse_sta_disconnected_msg(payload, end)
+        } else if msg_id == RPC_EVT_ESP_INIT {
+            wf_log_str("[wifi_p4] C5 RPC Event_ESPInit received\n")
+        }
+    }
+}
+
+fn handle_rpc_tlv(buf *raw u8, len u32, wait_uid u32, wait_resp_id u32, got_resp *raw i32,
+                  resp_out *raw u8, resp_cap u32, resp_len *raw u32) {
+    if (buf as usize) == usize(0) || len < u32(12) { << }
+    unsafe {
+        if *(buf + 0) != u8(1) { << }
+        ep_len := wf_rd16_le(buf + 1)
+        if (u32(3) + u32(ep_len) + u32(3)) > len || ep_len != u16(6) { << }
+        ep_u := (buf + 3) as usize
+        if wf_memcmp(ep_u, ((&K_RPC_EP_RSP[0]) as *raw u8) as usize, u32(6)) != i32(0) &&
+           wf_memcmp(ep_u, ((&K_RPC_EP_EVT[0]) as *raw u8) as usize, u32(6)) != i32(0) {
+            <<
+        }
+        off := u32(3) + u32(ep_len)
+        if *(buf + int(off)) != u8(2) { << }
+        pb_len := wf_rd16_le(buf + int(off + u32(1)))
+        if off + u32(3) + u32(pb_len) > len { << }
+
+        $p := (buf + int(off + u32(3))) as usize
+        end := p + usize(pb_len)
+
+        $msg_type := u32(0)
+        $msg_id := u32(0)
+        $uid := u32(0)
+        $pay_ptr := usize(0)
+        $pay_len := u32(0)
+
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { << }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(1) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { << }
+                msg_type = v
+            } else if fnum == u32(2) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { << }
+                msg_id = v
+            } else if fnum == u32(3) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { << }
+                uid = v
+            } else if fnum >= u32(256) && wt == u32(2) {
+                $sp := usize(0)
+                $se := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&sp) as *raw usize, ($&se) as *raw usize) { << }
+                pay_ptr = sp
+                pay_len = u32(se - sp)
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <<
+            }
+        }
+
+        if msg_type == RPC_TYPE_EVENT {
+            if pay_ptr != usize(0) {
+                handle_rpc_event(msg_id, pay_ptr, pay_len)
+            } else {
+                handle_rpc_event(msg_id, buf as usize, u32(0))
+            }
+        } else if msg_type == RPC_TYPE_RESP && (got_resp as usize) != usize(0) && *got_resp == i32(0) &&
+                  msg_id == wait_resp_id && uid == wait_uid {
+            if pay_len > resp_cap {
+                $tbuf := [96]u8{}
+                tp_p := ($&tbuf[0]) as *raw u8
+                $tp := wf_app_str(tp_p, i32(0), i32(96), "[wifi_p4] RPC resp truncated id=")
+                tp = wf_app_u32(tp_p, tp, i32(96), msg_id)
+                tp = wf_app_str(tp_p, tp, i32(96), " pay_len=")
+                tp = wf_app_u32(tp_p, tp, i32(96), pay_len)
+                tp = wf_app_str(tp_p, tp, i32(96), " cap=")
+                tp = wf_app_u32(tp_p, tp, i32(96), resp_cap)
+                tp = wf_app_str(tp_p, tp, i32(96), "\n")
+                wf_log_cstr(tp_p as usize, tp)
+            }
+            $cpy := pay_len
+            if cpy > resp_cap { cpy = resp_cap }
+            if pay_ptr != usize(0) && cpy > u32(0) && (resp_out as usize) != usize(0) {
+                wf_memcpy(resp_out as usize, pay_ptr, cpy)
+            }
+            if (resp_len as usize) != usize(0) { *resp_len = cpy }
+            *got_resp = i32(1)
+        }
+    }
+}
+
+fn rpc_call(req_id u32, req_pay usize, req_pay_len u32,
+            resp_out *raw u8, resp_cap u32, resp_len *raw u32, timeout_ms u32) i32 {
+    unsafe {
+        if (resp_out as usize) == usize(0) && resp_cap > u32(0) { << i32(-12) }
+        s_rpc_uid += u32(1)
+        uid := s_rpc_uid
+        txp := ($&s_rpc_tx_buf[0]) as *raw u8
+        tx_u := txp as usize
+        $w := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wp := ($&w) as *raw PbWriter
+        pb_w_init(wp, tx_u + usize(12), i32(512 - 12))
+        pb_put_u32_field(wp, u32(1), RPC_TYPE_REQ)
+        pb_put_u32_field(wp, u32(2), req_id)
+        pb_put_u32_field(wp, u32(3), uid)
+        $rp_in := req_pay
+        if rp_in == usize(0) { rp_in = ((&K_ZERO_BYTE[0]) as *raw u8) as usize }
+        pb_put_bytes(wp, req_id, rp_in, req_pay_len)
+
+        pb_len := u16(w.pos)
+        *(txp + 0) = u8(1)
+        wf_wr16_le(txp + 1, u16(6))
+        wf_memcpy(tx_u + usize(3), ((&K_RPC_EP_RSP[0]) as *raw u8) as usize, u32(6))
+        *(txp + 9) = u8(2)
+        wf_wr16_le(txp + 10, pb_len)
+
+        rc := hosted_send_pkt(H_IF_SERIAL, u8(0), tx_u, u16(12) + pb_len)
+        if rc != i32(0) { << i32(-10) }
+
+        expected_resp := req_id - u32(256) + u32(512)
+        $got_resp := i32(0)
+        if (resp_len as usize) != usize(0) { *resp_len = u32(0) }
+        t0 := wf_now_ms()
+        while got_resp == i32(0) {
+            pr := essl_poll_rx_inner(uid, expected_resp, ($&got_resp) as *raw i32,
+                                     resp_out, resp_cap, resp_len)
+            if got_resp != i32(0) { << i32(0) }
+            if (wf_now_ms() - t0) >= timeout_ms { << i32(-11) }
+            if pr <= i32(0) { wf_sleep_ms(u32(1)) }
+        }
+    }
+    << i32(0)
+}
+
+fn pb_read_resp_status(buf usize, len u32, status_field u32) i32 {
+    $p := buf
+    end := buf + usize(len)
+    unsafe {
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == status_field && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                << i32(v)
+            }
+            if !pb_skip_field(($&p) as *raw usize, end, wt) { <- }
+        }
+    }
+    << i32(0)
+}
+
+/* ---------------- Specific Wi-Fi RPC Wrappers ---------------- */
+
+fn rpc_wifi_init() i32 {
+    $cfg_buf := [160]u8{}
+    $req_buf := [176]u8{}
+    $rlen := u32(0)
+    unsafe {
+        cp := (($&cfg_buf[0]) as *raw u8) as usize
+        $c := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        cwp := ($&c) as *raw PbWriter
+        pb_w_init(cwp, cp, i32(160))
+        pb_put_i32_field(cwp, u32(1), i32(10))
+        pb_put_i32_field(cwp, u32(2), i32(32))
+        pb_put_i32_field(cwp, u32(3), i32(1))
+        pb_put_i32_field(cwp, u32(5), i32(32))
+        pb_put_i32_field(cwp, u32(8), i32(1))
+        pb_put_i32_field(cwp, u32(9), i32(1))
+        pb_put_i32_field(cwp, u32(11), i32(1))
+        pb_put_i32_field(cwp, u32(13), i32(6))
+        pb_put_i32_field(cwp, u32(15), i32(752))
+        pb_put_i32_field(cwp, u32(16), i32(32))
+        pb_put_u64_field_u32(cwp, u32(17), u32(1))
+        pb_put_i32_field(cwp, u32(18), i32(1))
+        pb_put_i32_field(cwp, u32(19), i32(7))
+        pb_put_i32_field(cwp, u32(20), WIFI_INIT_MAGIC_VAL)
+        pb_put_i32_field(cwp, u32(22), i32(5))
+        pb_put_i32_field(cwp, u32(23), i32(3))
+
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $r := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        rwp := ($&r) as *raw PbWriter
+        pb_w_init(rwp, rp, i32(176))
+        pb_put_bytes(rwp, u32(1), cp, u32(c.pos))
+
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_WIFI_INIT, rp, u32(r.pos), resp_p, u32(8192), ($&rlen) as *raw u32, u32(4000))
+        if rc != i32(0) { << rc }
+        << pb_read_resp_status(resp_p as usize, rlen, u32(1))
+    }
+}
+
+fn rpc_wifi_u32_cmd(req_id u32, field u32, val u32, timeout_ms u32) i32 {
+    $req_buf := [16]u8{}
+    $rlen := u32(0)
+    unsafe {
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $w := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wp := ($&w) as *raw PbWriter
+        pb_w_init(wp, rp, i32(16))
+        pb_put_u32_field(wp, field, val)
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(req_id, rp, u32(w.pos), resp_p, u32(8192), ($&rlen) as *raw u32, timeout_ms)
+        if rc != i32(0) { << rc }
+        << pb_read_resp_status(resp_p as usize, rlen, u32(1))
+    }
+}
+
+fn rpc_wifi_empty_cmd(req_id u32, timeout_ms u32) i32 {
+    $rlen := u32(0)
+    unsafe {
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(req_id, usize(0), u32(0), resp_p, u32(8192), ($&rlen) as *raw u32, timeout_ms)
+        if rc != i32(0) { << rc }
+        << pb_read_resp_status(resp_p as usize, rlen, u32(1))
+    }
+}
+
+fn rpc_feature_control(feature u32, cmd u32) i32 {
+    $req_buf := [16]u8{}
+    $rlen := u32(0)
+    unsafe {
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $w := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wp := ($&w) as *raw PbWriter
+        pb_w_init(wp, rp, i32(16))
+        pb_put_u32_field(wp, u32(1), feature)
+        pb_put_u32_field(wp, u32(2), cmd)
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_FEATURE_CTL, rp, u32(w.pos), resp_p, u32(8192), ($&rlen) as *raw u32, u32(3000))
+        if rc != i32(0) { << rc }
+        << pb_read_resp_status(resp_p as usize, rlen, u32(1))
+    }
+}
+
+fn rpc_wifi_get_mac(mode u32, mac6 usize) i32 {
+    $req_buf := [16]u8{}
+    $rlen := u32(0)
+    unsafe {
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $w := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wp := ($&w) as *raw PbWriter
+        pb_w_init(wp, rp, i32(16))
+        if mode != u32(0) { pb_put_u32_field(wp, u32(1), mode) }
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_GET_MAC, rp, u32(w.pos), resp_p, u32(8192), ($&rlen) as *raw u32, u32(2500))
+        if rc != i32(0) { << rc }
+
+        $p := resp_p as usize
+        end := p + usize(rlen)
+        $resp := i32(0)
+        wf_memset(mac6, u32(0), u32(6))
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(1) && wt == u32(2) {
+                $mp := usize(0)
+                $me := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&mp) as *raw usize, ($&me) as *raw usize) { <- }
+                if (me - mp) >= usize(6) { wf_memcpy(mac6, mp, u32(6)) }
+            } else if fnum == u32(2) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                resp = i32(v)
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+        << resp
+    }
+}
+
+fn rpc_wifi_scan_get_ap_num(out_num *raw i32) i32 {
+    $rlen := u32(0)
+    unsafe {
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_SCAN_AP_NUM, usize(0), u32(0), resp_p, u32(8192), ($&rlen) as *raw u32, u32(2500))
+        if rc != i32(0) { << rc }
+
+        $resp := i32(0)
+        $num := i32(0)
+        $p := resp_p as usize
+        end := p + usize(rlen)
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(1) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                resp = i32(v)
+            } else if fnum == u32(2) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                num = i32(v)
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+        if (out_num as usize) != usize(0) { *out_num = num }
+        << resp
+    }
+}
+
+fn parse_wifi_ap_record(p_in usize, end usize, ap *raw P4WifiApEntry) {
+    wf_memset(ap as usize, u32(0), u32(40))
+    unsafe {
+        (*ap).band = u8(1)
+        (*ap).rssi = i8(-100)
+        ssid_out := (ap as usize) as *raw u8
+        $p := p_in
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(2) && wt == u32(2) {
+                $sp := usize(0)
+                $se := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&sp) as *raw usize, ($&se) as *raw usize) { <- }
+                $sl := u32(se - sp)
+                if sl > u32(32) { sl = u32(32) }
+                src := sp as *raw u8
+                $real_len := u32(0)
+                while real_len < sl && *(src + int(real_len)) != u8(0) {
+                    *(ssid_out + int(real_len)) = *(src + int(real_len))
+                    real_len += u32(1)
+                }
+                *(ssid_out + int(real_len)) = u8(0)
+            } else if fnum == u32(3) && wt == u32(0) {
+                $ch := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&ch) as *raw u32) { <- }
+                if ch > u32(14) { (*ap).band = u8(2) } else { (*ap).band = u8(1) }
+            } else if fnum == u32(5) && wt == u32(0) {
+                $rv := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&rv) as *raw u32) { <- }
+                $r := i32(rv)
+                if r < i32(-127) { r = i32(-127) }
+                if r > i32(0) { r = i32(0) }
+                (*ap).rssi = i8(r)
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+    }
+}
+
+fn rpc_wifi_scan_start() i32 {
+    $active_buf := [16]u8{}
+    $st_buf := [32]u8{}
+    $cfg_buf := [64]u8{}
+    $req_buf := [80]u8{}
+    $rlen := u32(0)
+    unsafe {
+        ap := (($&active_buf[0]) as *raw u8) as usize
+        $wa := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wap := ($&wa) as *raw PbWriter
+        pb_w_init(wap, ap, i32(16))
+        pb_put_u32_field(wap, u32(1), u32(50))
+        pb_put_u32_field(wap, u32(2), u32(120))
+
+        stp := (($&st_buf[0]) as *raw u8) as usize
+        $wst := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wstp := ($&wst) as *raw PbWriter
+        pb_w_init(wstp, stp, i32(32))
+        pb_put_bytes(wstp, u32(1), ap, u32(wa.pos))
+        pb_put_u32_field(wstp, u32(2), u32(180))
+
+        cp := (($&cfg_buf[0]) as *raw u8) as usize
+        $wc := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wcp := ($&wc) as *raw PbWriter
+        pb_w_init(wcp, cp, i32(64))
+        pb_put_bytes(wcp, u32(6), stp, u32(wst.pos))
+        pb_put_u32_field(wcp, u32(7), u32(30))
+
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $wr := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wrp := ($&wr) as *raw PbWriter
+        pb_w_init(wrp, rp, i32(80))
+        pb_put_bytes(wrp, u32(1), cp, u32(wc.pos))
+        pb_put_i32_field(wrp, u32(3), i32(1))
+
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_SCAN_START, rp, u32(wr.pos), resp_p, u32(8192), ($&rlen) as *raw u32, u32(3000))
+        if rc != i32(0) { << rc }
+        << pb_read_resp_status(resp_p as usize, rlen, u32(1))
+    }
+}
+
+fn rpc_wifi_scan_get_ap_records(max_n i32, out_aps *raw P4WifiApEntry, out_n *raw i32, out_rlen *raw u32) i32 {
+    $req_buf := [16]u8{}
+    $rlen := u32(0)
+    unsafe {
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $w := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wp := ($&w) as *raw PbWriter
+        pb_w_init(wp, rp, i32(16))
+        pb_put_i32_field(wp, u32(1), max_n)
+
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_SCAN_AP_RECS, rp, u32(w.pos), resp_p, u32(8192), ($&rlen) as *raw u32, u32(4000))
+        if (out_rlen as usize) != usize(0) { *out_rlen = rlen }
+        if rc != i32(0) { << rc }
+
+        $resp := i32(0)
+        $count := i32(0)
+        $p := resp_p as usize
+        end := p + usize(rlen)
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(1) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                resp = i32(v)
+            } else if fnum == u32(3) && wt == u32(2) {
+                $ap_p := usize(0)
+                $ap_e := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&ap_p) as *raw usize, ($&ap_e) as *raw usize) { <- }
+                if count < max_n {
+                    dst_ap := out_aps + int(count)
+                    parse_wifi_ap_record(ap_p, ap_e, dst_ap)
+                    if *((dst_ap as usize) as *raw u8) != u8(0) {
+                        count += i32(1)
+                    }
+                }
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+        if (out_n as usize) != usize(0) { *out_n = count }
+        << resp
+    }
+}
+
+fn rpc_wifi_scan_get_ap_record(out_ap *raw P4WifiApEntry) i32 {
+    $rlen := u32(0)
+    unsafe {
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_SCAN_AP_REC, usize(0), u32(0), resp_p, u32(8192), ($&rlen) as *raw u32, u32(2000))
+        if rc != i32(0) { << rc }
+
+        $resp := i32(0)
+        $has_rec := i32(0)
+        $p := resp_p as usize
+        end := p + usize(rlen)
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(1) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                resp = i32(v)
+            } else if fnum == u32(2) && wt == u32(2) {
+                $ap_p := usize(0)
+                $ap_e := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&ap_p) as *raw usize, ($&ap_e) as *raw usize) { <- }
+                if (out_ap as usize) != usize(0) {
+                    parse_wifi_ap_record(ap_p, ap_e, out_ap)
+                }
+                has_rec = i32(1)
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+        if resp == i32(0) && has_rec == i32(0) { << i32(-1) }
+        << resp
+    }
+}
+
+fn rpc_wifi_set_config_sta(ssid *raw u8, pass *raw u8) i32 {
+    $thresh := [16]u8{}
+    $pmf := [8]u8{}
+    $sta := [160]u8{}
+    $wcfg := [180]u8{}
+    $req_buf := [196]u8{}
+    $rlen := u32(0)
+    unsafe {
+        tp := (($&thresh[0]) as *raw u8) as usize
+        $wt := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wtp := ($&wt) as *raw PbWriter
+        pb_w_init(wtp, tp, i32(16))
+        if (pass as usize) != usize(0) && *(pass + 0) != u8(0) {
+            pb_put_i32_field(wtp, u32(2), i32(2))
+        }
+
+        pp := (($&pmf[0]) as *raw u8) as usize
+        $wp := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wpp := ($&wp) as *raw PbWriter
+        pb_w_init(wpp, pp, i32(8))
+        pb_put_u32_field(wpp, u32(1), u32(1))
+
+        sp := (($&sta[0]) as *raw u8) as usize
+        $ws := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wsp := ($&ws) as *raw PbWriter
+        pb_w_init(wsp, sp, i32(160))
+        if (ssid as usize) != usize(0) && *(ssid + 0) != u8(0) {
+            pb_put_bytes(wsp, u32(1), ssid as usize, wf_strlen(ssid as usize) + u32(1))
+        }
+        if (pass as usize) != usize(0) && *(pass + 0) != u8(0) {
+            pb_put_bytes(wsp, u32(2), pass as usize, wf_strlen(pass as usize) + u32(1))
+        }
+        if wt.pos > i32(0) {
+            pb_put_bytes(wsp, u32(9), tp, u32(wt.pos))
+        }
+        pb_put_bytes(wsp, u32(10), pp, u32(wp.pos))
+
+        wcp := (($&wcfg[0]) as *raw u8) as usize
+        $wc := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wcbp := ($&wc) as *raw PbWriter
+        pb_w_init(wcbp, wcp, i32(180))
+        pb_put_bytes(wcbp, u32(2), sp, u32(ws.pos))
+
+        rp := (($&req_buf[0]) as *raw u8) as usize
+        $wr := PbWriter{ buf: usize(0), pos: i32(0), cap: i32(0) }
+        wrp := ($&wr) as *raw PbWriter
+        pb_w_init(wrp, rp, i32(196))
+        pb_put_bytes(wrp, u32(2), wcp, u32(wc.pos))
+
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_WIFI_SET_CFG, rp, u32(wr.pos), resp_p, u32(8192), ($&rlen) as *raw u32, u32(3000))
+        if rc != i32(0) { << rc }
+        << pb_read_resp_status(resp_p as usize, rlen, u32(1))
+    }
+}
+
+fn rpc_wifi_sta_get_ap_info(out_rssi *raw i32, out_band *raw u8) i32 {
+    $rlen := u32(0)
+    $ap_buf := [40]u8{}
+    unsafe {
+        resp_p := s_rpc_resp_buf as *raw u8
+        rc := rpc_call(RPC_REQ_STA_AP_INFO, usize(0), u32(0), resp_p, u32(8192), ($&rlen) as *raw u32, u32(2000))
+        if rc != i32(0) { << rc }
+
+        $resp := i32(0)
+        ap := (($&ap_buf[0]) as *raw u8) as *raw P4WifiApEntry
+        wf_memset(ap as usize, u32(0), u32(40))
+        (*ap).band = u8(2)
+        (*ap).rssi = i8(-50)
+
+        $p := resp_p as usize
+        end := p + usize(rlen)
+        while p < end {
+            $tag := u32(0)
+            if !pb_get_varint_u32(($&p) as *raw usize, end, ($&tag) as *raw u32) { <- }
+            fnum := tag >> u32(3)
+            wt := tag & u32(7)
+            if fnum == u32(1) && wt == u32(0) {
+                $v := u32(0)
+                if !pb_get_varint_u32(($&p) as *raw usize, end, ($&v) as *raw u32) { <- }
+                resp = i32(v)
+            } else if fnum == u32(2) && wt == u32(2) {
+                $sp := usize(0)
+                $se := usize(0)
+                if !pb_get_submsg(($&p) as *raw usize, end, ($&sp) as *raw usize, ($&se) as *raw usize) { <- }
+                parse_wifi_ap_record(sp, se, ap)
+            } else if !pb_skip_field(($&p) as *raw usize, end, wt) {
+                <-
+            }
+        }
+        if resp == i32(0) {
+            if (out_rssi as usize) != usize(0) { *out_rssi = i32((*ap).rssi) }
+            if (out_band as usize) != usize(0) { *out_band = (*ap).band }
+        }
+        << resp
+    }
+}
+
+/* ---------------- Wi-Fi Action Helpers ---------------- */
+
+fn score_ap(a *raw P4WifiApEntry) i32 {
+    unsafe {
+        $bonus := i32(0)
+        if (*a).band == u8(2) { bonus = i32(6) }
+        << i32((*a).rssi) + bonus
+    }
+}
+
+fn handle_scan_done() {
+    unsafe {
+        s_scanning = i32(0)
+        s_scan_done_pending = i32(0)
+        s_scan_start_ms = u32(0)
+
+        $total := i32(0)
+        $rc := rpc_wifi_scan_get_ap_num(($&total) as *raw i32)
+
+        $nlog := [80]u8{}
+        np_p := ($&nlog[0]) as *raw u8
+        $np := wf_app_str(np_p, i32(0), i32(80), "[wifi_p4] Scan ap_num rc=")
+        np = wf_app_i32(np_p, np, i32(80), rc)
+        np = wf_app_str(np_p, np, i32(80), " total=")
+        np = wf_app_i32(np_p, np, i32(80), total)
+        np = wf_app_str(np_p, np, i32(80), "\n")
+        wf_log_cstr(np_p as usize, np)
+
+        if rc != i32(0) {
+            ui_set_msg_xu("读取热点数量失败")
+            <<
+        }
+        if total <= i32(0) {
+            $zmsg := [32]u8{}
+            zp := ($&zmsg[0]) as *raw u8
+            _ := wf_app_str(zp, i32(0), i32(32), "未扫描到WiFi热点")
+            ui_set_aps(usize(0), i32(0), zp)
+            wf_log_str("[wifi_p4] 扫描完成: 未发现网络\n")
+            <<
+        }
+
+        $fetch_n := total
+        if fetch_n > i32(20) { fetch_n = i32(20) }
+        raw_base := ($&s_scan_raw[0]) as *raw P4WifiApEntry
+        $got_n := i32(0)
+        $recs_rlen := u32(0)
+        rc = rpc_wifi_scan_get_ap_records(fetch_n, raw_base, ($&got_n) as *raw i32, ($&recs_rlen) as *raw u32)
+
+        $rlog := [96]u8{}
+        rp_p := ($&rlog[0]) as *raw u8
+        $rp := wf_app_str(rp_p, i32(0), i32(96), "[wifi_p4] Scan ap_recs rc=")
+        rp = wf_app_i32(rp_p, rp, i32(96), rc)
+        rp = wf_app_str(rp_p, rp, i32(96), " got=")
+        rp = wf_app_i32(rp_p, rp, i32(96), got_n)
+        rp = wf_app_str(rp_p, rp, i32(96), " rlen=")
+        rp = wf_app_u32(rp_p, rp, i32(96), recs_rlen)
+        rp = wf_app_str(rp_p, rp, i32(96), "\n")
+        wf_log_cstr(rp_p as usize, rp)
+
+        if rc != i32(0) || got_n == i32(0) {
+            $sgot := i32(0)
+            $one_buf := [40]u8{}
+            one_p := (($&one_buf[0]) as *raw u8) as *raw P4WifiApEntry
+            $i := i32(0)
+            while i < fetch_n {
+                src := rpc_wifi_scan_get_ap_record(one_p)
+                if src != i32(0) { <- }
+                if *((one_p as usize) as *raw u8) != u8(0) && sgot < i32(20) {
+                    dst_slot := ((raw_base + int(sgot)) as usize)
+                    wf_memcpy(dst_slot, one_p as usize, u32(40))
+                    sgot += i32(1)
+                }
+                i += i32(1)
+            }
+            $slog := [80]u8{}
+            sp_p := ($&slog[0]) as *raw u8
+            $sp := wf_app_str(sp_p, i32(0), i32(80), "[wifi_p4] Scan fallback single-rec got=")
+            sp = wf_app_i32(sp_p, sp, i32(80), sgot)
+            sp = wf_app_str(sp_p, sp, i32(80), "\n")
+            wf_log_cstr(sp_p as usize, sp)
+            if sgot > i32(0) {
+                got_n = sgot
+            } else if rc != i32(0) {
+                ui_set_msg_xu("读取扫描结果失败")
+                <<
+            }
+        }
+
+        dedup_base := ($&s_scan_dedup[0]) as *raw P4WifiApEntry
+        $dedup_n := i32(0)
+        $i := i32(0)
+        while i < got_n {
+            ri := raw_base + int(i)
+            $found := i32(-1)
+            $j := i32(0)
+            while j < dedup_n {
+                dj := dedup_base + int(j)
+                if wf_memcmp(dj as usize, ri as usize, u32(33)) == i32(0) {
+                    found = j
+                    <-
+                }
+                j += i32(1)
+            }
+            if found >= i32(0) {
+                df := dedup_base + int(found)
+                if (*ri).rssi > (*df).rssi || ((*ri).rssi == (*df).rssi && (*ri).band == u8(2)) {
+                    (*df).rssi = (*ri).rssi
+                    (*df).band = (*ri).band
+                }
+            } else if dedup_n < i32(20) {
+                wf_memcpy((dedup_base + int(dedup_n)) as usize, ri as usize, u32(40))
+                dedup_n += i32(1)
+            }
+            i += i32(1)
+        }
+
+        $tmp_buf := [40]u8{}
+        tmp_u := (($&tmp_buf[0]) as *raw u8) as usize
+        i = i32(0)
+        while i < dedup_n {
+            $j := i + i32(1)
+            while j < dedup_n {
+                di := dedup_base + int(i)
+                dj := dedup_base + int(j)
+                if score_ap(dj) > score_ap(di) {
+                    wf_memcpy(tmp_u, di as usize, u32(40))
+                    wf_memcpy(di as usize, dj as usize, u32(40))
+                    wf_memcpy(dj as usize, tmp_u, u32(40))
+                }
+                j += i32(1)
+            }
+            i += i32(1)
+        }
+
+        $top_n := dedup_n
+        if top_n > i32(P4_WIFI_MAX_AP) { top_n = i32(P4_WIFI_MAX_AP) }
+
+        $msg := [64]u8{}
+        mp_p := ($&msg[0]) as *raw u8
+        $mp := wf_app_str(mp_p, i32(0), i32(64), "扫描完成: 共")
+        mp = wf_app_u32(mp_p, mp, i32(64), u32(dedup_n))
+        mp = wf_app_str(mp_p, mp, i32(64), "个网络")
+        ui_set_aps(dedup_base as usize, top_n, mp_p)
+
+        $logbuf := [128]u8{}
+        lp_p := ($&logbuf[0]) as *raw u8
+        $lp := wf_app_str(lp_p, i32(0), i32(128), "[wifi_p4] Scan done: total=")
+        lp = wf_app_u32(lp_p, lp, i32(128), u32(dedup_n))
+        if top_n > i32(0) {
+            d0 := dedup_base + 0
+            lp = wf_app_str(lp_p, lp, i32(128), " top=\"")
+            lp = wf_app_cstr(lp_p, lp, i32(128), (d0 as usize) as *raw u8)
+            lp = wf_app_str(lp_p, lp, i32(128), "\" (")
+            $bnum := u32(24)
+            if (*d0).band == u8(2) { bnum = u32(5) }
+            lp = wf_app_u32(lp_p, lp, i32(128), bnum)
+            lp = wf_app_str(lp_p, lp, i32(128), " rssi=")
+            lp = wf_app_i32(lp_p, lp, i32(128), i32((*d0).rssi))
+            lp = wf_app_str(lp_p, lp, i32(128), ")")
+        }
+        lp = wf_app_str(lp_p, lp, i32(128), "\n")
+        wf_log_cstr(lp_p as usize, lp)
+    }
+}
+
+fn start_scan_now() {
+    now := wf_now_ms()
+    unsafe {
+        if s_wifi_started == i32(0) {
+            s_scan_retry_pending = i32(1)
+            s_scan_retry_at_ms = now + u32(1000)
+            <<
+        }
+        if s_scanning != i32(0) { << }
+        if (s_want_connect != i32(0) && s_sta_associated == i32(0)) ||
+           (s_sta_associated != i32(0) && s_dhcp_state != DHCP_BOUND && (now - s_assoc_since_ms) < u32(4000)) {
+            s_scan_retry_pending = i32(1)
+            s_scan_retry_at_ms = now + u32(1000)
+            ui_set_msg_xu("连接中，完成后自动扫描...")
+            wf_log_str("[wifi_p4] Scan deferred (STA connecting/DHCP)\n")
+            <<
+        }
+        s_scanning = i32(1)
+        s_scan_start_ms = now
+        s_scan_retry_pending = i32(0)
+
+        $smsg := [32]u8{}
+        smp := ($&smsg[0]) as *raw u8
+        _ := wf_app_str(smp, i32(0), i32(32), "正在扫描 WiFi...")
+        ui_set_aps(usize(0), i32(0), smp)
+
+        $rc := rpc_wifi_scan_start()
+        if rc == i32(258) {
+            rc = rpc_wifi_empty_cmd(RPC_REQ_SCAN_START, u32(3000))
+        }
+        if rc != i32(0) {
+            s_scanning = i32(0)
+            s_scan_start_ms = u32(0)
+            ui_set_msg_xu("连接中暂无法扫描，稍后自动重试")
+            $line := [64]u8{}
+            lp_p := ($&line[0]) as *raw u8
+            $lp := wf_app_str(lp_p, i32(0), i32(64), "[wifi_p4] ScanStart rc=")
+            lp = wf_app_i32(lp_p, lp, i32(64), rc)
+            lp = wf_app_str(lp_p, lp, i32(64), "\n")
+            wf_log_cstr(lp_p as usize, lp)
+            if s_scan_retry_count < i32(6) {
+                s_scan_retry_count += i32(1)
+                s_scan_retry_pending = i32(1)
+                s_scan_retry_at_ms = now + u32(1500)
+            }
+        } else {
+            s_scan_retry_count = i32(0)
+            wf_log_str("[wifi_p4] WiFi scan started\n")
+        }
+    }
+}
+
+fn apply_and_connect(ssid *raw u8, pass *raw u8) {
+    unsafe {
+        if s_wifi_started == i32(0) || (ssid as usize) == usize(0) || *(ssid + 0) == u8(0) { << }
+        cur_s := ($&s_cur_ssid[0]) as *raw u8
+        cur_p := ($&s_cur_pass[0]) as *raw u8
+        _ := wf_strlcpy(cur_s, ssid, i32(64))
+        if (pass as usize) != usize(0) {
+            _ := wf_strlcpy(cur_p, pass, i32(64))
+        } else {
+            *(cur_p + 0) = u8(0)
+        }
+
+        s_want_connect = i32(1)
+        s_scanning = i32(0)
+        s_sta_associated = i32(0)
+        s_dhcp_state = DHCP_IDLE
+        s_ipv4 = u32(0)
+        s_netmask = u32(0)
+        s_gateway = u32(0)
+        s_dns = u32(0)
+        sntp_on_net_reset()
+        s_backoff_ms = u32(2000)
+        s_next_reconn_ms = u32(0)
+        net_p4_dispatch_link_down()
+
+        $ipb := [16]u8{}
+        $msgb := [32]u8{}
+        ipp := ($&ipb[0]) as *raw u8
+        mp := ($&msgb[0]) as *raw u8
+        _ := wf_app_str(ipp, i32(0), i32(16), "0.0.0.0")
+        _ := wf_app_str(mp, i32(0), i32(32), "正在连接WiFi...")
+        ui_set_creds(cur_s, cur_p, i32(1), "正在连接WiFi...")
+        ui_set_status(i32(1), i32(0), i32(0), ipp, mp)
+
+        _ := rpc_wifi_empty_cmd(RPC_REQ_SCAN_STOP, u32(1500))
+        _ := rpc_wifi_empty_cmd(RPC_REQ_WIFI_DISCONN, u32(1500))
+
+        $rc := rpc_wifi_set_config_sta(cur_s, cur_p)
+        if rc != i32(0) {
+            s_next_reconn_ms = wf_now_ms() + u32(3000)
+            $fmsg := [32]u8{}
+            fmp := ($&fmsg[0]) as *raw u8
+            _ := wf_app_str(fmp, i32(0), i32(32), "WiFi 配置失败")
+            ui_set_status(i32(0), i32(0), i32(0), ipp, fmp)
+            <<
+        }
+        rc = rpc_wifi_empty_cmd(RPC_REQ_WIFI_CONNECT, u32(3000))
+        if rc != i32(0) {
+            s_next_reconn_ms = wf_now_ms() + u32(3000)
+            $rmsg := [40]u8{}
+            rmp := ($&rmsg[0]) as *raw u8
+            _ := wf_app_str(rmp, i32(0), i32(40), "连接请求失败，重试中...")
+            ui_set_status(i32(0), i32(0), i32(0), ipp, rmp)
+        }
+    }
+}
+
+/* ---------------- CPU1 Wi-Fi / Net / BLE Task Entry ---------------- */
+
+pub fn wifi_p4_task_run() i32 {
+    ui_init_defaults()
+    unsafe {
+        s_essl_rx_got = s_seed_rx_got
+        s_essl_tx_sent = u32(0)
+        s_essl_tx_avail_cache = u32(0)
+        s_ser_rx_len = u32(0)
+
+        if s_seed_len >= i32(H_ESP_HDR_SIZE) {
+            sp := ($&s_seed_pkt[0]) as *raw u8
+            if_type := *(sp + 0) & u8(0x0F)
+            flags := *(sp + 1)
+            plen := wf_rd16_le(sp + 2)
+            poff := wf_rd16_le(sp + 4)
+            if u32(poff) == H_ESP_HDR_SIZE && plen > u16(0) && i32(poff + plen) <= s_seed_len {
+                dispatch_rx_packet(if_type, flags, sp + int(poff), plen,
+                                   u32(0), u32(0), usize(0) as *raw i32,
+                                   usize(0) as *raw u8, u32(0), usize(0) as *raw u32)
+            }
+        }
+
+        t0 := wf_now_ms()
+        while s_c5_init_seen == u8(0) && (wf_now_ms() - t0) < u32(3000) {
+            _ := essl_poll_rx_inner(u32(0), u32(0), usize(0) as *raw i32, usize(0) as *raw u8, u32(0), usize(0) as *raw u32)
+            wf_sleep_ms(u32(5))
+        }
+
+        if s_c5_init_seen != u8(0) {
+            $ibuf := [128]u8{}
+            ip_p := ($&ibuf[0]) as *raw u8
+            $p := wf_app_str(ip_p, i32(0), i32(128), "[wifi_p4] C5 INIT chip=")
+            p = wf_app_u32(ip_p, p, i32(128), u32(s_c5_chip_id))
+            p = wf_app_str(ip_p, p, i32(128), " fw=")
+            p = wf_app_u32(ip_p, p, i32(128), (s_c5_fw_ver >> u32(16)) & u32(0xFF))
+            p = wf_app_str(ip_p, p, i32(128), ".")
+            p = wf_app_u32(ip_p, p, i32(128), (s_c5_fw_ver >> u32(8)) & u32(0xFF))
+            p = wf_app_str(ip_p, p, i32(128), ".")
+            p = wf_app_u32(ip_p, p, i32(128), s_c5_fw_ver & u32(0xFF))
+            p = wf_app_str(ip_p, p, i32(128), " sdio_mode=")
+            p = wf_app_u32(ip_p, p, i32(128), u32(s_c5_sdio_mode))
+            p = wf_app_str(ip_p, p, i32(128), " csum=")
+            p = wf_app_u32(ip_p, p, i32(128), u32(s_use_checksum))
+            p = wf_app_str(ip_p, p, i32(128), " cap=0x")
+            p = wf_app_hex8(ip_p, p, i32(128), s_c5_caps)
+            p = wf_app_str(ip_p, p, i32(128), "\n")
+            wf_log_cstr(ip_p as usize, p)
+        }
+
+        _ := send_slave_config()
+        wf_sleep_ms(u32(20))
+
+        $irc := rpc_wifi_init()
+        if irc == i32(0) { irc = rpc_wifi_u32_cmd(RPC_REQ_SET_STORAGE, u32(1), WIFI_STORAGE_RAM_VAL, u32(2000)) }
+        if irc == i32(0) { irc = rpc_wifi_u32_cmd(RPC_REQ_SET_MODE, u32(1), u32(WIFI_MODE_STA_VAL), u32(2000)) }
+        if irc == i32(0) { irc = rpc_wifi_empty_cmd(RPC_REQ_WIFI_START, u32(3000)) }
+        if irc != i32(0) {
+            $ebuf := [96]u8{}
+            ep_p := ($&ebuf[0]) as *raw u8
+            $ep := wf_app_str(ep_p, i32(0), i32(96), "[wifi_p4] C5 Wi-Fi RPC init failed rc=")
+            ep = wf_app_i32(ep_p, ep, i32(96), irc)
+            ep = wf_app_str(ep_p, ep, i32(96), "\n")
+            wf_log_cstr(ep_p as usize, ep)
+
+            $ipb := [16]u8{}
+            $fmb := [32]u8{}
+            ipp := ($&ipb[0]) as *raw u8
+            fmp := ($&fmb[0]) as *raw u8
+            _ := wf_app_str(ipp, i32(0), i32(16), "0.0.0.0")
+            _ := wf_app_str(fmp, i32(0), i32(32), "C5 WiFi 初始化失败")
+            ui_set_status(i32(0), i32(0), i32(2), ipp, fmp)
+            << irc
+        }
+
+        _ := rpc_wifi_u32_cmd(RPC_REQ_SET_BAND_MODE, u32(1), WIFI_BAND_AUTO_VAL, u32(2000))
+        _ := rpc_wifi_u32_cmd(RPC_REQ_SET_PS, u32(1), WIFI_PS_NONE_VAL, u32(2000))
+        mac_p := ($&s_sta_mac[0]) as *raw u8
+        _ := rpc_wifi_get_mac(WIFI_IF_STA_VAL, mac_p as usize)
+        s_wifi_started = i32(1)
+
+        $rbuf := [112]u8{}
+        rp_p := ($&rbuf[0]) as *raw u8
+        $rp := wf_app_str(rp_p, i32(0), i32(112), "[wifi_p4] ESP32-C5 Wi-Fi 6 STA ready mac=")
+        rp = wf_app_mac(rp_p, rp, i32(112), mac_p)
+        rp = wf_app_str(rp_p, rp, i32(112), "\n")
+        wf_log_cstr(rp_p as usize, rp)
+
+        ble_init_sequence()
+
+        $nvs_ssid := [64]u8{}
+        $nvs_pass := [64]u8{}
+        ns_p := ($&nvs_ssid[0]) as *raw u8
+        np_p := ($&nvs_pass[0]) as *raw u8
+        if nvs_load_wifi_creds(ns_p, i32(64), np_p, i32(64)) {
+            $nbuf := [112]u8{}
+            nbp := ($&nbuf[0]) as *raw u8
+            $np := wf_app_str(nbp, i32(0), i32(112), "[wifi_p4] NVS creds loaded: ssid=")
+            np = wf_app_cstr(nbp, np, i32(112), ns_p)
+            np = wf_app_str(nbp, np, i32(112), "\n")
+            wf_log_cstr(nbp as usize, np)
+            ui_set_creds(ns_p, np_p, i32(3), "已读取NVS密码，正在连接...")
+            apply_and_connect(ns_p, np_p)
+        } else {
+            $ipb := [16]u8{}
+            $cmsg := [32]u8{}
+            ipp := ($&ipb[0]) as *raw u8
+            cmp := ($&cmsg[0]) as *raw u8
+            _ := wf_app_str(ipp, i32(0), i32(16), "0.0.0.0")
+            _ := wf_app_str(cmp, i32(0), i32(32), "请点击配网选择WiFi")
+            ui_set_status(i32(0), i32(0), i32(2), ipp, cmp)
+            start_scan_now()
+        }
+
+        $last_rx_activity_ms := u32(0)
+        $last_poll_ms := u32(0)
+        $empty_spins := u32(0)
+
+        while true {
+            now_batch := wf_now_ms()
+            net_p4_set_batch_now_ms(now_batch)
+            $pr := i32(0)
+            $b := 0
+            while b < 24 {
+                r := essl_poll_rx_inner(u32(0), u32(0), usize(0) as *raw i32, usize(0) as *raw u8, u32(0), usize(0) as *raw u32)
+                if r > i32(0) {
+                    pr = r
+                } else {
+                    <-
+                }
+                b += 1
+            }
+            net_p4_set_batch_now_ms(u32(0))
+
+            ble_process_pending()
+
+            if s_scan_done_pending != i32(0) && net_p4_is_busy() == i32(0) {
+                handle_scan_done()
+            }
+
+            $do_scan := i32(0)
+            $do_conn := i32(0)
+            $req_ssid := [64]u8{}
+            $req_pass := [64]u8{}
+            rs_p := ($&req_ssid[0]) as *raw u8
+            rp2_p := ($&req_pass[0]) as *raw u8
+            cprev := wf_lock($&s_cmd_lock)
+            if s_cmd_conn_pending != i32(0) {
+                s_cmd_conn_pending = i32(0)
+                do_conn = i32(1)
+                _ := wf_strlcpy(rs_p, ($&s_cmd_ssid[0]) as *raw u8, i32(64))
+                _ := wf_strlcpy(rp2_p, ($&s_cmd_pass[0]) as *raw u8, i32(64))
+            }
+            if s_cmd_scan_pending != i32(0) {
+                s_cmd_scan_pending = i32(0)
+                do_scan = i32(1)
+            }
+            wf_unlock($&s_cmd_lock, cprev)
+
+            if do_conn != i32(0) {
+                s_scan_start_ms = u32(0)
+                s_scan_retry_pending = i32(0)
+                apply_and_connect(rs_p, rp2_p)
+            } else if do_scan != i32(0) {
+                s_scan_retry_count = i32(0)
+                start_scan_now()
+            }
+
+            now := wf_now_ms()
+            if pr > i32(0) {
+                last_rx_activity_ms = now
+                empty_spins = u32(0)
+            }
+            if s_scanning != i32(0) && s_scan_start_ms != u32(0) && (now - s_scan_start_ms) >= u32(12000) && net_p4_is_busy() == i32(0) {
+                $probe_n := i32(0)
+                wf_log_str("[wifi_p4] Scan timeout 12s, probing ap_num\n")
+                if rpc_wifi_scan_get_ap_num(($&probe_n) as *raw i32) == i32(0) && probe_n > i32(0) {
+                    handle_scan_done()
+                } else {
+                    _ := rpc_wifi_empty_cmd(RPC_REQ_SCAN_STOP, u32(1500))
+                    s_scanning = i32(0)
+                    s_scan_start_ms = u32(0)
+                    ui_set_msg_xu("WiFi 扫描超时，请点击扫描重试")
+                }
+            }
+
+            if s_scan_retry_pending != i32(0) && s_scanning == i32(0) && i32(now - s_scan_retry_at_ms) >= i32(0) {
+                if net_p4_is_busy() != i32(0) {
+                    s_scan_retry_at_ms = now + u32(5000)
+                } else {
+                    s_scan_retry_pending = i32(0)
+                    start_scan_now()
+                }
+            }
+
+            if s_sta_associated != i32(0) && (s_dhcp_state == DHCP_DISCOVERING || s_dhcp_state == DHCP_REQUESTING) {
+                if i32(now - s_dhcp_next_ms) >= i32(0) {
+                    if s_dhcp_state == DHCP_DISCOVERING {
+                        dhcp_send_msg(u8(1), u32(0), u32(0))
+                    } else {
+                        dhcp_send_msg(u8(3), s_dhcp_offer_ip, s_dhcp_server_ip)
+                    }
+                    s_dhcp_next_ms = now + u32(1500)
+                }
+            }
+
+            if s_sta_associated != i32(0) && s_dhcp_state == DHCP_BOUND && s_scanning == i32(0) {
+                if s_last_rssi_ms == u32(0) || (net_p4_is_busy() == i32(0) && (now - s_last_rssi_ms) >= u32(3000)) {
+                    $rssi := i32(0)
+                    $band := s_assoc_band
+                    s_last_rssi_ms = now
+                    if rpc_wifi_sta_get_ap_info(($&rssi) as *raw i32, ($&band) as *raw u8) == i32(0) {
+                        s_assoc_band = band
+                        ui_set_status(i32(2), rssi, i32(band), usize(0) as *raw u8, usize(0) as *raw u8)
+                    }
+                }
+            }
+
+            if s_want_connect != i32(0) && s_sta_associated == i32(0) && s_scanning == i32(0) && s_next_reconn_ms != u32(0) {
+                if i32(now - s_next_reconn_ms) >= i32(0) {
+                    s_next_reconn_ms = u32(0)
+                    if s_cur_ssid[0] != u8(0) {
+                        $ipb := [16]u8{}
+                        $msgb := [32]u8{}
+                        ipp := ($&ipb[0]) as *raw u8
+                        mp := ($&msgb[0]) as *raw u8
+                        _ := wf_app_str(ipp, i32(0), i32(16), "0.0.0.0")
+                        _ := wf_app_str(mp, i32(0), i32(32), "正在重连WiFi...")
+                        ui_set_status(i32(1), i32(0), i32(0), ipp, mp)
+                        _ := rpc_wifi_empty_cmd(RPC_REQ_WIFI_CONNECT, u32(3000))
+                    }
+                }
+            }
+
+            $zup := i32(0)
+            if s_sta_associated != i32(0) && s_dhcp_state == DHCP_BOUND && s_ipv4 != u32(0) { zup = i32(1) }
+            if zup != i32(0) && (now - last_poll_ms >= u32(1) || pr <= i32(0)) {
+                sntp_poll(now)
+            }
+            if (now - last_poll_ms) >= u32(1) || s_tcp_rx_seen != u8(0) || pr <= i32(0) {
+                s_tcp_rx_seen = u8(0)
+                last_poll_ms = now
+                uprev := wf_lock($&s_ui_lock)
+                cur_rssi := s_wifi_ui.rssi
+                wf_unlock($&s_ui_lock, uprev)
+                $band_i := i32(s_assoc_band)
+                if band_i <= i32(0) { band_i = i32(2) }
+                net_p4_dispatch_poll(now, zup, s_ipv4, (($&s_ip_ascii[0]) as *raw u8) as usize, cur_rssi, band_i)
+            }
+
+            if pr <= i32(0) {
+                if net_p4_is_busy() != i32(0) {
+                    if (now - last_rx_activity_ms) < u32(4) {
+                        _ := xuos_p4_delay_us(25)
+                        empty_spins += u32(1)
+                        if (empty_spins & u32(7)) == u32(0) {
+                            wf_sleep_ms(u32(0))
+                        }
+                    } else {
+                        wf_sleep_ms(u32(1))
+                    }
+                } else {
+                    wf_sleep_ms(u32(5))
+                }
+            } else if b >= 24 {
+                wf_sleep_ms(u32(0))
+            }
+        }
+    }
+    << i32(0)
+}

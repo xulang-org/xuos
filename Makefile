@@ -1,23 +1,49 @@
-XU ?= xu
+HOST_XU_ROOT ?= $(abspath ../xu)
+HOST_XU_BIN := $(HOST_XU_ROOT)/bin/xu
+HOST_XU_LINUX_BIN ?= $(HOST_XU_ROOT)/bin/platform/linux-x64/xu
+ifeq ($(origin XU), undefined)
+ifneq ($(wildcard $(HOST_XU_BIN)),)
+XU := $(HOST_XU_BIN)
+export XU_ROOT := $(HOST_XU_ROOT)
+export XU_STDLIB_ROOT := $(HOST_XU_ROOT)/src
+export XUPATH := $(HOST_XU_ROOT)/src
+else
+XU := xu
+endif
+endif
 CROSS_AS ?= x86_64-elf-as
 CROSS_LD ?= x86_64-elf-ld
 CROSS_OBJCOPY ?= x86_64-elf-objcopy
 QEMU ?= qemu-system-x86_64
 PYTHON ?= python3
 
-# Layered Kernel Subsystems (Phase 3 Architectural Organization)
-KERNEL_ARCH_SRCS   := main.xu serial.xu idt.xu smp.xu xsave.xu harden.xu substrate.xu kmeta/mod.xu
-KERNEL_XCORE_SRCS  := xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/task.xu xkernel/syscall.xu xkernel/selftest.xu
-KERNEL_MM_SRCS     := pmm.xu vmm.xu heap.xu slab.xu vm_compress.xu
-KERNEL_SCHED_SRCS  := sched.xu ipc.xu user.xu exec_vfs.xu
-KERNEL_DRV_SRCS    := pci.xu blk.xu nvme.xu ahci.xu rng.xu rtc.xu fb.xu vgpu.xu input.xu xhci.xu font.xu
-KERNEL_FS_NET_SRCS := fs.xu v9p.xu net.xu
-KERNEL_DARWIN_SRCS := commpage.xu mach.xu kqueue.xu gcd.xu iokit.xu apfs.xu codesign.xu sandbox.xu launchd.xu darwin_notify.xu oslog.xu
-KERNEL_BRIDGE_SRCS := win_bridge.xu
-KERNEL_SHELL_SRCS  := shell.xu
-XU_SRCS := $(KERNEL_ARCH_SRCS) $(KERNEL_XCORE_SRCS) $(KERNEL_MM_SRCS) $(KERNEL_SCHED_SRCS) $(KERNEL_DRV_SRCS) $(KERNEL_FS_NET_SRCS) $(KERNEL_DARWIN_SRCS) $(KERNEL_BRIDGE_SRCS) $(KERNEL_SHELL_SRCS)
+# 6-Layer Modular Architecture (arch / hal / drivers / xkernel+proc / surfaces+bridge / apps+shell)
+KERNEL_ENTRY_SRCS  := main.xu
+KERNEL_HAL_CPU     := hal/cpu/serial.xu hal/cpu/idt.xu hal/cpu/smp.xu hal/cpu/xsave.xu hal/cpu/harden.xu hal/cpu/rtc.xu hal/cpu/substrate.xu
+KERNEL_HAL_MM      := hal/mm/pmm.xu hal/mm/vmm.xu hal/mm/heap.xu hal/mm/slab.xu hal/mm/vm_compress.xu
+KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu
+KERNEL_DRV_STORAGE := drivers/storage/blk.xu drivers/storage/nvme.xu drivers/storage/ahci.xu
+KERNEL_DRV_DISPLAY := drivers/display/fb.xu drivers/display/vgpu.xu drivers/display/font.xu
+KERNEL_DRV_INPUT   := drivers/input/input.xu
+KERNEL_DRV_NET     := drivers/net/virtio_net.xu
+KERNEL_DRV_AUDIO   := drivers/audio/audio.xu
+KERNEL_DRV_ENTROPY := drivers/entropy/rng.xu
+KERNEL_DRV_SRCS    := $(KERNEL_DRV_BUS) $(KERNEL_DRV_STORAGE) $(KERNEL_DRV_DISPLAY) $(KERNEL_DRV_INPUT) $(KERNEL_DRV_NET) $(KERNEL_DRV_AUDIO) $(KERNEL_DRV_ENTROPY)
+KERNEL_HAL_FS      := hal/fs/fs.xu hal/fs/v9p.xu
+KERNEL_HAL_NET     := hal/net/dhcp_dns.xu hal/net/http_client.xu hal/net/socket.xu
+KERNEL_PROC_SRCS   := proc/sched.xu proc/ipc.xu proc/exec_vfs.xu proc/user_core.xu proc/user_vfs_mm.xu proc/user_syscall.xu proc/user_loader.xu proc/user_xapp.xu
+KERNEL_BRIDGE_MAC  := bridge/macos/commpage.xu bridge/macos/mach.xu bridge/macos/kqueue.xu bridge/macos/gcd.xu bridge/macos/iokit.xu bridge/macos/apfs.xu bridge/macos/codesign.xu bridge/macos/sandbox.xu bridge/macos/launchd.xu bridge/macos/darwin_notify.xu bridge/macos/oslog.xu
+KERNEL_BRIDGE_WIN  := bridge/windows/win_bridge.xu
+KERNEL_SHELL_SRCS  := shell/shell.xu shell/user_selftest.xu
+SURFACE_PKG_SRCS   := surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
+KERNEL_PKG_SRCS    := kmeta/mod.xu drivers/mod.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu $(SURFACE_PKG_SRCS) xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/selftest.xu
+KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_HAL_FS) $(KERNEL_HAL_NET) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_SRCS)
+XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_PKG_SRCS)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/xdf_sw.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun
-BROWSER_SRCS := apps/browser/main.xu apps/browser/xdf_sw.xu apps/browser/fb_xuos.xu apps/browser/fb_linux.xu apps/browser/fb_macos.xu apps/browser/gfx_host.xu apps/browser/aqua_browser.xu apps/browser/aqua_browser_img.xu apps/browser/aqua_browser_wasm.xu apps/browser/aqua_browser_js_dom.xu apps/browser/aqua_browser_js_parse.xu apps/browser/aqua_browser_js.xu apps/browser/i18n.xu apps/browser/xu.xun
+HORIZON_ROOT ?= $(abspath ../horizon)
+BROWSER_DIR := $(HORIZON_ROOT)
+BROWSER_SRCS := $(shell find $(BROWSER_DIR) -maxdepth 3 -name '*.xu' ! -path '$(BROWSER_DIR)/tests/*' ! -name '*_test.xu') $(BROWSER_DIR)/xu.xun
+BROWSER_MANIFEST := $(BROWSER_DIR)/manifest.xun
 SCOPE_SRCS := apps/scope/main.xu apps/scope/fb_xuos.xu apps/scope/i18n.xu apps/scope/xu.xun
 FORGE_SRCS := apps/forge/main.xu apps/forge/fb_xuos.xu apps/forge/i18n.xu apps/forge/xu.xun
 PROMPT_SRCS := apps/prompt/main.xu apps/prompt/fb_xuos.xu apps/prompt/i18n.xu apps/prompt/xu.xun
@@ -33,16 +59,13 @@ all: build/os.elf build/disk.img build/nvme.img build/sata.img
 debug: build/os64_dbg.elf
 
 build/kernel_xu_dbg.o: $(XU_SRCS) xu.xun | build
-	$(XU) build --profile=freestanding --target=x64-none --no-sse -g --emit-obj . -o build/kernel_xu_dbg.o
+	$(XU) build --profile=freestanding --target=x64-none --no-sse -g --emit-obj $(KERNEL_MAIN_SRCS) -o build/kernel_xu_dbg.o
 
 build/os64_dbg.elf: build/boot.o build/kernel_xu_dbg.o arch/x86_64/linker.ld
 	$(CROSS_LD) -T arch/x86_64/linker.ld -z max-page-size=0x1000 -nostdlib build/boot.o build/kernel_xu_dbg.o -o build/os64_dbg.elf
 
 build:
 	mkdir -p build
-
-HOST_XU_ROOT ?= $(abspath ../xu)
-HOST_XU_LINUX_BIN ?= $(HOST_XU_ROOT)/bin/platform/linux-x64/xu
 
 build/hostshare/hello_host.txt: build/hostshare/bin/xu | build
 	mkdir -p build/hostshare/bin build/hostshare/cache build/hostshare/tmp
@@ -56,7 +79,7 @@ build/hostshare/bin/xu: $(HOST_XU_LINUX_BIN) | build
 	fi
 
 build/kernel_xu.o: $(XU_SRCS) xu.xun | build
-	XU_SYMMAP=build/kernel_xu.symmap $(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --no-sse --emit-obj . -o build/kernel_xu.o
+	XU_SYMMAP=build/kernel_xu.symmap $(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --no-sse --emit-obj $(KERNEL_MAIN_SRCS) -o build/kernel_xu.o
 
 build/user_hello.o: userprog/hello.xu | build
 	$(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --emit-obj userprog/hello.xu -o build/user_hello.o
@@ -82,14 +105,14 @@ build/user_darwin_xnu.o: userprog/darwin_xnu.xu | build
 build/darwin_xnu.elf: build/user_darwin_xnu.o userprog/linker.ld
 	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/user_darwin_xnu.o -o build/darwin_xnu.elf
 
-build/user_xucore_native.o: apps/native/main.xu | build
-	$(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --emit-obj apps/native/main.xu -o build/user_xucore_native.o
+build/user_xucore_native.o: apps/native/main.xu apps/native/sys_x64.xu | build
+	$(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --emit-obj apps/native/main.xu apps/native/sys_x64.xu -o build/user_xucore_native.o
 
 build/xucore_native.elf: build/user_xucore_native.o userprog/linker.ld
 	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/user_xucore_native.o -o build/xucore_native.elf
 
-build/xucore_native.xex: apps/native/main.xu | build
-	$(XU) build --target=xuos-x64 apps/native/main.xu -o build/xucore_native.xex
+build/xucore_native.xex: apps/native/main.xu apps/native/sys_x64.xu | build
+	$(XU) build --target=xuos-x64 apps/native/main.xu apps/native/sys_x64.xu -o build/xucore_native.xex
 
 build/xuos_hosted_app.xex: apps/hosted/main.xu | build
 	$(XU) build --target=xuos-x64 apps/hosted/main.xu -o build/xuos_hosted_app.xex
@@ -113,7 +136,8 @@ build/xudesktop.xex: $(DESKTOP_SRCS) | build
 	$(XU) build --target=xuos-x64 apps/desktop -o build/xudesktop.xex
 
 build/xubrowser.xex: $(BROWSER_SRCS) | build
-	$(XU) build --target=xuos-x64 apps/browser -o build/xubrowser.xex
+	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
+	$(XU) build --target=xuos-x64 $(BROWSER_DIR) -o build/xubrowser.xex
 
 build/xuscope.xex: $(SCOPE_SRCS) | build
 	$(XU) build --target=xuos-x64 apps/scope -o build/xuscope.xex
@@ -142,7 +166,7 @@ build/os64.elf: build/boot.o build/kernel_xu.o arch/x86_64/linker.ld
 build/os.elf: build/os64.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64.elf build/os.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/browser/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -154,7 +178,7 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuNative.xapp/bin/main-x64.xex=build/xucore_native.xex \
 		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
 		/apps/XuHosted.xapp/bin/main-x64.xex=build/xuos_hosted_app.xex \
-		/apps/XuBrowser.xapp/manifest.xun=apps/browser/manifest.xun \
+		/apps/XuBrowser.xapp/manifest.xun=$(BROWSER_MANIFEST) \
 		/apps/XuBrowser.xapp/bin/main-x64.xex=build/xubrowser.xex \
 		/apps/XuScope.xapp/manifest.xun=apps/scope/manifest.xun \
 		/apps/XuScope.xapp/bin/main-x64.xex=build/xuscope.xex \
@@ -187,16 +211,17 @@ build/sata.img: scripts/mkext2.py | build
 	$(PYTHON) scripts/mkext2.py build/sata.img
 
 check:
-	$(XU) check --target=x64-none .
+	$(XU) check --target=x64-none $(KERNEL_MAIN_SRCS)
 	$(XU) check --target=x64-none userprog/vfs_ipc.xu
 	$(XU) check --target=x64-none userprog/darwin_xnu.xu
-	$(XU) check --target=x64-none apps/native/main.xu
-	$(XU) check --target=xuos-x64 apps/native/main.xu
+	$(XU) check --target=x64-none apps/native/main.xu apps/native/sys_x64.xu
+	$(XU) check --target=xuos-x64 apps/native/main.xu apps/native/sys_x64.xu
 	$(XU) check --target=xuos-x64 apps/hosted/main.xu
 	$(XU) check apps/desktop
 	$(XU) check --target=xuos-x64 apps/desktop
-	$(XU) check apps/browser
-	$(XU) check --target=xuos-x64 apps/browser
+	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
+	$(XU) check $(BROWSER_DIR)
+	$(XU) check --target=xuos-x64 $(BROWSER_DIR)
 	$(XU) check --target=xuos-x64 apps/scope
 	$(XU) check --target=xuos-x64 apps/forge
 	$(XU) check --target=xuos-x64 apps/prompt
@@ -205,16 +230,293 @@ check:
 	$(XU) check --target=xuos-x64 apps/hallmark
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
-	$(QEMU) -m 512M -cpu $(CPU_FLAGS) -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
+	$(QEMU) -m 512M -cpu $(CPU_FLAGS) -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -audiodev none,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
 
 gui: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
-	$(QEMU) -accel tcg,thread=multi -M pc,vmport=on -m 512M -cpu $(CPU_FLAGS) -smp 2 -vga std -global VGA.refresh_rate=120 -display cocoa,show-cursor=off -kernel build/os.elf -append ui -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
+	$(QEMU) -accel tcg,thread=multi -M pc,vmport=on -m 512M -cpu $(CPU_FLAGS) -smp 2 -vga std -global VGA.refresh_rate=120 -display cocoa,show-cursor=off -kernel build/os.elf -append ui -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
 
 gui-console: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
-	$(QEMU) -accel tcg,thread=multi -M pc,vmport=on -m 512M -cpu $(CPU_FLAGS) -smp 2 -vga std -global VGA.refresh_rate=120 -display cocoa,show-cursor=off -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
+	$(QEMU) -accel tcg,thread=multi -M pc,vmport=on -m 512M -cpu $(CPU_FLAGS) -smp 2 -vga std -global VGA.refresh_rate=120 -display cocoa,show-cursor=off -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
 
 verify: build/os.elf build/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_qemu.py
 
 clean:
 	rm -rf build
+
+# Embedded XuOS boot image for the ESP32-P4 rev 3.x. Run in an ESP-IDF
+# toolchain environment so riscv32-esp-elf-gcc and python -m esptool are available.
+ESP32P4_CC ?= riscv32-esp-elf-gcc
+ESP32P4_OBJCOPY ?= riscv32-esp-elf-objcopy
+ESP32P4_FLAGS := -march=rv32imafc_zicsr_zifencei -mabi=ilp32f
+ESP32P4_PIE_FLAGS := -march=rv32imafcb_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv -mabi=ilp32f
+XUMOS_ROOT ?= $(abspath ../xumos)
+ESP32P4_XU_SRCS := $(filter-out arch/esp32p4/shell_p4.xu arch/esp32p4/fb_p4.xu,$(wildcard arch/esp32p4/*.xu))
+EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(wildcard xkernel/*.xu) drivers/mod.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu
+XUMOS_XU_SRCS := $(wildcard $(XUMOS_ROOT)/shell/*.xu) $(wildcard $(XUMOS_ROOT)/xu/*.xu)
+XUOS_LATTICE_XU_SRC := $(XUMOS_ROOT)/components/xuos_lattice/xuos_lattice_gfx.xu
+
+.PHONY: esp32p4 esp32p4-objs esp32p4-flash
+ESP32P4_OBJS := build/esp32p4/boot_s.o build/esp32p4/pie_fast_s.o build/esp32p4/p4_assets_s.o build/esp32p4/xuos_lattice_span_s.o build/esp32p4/xex_entry_s.o build/esp32p4/kernel.o build/esp32p4/xumos_app.o build/esp32p4/xuos_lattice_xu.o
+esp32p4-objs: $(ESP32P4_OBJS)
+esp32p4: build/esp32p4/xuos.bin
+
+ESP32P4_PORT ?= /dev/cu.usbmodem21201
+
+esp32p4-flash: build/esp32p4/xuos.bin
+	$(PYTHON) -m esptool --chip esp32p4 -p $(ESP32P4_PORT) -b 460800 --before default-reset --after hard-reset write-flash 0x10000 $<
+
+build/esp32p4:
+	mkdir -p $@
+
+build/esp32p4/kernel_raw.o: $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/esp32p4
+	$(XU) build --profile=freestanding --target esp32p4 --allow-int64-pairs --emit-obj -o $@ $(filter %.xu,$^)
+
+build/esp32p4/kernel.o: build/esp32p4/kernel_raw.o arch/esp32p4/exports.syms
+	$(ESP32P4_OBJCOPY) --redefine-syms=arch/esp32p4/exports.syms $< $@
+
+$(XUMOS_ROOT)/build/canvas.xex: $(XUMOS_ROOT)/apps/canvas/app_canvas.xu $(XUMOS_ROOT)/apps/canvas/entry.xu $(XUMOS_ROOT)/apps/canvas/host.xu $(XUMOS_ROOT)/apps/canvas/entry.S $(XUMOS_ROOT)/apps/canvas/rv32.ld $(XUMOS_ROOT)/main/xumos_canvas_abi.h $(XUMOS_ROOT)/main/xumos_canvas_imports.def $(XUMOS_ROOT)/shell/gfx.xu $(XUMOS_ROOT)/shell/gesture.xu $(XUMOS_ROOT)/shell/theme.xu | build/esp32p4
+	mkdir -p $(XUMOS_ROOT)/build build/esp32p4/canvas_xu_stage
+	rm -rf build/esp32p4/canvas_xu_stage/*
+	cp $(XUMOS_ROOT)/apps/canvas/app_canvas.xu $(XUMOS_ROOT)/apps/canvas/entry.xu $(XUMOS_ROOT)/apps/canvas/host.xu $(XUMOS_ROOT)/shell/gfx.xu $(XUMOS_ROOT)/shell/gesture.xu $(XUMOS_ROOT)/shell/theme.xu build/esp32p4/canvas_xu_stage/
+	$(XU) build --target esp32p4 --allow-int64-pairs --emit-obj -o $(XUMOS_ROOT)/build/canvas.o build/esp32p4/canvas_xu_stage/*.xu
+	$(ESP32P4_CC) -march=rv32imafc_zicsr_zifencei -mabi=ilp32f -mno-relax -nostdlib -Wl,--emit-relocs,--no-relax -Wl,-T,"$(XUMOS_ROOT)/apps/canvas/rv32.ld" -I"$(XUMOS_ROOT)/main" "$(XUMOS_ROOT)/apps/canvas/entry.S" "$(XUMOS_ROOT)/build/canvas.o" -o "$(XUMOS_ROOT)/build/canvas.elf"
+	XUMOS_ROOT="$(XUMOS_ROOT)" $(PYTHON) "$(XUMOS_ROOT)/tools/pack_xex.py" --abi-header "$(XUMOS_ROOT)/main/xumos_canvas_abi.h" --abi-prefix XUMOS_CANVAS "$(XUMOS_ROOT)/build/canvas.elf" $@
+
+$(XUMOS_ROOT)/build/scrtest.xex: $(XUMOS_ROOT)/apps/scrtest/app_scrtest.xu $(XUMOS_ROOT)/apps/scrtest/entry.xu $(XUMOS_ROOT)/apps/scrtest/host.xu $(XUMOS_ROOT)/apps/scrtest/entry.S $(XUMOS_ROOT)/apps/scrtest/rv32.ld $(XUMOS_ROOT)/main/xumos_scrtest_abi.h $(XUMOS_ROOT)/main/xumos_scrtest_imports.def $(XUMOS_ROOT)/shell/gfx.xu $(XUMOS_ROOT)/shell/gesture.xu $(XUMOS_ROOT)/shell/theme.xu | build/esp32p4
+	mkdir -p $(XUMOS_ROOT)/build build/esp32p4/scrtest_xu_stage
+	rm -rf build/esp32p4/scrtest_xu_stage/*
+	cp $(XUMOS_ROOT)/apps/scrtest/app_scrtest.xu $(XUMOS_ROOT)/apps/scrtest/entry.xu $(XUMOS_ROOT)/apps/scrtest/host.xu $(XUMOS_ROOT)/shell/gfx.xu $(XUMOS_ROOT)/shell/gesture.xu $(XUMOS_ROOT)/shell/theme.xu build/esp32p4/scrtest_xu_stage/
+	$(XU) build --target esp32p4 --allow-int64-pairs --emit-obj -o $(XUMOS_ROOT)/build/scrtest.o build/esp32p4/scrtest_xu_stage/*.xu
+	$(ESP32P4_CC) -march=rv32imafc_zicsr_zifencei -mabi=ilp32f -mno-relax -nostdlib -Wl,--emit-relocs,--no-relax -Wl,-T,"$(XUMOS_ROOT)/apps/scrtest/rv32.ld" -I"$(XUMOS_ROOT)/main" "$(XUMOS_ROOT)/apps/scrtest/entry.S" "$(XUMOS_ROOT)/build/scrtest.o" -o "$(XUMOS_ROOT)/build/scrtest.elf"
+	XUMOS_ROOT="$(XUMOS_ROOT)" $(PYTHON) "$(XUMOS_ROOT)/tools/pack_xex.py" --abi-header "$(XUMOS_ROOT)/main/xumos_scrtest_abi.h" --abi-prefix XUMOS_SCRTEST "$(XUMOS_ROOT)/build/scrtest.elf" $@
+
+build/esp32p4/p4_assets.S: scripts/gen_p4_assets.py \
+		$(XUMOS_ROOT)/assets/font_zh.h \
+		$(XUMOS_ROOT)/components/xuos_lattice/xuos_lattice_font_mono.h \
+		$(XUMOS_ROOT)/main/xumos_prompt_imports.def \
+		$(XUMOS_ROOT)/main/xumos_vellum_imports.def \
+		$(XUMOS_ROOT)/main/xumos_canvas_imports.def \
+		$(XUMOS_ROOT)/main/xumos_scrtest_imports.def \
+		$(XUMOS_ROOT)/build/canvas.xex \
+		$(XUMOS_ROOT)/build/scrtest.xex | build/esp32p4
+	$(PYTHON) scripts/gen_p4_assets.py --xumos-root "$(XUMOS_ROOT)" --canvas-xex "$(XUMOS_ROOT)/build/canvas.xex" --scrtest-xex "$(XUMOS_ROOT)/build/scrtest.xex" --out $@
+
+build/esp32p4/p4_assets_s.o: build/esp32p4/p4_assets.S | build/esp32p4
+	$(ESP32P4_CC) $(ESP32P4_FLAGS) -c $< -o $@
+
+build/esp32p4/xumos_app_raw.o: $(XUMOS_XU_SRCS) $(wildcard $(XU)) | build/esp32p4
+	rm -rf build/esp32p4/xumos_xu_stage && mkdir -p build/esp32p4/xumos_xu_stage
+	cp $(XUMOS_XU_SRCS) build/esp32p4/xumos_xu_stage/
+	$(XU) build --target esp32p4 --allow-int64-pairs --emit-obj -o $@ build/esp32p4/xumos_xu_stage/*.xu
+
+build/esp32p4/xumos_app.o: build/esp32p4/xumos_app_raw.o
+	$(ESP32P4_OBJCOPY) \
+		--redefine-sym xu_rt_init=xumos_app_rt_init \
+		--redefine-sym xu_rt_init_sized=xumos_app_rt_init_sized \
+		--redefine-sym _rt_bare_heap_live=_xumos_app_bare_heap_live \
+		--redefine-sym _rt_bare_heap_peak=_xumos_app_bare_heap_peak \
+		--redefine-sym _rt_bare_heap_allocs=_xumos_app_bare_heap_allocs \
+		--redefine-sym _rt_bare_heap_frees=_xumos_app_bare_heap_frees \
+		--redefine-sym _rt_bare_heap_error=_xumos_app_bare_heap_error \
+		$< $@
+
+build/esp32p4/xuos_lattice_raw.o: $(XUOS_LATTICE_XU_SRC) $(wildcard $(XU)) | build/esp32p4
+	$(XU) build --profile=freestanding --target esp32p4 --allow-int64-pairs --emit-obj -o $@ $<
+
+build/esp32p4/xuos_lattice_xu.o: build/esp32p4/xuos_lattice_raw.o
+	$(ESP32P4_OBJCOPY) \
+		--redefine-sym xu_rt_init=xuos_lat_rt_init \
+		--redefine-sym xu_rt_init_sized=xuos_lat_rt_init_sized \
+		--redefine-sym _rt_bare_heap_live=_xuos_lat_bare_heap_live \
+		--redefine-sym _rt_bare_heap_peak=_xuos_lat_bare_heap_peak \
+		--redefine-sym _rt_bare_heap_allocs=_xuos_lat_bare_heap_allocs \
+		--redefine-sym _rt_bare_heap_frees=_xuos_lat_bare_heap_frees \
+		--redefine-sym _rt_bare_heap_error=_xuos_lat_bare_heap_error \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_begin_frame=xuos_lattice_begin_frame \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_present_rows=xuos_lattice_present_rows \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_set_backlight=xuos_lattice_set_backlight \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_blur_rect=xuos_lattice_blur_rect \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_fill_rrect=xuos_lattice_fill_rrect \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_stroke_rrect=xuos_lattice_stroke_rrect \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_set_grad_opts=xuos_lattice_set_grad_opts \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_fill_grad=xuos_lattice_fill_grad \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_drop_shadow=xuos_lattice_drop_shadow \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_fill_circle=xuos_lattice_fill_circle \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_draw_xu_logo=xuos_lattice_draw_xu_logo \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_draw_icon=xuos_lattice_draw_icon \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_draw_text=xuos_lattice_draw_text \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_text_width=xuos_lattice_text_width \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_set_global_alpha=xuos_lattice_set_global_alpha \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_set_clip=xuos_lattice_set_clip \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_capture_snapshot=xuos_lattice_capture_snapshot \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_restore_snapshot=xuos_lattice_restore_snapshot \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_restore_snapshot_rows=xuos_lattice_restore_snapshot_rows \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_restore_wp_rows=xuos_lattice_restore_wp_rows \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_invalidate_snapshot=xuos_lattice_invalidate_snapshot \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_set_blur_from_wp=xuos_lattice_set_blur_from_wp \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_surface_begin=xuos_lattice_surface_begin \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_surface_end=xuos_lattice_surface_end \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_surface_blit=xuos_lattice_surface_blit \
+		--redefine-sym _rom_cb_xu_main_xuos_lattice_draw_line=xuos_lattice_draw_line \
+		$< $@
+
+build/esp32p4/boot_s.o: arch/esp32p4/boot.S | build/esp32p4
+	$(ESP32P4_CC) $(ESP32P4_FLAGS) -c $< -o $@
+
+build/esp32p4/pie_fast_s.o: arch/esp32p4/pie_fast.S | build/esp32p4
+	$(ESP32P4_CC) $(ESP32P4_PIE_FLAGS) -c $< -o $@
+
+build/esp32p4/xuos_lattice_span_s.o: $(XUMOS_ROOT)/components/xuos_lattice/xuos_lattice_span_rv32.S | build/esp32p4
+	$(ESP32P4_CC) $(ESP32P4_PIE_FLAGS) -c $< -o $@
+
+build/esp32p4/xex_entry_s.o: $(XUMOS_ROOT)/xu/xex_entry.S | build/esp32p4
+	$(ESP32P4_CC) $(ESP32P4_FLAGS) -c $< -o $@
+
+build/esp32p4/xuos.elf: $(ESP32P4_OBJS) arch/esp32p4/linker.ld
+	$(ESP32P4_CC) $(ESP32P4_FLAGS) -nostdlib -Wl,-T,arch/esp32p4/linker.ld \
+		-Wl,-T,"$(IDF_PATH)/components/esp_rom/esp32p4/ld/esp32p4.rom.ld" \
+		-Wl,-T,"$(IDF_PATH)/components/soc/esp32p4/ld/esp32p4.peripherals.ld" \
+		$(filter %.o,$^) -o $@
+
+build/esp32p4/xuos.bin: build/esp32p4/xuos.elf
+	$(PYTHON) -m esptool --chip esp32p4 elf2image --flash-mode dio --flash-freq 80m --flash-size 16MB \
+		--min-rev-full 300 --max-rev-full 399 --flash-mmu-page-size 64KB --elf-sha256-offset 0xb0 -o $@ $<
+
+.PHONY: verify-embedded
+verify-embedded: build/qemu32/rv32.elf build/qemu32/thumb.elf
+	$(PYTHON) scripts/verify_embedded.py
+
+build/qemu32:
+	mkdir -p $@
+
+build/qemu32/app_rv32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) | build/qemu32
+	$(XU) build --target=xuos-rv32 --allow-int64-pairs apps/embedded_xex/main.xu -o $@
+
+build/qemu32/app_arm32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) | build/qemu32
+	$(XU) build --target=xuos-arm32 --allow-int64-pairs apps/embedded_xex/main.xu -o $@
+
+build/qemu32/gen_xex_rv32.xu: build/qemu32/app_rv32.xex scripts/embed_xex32.py | build/qemu32
+	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_rv32.xex $@ '$$riscv32'
+
+build/qemu32/gen_xex_thumb.xu: build/qemu32/app_arm32.xex scripts/embed_xex32.py | build/qemu32
+	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_arm32.xex $@ '$$thumb'
+
+QEMU32_XEX_SRCS := arch/qemu32/xex_runner.xu arch/qemu32/xex_exec_rv32.xu arch/qemu32/xex_exec_thumb.xu
+
+build/qemu32/rv32.elf: arch/qemu32/main.xu $(QEMU32_XEX_SRCS) build/qemu32/gen_xex_rv32.xu $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/qemu32
+	$(XU) build --profile=freestanding --target riscv32imac-none --allow-int64-pairs -o $@ $(filter %.xu,$^)
+
+build/qemu32/thumb.elf: arch/qemu32/main.xu $(QEMU32_XEX_SRCS) build/qemu32/gen_xex_thumb.xu $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/qemu32
+	$(XU) build --profile=freestanding --target thumbv7em-none --allow-int64-pairs -o $@ $(filter %.xu,$^)
+
+QEMU_AARCH64 ?= qemu-system-aarch64
+ARM64_ACCEL ?= $(shell if [ "$$(uname -s)-$$(uname -m)" = "Darwin-arm64" ]; then echo "-accel hvf -cpu host"; else echo "-accel tcg,thread=multi -cpu max"; fi)
+
+.PHONY: arm64 verify-arm64 check-arm64 qemu-arm64 gui-arm64
+
+arm64: build/arm64/arm64.elf build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img
+
+build/arm64:
+	mkdir -p $@
+
+build/arm64/app_arm64.xex: apps/arm64_xex/main.xu $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/arm64_xex/main.xu -o $@
+
+build/arm64/xucore_native_arm64.xex: apps/native/main.xu apps/native/sys_arm64.xu $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/native/main.xu apps/native/sys_arm64.xu -o $@
+
+build/arm64/xuos_hosted_arm64.xex: apps/hosted/main.xu $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/hosted/main.xu -o $@
+
+build/arm64/xudesktop_arm64.xex: $(DESKTOP_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/desktop -o $@
+
+build/arm64/xubrowser_arm64.xex: $(BROWSER_SRCS) $(wildcard $(XU)) | build/arm64
+	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
+	$(XU) build --target=xuos-arm64 $(BROWSER_DIR) -o $@
+
+build/arm64/xuscope_arm64.xex: $(SCOPE_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/scope -o $@
+
+build/arm64/xuforge_arm64.xex: $(FORGE_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/forge -o $@
+
+build/arm64/xuprompt_arm64.xex: $(PROMPT_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/prompt -o $@
+
+build/arm64/xufolio_arm64.xex: $(FOLIO_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/folio -o $@
+
+build/arm64/xuatelier_arm64.xex: $(ATELIER_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/atelier -o $@
+
+build/arm64/xuhallmark_arm64.xex: $(HALLMARK_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/hallmark -o $@
+
+ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex build/arm64/xubrowser_arm64.xex build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex
+
+build/arm64/disk.img: $(ARM64_XEX_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
+		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
+		/apps/XuNative.xapp/manifest.xun=apps/native/manifest.xun \
+		/apps/XuNative.xapp/bin/main-arm64.xex=build/arm64/xucore_native_arm64.xex \
+		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
+		/apps/XuHosted.xapp/bin/main-arm64.xex=build/arm64/xuos_hosted_arm64.xex \
+		/apps/XuBrowser.xapp/manifest.xun=$(BROWSER_MANIFEST) \
+		/apps/XuBrowser.xapp/bin/main-arm64.xex=build/arm64/xubrowser_arm64.xex \
+		/apps/XuScope.xapp/manifest.xun=apps/scope/manifest.xun \
+		/apps/XuScope.xapp/bin/main-arm64.xex=build/arm64/xuscope_arm64.xex \
+		/apps/XuForge.xapp/manifest.xun=apps/forge/manifest.xun \
+		/apps/XuForge.xapp/bin/main-arm64.xex=build/arm64/xuforge_arm64.xex \
+		/apps/XuPrompt.xapp/manifest.xun=apps/prompt/manifest.xun \
+		/apps/XuPrompt.xapp/bin/main-arm64.xex=build/arm64/xuprompt_arm64.xex \
+		/apps/XuFolio.xapp/manifest.xun=apps/folio/manifest.xun \
+		/apps/XuFolio.xapp/bin/main-arm64.xex=build/arm64/xufolio_arm64.xex \
+		/apps/XuAtelier.xapp/manifest.xun=apps/atelier/manifest.xun \
+		/apps/XuAtelier.xapp/bin/main-arm64.xex=build/arm64/xuatelier_arm64.xex \
+		/apps/XuHallmark.xapp/manifest.xun=apps/hallmark/manifest.xun \
+		/apps/XuHallmark.xapp/bin/main-arm64.xex=build/arm64/xuhallmark_arm64.xex \
+		/apps/XuDesktop.xapp/manifest.xun=apps/desktop/manifest.xun \
+		/apps/XuDesktop.xapp/bin/main-arm64.xex=build/arm64/xudesktop_arm64.xex \
+		/etc/font.ttf=assets/font.ttf \
+		/etc/mono.ttf=assets/mono.ttf \
+		/etc/cjk.ttf=assets/cjk.ttf \
+		/etc/icons.ttf=assets/icons.ttf
+
+build/arm64/gen_xex_arm64.xu: build/arm64/app_arm64.xex scripts/embed_xex32.py | build/arm64
+	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64'
+
+ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu hal/fs/fs.xu drivers/net/virtio_net.xu hal/net/dhcp_dns.xu hal/net/http_client.xu hal/net/socket.xu $(wildcard xkernel/*.xu) drivers/mod.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
+ARM64_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/xex_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/shell_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
+
+build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --profile=freestanding --target=arm64-none -o $@ $(filter %.xu,$^)
+
+build/arm64/arm64.img: build/arm64/arm64.elf scripts/mkarm64img.py | build/arm64
+	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64.elf $@
+
+check-arm64: build/arm64/gen_xex_arm64.xu
+	$(XU) check --target=arm64-none $(ARM64_XU_SRCS)
+	$(XU) check --target=xuos-arm64 apps/arm64_xex/main.xu
+	$(XU) check --target=xuos-arm64 apps/native/main.xu apps/native/sys_arm64.xu
+	$(XU) check --target=xuos-arm64 apps/hosted/main.xu
+	$(XU) check --target=xuos-arm64 apps/desktop
+	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
+	$(XU) check --target=xuos-arm64 $(BROWSER_DIR)
+	$(XU) check --target=xuos-arm64 apps/scope
+	$(XU) check --target=xuos-arm64 apps/forge
+	$(XU) check --target=xuos-arm64 apps/prompt
+	$(XU) check --target=xuos-arm64 apps/folio
+	$(XU) check --target=xuos-arm64 apps/atelier
+	$(XU) check --target=xuos-arm64 apps/hallmark
+
+qemu-arm64: build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img
+	$(QEMU_AARCH64) $(ARM64_ACCEL) -M virt -global virtio-mmio.force-legacy=false -m 512M -smp 2 -kernel build/arm64/arm64.img -append shell -drive file=build/arm64/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=hd1 -device virtio-blk-device,drive=hd1 -drive file=build/sata.img,if=none,format=raw,id=hd2 -device virtio-blk-device,drive=hd2 -device virtio-rng-device -netdev user,id=n0 -device virtio-net-device,netdev=n0 -serial stdio -display none -monitor none -no-reboot
+
+gui-arm64: build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img
+	$(QEMU_AARCH64) $(ARM64_ACCEL) -M virt -global virtio-mmio.force-legacy=false -m 512M -smp 2 -kernel build/arm64/arm64.img -append ui -drive file=build/arm64/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=hd1 -device virtio-blk-device,drive=hd1 -drive file=build/sata.img,if=none,format=raw,id=hd2 -device virtio-blk-device,drive=hd2 -device virtio-gpu-device,xres=1280,yres=800 -device virtio-keyboard-device -device virtio-tablet-device -device virtio-rng-device -netdev user,id=n0 -device virtio-net-device,netdev=n0 -display cocoa,show-cursor=off -serial stdio -monitor none -no-reboot
+
+verify-arm64: build/arm64/arm64.elf build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img $(ARM64_XEX_BINS)
+	$(PYTHON) scripts/verify_arm64.py
+

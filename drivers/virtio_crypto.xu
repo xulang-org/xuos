@@ -1,0 +1,367 @@
+@xuos/drivers
+
+$freestanding
+
+// ===== v0.48.0 Pillar 4A: VirtIO 1.2 Crypto Accelerator Controller (VIRTIO_ID_CRYPTO = 20) =====
+// Freestanding, zero-heap, architecture-independent VirtIO 1.2 Section 5.9 cryptographic
+// accelerator state machine:
+//   - 4 VirtIO-Crypto device instances x 16 hardware key sessions (AEAD / HASH / MAC),
+//   - Separate controlq (session lifecycle) & dataq (cipher/digest requests) ring accounting,
+//   - Fail-closed rejection of unauthenticated raw block ciphers (AEAD/HASH/MAC only),
+//   - Monotonic 64-bit nonce anti-replay guard on AEAD seal requests,
+//   - Strict zeroization of all 256-bit session key words & generation bump on DESTROY_SESSION.
+
+pub const VIRTIO_ID_CRYPTO = u16(20)
+pub const VIRTIO_CRYPTO_MAX_INSTANCES = 4
+pub const VIRTIO_CRYPTO_MAX_SESSIONS = 16
+
+pub const VCRYPTO_SVC_CIPHER_UNAUTH = u8(0)
+pub const VCRYPTO_SVC_HASH = u8(1)
+pub const VCRYPTO_SVC_MAC = u8(2)
+pub const VCRYPTO_SVC_AEAD = u8(3)
+
+pub const VCRYPTO_ALGO_ASCON_AEAD128 = u16(1)
+pub const VCRYPTO_ALGO_AES_GCM = u16(2)
+pub const VCRYPTO_ALGO_CHACHA20_POLY1305 = u16(3)
+pub const VCRYPTO_ALGO_ASCON_HASH256 = u16(16)
+pub const VCRYPTO_ALGO_ASCON_XOF128 = u16(17)
+pub const VCRYPTO_ALGO_SIPHASH24 = u16(32)
+pub const VCRYPTO_ALGO_KMAC128 = u16(33)
+
+pub struct VirtioCryptoSession {
+    pub active bool
+    pub svc u8
+    pub key_len_bytes u8
+    pub tag_len_bytes u8
+    pub algo u16
+    pub session_gen u16
+    pub session_id u32
+    pub key_words [8]u32
+    pub last_nonce_seq u64
+    pub processed_ops u32
+}
+
+pub struct VirtioCryptoInstance {
+    pub active bool
+    pub max_dataqueues u8
+    pub pad0 u16
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub next_gen u16
+    pub pad1 u16
+    pub controlq_ops u32
+    pub dataq_ops u32
+    pub zeroized_sessions u32
+    pub replay_drops u32
+    pub auth_fail_drops u32
+    pub dataq_bytes u64
+    pub sessions [16]VirtioCryptoSession
+}
+
+pub struct VirtioCryptoTable {
+    pub instances [4]VirtioCryptoInstance
+    pub active_count int
+}
+
+fn vcrypto_session_reset(sess $&VirtioCryptoSession) {
+    sess.active = false
+    sess.svc = u8(0)
+    sess.key_len_bytes = u8(0)
+    sess.tag_len_bytes = u8(0)
+    sess.algo = u16(0)
+    sess.session_gen = u16(0)
+    sess.session_id = u32(0)
+    for k in 0:8 {
+        sess.key_words[k] = u32(0)
+    }
+    sess.last_nonce_seq = u64(0)
+    sess.processed_ops = u32(0)
+}
+
+fn vcrypto_inst_init(inst $&VirtioCryptoInstance, active bool, drv_id u16, max_dataqueues u8) {
+    inst.active = active
+    inst.max_dataqueues = max_dataqueues
+    inst.pad0 = u16(0)
+    inst.drv_id = drv_id
+    inst.virtio_dev_id = VIRTIO_ID_CRYPTO
+    inst.next_gen = u16(1)
+    inst.pad1 = u16(0)
+    inst.controlq_ops = u32(0)
+    inst.dataq_ops = u32(0)
+    inst.zeroized_sessions = u32(0)
+    inst.replay_drops = u32(0)
+    inst.auth_fail_drops = u32(0)
+    inst.dataq_bytes = u64(0)
+    for s in 0:VIRTIO_CRYPTO_MAX_SESSIONS {
+        vcrypto_session_reset($&inst.sessions[s])
+    }
+}
+
+pub fn virtio_crypto_table_init(tbl $&VirtioCryptoTable) {
+    tbl.active_count = 0
+    for i in 0:VIRTIO_CRYPTO_MAX_INSTANCES {
+        vcrypto_inst_init($&tbl.instances[i], false, u16(0), u8(0))
+    }
+}
+
+pub fn virtio_crypto_register(tbl $&VirtioCryptoTable, drv_id u16, max_dataqueues u8) int {
+    if drv_id == u16(0) || max_dataqueues == u8(0) || max_dataqueues > u8(8) {
+        << -1
+    }
+    for i in 0:VIRTIO_CRYPTO_MAX_INSTANCES {
+        if tbl.instances[i].active && tbl.instances[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_CRYPTO_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            vcrypto_inst_init($&tbl.instances[i], true, drv_id, max_dataqueues)
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+fn vcrypto_valid_algo_params(svc u8, algo u16, key_len u8, tag_len u8) bool {
+    // Fail-closed: reject raw unauthenticated block/stream cipher service
+    if svc == VCRYPTO_SVC_CIPHER_UNAUTH {
+        << false
+    }
+    if svc == VCRYPTO_SVC_AEAD {
+        if tag_len < u8(12) || tag_len > u8(16) {
+            << false
+        }
+        if algo == VCRYPTO_ALGO_ASCON_AEAD128 {
+            << key_len == u8(16) && tag_len == u8(16)
+        }
+        if algo == VCRYPTO_ALGO_AES_GCM {
+            << key_len == u8(16) || key_len == u8(32)
+        }
+        if algo == VCRYPTO_ALGO_CHACHA20_POLY1305 {
+            << key_len == u8(32) && tag_len == u8(16)
+        }
+        << false
+    }
+    if svc == VCRYPTO_SVC_HASH {
+        if key_len != u8(0) {
+            << false
+        }
+        if algo == VCRYPTO_ALGO_ASCON_HASH256 {
+            << tag_len == u8(32)
+        }
+        if algo == VCRYPTO_ALGO_ASCON_XOF128 {
+            << tag_len >= u8(16) && tag_len <= u8(64)
+        }
+        << false
+    }
+    if svc == VCRYPTO_SVC_MAC {
+        if algo == VCRYPTO_ALGO_SIPHASH24 {
+            << key_len == u8(16) && (tag_len == u8(8) || tag_len == u8(16))
+        }
+        if algo == VCRYPTO_ALGO_KMAC128 {
+            << key_len >= u8(16) && key_len <= u8(32) && tag_len >= u8(16) && tag_len <= u8(32)
+        }
+        << false
+    }
+    << false
+}
+
+pub fn virtio_crypto_create_session(tbl $&VirtioCryptoTable, idx int, svc u8, algo u16, key_len u8, tag_len u8, k0 u32, k1 u32, k2 u32, k3 u32, out_session_id $&u32) bool {
+    *out_session_id = u32(0)
+    if idx < 0 || idx >= VIRTIO_CRYPTO_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if !vcrypto_valid_algo_params(svc, algo, key_len, tag_len) {
+        tbl.instances[idx].auth_fail_drops = tbl.instances[idx].auth_fail_drops + u32(1)
+        << false
+    }
+    for s in 0:VIRTIO_CRYPTO_MAX_SESSIONS {
+        if !tbl.instances[idx].sessions[s].active {
+            gen := tbl.instances[idx].next_gen
+            tbl.instances[idx].next_gen = gen + u16(1)
+            if tbl.instances[idx].next_gen == u16(0) {
+                tbl.instances[idx].next_gen = u16(1)
+            }
+            sid := (u32(gen) << u32(16)) | u32(s + 1)
+            tbl.instances[idx].sessions[s].active = true
+            tbl.instances[idx].sessions[s].svc = svc
+            tbl.instances[idx].sessions[s].algo = algo
+            tbl.instances[idx].sessions[s].key_len_bytes = key_len
+            tbl.instances[idx].sessions[s].tag_len_bytes = tag_len
+            tbl.instances[idx].sessions[s].session_gen = gen
+            tbl.instances[idx].sessions[s].session_id = sid
+            tbl.instances[idx].sessions[s].key_words[0] = k0
+            tbl.instances[idx].sessions[s].key_words[1] = k1
+            tbl.instances[idx].sessions[s].key_words[2] = k2
+            tbl.instances[idx].sessions[s].key_words[3] = k3
+            for kw in 4:8 {
+                tbl.instances[idx].sessions[s].key_words[kw] = u32(0)
+            }
+            tbl.instances[idx].sessions[s].last_nonce_seq = u64(0)
+            tbl.instances[idx].sessions[s].processed_ops = u32(0)
+            tbl.instances[idx].controlq_ops = tbl.instances[idx].controlq_ops + u32(1)
+            *out_session_id = sid
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_crypto_destroy_session(tbl $&VirtioCryptoTable, idx int, session_id u32) bool {
+    if idx < 0 || idx >= VIRTIO_CRYPTO_MAX_INSTANCES || !tbl.instances[idx].active || session_id == u32(0) {
+        << false
+    }
+    for s in 0:VIRTIO_CRYPTO_MAX_SESSIONS {
+        if tbl.instances[idx].sessions[s].active && tbl.instances[idx].sessions[s].session_id == session_id {
+            // Strict hardware key-slot zeroization before releasing slot
+            for kw in 0:8 {
+                tbl.instances[idx].sessions[s].key_words[kw] = u32(0)
+            }
+            tbl.instances[idx].sessions[s].active = false
+            tbl.instances[idx].sessions[s].session_id = u32(0)
+            tbl.instances[idx].sessions[s].session_gen = u16(0)
+            tbl.instances[idx].sessions[s].last_nonce_seq = u64(0)
+            tbl.instances[idx].controlq_ops = tbl.instances[idx].controlq_ops + u32(1)
+            tbl.instances[idx].zeroized_sessions = tbl.instances[idx].zeroized_sessions + u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_crypto_submit_dataq(tbl $&VirtioCryptoTable, idx int, session_id u32, is_seal bool, nonce_seq u64, payload_bytes u32, aad_bytes u32, tag_verified bool) bool {
+    if idx < 0 || idx >= VIRTIO_CRYPTO_MAX_INSTANCES || !tbl.instances[idx].active || session_id == u32(0) {
+        << false
+    }
+    if payload_bytes > u32(16777216) || aad_bytes > u32(65536) {
+        << false
+    }
+    for s in 0:VIRTIO_CRYPTO_MAX_SESSIONS {
+        if tbl.instances[idx].sessions[s].active && tbl.instances[idx].sessions[s].session_id == session_id {
+            svc := tbl.instances[idx].sessions[s].svc
+            if svc == VCRYPTO_SVC_AEAD {
+                if is_seal {
+                    if nonce_seq <= tbl.instances[idx].sessions[s].last_nonce_seq {
+                        tbl.instances[idx].replay_drops = tbl.instances[idx].replay_drops + u32(1)
+                        << false
+                    }
+                    tbl.instances[idx].sessions[s].last_nonce_seq = nonce_seq
+                } else if !tag_verified {
+                    tbl.instances[idx].auth_fail_drops = tbl.instances[idx].auth_fail_drops + u32(1)
+                    << false
+                }
+            } else if !tag_verified && !is_seal {
+                tbl.instances[idx].auth_fail_drops = tbl.instances[idx].auth_fail_drops + u32(1)
+                << false
+            }
+            tbl.instances[idx].sessions[s].processed_ops = tbl.instances[idx].sessions[s].processed_ops + u32(1)
+            tbl.instances[idx].dataq_ops = tbl.instances[idx].dataq_ops + u32(1)
+            tbl.instances[idx].dataq_bytes = tbl.instances[idx].dataq_bytes + u64(payload_bytes) + u64(aad_bytes)
+            << true
+        }
+    }
+    << false
+}
+
+static $g_vcrypto_table VirtioCryptoTable
+static $g_vcrypto_inited bool = false
+
+fn ensure_global_virtio_crypto() {
+    unsafe {
+        if !g_vcrypto_inited {
+            virtio_crypto_table_init($&g_vcrypto_table)
+            g_vcrypto_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_crypto_register(drv_id u16, max_dataqueues u8) int {
+    ensure_global_virtio_crypto()
+    $idx := -1
+    unsafe {
+        idx = virtio_crypto_register($&g_vcrypto_table, drv_id, max_dataqueues)
+    }
+    << idx
+}
+
+pub fn global_virtio_crypto_open_aead_session(idx int, k0 u32, k1 u32, k2 u32, k3 u32) u32 {
+    ensure_global_virtio_crypto()
+    $sid := u32(0)
+    unsafe {
+        _ := virtio_crypto_create_session($&g_vcrypto_table, idx, VCRYPTO_SVC_AEAD, VCRYPTO_ALGO_ASCON_AEAD128, u8(16), u8(16), k0, k1, k2, k3, $&sid)
+    }
+    << sid
+}
+
+pub fn global_virtio_crypto_active_instances() int {
+    ensure_global_virtio_crypto()
+    $n := 0
+    unsafe {
+        n = g_vcrypto_table.active_count
+    }
+    << n
+}
+
+static $g_vcrypto_st VirtioCryptoTable
+
+pub fn virtio_crypto_self_test() bool {
+    $ok := false
+    unsafe {
+        virtio_crypto_table_init($&g_vcrypto_st)
+        ok = virtio_crypto_self_test_on($&g_vcrypto_st)
+    }
+    << ok
+}
+
+fn virtio_crypto_self_test_on(tbl $&VirtioCryptoTable) bool {
+    if virtio_crypto_register(tbl, u16(0), u8(2)) >= 0 ||
+       virtio_crypto_register(tbl, u16(41), u8(0)) >= 0 ||
+       virtio_crypto_register(tbl, u16(41), u8(9)) >= 0 {
+        << false
+    }
+    ci := virtio_crypto_register(tbl, u16(41), u8(4))
+    if ci != 0 || virtio_crypto_register(tbl, u16(41), u8(4)) >= 0 {
+        << false
+    }
+    $sid_bad := u32(0)
+    // Unauthenticated raw cipher service or wrong Ascon key size MUST fail closed
+    if virtio_crypto_create_session(tbl, ci, VCRYPTO_SVC_CIPHER_UNAUTH, VCRYPTO_ALGO_ASCON_AEAD128, u8(16), u8(16), u32(1), u32(2), u32(3), u32(4), $&sid_bad) ||
+       virtio_crypto_create_session(tbl, ci, VCRYPTO_SVC_AEAD, VCRYPTO_ALGO_ASCON_AEAD128, u8(24), u8(16), u32(1), u32(2), u32(3), u32(4), $&sid_bad) ||
+       tbl.instances[ci].auth_fail_drops != u32(2) {
+        << false
+    }
+    $sid_aead := u32(0)
+    $sid_hash := u32(0)
+    if !virtio_crypto_create_session(tbl, ci, VCRYPTO_SVC_AEAD, VCRYPTO_ALGO_ASCON_AEAD128, u8(16), u8(16), u32(0x03020100), u32(0x07060504), u32(0x0b0a0908), u32(0x0f0e0d0c), $&sid_aead) ||
+       !virtio_crypto_create_session(tbl, ci, VCRYPTO_SVC_HASH, VCRYPTO_ALGO_ASCON_HASH256, u8(0), u8(32), u32(0), u32(0), u32(0), u32(0), $&sid_hash) ||
+       sid_aead == u32(0) || sid_hash == u32(0) || sid_aead == sid_hash {
+        << false
+    }
+    // Monotonic AEAD nonce guard + fail-closed tag check on open
+    if !virtio_crypto_submit_dataq(tbl, ci, sid_aead, true, u64(10), u32(64), u32(16), true) ||
+       virtio_crypto_submit_dataq(tbl, ci, sid_aead, true, u64(10), u32(64), u32(16), true) ||
+       virtio_crypto_submit_dataq(tbl, ci, sid_aead, true, u64(9), u32(64), u32(16), true) ||
+       virtio_crypto_submit_dataq(tbl, ci, sid_aead, false, u64(10), u32(64), u32(16), false) ||
+       !virtio_crypto_submit_dataq(tbl, ci, sid_aead, false, u64(10), u32(64), u32(16), true) ||
+       !virtio_crypto_submit_dataq(tbl, ci, sid_hash, true, u64(0), u32(128), u32(0), true) {
+        << false
+    }
+    if tbl.instances[ci].replay_drops != u32(2) ||
+       tbl.instances[ci].auth_fail_drops != u32(3) ||
+       tbl.instances[ci].dataq_ops != u32(3) ||
+       tbl.instances[ci].dataq_bytes != u64(288) {
+        << false
+    }
+    // Destroy session MUST zeroize all key words and reject stale session ID reuse
+    if !virtio_crypto_destroy_session(tbl, ci, sid_aead) ||
+       virtio_crypto_destroy_session(tbl, ci, sid_aead) ||
+       virtio_crypto_submit_dataq(tbl, ci, sid_aead, true, u64(11), u32(32), u32(0), true) ||
+       tbl.instances[ci].sessions[0].key_words[0] != u32(0) ||
+       tbl.instances[ci].sessions[0].key_words[3] != u32(0) ||
+       tbl.instances[ci].zeroized_sessions != u32(1) ||
+       tbl.instances[ci].controlq_ops != u32(3) {
+        << false
+    }
+    << true
+}

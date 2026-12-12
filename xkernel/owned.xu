@@ -1,16 +1,21 @@
 @xuos/xkernel
 $freestanding
 
-// XuCore Zero-GC RAII Ownership Primitives:
+// XuCore Zero-GC RAII Ownership & Two-Tier Radix VMO Primitives:
 // - OwnedFrame: deterministic 4 KiB physical page frame with compile-time drop()
-// - Vmo: Virtual Memory Object owning refcounted physical pages with CoW cloning
+// - Vmo / VmoRef: Virtual Memory Object supporting inline <=16 pages (zero extra
+//   metadata frames on embedded MCUs) and 2-level radix leaf tables up to 2048 pages
+//   (8 MiB per VMO for zero-copy framebuffers/heaps), with strict Owned vs Ref split
 // - AddressSpace: deterministic 4-level user PML4 with automatic drop()
 
 #core/mem
 #core/sync
 
 pub const VMO_MAX = 64
-pub const VMO_MAX_PAGES = 16
+pub const VMO_INLINE_PAGES = 16
+pub const VMO_LEAF_ENTRIES = 512
+pub const VMO_INDIR_LEAVES = 4
+pub const VMO_MAX_PAGES = 2048
 
 // ===== OwnedFrame (Zero-GC RAII Physical Frame) =====
 
@@ -97,20 +102,45 @@ pub fn (a $&AddressSpace) drop() {
     }
 }
 
-// ===== Vmo (Virtual Memory Object with Refcounting & CoW Clone) =====
+// ===== Two-Tier Radix Vmo (Inline <=16 Pages + Indirect Radix Leaves <=2048 Pages) =====
 
 @repr("C")
 struct VmoSlot {
     active u8
-    pad0 u8
+    indir_count u8
+    cow_shared u8
+    pad_cow u8
     page_count u16
+    pad_pg u16
     refs u32
-    pages [VMO_MAX_PAGES]u64
+    pad_ref u32
+    // When indir_count == 0 (page_count <= 16): pages[0..page_count) hold data frame PAs.
+    // When indir_count > 0  (page_count > 16):  pages[0..indir_count) hold 4 KiB radix leaf frame PAs,
+    // each mapping 512 u64 data frame PAs (up to 4 * 512 = 2048 pages = 8 MiB).
+    pages [VMO_INLINE_PAGES]u64
 }
 
 static $g_vmo_lock sync.IrqSpinlock
 static $g_vmos [VMO_MAX]VmoSlot
 static $g_vmo_active_count u32 = u32(0)
+
+fn radix_leaf_get(leaf_pa u64, off_idx int) u64 {
+    if leaf_pa == u64(0) || off_idx < 0 || off_idx >= VMO_LEAF_ENTRIES {
+        << u64(0)
+    }
+    unsafe {
+        << *(usize(leaf_pa + u64(off_idx * 8)) as *raw u64)
+    }
+}
+
+fn radix_leaf_set(leaf_pa u64, off_idx int, pa u64) {
+    if leaf_pa == u64(0) || off_idx < 0 || off_idx >= VMO_LEAF_ENTRIES {
+        <<
+    }
+    unsafe {
+        *(usize(leaf_pa + u64(off_idx * 8)) as *raw u64) = pa
+    }
+}
 
 pub fn owned_subsystem_reset() {
     unsafe {
@@ -147,8 +177,9 @@ pub fn vmo_release_id(id u32) {
         <<
     }
     idx := int(id) - 1
-    $pages_to_free := [16]u64{}
+    $saved_slots := [16]u64{}
     $free_cnt := 0
+    $indir_cnt := 0
     unsafe {
         if true {
             _g := g_vmo_lock.acquire()
@@ -160,13 +191,16 @@ pub fn vmo_release_id(id u32) {
                 <<
             }
             free_cnt = int(g_vmos[idx].page_count)
+            indir_cnt = int(g_vmos[idx].indir_count)
             $i := 0
-            while i < free_cnt && i < VMO_MAX_PAGES {
-                pages_to_free[i] = g_vmos[idx].pages[i]
+            while i < VMO_INLINE_PAGES {
+                saved_slots[i] = g_vmos[idx].pages[i]
                 g_vmos[idx].pages[i] = u64(0)
                 i += 1
             }
             g_vmos[idx].active = u8(0)
+            g_vmos[idx].indir_count = u8(0)
+            g_vmos[idx].cow_shared = u8(0)
             g_vmos[idx].page_count = u16(0)
             g_vmos[idx].refs = u32(0)
             if g_vmo_active_count > u32(0) {
@@ -174,14 +208,385 @@ pub fn vmo_release_id(id u32) {
             }
         }
     }
-    $k := 0
-    while k < free_cnt {
-        if pages_to_free[k] != u64(0) {
-            hal_free_frame(pages_to_free[k])
+    if indir_cnt == 0 {
+        $k := 0
+        while k < free_cnt && k < VMO_INLINE_PAGES {
+            if saved_slots[k] != u64(0) {
+                hal_free_frame(saved_slots[k])
+            }
+            k += 1
         }
-        k += 1
+    } else {
+        $p := 0
+        while p < free_cnt {
+            leaf_idx := p >> 9
+            leaf_off := p & 511
+            if leaf_idx < indir_cnt && saved_slots[leaf_idx] != u64(0) {
+                pa := radix_leaf_get(saved_slots[leaf_idx], leaf_off)
+                if pa != u64(0) {
+                    hal_free_frame(pa)
+                }
+            }
+            p += 1
+        }
+        $li := 0
+        while li < indir_cnt && li < VMO_INDIR_LEAVES {
+            if saved_slots[li] != u64(0) {
+                hal_free_frame(saved_slots[li])
+            }
+            li += 1
+        }
     }
 }
+
+pub fn vmo_page_count_by_id(id u32) int {
+    if id == u32(0) || id > u32(VMO_MAX) {
+        << 0
+    }
+    idx := int(id) - 1
+    unsafe {
+        _g := g_vmo_lock.acquire()
+        if g_vmos[idx].active == u8(0) {
+            << 0
+        }
+        << int(g_vmos[idx].page_count)
+    }
+}
+
+fn vmo_slot_page_pa_locked(idx int, page_idx int) u64 {
+    unsafe {
+        if g_vmos[idx].active == u8(0) || page_idx < 0 || page_idx >= int(g_vmos[idx].page_count) {
+            << u64(0)
+        }
+        if g_vmos[idx].indir_count == u8(0) {
+            << g_vmos[idx].pages[page_idx]
+        }
+        leaf_idx := page_idx >> 9
+        if leaf_idx >= int(g_vmos[idx].indir_count) {
+            << u64(0)
+        }
+        << radix_leaf_get(g_vmos[idx].pages[leaf_idx], page_idx & 511)
+    }
+}
+
+fn vmo_page_shared_across_vmos_locked(self_idx int, page_idx int, target_pa u64) bool {
+    if target_pa == u64(0) {
+        << false
+    }
+    unsafe {
+        $j := 0
+        while j < VMO_MAX {
+            if j != self_idx && g_vmos[j].active != u8(0) && g_vmos[j].cow_shared != u8(0) {
+                if vmo_slot_page_pa_locked(j, page_idx) == target_pa {
+                    << true
+                }
+            }
+            j += 1
+        }
+    }
+    << false
+}
+
+pub fn vmo_page_pa_by_id(id u32, page_idx int) u64 {
+    if id == u32(0) || id > u32(VMO_MAX) || page_idx < 0 || page_idx >= VMO_MAX_PAGES {
+        << u64(0)
+    }
+    idx := int(id) - 1
+    unsafe {
+        _g := g_vmo_lock.acquire()
+        << vmo_slot_page_pa_locked(idx, page_idx)
+    }
+}
+
+/// Ensures `(id, page_idx)` owns a private physical frame not CoW-shared with any other VMO.
+/// Leaves non-CoW persistent shared-memory views (`cow_shared == 0`) untouched so user VMAR
+/// mappings and zero-copy `XURING_SQE_VMO_IO` share the exact same physical frame!
+pub fn vmo_ensure_unique_page(id u32, page_idx int) u64 {
+    if id == u32(0) || id > u32(VMO_MAX) || page_idx < 0 || page_idx >= VMO_MAX_PAGES {
+        << u64(0)
+    }
+    idx := int(id) - 1
+    $old_pa := u64(0)
+    $need_split := false
+    unsafe {
+        if true {
+            _g := g_vmo_lock.acquire()
+            old_pa = vmo_slot_page_pa_locked(idx, page_idx)
+            if old_pa == u64(0) {
+                << u64(0)
+            }
+            if g_vmos[idx].cow_shared != u8(0) && hal_ref_count(old_pa) > u16(1) && vmo_page_shared_across_vmos_locked(idx, page_idx, old_pa) {
+                need_split = true
+            }
+        }
+    }
+    if !need_split {
+        << old_pa
+    }
+    new_pa := hal_alloc_frame()
+    if new_pa == u64(0) {
+        << u64(0)
+    }
+    unsafe {
+        mem.memcpy(usize(new_pa) as *raw u8, usize(old_pa) as *raw u8, PAGE_BYTES)
+    }
+    $installed := false
+    $final_pa := new_pa
+    unsafe {
+        if true {
+            _g := g_vmo_lock.acquire()
+            cur_pa := vmo_slot_page_pa_locked(idx, page_idx)
+            if cur_pa == u64(0) {
+                final_pa = u64(0)
+            } else if cur_pa != old_pa || !vmo_page_shared_across_vmos_locked(idx, page_idx, old_pa) {
+                final_pa = cur_pa
+            } else {
+                if g_vmos[idx].indir_count == u8(0) {
+                    g_vmos[idx].pages[page_idx] = new_pa
+                } else {
+                    radix_leaf_set(g_vmos[idx].pages[page_idx >> 9], page_idx & 511, new_pa)
+                }
+                if g_vmos[idx].page_count == u16(1) {
+                    g_vmos[idx].cow_shared = u8(0)
+                }
+                installed = true
+            }
+        }
+    }
+    if installed {
+        hal_free_frame(old_pa)
+    } else {
+        hal_free_frame(new_pa)
+    }
+    << final_pa
+}
+
+fn vmo_clone_cow_by_id(src_id u32) Vmo {
+    if src_id == u32(0) || src_id > u32(VMO_MAX) {
+        << Vmo{id: u64(0)}
+    }
+    src_idx := int(src_id) - 1
+    $src_slots := [16]u64{}
+    $pcnt := 0
+    $indir_cnt := 0
+    unsafe {
+        if true {
+            _g := g_vmo_lock.acquire()
+            if g_vmos[src_idx].active == u8(0) {
+                << Vmo{id: u64(0)}
+            }
+            pcnt = int(g_vmos[src_idx].page_count)
+            indir_cnt = int(g_vmos[src_idx].indir_count)
+            $i := 0
+            while i < VMO_INLINE_PAGES {
+                src_slots[i] = g_vmos[src_idx].pages[i]
+                i += 1
+            }
+        }
+    }
+    if pcnt <= 0 {
+        << Vmo{id: u64(0)}
+    }
+
+    if indir_cnt == 0 {
+        $inc_ok := 0
+        while inc_ok < pcnt {
+            if hal_ref_inc(src_slots[inc_ok]) == u16(0) {
+                $r := 0
+                while r < inc_ok {
+                    hal_free_frame(src_slots[r])
+                    r += 1
+                }
+                << Vmo{id: u64(0)}
+            }
+            inc_ok += 1
+        }
+        $dst_slot := -1
+        unsafe {
+            if true {
+                _g := g_vmo_lock.acquire()
+                $i := 0
+                while i < VMO_MAX {
+                    if g_vmos[i].active == u8(0) {
+                        mem.memset((($&g_vmos[i]) as *raw VmoSlot) as *raw u8, u8(0), sizeof(VmoSlot))
+                        if g_vmos[src_idx].active != u8(0) {
+                            g_vmos[src_idx].cow_shared = u8(1)
+                        }
+                        g_vmos[i].active = u8(1)
+                        g_vmos[i].indir_count = u8(0)
+                        g_vmos[i].cow_shared = u8(1)
+                        g_vmos[i].page_count = u16(pcnt)
+                        g_vmos[i].refs = u32(1)
+                        $p := 0
+                        while p < pcnt {
+                            g_vmos[i].pages[p] = src_slots[p]
+                            p += 1
+                        }
+                        g_vmo_active_count += u32(1)
+                        dst_slot = i
+                        <-
+                    }
+                    i += 1
+                }
+            }
+        }
+        if dst_slot < 0 {
+            $r := 0
+            while r < pcnt {
+                hal_free_frame(src_slots[r])
+                r += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        << Vmo{id: u64(dst_slot + 1)}
+    }
+
+    // Two-level radix CoW clone: allocate private radix leaf tables, share data pages via refcount
+    $new_leaves := [4]u64{}
+    $la := 0
+    while la < indir_cnt {
+        lf := hal_alloc_frame()
+        if lf == u64(0) {
+            $r := 0
+            while r < la {
+                hal_free_frame(new_leaves[r])
+                r += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        new_leaves[la] = lf
+        la += 1
+    }
+
+    $inc_p := 0
+    while inc_p < pcnt {
+        pa := vmo_page_pa_by_id(src_id, inc_p)
+        if pa == u64(0) || hal_ref_inc(pa) == u16(0) {
+            $rp := 0
+            while rp < inc_p {
+                rpa := radix_leaf_get(new_leaves[rp >> 9], rp & 511)
+                if rpa != u64(0) {
+                    hal_free_frame(rpa)
+                }
+                rp += 1
+            }
+            $rl := 0
+            while rl < indir_cnt {
+                hal_free_frame(new_leaves[rl])
+                rl += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        radix_leaf_set(new_leaves[inc_p >> 9], inc_p & 511, pa)
+        inc_p += 1
+    }
+
+    $dst_slot2 := -1
+    unsafe {
+        if true {
+            _g := g_vmo_lock.acquire()
+            $i := 0
+            while i < VMO_MAX {
+                if g_vmos[i].active == u8(0) {
+                    mem.memset((($&g_vmos[i]) as *raw VmoSlot) as *raw u8, u8(0), sizeof(VmoSlot))
+                    if g_vmos[src_idx].active != u8(0) {
+                        g_vmos[src_idx].cow_shared = u8(1)
+                    }
+                    g_vmos[i].active = u8(1)
+                    g_vmos[i].indir_count = u8(indir_cnt)
+                    g_vmos[i].cow_shared = u8(1)
+                    g_vmos[i].page_count = u16(pcnt)
+                    g_vmos[i].refs = u32(1)
+                    $li := 0
+                    while li < indir_cnt {
+                        g_vmos[i].pages[li] = new_leaves[li]
+                        li += 1
+                    }
+                    g_vmo_active_count += u32(1)
+                    dst_slot2 = i
+                    <-
+                }
+                i += 1
+            }
+        }
+    }
+    if dst_slot2 < 0 {
+        $rp := 0
+        while rp < pcnt {
+            rpa := radix_leaf_get(new_leaves[rp >> 9], rp & 511)
+            if rpa != u64(0) {
+                hal_free_frame(rpa)
+            }
+            rp += 1
+        }
+        $rl := 0
+        while rl < indir_cnt {
+            hal_free_frame(new_leaves[rl])
+            rl += 1
+        }
+        << Vmo{id: u64(0)}
+    }
+    << Vmo{id: u64(dst_slot2 + 1)}
+}
+
+// ===== Zero-Destructor Borrowed View: VmoRef (Intralingual State-Spill Free) =====
+
+pub struct VmoRef {
+    pub id u64
+}
+
+pub fn vmo_ref(id u32) VmoRef {
+    << VmoRef{id: u64(id)}
+}
+
+pub fn (v &VmoRef) is_valid() bool {
+    << v.id != u64(0) && v.id <= u64(VMO_MAX)
+}
+
+pub fn (v &VmoRef) page_count() int {
+    << vmo_page_count_by_id(u32(v.id))
+}
+
+pub fn (v &VmoRef) page_pa(page_idx int) u64 {
+    << vmo_page_pa_by_id(u32(v.id), page_idx)
+}
+
+pub fn (v &VmoRef) write_u64(page_idx int, byte_off int, val u64) int {
+    if byte_off < 0 || byte_off + 8 > PAGE_BYTES || (byte_off & 7) != 0 {
+        << KERR_INVALID_ARG
+    }
+    pa := v.page_pa(page_idx)
+    if pa == u64(0) {
+        << KERR_BAD_HANDLE
+    }
+    unsafe {
+        *(usize(pa + u64(byte_off)) as *raw u64) = val
+    }
+    << KERR_OK
+}
+
+pub fn (v &VmoRef) read_u64(page_idx int, byte_off int, out_val *raw u64) int {
+    if byte_off < 0 || byte_off + 8 > PAGE_BYTES || (byte_off & 7) != 0 {
+        << KERR_INVALID_ARG
+    }
+    if (out_val as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    pa := v.page_pa(page_idx)
+    if pa == u64(0) {
+        << KERR_BAD_HANDLE
+    }
+    unsafe {
+        *out_val = *(usize(pa + u64(byte_off)) as *raw u64)
+    }
+    << KERR_OK
+}
+
+pub fn (v &VmoRef) clone_cow() Vmo {
+    << vmo_clone_cow_by_id(u32(v.id))
+}
+
+// ===== Owning RAII Handle: Vmo =====
 
 pub struct Vmo {
     pub id u64
@@ -195,55 +600,150 @@ pub fn vmo_create(page_count int) Vmo {
     if page_count <= 0 || page_count > VMO_MAX_PAGES {
         << Vmo{id: u64(0)}
     }
-    $raw_pages := [16]u64{}
-    $allocated := 0
-    while allocated < page_count {
-        $f := owned_frame_alloc()
-        if !f.is_valid() {
-            // Roll back previously allocated pages cleanly
+
+    if page_count <= VMO_INLINE_PAGES {
+        $raw_pages := [16]u64{}
+        $allocated := 0
+        while allocated < page_count {
+            $f := owned_frame_alloc()
+            if !f.is_valid() {
+                $r := 0
+                while r < allocated {
+                    hal_free_frame(raw_pages[r])
+                    r += 1
+                }
+                << Vmo{id: u64(0)}
+            }
+            raw_pages[allocated] = f.into_raw()
+            allocated += 1
+        }
+
+        $slot := -1
+        unsafe {
+            if true {
+                _g := g_vmo_lock.acquire()
+                $i := 0
+                while i < VMO_MAX {
+                    if g_vmos[i].active == u8(0) {
+                        mem.memset((($&g_vmos[i]) as *raw VmoSlot) as *raw u8, u8(0), sizeof(VmoSlot))
+                        g_vmos[i].active = u8(1)
+                        g_vmos[i].indir_count = u8(0)
+                        g_vmos[i].page_count = u16(page_count)
+                        g_vmos[i].refs = u32(1)
+                        $p := 0
+                        while p < page_count {
+                            g_vmos[i].pages[p] = raw_pages[p]
+                            p += 1
+                        }
+                        g_vmo_active_count += u32(1)
+                        slot = i
+                        <-
+                    }
+                    i += 1
+                }
+            }
+        }
+        if slot < 0 {
             $r := 0
-            while r < allocated {
+            while r < page_count {
                 hal_free_frame(raw_pages[r])
                 r += 1
             }
             << Vmo{id: u64(0)}
         }
-        raw_pages[allocated] = f.into_raw()
-        allocated += 1
+        << Vmo{id: u64(slot + 1)}
     }
 
-    $slot := -1
+    // Large VMO (> 16 pages, up to 2048 pages = 8 MiB): allocate radix leaf page tables
+    indir_cnt := (page_count + VMO_LEAF_ENTRIES - 1) / VMO_LEAF_ENTRIES
+    if indir_cnt <= 0 || indir_cnt > VMO_INDIR_LEAVES {
+        << Vmo{id: u64(0)}
+    }
+    $leaves := [4]u64{}
+    $la := 0
+    while la < indir_cnt {
+        lf := hal_alloc_frame()
+        if lf == u64(0) {
+            $r := 0
+            while r < la {
+                hal_free_frame(leaves[r])
+                r += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        leaves[la] = lf
+        la += 1
+    }
+
+    $alloc_p := 0
+    while alloc_p < page_count {
+        pa := hal_alloc_frame()
+        if pa == u64(0) {
+            $rp := 0
+            while rp < alloc_p {
+                rpa := radix_leaf_get(leaves[rp >> 9], rp & 511)
+                if rpa != u64(0) {
+                    hal_free_frame(rpa)
+                }
+                rp += 1
+            }
+            $rl := 0
+            while rl < indir_cnt {
+                hal_free_frame(leaves[rl])
+                rl += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        radix_leaf_set(leaves[alloc_p >> 9], alloc_p & 511, pa)
+        alloc_p += 1
+    }
+
+    $slot2 := -1
     unsafe {
         if true {
             _g := g_vmo_lock.acquire()
             $i := 0
             while i < VMO_MAX {
                 if g_vmos[i].active == u8(0) {
+                    mem.memset((($&g_vmos[i]) as *raw VmoSlot) as *raw u8, u8(0), sizeof(VmoSlot))
                     g_vmos[i].active = u8(1)
+                    g_vmos[i].indir_count = u8(indir_cnt)
                     g_vmos[i].page_count = u16(page_count)
                     g_vmos[i].refs = u32(1)
-                    $p := 0
-                    while p < page_count {
-                        g_vmos[i].pages[p] = raw_pages[p]
-                        p += 1
+                    $li := 0
+                    while li < indir_cnt {
+                        g_vmos[i].pages[li] = leaves[li]
+                        li += 1
                     }
                     g_vmo_active_count += u32(1)
-                    slot = i
+                    slot2 = i
                     <-
                 }
                 i += 1
             }
         }
     }
-    if slot < 0 {
-        $r := 0
-        while r < page_count {
-            hal_free_frame(raw_pages[r])
-            r += 1
+    if slot2 < 0 {
+        $rp := 0
+        while rp < page_count {
+            rpa := radix_leaf_get(leaves[rp >> 9], rp & 511)
+            if rpa != u64(0) {
+                hal_free_frame(rpa)
+            }
+            rp += 1
+        }
+        $rl := 0
+        while rl < indir_cnt {
+            hal_free_frame(leaves[rl])
+            rl += 1
         }
         << Vmo{id: u64(0)}
     }
-    << Vmo{id: u64(slot + 1)}
+    << Vmo{id: u64(slot2 + 1)}
+}
+
+pub fn (v &Vmo) as_ref() VmoRef {
+    << VmoRef{id: v.id}
 }
 
 pub fn (v &Vmo) is_valid() bool {
@@ -251,62 +751,21 @@ pub fn (v &Vmo) is_valid() bool {
 }
 
 pub fn (v &Vmo) page_count() int {
-    if !v.is_valid() {
-        << 0
-    }
-    idx := int(v.id) - 1
-    unsafe {
-        _g := g_vmo_lock.acquire()
-        if g_vmos[idx].active == u8(0) {
-            << 0
-        }
-        << int(g_vmos[idx].page_count)
-    }
+    << vmo_page_count_by_id(u32(v.id))
 }
 
 pub fn (v &Vmo) page_pa(page_idx int) u64 {
-    if !v.is_valid() || page_idx < 0 || page_idx >= VMO_MAX_PAGES {
-        << u64(0)
-    }
-    idx := int(v.id) - 1
-    unsafe {
-        _g := g_vmo_lock.acquire()
-        if g_vmos[idx].active == u8(0) || page_idx >= int(g_vmos[idx].page_count) {
-            << u64(0)
-        }
-        << g_vmos[idx].pages[page_idx]
-    }
+    << vmo_page_pa_by_id(u32(v.id), page_idx)
 }
 
 pub fn (v &Vmo) write_u64(page_idx int, byte_off int, val u64) int {
-    if byte_off < 0 || byte_off + 8 > PAGE_BYTES || (byte_off & 7) != 0 {
-        << KERR_INVALID_ARG
-    }
-    pa := v.page_pa(page_idx)
-    if pa == u64(0) {
-        << KERR_BAD_HANDLE
-    }
-    unsafe {
-        *((pa + u64(byte_off)) as *raw u64) = val
-    }
-    << KERR_OK
+    r := VmoRef{id: v.id}
+    << r.write_u64(page_idx, byte_off, val)
 }
 
 pub fn (v &Vmo) read_u64(page_idx int, byte_off int, out_val *raw u64) int {
-    if byte_off < 0 || byte_off + 8 > PAGE_BYTES || (byte_off & 7) != 0 {
-        << KERR_INVALID_ARG
-    }
-    if (out_val as usize) == usize(0) {
-        << KERR_INVALID_ARG
-    }
-    pa := v.page_pa(page_idx)
-    if pa == u64(0) {
-        << KERR_BAD_HANDLE
-    }
-    unsafe {
-        *out_val = *((pa + u64(byte_off)) as *raw u64)
-    }
-    << KERR_OK
+    r := VmoRef{id: v.id}
+    << r.read_u64(page_idx, byte_off, out_val)
 }
 
 /// Retains a shared RAII handle to the same VMO.
@@ -319,70 +778,7 @@ pub fn (v &Vmo) clone_ref() Vmo {
 
 /// Creates a new VMO sharing the underlying physical pages via PMM refcount (zero-copy CoW base).
 pub fn (v &Vmo) clone_cow() Vmo {
-    if !v.is_valid() {
-        << Vmo{id: u64(0)}
-    }
-    src_idx := int(v.id) - 1
-    $pages := [16]u64{}
-    $pcnt := 0
-    unsafe {
-        if true {
-            _g := g_vmo_lock.acquire()
-            if g_vmos[src_idx].active == u8(0) {
-                << Vmo{id: u64(0)}
-            }
-            pcnt = int(g_vmos[src_idx].page_count)
-            $i := 0
-            while i < pcnt {
-                pages[i] = g_vmos[src_idx].pages[i]
-                i += 1
-            }
-        }
-    }
-    $inc_ok := 0
-    while inc_ok < pcnt {
-        if hal_ref_inc(pages[inc_ok]) == u16(0) {
-            $r := 0
-            while r < inc_ok {
-                hal_free_frame(pages[r])
-                r += 1
-            }
-            << Vmo{id: u64(0)}
-        }
-        inc_ok += 1
-    }
-    $dst_slot := -1
-    unsafe {
-        if true {
-            _g := g_vmo_lock.acquire()
-            $i := 0
-            while i < VMO_MAX {
-                if g_vmos[i].active == u8(0) {
-                    g_vmos[i].active = u8(1)
-                    g_vmos[i].page_count = u16(pcnt)
-                    g_vmos[i].refs = u32(1)
-                    $p := 0
-                    while p < pcnt {
-                        g_vmos[i].pages[p] = pages[p]
-                        p += 1
-                    }
-                    g_vmo_active_count += u32(1)
-                    dst_slot = i
-                    <-
-                }
-                i += 1
-            }
-        }
-    }
-    if dst_slot < 0 {
-        $r := 0
-        while r < pcnt {
-            hal_free_frame(pages[r])
-            r += 1
-        }
-        << Vmo{id: u64(0)}
-    }
-    << Vmo{id: u64(dst_slot + 1)}
+    << vmo_clone_cow_by_id(u32(v.id))
 }
 
 pub fn (v $&Vmo) into_raw() u32 {
@@ -397,4 +793,140 @@ pub fn (v $&Vmo) drop() {
         v.id = u64(0)
         vmo_release_id(raw)
     }
+}
+
+/// Wraps an existing contiguous physical frame range `[base_pa, base_pa + page_count * 4096)`
+/// (such as the 1000-page hardware framebuffer backbuffer) into a Two-Tier Radix `Vmo`
+/// by retaining 1 PMM ref per frame so dropping the `Vmo` releases only the extra refs + radix leaves.
+pub fn vmo_create_phys_alias(base_pa u64, page_count int) Vmo {
+    if base_pa == u64(0) || (base_pa & u64(PAGE_BYTES - 1)) != u64(0) || page_count <= 0 || page_count > VMO_MAX_PAGES {
+        << Vmo{id: u64(0)}
+    }
+    if page_count <= VMO_INLINE_PAGES {
+        $inc := 0
+        while inc < page_count {
+            pa := base_pa + u64(inc * PAGE_BYTES)
+            if hal_ref_inc(pa) == u16(0) {
+                $r := 0
+                while r < inc {
+                    hal_free_frame(base_pa + u64(r * PAGE_BYTES))
+                    r += 1
+                }
+                << Vmo{id: u64(0)}
+            }
+            inc += 1
+        }
+        $slot := -1
+        unsafe {
+            if true {
+                _g := g_vmo_lock.acquire()
+                $i := 0
+                while i < VMO_MAX {
+                    if g_vmos[i].active == u8(0) {
+                        mem.memset((($&g_vmos[i]) as *raw VmoSlot) as *raw u8, u8(0), sizeof(VmoSlot))
+                        g_vmos[i].active = u8(1)
+                        g_vmos[i].indir_count = u8(0)
+                        g_vmos[i].page_count = u16(page_count)
+                        g_vmos[i].refs = u32(1)
+                        $p := 0
+                        while p < page_count {
+                            g_vmos[i].pages[p] = base_pa + u64(p * PAGE_BYTES)
+                            p += 1
+                        }
+                        g_vmo_active_count += u32(1)
+                        slot = i
+                        <-
+                    }
+                    i += 1
+                }
+            }
+        }
+        if slot < 0 {
+            $r := 0
+            while r < page_count {
+                hal_free_frame(base_pa + u64(r * PAGE_BYTES))
+                r += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        << Vmo{id: u64(slot + 1)}
+    }
+
+    indir_cnt := (page_count + VMO_LEAF_ENTRIES - 1) / VMO_LEAF_ENTRIES
+    if indir_cnt <= 0 || indir_cnt > VMO_INDIR_LEAVES {
+        << Vmo{id: u64(0)}
+    }
+    $leaves := [4]u64{}
+    $la := 0
+    while la < indir_cnt {
+        lf := hal_alloc_frame()
+        if lf == u64(0) {
+            $r := 0
+            while r < la {
+                hal_free_frame(leaves[r])
+                r += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        leaves[la] = lf
+        la += 1
+    }
+    $inc_p := 0
+    while inc_p < page_count {
+        pa := base_pa + u64(inc_p * PAGE_BYTES)
+        if hal_ref_inc(pa) == u16(0) {
+            $rp := 0
+            while rp < inc_p {
+                hal_free_frame(base_pa + u64(rp * PAGE_BYTES))
+                rp += 1
+            }
+            $rl := 0
+            while rl < indir_cnt {
+                hal_free_frame(leaves[rl])
+                rl += 1
+            }
+            << Vmo{id: u64(0)}
+        }
+        radix_leaf_set(leaves[inc_p >> 9], inc_p & 511, pa)
+        inc_p += 1
+    }
+    $slot2 := -1
+    unsafe {
+        if true {
+            _g := g_vmo_lock.acquire()
+            $i := 0
+            while i < VMO_MAX {
+                if g_vmos[i].active == u8(0) {
+                    mem.memset((($&g_vmos[i]) as *raw VmoSlot) as *raw u8, u8(0), sizeof(VmoSlot))
+                    g_vmos[i].active = u8(1)
+                    g_vmos[i].indir_count = u8(indir_cnt)
+                    g_vmos[i].page_count = u16(page_count)
+                    g_vmos[i].refs = u32(1)
+                    $li := 0
+                    while li < indir_cnt {
+                        g_vmos[i].pages[li] = leaves[li]
+                        li += 1
+                    }
+                    g_vmo_active_count += u32(1)
+                    slot2 = i
+                    <-
+                }
+                i += 1
+            }
+        }
+    }
+    if slot2 < 0 {
+        $rp := 0
+        while rp < page_count {
+            hal_free_frame(base_pa + u64(rp * PAGE_BYTES))
+            rp += 1
+        }
+        $rl := 0
+        while rl < indir_cnt {
+            hal_free_frame(leaves[rl])
+            rl += 1
+        }
+        << Vmo{id: u64(0)}
+    }
+    << Vmo{id: u64(slot2 + 1)}
 }

@@ -1,0 +1,398 @@
+@xuos/drivers
+$freestanding
+
+// v0.41.0 Pillar 4A: Unified Zero-Heap Hardware Driver PCIe Single-Root I/O
+// Virtualization (`SR-IOV`) Physical/Virtual Function (`PF`/`VF`) BAR Aperture
+// Slicer, Access Control Services (`ACS`) Peer-to-Peer (`P2P`) Isolation Enforcer
+// & Per-VF Function-Level Reset (`FLR`) Fault Containment (`#xuos/drivers`).
+// Strictly freestanding, zero-heap, and zero-coupled to `hal/` or `surfaces/*`.
+
+pub const MAX_SRIOV_PFS = 8
+pub const MAX_SRIOV_VFS = 16
+pub const SRIOV_MIN_BAR_ALIGN = u64(4096)
+
+pub const ACS_P2P_STRICT_ISOLATED = u8(0)
+pub const ACS_P2P_UPSTREAM_REDIRECT = u8(1)
+pub const ACS_P2P_DIRECT_TRUSTED_GROUP = u8(2)
+
+pub struct DriverSriovPf {
+    pub active bool
+    pub drv_id u8
+    pub acs_mode u8
+    pub max_vfs u8
+    pub enabled_vfs u8
+    pub pf_bdf u16
+    pub bar_base u64
+    pub vf_stride u64
+    pub flr_total u32
+}
+
+pub struct DriverSriovVf {
+    pub active bool
+    pub faulted bool
+    pub pf_idx u8
+    pub vf_num u8
+    pub vf_bdf u16
+    pub iommu_dom_id u16
+    pub pasid u32
+    pub bar_start u64
+    pub bar_size u64
+    pub dma_tx_pkts u64
+    pub flr_count u32
+}
+
+pub struct DriverSriovTable {
+    pub pfs [MAX_SRIOV_PFS]DriverSriovPf
+    pub vfs [MAX_SRIOV_VFS]DriverSriovVf
+    pub pf_count int
+    pub active_vf_count int
+    pub acs_blocked_p2p u32
+    pub total_vf_flrs u32
+}
+
+static $g_sriov_inited bool = false
+static $g_sriov_tbl DriverSriovTable
+
+fn sriov_pf_zero() DriverSriovPf {
+    << DriverSriovPf{
+        active: false, drv_id: u8(0), acs_mode: ACS_P2P_STRICT_ISOLATED,
+        max_vfs: u8(0), enabled_vfs: u8(0), pf_bdf: u16(0),
+        bar_base: u64(0), vf_stride: u64(0), flr_total: u32(0)
+    }
+}
+
+fn sriov_vf_zero() DriverSriovVf {
+    << DriverSriovVf{
+        active: false, faulted: false, pf_idx: u8(0), vf_num: u8(0),
+        vf_bdf: u16(0), iommu_dom_id: u16(0), pasid: u32(0),
+        bar_start: u64(0), bar_size: u64(0), dma_tx_pkts: u64(0), flr_count: u32(0)
+    }
+}
+
+pub fn sriov_table_new() DriverSriovTable {
+    << DriverSriovTable{
+        pfs: [8]DriverSriovPf{
+            sriov_pf_zero(), sriov_pf_zero(), sriov_pf_zero(), sriov_pf_zero(),
+            sriov_pf_zero(), sriov_pf_zero(), sriov_pf_zero(), sriov_pf_zero()
+        },
+        vfs: [16]DriverSriovVf{
+            sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(),
+            sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(),
+            sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(),
+            sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero(), sriov_vf_zero()
+        },
+        pf_count: 0,
+        active_vf_count: 0,
+        acs_blocked_p2p: u32(0),
+        total_vf_flrs: u32(0)
+    }
+}
+
+fn sriov_driver_is_bound(reg &DriverRegistry, drv_id int) bool {
+    if drv_id <= 0 {
+        << false
+    }
+    for i in 0:reg.count {
+        if int(reg.entries[i].id) == drv_id && reg.entries[i].state != DRV_STATE_UNBOUND {
+            << true
+        }
+    }
+    << false
+}
+
+fn sriov_driver_is_active_d0(reg &DriverRegistry, drv_id int) bool {
+    if drv_id <= 0 {
+        << false
+    }
+    for i in 0:reg.count {
+        if int(reg.entries[i].id) == drv_id {
+            << reg.entries[i].state == DRV_STATE_ACTIVE && reg.entries[i].power == PWR_D0_ACTIVE
+        }
+    }
+    << false
+}
+
+pub fn sriov_register_pf(
+    reg &DriverRegistry,
+    tbl $&DriverSriovTable,
+    drv_id int,
+    pf_bdf u16,
+    bar_base u64,
+    vf_stride u64,
+    max_vfs u8,
+    acs_mode u8
+) int {
+    if tbl.pf_count >= MAX_SRIOV_PFS || max_vfs == u8(0) || max_vfs > u8(8) ||
+       acs_mode > ACS_P2P_DIRECT_TRUSTED_GROUP || bar_base == u64(0) ||
+       (bar_base & (SRIOV_MIN_BAR_ALIGN - u64(1))) != u64(0) ||
+       vf_stride < SRIOV_MIN_BAR_ALIGN ||
+       (vf_stride & (SRIOV_MIN_BAR_ALIGN - u64(1))) != u64(0) ||
+       !sriov_driver_is_bound(reg, drv_id) {
+        << -1
+    }
+    span := vf_stride * u64(max_vfs)
+    end_addr := bar_base + span
+    if end_addr <= bar_base {
+        << -1
+    }
+    for i in 0:tbl.pf_count {
+        if tbl.pfs[i].active {
+            if int(tbl.pfs[i].drv_id) == drv_id || tbl.pfs[i].pf_bdf == pf_bdf {
+                << -1
+            }
+            ex_base := tbl.pfs[i].bar_base
+            ex_end := ex_base + tbl.pfs[i].vf_stride * u64(tbl.pfs[i].max_vfs)
+            if bar_base < ex_end && end_addr > ex_base {
+                << -1
+            }
+        }
+    }
+    idx := tbl.pf_count
+    tbl.pfs[idx] = DriverSriovPf{
+        active: true, drv_id: u8(drv_id), acs_mode: acs_mode,
+        max_vfs: max_vfs, enabled_vfs: u8(0), pf_bdf: pf_bdf,
+        bar_base: bar_base, vf_stride: vf_stride, flr_total: u32(0)
+    }
+    tbl.pf_count = idx + 1
+    << idx
+}
+
+pub fn sriov_spawn_vf(
+    reg &DriverRegistry,
+    tbl $&DriverSriovTable,
+    pf_idx int,
+    vf_num u8,
+    iommu_dom_id u16,
+    pasid u32
+) int {
+    if pf_idx < 0 || pf_idx >= tbl.pf_count || !tbl.pfs[pf_idx].active ||
+       vf_num >= tbl.pfs[pf_idx].max_vfs || iommu_dom_id == u16(0) ||
+       !sriov_driver_is_active_d0(reg, int(tbl.pfs[pf_idx].drv_id)) {
+        << -1
+    }
+    vbdf := tbl.pfs[pf_idx].pf_bdf + u16(1) + u16(vf_num)
+    $free_slot := -1
+    for i in 0:MAX_SRIOV_VFS {
+        if tbl.vfs[i].active {
+            if (int(tbl.vfs[i].pf_idx) == pf_idx && tbl.vfs[i].vf_num == vf_num) ||
+               tbl.vfs[i].vf_bdf == vbdf {
+                << -1
+            }
+        } else if free_slot < 0 {
+            free_slot = i
+        }
+    }
+    if free_slot < 0 {
+        << -1
+    }
+    vbase := tbl.pfs[pf_idx].bar_base + u64(vf_num) * tbl.pfs[pf_idx].vf_stride
+    vsize := tbl.pfs[pf_idx].vf_stride
+    tbl.vfs[free_slot] = DriverSriovVf{
+        active: true, faulted: false, pf_idx: u8(pf_idx), vf_num: vf_num,
+        vf_bdf: vbdf, iommu_dom_id: iommu_dom_id, pasid: pasid,
+        bar_start: vbase, bar_size: vsize, dma_tx_pkts: u64(0), flr_count: u32(0)
+    }
+    tbl.pfs[pf_idx].enabled_vfs += u8(1)
+    tbl.active_vf_count += 1
+    << free_slot
+}
+
+pub fn sriov_validate_vf_mmio(
+    tbl &DriverSriovTable,
+    vf_idx int,
+    offset u64,
+    access_bytes u32,
+    out_phys_addr $&u64
+) bool {
+    *out_phys_addr = u64(0)
+    if vf_idx < 0 || vf_idx >= MAX_SRIOV_VFS || !tbl.vfs[vf_idx].active ||
+       tbl.vfs[vf_idx].faulted || access_bytes == u32(0) {
+        << false
+    }
+    end_off := offset + u64(access_bytes)
+    if end_off < offset || end_off > tbl.vfs[vf_idx].bar_size {
+        << false
+    }
+    *out_phys_addr = tbl.vfs[vf_idx].bar_start + offset
+    << true
+}
+
+pub fn sriov_record_vf_dma(reg &DriverRegistry, tbl $&DriverSriovTable, vf_idx int, pkts u32) bool {
+    if vf_idx < 0 || vf_idx >= MAX_SRIOV_VFS || !tbl.vfs[vf_idx].active ||
+       tbl.vfs[vf_idx].faulted || pkts == u32(0) {
+        << false
+    }
+    pf_i := int(tbl.vfs[vf_idx].pf_idx)
+    if !sriov_driver_is_active_d0(reg, int(tbl.pfs[pf_i].drv_id)) {
+        << false
+    }
+    tbl.vfs[vf_idx].dma_tx_pkts += u64(pkts)
+    << true
+}
+
+pub fn sriov_check_acs_p2p(tbl $&DriverSriovTable, src_vf_idx int, dst_vf_idx int) bool {
+    if src_vf_idx < 0 || src_vf_idx >= MAX_SRIOV_VFS ||
+       dst_vf_idx < 0 || dst_vf_idx >= MAX_SRIOV_VFS ||
+       src_vf_idx == dst_vf_idx ||
+       !tbl.vfs[src_vf_idx].active || !tbl.vfs[dst_vf_idx].active ||
+       tbl.vfs[src_vf_idx].faulted || tbl.vfs[dst_vf_idx].faulted {
+        tbl.acs_blocked_p2p += u32(1)
+        << false
+    }
+    pf_s := int(tbl.vfs[src_vf_idx].pf_idx)
+    pf_d := int(tbl.vfs[dst_vf_idx].pf_idx)
+    mode_s := tbl.pfs[pf_s].acs_mode
+    mode_d := tbl.pfs[pf_d].acs_mode
+    if mode_s == ACS_P2P_STRICT_ISOLATED || mode_d == ACS_P2P_STRICT_ISOLATED {
+        tbl.acs_blocked_p2p += u32(1)
+        << false
+    }
+    if mode_s == ACS_P2P_DIRECT_TRUSTED_GROUP && mode_d == ACS_P2P_DIRECT_TRUSTED_GROUP {
+        if pf_s == pf_d && tbl.vfs[src_vf_idx].pasid != u32(0) &&
+           tbl.vfs[src_vf_idx].pasid == tbl.vfs[dst_vf_idx].pasid {
+            << true
+        }
+        tbl.acs_blocked_p2p += u32(1)
+        << false
+    }
+    // ACS_P2P_UPSTREAM_REDIRECT mediated via root-port IOMMU domains
+    if tbl.vfs[src_vf_idx].iommu_dom_id != u16(0) && tbl.vfs[dst_vf_idx].iommu_dom_id != u16(0) {
+        << true
+    }
+    tbl.acs_blocked_p2p += u32(1)
+    << false
+}
+
+pub fn sriov_trigger_vf_flr(reg &DriverRegistry, tbl $&DriverSriovTable, vf_idx int, recover bool) bool {
+    if vf_idx < 0 || vf_idx >= MAX_SRIOV_VFS || !tbl.vfs[vf_idx].active {
+        << false
+    }
+    pf_i := int(tbl.vfs[vf_idx].pf_idx)
+    if !sriov_driver_is_active_d0(reg, int(tbl.pfs[pf_i].drv_id)) {
+        << false
+    }
+    tbl.vfs[vf_idx].dma_tx_pkts = u64(0)
+    tbl.vfs[vf_idx].flr_count += u32(1)
+    tbl.vfs[vf_idx].faulted = !recover
+    tbl.pfs[pf_i].flr_total += u32(1)
+    tbl.total_vf_flrs += u32(1)
+    << true
+}
+
+pub fn global_sriov_reset() {
+    unsafe {
+        g_sriov_tbl = sriov_table_new()
+        g_sriov_inited = true
+    }
+}
+
+fn ensure_global_sriov() {
+    unsafe {
+        if !g_sriov_inited {
+            g_sriov_tbl = sriov_table_new()
+            g_sriov_inited = true
+        }
+    }
+}
+
+pub fn global_sriov_register_pf(drv_id int, pf_bdf u16, bar_base u64, vf_stride u64, max_vfs u8, acs_mode u8) int {
+    ensure_global_sriov()
+    unsafe {
+        << sriov_register_pf(&g_drv_reg, $&g_sriov_tbl, drv_id, pf_bdf, bar_base, vf_stride, max_vfs, acs_mode)
+    }
+}
+
+pub fn global_sriov_spawn_vf(pf_idx int, vf_num u8, iommu_dom_id u16, pasid u32) int {
+    ensure_global_sriov()
+    unsafe {
+        << sriov_spawn_vf(&g_drv_reg, $&g_sriov_tbl, pf_idx, vf_num, iommu_dom_id, pasid)
+    }
+}
+
+pub fn global_sriov_pf_count() int {
+    unsafe {
+        if !g_sriov_inited { << 0 }
+        << g_sriov_tbl.pf_count
+    }
+}
+
+pub fn global_sriov_active_vf_count() int {
+    unsafe {
+        if !g_sriov_inited { << 0 }
+        << g_sriov_tbl.active_vf_count
+    }
+}
+
+pub fn global_sriov_flr_count() u32 {
+    unsafe {
+        if !g_sriov_inited { << u32(0) }
+        << g_sriov_tbl.total_vf_flrs
+    }
+}
+
+pub fn pcie_sriov_self_test(reg $&DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    _ := id_dsi
+    _ := id_tch
+    $tbl := sriov_table_new()
+    // Reject unaligned (< 4 KiB) BAR aperture and invalid max_vfs
+    if sriov_register_pf(reg, $&tbl, id_blk, u16(0x0020), u64(0xE0000800), u64(0x4000), u8(4), ACS_P2P_STRICT_ISOLATED) != -1 ||
+       sriov_register_pf(reg, $&tbl, id_blk, u16(0x0020), u64(0xE0000000), u64(0x4000), u8(0), ACS_P2P_STRICT_ISOLATED) != -1 {
+        << false
+    }
+    pf_blk := sriov_register_pf(reg, $&tbl, id_blk, u16(0x0020), u64(0xE0000000), u64(0x4000), u8(4), ACS_P2P_STRICT_ISOLATED)
+    if pf_blk != 0 {
+        << false
+    }
+    // Reject overlapping PF BAR window [0xE0008000, 0xE0018000) vs [0xE0000000, 0xE0010000)
+    if sriov_register_pf(reg, $&tbl, id_net, u16(0x0028), u64(0xE0008000), u64(0x4000), u8(4), ACS_P2P_DIRECT_TRUSTED_GROUP) != -1 {
+        << false
+    }
+    pf_net := sriov_register_pf(reg, $&tbl, id_net, u16(0x0028), u64(0xE0020000), u64(0x8000), u8(4), ACS_P2P_DIRECT_TRUSTED_GROUP)
+    if pf_net != 1 || tbl.pf_count != 2 {
+        << false
+    }
+    vf_b0 := sriov_spawn_vf(reg, $&tbl, pf_blk, u8(0), u16(101), u32(10))
+    vf_b1 := sriov_spawn_vf(reg, $&tbl, pf_blk, u8(1), u16(102), u32(10))
+    vf_n0 := sriov_spawn_vf(reg, $&tbl, pf_net, u8(0), u16(201), u32(77))
+    vf_n1 := sriov_spawn_vf(reg, $&tbl, pf_net, u8(1), u16(202), u32(77))
+    vf_n2 := sriov_spawn_vf(reg, $&tbl, pf_net, u8(2), u16(203), u32(88))
+    if vf_b0 < 0 || vf_b1 < 0 || vf_n0 < 0 || vf_n1 < 0 || vf_n2 < 0 || tbl.active_vf_count != 5 {
+        << false
+    }
+    // Duplicate VF slot or out-of-range vf_num must fail-closed
+    if sriov_spawn_vf(reg, $&tbl, pf_blk, u8(0), u16(109), u32(11)) != -1 ||
+       sriov_spawn_vf(reg, $&tbl, pf_blk, u8(4), u16(110), u32(12)) != -1 {
+        << false
+    }
+    // Non-overlapping 4 KiB-aligned BAR slice validation & cross-VF escape rejection
+    $pa := u64(0)
+    if !sriov_validate_vf_mmio(&tbl, vf_b1, u64(0x100), u32(8), $&pa) || pa != u64(0xE0004100) ||
+       sriov_validate_vf_mmio(&tbl, vf_b0, u64(0x3FFC), u32(8), $&pa) {
+        << false
+    }
+    // ACS P2P enforcement: STRICT_ISOLATED blocks even matching PASIDs; TRUSTED_GROUP permits only matching PASID
+    if sriov_check_acs_p2p($&tbl, vf_b0, vf_b1) ||
+       !sriov_check_acs_p2p($&tbl, vf_n0, vf_n1) ||
+       sriov_check_acs_p2p($&tbl, vf_n0, vf_n2) ||
+       tbl.acs_blocked_p2p != u32(2) {
+        << false
+    }
+    // Per-VF FLR containment: quarantining vf_n0 zeroes vf_n0 DMA & blocks P2P/MMIO while sibling vf_n1 continues uninterrupted!
+    if !sriov_record_vf_dma(reg, $&tbl, vf_n0, u32(64)) || !sriov_record_vf_dma(reg, $&tbl, vf_n1, u32(128)) {
+        << false
+    }
+    if !sriov_trigger_vf_flr(reg, $&tbl, vf_n0, false) ||
+       !tbl.vfs[vf_n0].faulted || tbl.vfs[vf_n0].dma_tx_pkts != u64(0) ||
+       tbl.vfs[vf_n1].faulted || tbl.vfs[vf_n1].dma_tx_pkts != u64(128) ||
+       sriov_validate_vf_mmio(&tbl, vf_n0, u64(0), u32(4), $&pa) ||
+       sriov_check_acs_p2p($&tbl, vf_n0, vf_n1) {
+        << false
+    }
+    // Recover vf_n0 via FLR(recover=true) -> immediately restores MMIO & trusted-group P2P
+    << sriov_trigger_vf_flr(reg, $&tbl, vf_n0, true) &&
+       !tbl.vfs[vf_n0].faulted &&
+       tbl.total_vf_flrs == u32(2) &&
+       sriov_validate_vf_mmio(&tbl, vf_n0, u64(0x20), u32(4), $&pa) &&
+       pa == u64(0xE0020020) &&
+       sriov_check_acs_p2p($&tbl, vf_n0, vf_n1)
+}

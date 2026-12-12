@@ -89,14 +89,12 @@ pub fn proc_spawn(parent_pid u32, personality u8, name *raw u8, name_len int, ou
         << KERR_INVALID_ARG
     }
 
-    // Acquire AddressSpace and HandleTable via Zero-GC RAII guards first!
     $aspace := addr_space_create()
     if !aspace.is_valid() {
         << KERR_NO_MEM
     }
     $ht := handle_table_create()
     if !ht.is_valid() {
-        // `aspace` drops automatically here!
         << KERR_NO_SPACE
     }
 
@@ -125,8 +123,7 @@ pub fn proc_spawn(parent_pid u32, personality u8, name *raw u8, name_len int, ou
                 g_procs[slot].pid = assigned_pid
                 g_procs[slot].parent_pid = parent_pid
                 g_procs[slot].pml4 = aspace.into_raw()
-                g_procs[slot].handle_table_id = u32(ht.id)
-                ht.id = u64(0) // ownership transferred to ProcessSlot
+                g_procs[slot].handle_table_id = ht.into_raw()
                 g_procs[slot].mmap_cursor = PROC_DEFAULT_MMAP_BASE
                 g_procs[slot].tls_base = u64(0)
                 g_procs[slot].exit_code = i64(0)
@@ -152,7 +149,8 @@ pub fn proc_spawn(parent_pid u32, personality u8, name *raw u8, name_len int, ou
     << KERR_OK
 }
 
-/// Inserts an owned object (VMO, Channel endpoint, WaitSet) into the process's HandleTable.
+/// Inserts an owned object (VMO, Channel endpoint, WaitSet, XuRing) into the process's HandleTable.
+/// Uses zero-destructor `HandleTableRef` so borrowed lookups never risk accidental table destruction.
 pub fn proc_grant_handle(pid u32, kind u8, obj_id u32, rights u8) int {
     $ht_id := u32(0)
     unsafe {
@@ -165,15 +163,11 @@ pub fn proc_grant_handle(pid u32, kind u8, obj_id u32, rights u8) int {
             ht_id = g_procs[slot].handle_table_id
         }
     }
-    ht_view := HandleTable{id: u64(ht_id)}
-    h := ht_view.insert(kind, obj_id, rights)
-    // Borrowed view: disarm drop before returning
-    $ht_disarm := ht_view
-    ht_disarm.id = u64(0)
-    << h
+    ht_view := handle_table_ref(ht_id)
+    << ht_view.insert(kind, obj_id, rights)
 }
 
-/// Resolves a capability handle inside `pid`'s HandleTable.
+/// Resolves a capability handle inside `pid`'s HandleTable via zero-destructor `HandleTableRef`.
 pub fn proc_resolve_handle(pid u32, h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
     $ht_id := u32(0)
     unsafe {
@@ -186,10 +180,20 @@ pub fn proc_resolve_handle(pid u32, h int, want_kind u8, req_rights u8, out_obj_
             ht_id = g_procs[slot].handle_table_id
         }
     }
-    $ht_view := HandleTable{id: u64(ht_id)}
-    rc := ht_view.resolve(h, want_kind, req_rights, out_obj_id)
-    ht_view.id = u64(0)
-    << rc
+    ht_view := handle_table_ref(ht_id)
+    << ht_view.resolve(h, want_kind, req_rights, out_obj_id)
+}
+
+/// Returns a borrowed `HandleTableRef` for `pid`, or an invalid ref if `pid` is not alive.
+pub fn proc_handle_table_ref(pid u32) HandleTableRef {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state != PROC_ALIVE {
+            << HandleTableRef{id: u64(0)}
+        }
+        << handle_table_ref(g_procs[slot].handle_table_id)
+    }
 }
 
 /// Returns the process's AddressSpace PML4 physical address, or 0 if not found.
@@ -260,7 +264,6 @@ pub fn proc_exit(pid u32, code i64) int {
             g_procs[slot].handle_table_id = u32(0)
         }
     }
-    // Reclaim HandleTable first (closes all channels/VMOs), then destroy AddressSpace via RAII!
     if ht_to_free != u32(0) {
         _ht_drop := HandleTable{id: u64(ht_to_free)}
         _ := _ht_drop.is_valid()

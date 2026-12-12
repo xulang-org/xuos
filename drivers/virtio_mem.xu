@@ -1,0 +1,321 @@
+@xuos/drivers
+
+$freestanding
+
+// ===== v0.49.0 Pillar 4A: VirtIO 1.2 Dynamic Memory Hotplug Controller (VIRTIO_ID_MEM = 24) =====
+// Freestanding, zero-heap, architecture-independent VirtIO 1.2 Section 5.15 dynamic memory
+// hotplug & unplug state machine:
+//   - 4 VirtIO-Mem device instances x up to 64 power-of-two memory blocks (2 MiB..64 MiB),
+//   - guest-request virtqueue accounting (PLUG / UNPLUG / UNPLUG_ALL / STATE queries),
+//   - Fail-closed rejection of low-memory (< 1 MiB) overlap, unaligned apertures, & quota overrun,
+//   - Strict DMA-pinned block guard preventing hot-unplug of active DMA/VMO-backed blocks.
+
+pub const VIRTIO_ID_MEM = u16(24)
+pub const VIRTIO_MEM_MAX_INSTANCES = 4
+pub const VIRTIO_MEM_MAX_BLOCKS = 64
+
+pub const VMEM_STATE_UNPLUGGED = u8(0)
+pub const VMEM_STATE_PLUGGED = u8(1)
+pub const VMEM_STATE_MIXED = u8(2)
+pub const VMEM_STATE_INVALID = u8(255)
+
+pub struct VirtioMemInstance {
+    pub active bool
+    pub block_shift u8
+    pub total_blocks u8
+    pub usable_blocks u8
+    pub requested_blocks u8
+    pub plugged_count u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub pad0 u16
+    pub guest_req_ops u32
+    pub pinned_rejects u32
+    pub quota_rejects u32
+    pub region_gpa u64
+    pub plugged_bitmap u64
+    pub dma_pinned_bitmap u64
+}
+
+pub struct VirtioMemTable {
+    pub instances [4]VirtioMemInstance
+    pub active_count int
+}
+
+fn vmem_range_mask(first_blk u8, nb u8) u64 {
+    if nb == u8(0) || nb > u8(64) || int(first_blk) + int(nb) > VIRTIO_MEM_MAX_BLOCKS {
+        << u64(0)
+    }
+    if nb == u8(64) {
+        << u64(0) - u64(1)
+    }
+    << ((u64(1) << u64(nb)) - u64(1)) << u64(first_blk)
+}
+
+fn vmem_popcnt64(x u64) u8 {
+    $v := x
+    $c := u8(0)
+    while v != u64(0) {
+        v = v & (v - u64(1))
+        c = c + u8(1)
+    }
+    << c
+}
+
+pub fn virtio_mem_table_new() VirtioMemTable {
+    $tbl := VirtioMemTable{
+        instances: [4]VirtioMemInstance{},
+        active_count: 0
+    }
+    for i in 0:VIRTIO_MEM_MAX_INSTANCES {
+        tbl.instances[i].virtio_dev_id = VIRTIO_ID_MEM
+    }
+    << tbl
+}
+
+pub fn virtio_mem_register(tbl $&VirtioMemTable, drv_id u16, region_gpa u64, block_shift u8, total_blocks u8, usable_blocks u8, requested_blocks u8) int {
+    // Require block_size in [2 MiB (shift 21) .. 64 MiB (shift 26)], >= 1 MiB GPA, aligned to block_size
+    if drv_id == u16(0) || block_shift < u8(21) || block_shift > u8(26) ||
+       total_blocks == u8(0) || int(total_blocks) > VIRTIO_MEM_MAX_BLOCKS ||
+       usable_blocks == u8(0) || usable_blocks > total_blocks ||
+       requested_blocks > usable_blocks || region_gpa < u64(0x100000) {
+        << -1
+    }
+    blk_bytes := u64(1) << u64(block_shift)
+    if (region_gpa & (blk_bytes - u64(1))) != u64(0) {
+        << -1
+    }
+    new_end := region_gpa + (u64(total_blocks) << u64(block_shift))
+    if new_end <= region_gpa {
+        << -1
+    }
+    for i in 0:VIRTIO_MEM_MAX_INSTANCES {
+        if tbl.instances[i].active {
+            if tbl.instances[i].drv_id == drv_id {
+                << -1
+            }
+            cur_base := tbl.instances[i].region_gpa
+            cur_end := cur_base + (u64(tbl.instances[i].total_blocks) << u64(tbl.instances[i].block_shift))
+            if region_gpa < cur_end && new_end > cur_base {
+                << -1
+            }
+        }
+    }
+    for i in 0:VIRTIO_MEM_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            tbl.instances[i] = VirtioMemInstance{
+                active: true,
+                block_shift: block_shift,
+                total_blocks: total_blocks,
+                usable_blocks: usable_blocks,
+                requested_blocks: requested_blocks,
+                plugged_count: u8(0),
+                drv_id: drv_id,
+                virtio_dev_id: VIRTIO_ID_MEM,
+                pad0: u16(0),
+                guest_req_ops: u32(0),
+                pinned_rejects: u32(0),
+                quota_rejects: u32(0),
+                region_gpa: region_gpa,
+                plugged_bitmap: u64(0),
+                dma_pinned_bitmap: u64(0)
+            }
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_mem_set_requested_blocks(tbl $&VirtioMemTable, idx int, req_blocks u8) bool {
+    if idx < 0 || idx >= VIRTIO_MEM_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if req_blocks > tbl.instances[idx].usable_blocks {
+        tbl.instances[idx].quota_rejects = tbl.instances[idx].quota_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].requested_blocks = req_blocks
+    << true
+}
+
+pub fn virtio_mem_plug_range(tbl $&VirtioMemTable, idx int, first_blk u8, nb u8) bool {
+    if idx < 0 || idx >= VIRTIO_MEM_MAX_INSTANCES || !tbl.instances[idx].active || nb == u8(0) {
+        << false
+    }
+    if int(first_blk) + int(nb) > int(tbl.instances[idx].usable_blocks) {
+        tbl.instances[idx].quota_rejects = tbl.instances[idx].quota_rejects + u32(1)
+        << false
+    }
+    mask := vmem_range_mask(first_blk, nb)
+    if mask == u64(0) || (tbl.instances[idx].plugged_bitmap & mask) != u64(0) {
+        << false
+    }
+    next_cnt := int(tbl.instances[idx].plugged_count) + int(nb)
+    if next_cnt > int(tbl.instances[idx].requested_blocks) {
+        tbl.instances[idx].quota_rejects = tbl.instances[idx].quota_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].plugged_bitmap = tbl.instances[idx].plugged_bitmap | mask
+    tbl.instances[idx].plugged_count = u8(next_cnt)
+    tbl.instances[idx].guest_req_ops = tbl.instances[idx].guest_req_ops + u32(1)
+    << true
+}
+
+pub fn virtio_mem_set_dma_pin(tbl $&VirtioMemTable, idx int, blk u8, pinned bool) bool {
+    if idx < 0 || idx >= VIRTIO_MEM_MAX_INSTANCES || !tbl.instances[idx].active || blk >= tbl.instances[idx].usable_blocks {
+        << false
+    }
+    bit := u64(1) << u64(blk)
+    if (tbl.instances[idx].plugged_bitmap & bit) == u64(0) {
+        << false
+    }
+    if pinned {
+        tbl.instances[idx].dma_pinned_bitmap = tbl.instances[idx].dma_pinned_bitmap | bit
+    } else {
+        tbl.instances[idx].dma_pinned_bitmap = tbl.instances[idx].dma_pinned_bitmap & (bit ^ (u64(0) - u64(1)))
+    }
+    << true
+}
+
+pub fn virtio_mem_unplug_range(tbl $&VirtioMemTable, idx int, first_blk u8, nb u8) bool {
+    if idx < 0 || idx >= VIRTIO_MEM_MAX_INSTANCES || !tbl.instances[idx].active || nb == u8(0) ||
+       int(first_blk) + int(nb) > int(tbl.instances[idx].usable_blocks) {
+        << false
+    }
+    mask := vmem_range_mask(first_blk, nb)
+    if mask == u64(0) || (tbl.instances[idx].plugged_bitmap & mask) != mask {
+        << false
+    }
+    if (tbl.instances[idx].dma_pinned_bitmap & mask) != u64(0) {
+        tbl.instances[idx].pinned_rejects = tbl.instances[idx].pinned_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].plugged_bitmap = tbl.instances[idx].plugged_bitmap & (mask ^ (u64(0) - u64(1)))
+    tbl.instances[idx].plugged_count = vmem_popcnt64(tbl.instances[idx].plugged_bitmap)
+    tbl.instances[idx].guest_req_ops = tbl.instances[idx].guest_req_ops + u32(1)
+    << true
+}
+
+pub fn virtio_mem_unplug_all(tbl $&VirtioMemTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_MEM_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].dma_pinned_bitmap != u64(0) {
+        tbl.instances[idx].pinned_rejects = tbl.instances[idx].pinned_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].plugged_bitmap = u64(0)
+    tbl.instances[idx].plugged_count = u8(0)
+    tbl.instances[idx].guest_req_ops = tbl.instances[idx].guest_req_ops + u32(1)
+    << true
+}
+
+pub fn virtio_mem_query_state(tbl $&VirtioMemTable, idx int, first_blk u8, nb u8) u8 {
+    if idx < 0 || idx >= VIRTIO_MEM_MAX_INSTANCES || !tbl.instances[idx].active || nb == u8(0) ||
+       int(first_blk) + int(nb) > int(tbl.instances[idx].total_blocks) {
+        << VMEM_STATE_INVALID
+    }
+    mask := vmem_range_mask(first_blk, nb)
+    tbl.instances[idx].guest_req_ops = tbl.instances[idx].guest_req_ops + u32(1)
+    got := tbl.instances[idx].plugged_bitmap & mask
+    if got == u64(0) {
+        << VMEM_STATE_UNPLUGGED
+    }
+    if got == mask {
+        << VMEM_STATE_PLUGGED
+    }
+    << VMEM_STATE_MIXED
+}
+
+static $g_vmem_table VirtioMemTable
+static $g_vmem_inited bool = false
+
+fn ensure_global_virtio_mem() {
+    unsafe {
+        if !g_vmem_inited {
+            g_vmem_table = virtio_mem_table_new()
+            g_vmem_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_mem_register(drv_id u16, region_gpa u64, block_shift u8, total_blocks u8, usable_blocks u8, requested_blocks u8) int {
+    ensure_global_virtio_mem()
+    $idx := -1
+    unsafe {
+        idx = virtio_mem_register($&g_vmem_table, drv_id, region_gpa, block_shift, total_blocks, usable_blocks, requested_blocks)
+    }
+    << idx
+}
+
+pub fn global_virtio_mem_plug_initial(idx int, nb u8) bool {
+    ensure_global_virtio_mem()
+    $ok := false
+    unsafe {
+        ok = virtio_mem_plug_range($&g_vmem_table, idx, u8(0), nb)
+    }
+    << ok
+}
+
+pub fn global_virtio_mem_active_instances() int {
+    ensure_global_virtio_mem()
+    $n := 0
+    unsafe {
+        n = g_vmem_table.active_count
+    }
+    << n
+}
+
+pub fn virtio_mem_self_test() bool {
+    $tbl := virtio_mem_table_new()
+    // Reject low-memory (< 1 MiB), unaligned GPA, invalid block_shift (< 21), or requested > usable
+    if virtio_mem_register($&tbl, u16(0), u64(0x100000000), u8(21), u8(32), u8(24), u8(8)) >= 0 ||
+       virtio_mem_register($&tbl, u16(49), u64(0x80000), u8(21), u8(32), u8(24), u8(8)) >= 0 ||
+       virtio_mem_register($&tbl, u16(49), u64(0x100100000), u8(21), u8(32), u8(24), u8(8)) >= 0 ||
+       virtio_mem_register($&tbl, u16(49), u64(0x100000000), u8(20), u8(32), u8(24), u8(8)) >= 0 ||
+       virtio_mem_register($&tbl, u16(49), u64(0x100000000), u8(21), u8(32), u8(16), u8(20)) >= 0 {
+        << false
+    }
+    // Register 64 MiB region (32 x 2 MiB blocks, 24 usable, 8 initially requested) at 4 GiB GPA
+    mi := virtio_mem_register($&tbl, u16(49), u64(0x100000000), u8(21), u8(32), u8(24), u8(8))
+    // Reject duplicate drv_id or overlapping GPA aperture
+    if mi != 0 ||
+       virtio_mem_register($&tbl, u16(49), u64(0x200000000), u8(21), u8(16), u8(16), u8(4)) >= 0 ||
+       virtio_mem_register($&tbl, u16(50), u64(0x102000000), u8(21), u8(16), u8(16), u8(4)) >= 0 {
+        << false
+    }
+    // Plug blocks [0..4) and [4..8); exceeding requested_blocks (8) or usable_blocks (24) MUST fail closed
+    if !virtio_mem_plug_range($&tbl, mi, u8(0), u8(4)) ||
+       virtio_mem_plug_range($&tbl, mi, u8(2), u8(2)) ||
+       !virtio_mem_plug_range($&tbl, mi, u8(4), u8(4)) ||
+       virtio_mem_plug_range($&tbl, mi, u8(8), u8(1)) ||
+       virtio_mem_plug_range($&tbl, mi, u8(22), u8(4)) ||
+       tbl.instances[mi].quota_rejects != u32(2) {
+        << false
+    }
+    if virtio_mem_query_state($&tbl, mi, u8(0), u8(8)) != VMEM_STATE_PLUGGED ||
+       virtio_mem_query_state($&tbl, mi, u8(6), u8(4)) != VMEM_STATE_MIXED ||
+       virtio_mem_query_state($&tbl, mi, u8(8), u8(8)) != VMEM_STATE_UNPLUGGED {
+        << false
+    }
+    // Pinning DMA on block 5 MUST block unplug of [4..8) and UNPLUG_ALL until unpinned
+    if !virtio_mem_set_dma_pin($&tbl, mi, u8(5), true) ||
+       virtio_mem_set_dma_pin($&tbl, mi, u8(10), true) ||
+       virtio_mem_unplug_range($&tbl, mi, u8(4), u8(4)) ||
+       virtio_mem_unplug_all($&tbl, mi) ||
+       tbl.instances[mi].pinned_rejects != u32(2) ||
+       tbl.instances[mi].plugged_count != u8(8) {
+        << false
+    }
+    // Unplug unpinned [0..2), then unpin block 5 and unplug remaining cleanly
+    if !virtio_mem_unplug_range($&tbl, mi, u8(0), u8(2)) ||
+       tbl.instances[mi].plugged_count != u8(6) ||
+       !virtio_mem_set_dma_pin($&tbl, mi, u8(5), false) ||
+       !virtio_mem_unplug_all($&tbl, mi) ||
+       tbl.instances[mi].plugged_count != u8(0) ||
+       virtio_mem_query_state($&tbl, mi, u8(0), u8(32)) != VMEM_STATE_UNPLUGGED {
+        << false
+    }
+    << true
+}

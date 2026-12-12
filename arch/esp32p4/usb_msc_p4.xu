@@ -1,0 +1,1231 @@
+@main
+$freestanding
+
+#core/sync
+
+// Pure-Xu Bare-Metal ESP32-P4 USB 2.0 High-Speed Mass Storage Class (BOT + SCSI) Driver
+// Shares DWC2 OTG controller & non-cacheable SRAM DMA slab with usb_p4.xu (zero extra SRAM).
+
+const MSC_VID               = u16(0x303A)
+const MSC_PID               = u16(0x4005)
+const MSC_EP_IN_NUM         = u32(1)
+const MSC_EP_OUT_NUM        = u32(1)
+const MSC_MAX_RW_SECTORS    = u32(8)
+
+const MSC_CBW_SIG           = u32(0x43425355) // "USBC"
+const MSC_CSW_SIG           = u32(0x53425355) // "USBS"
+const MSC_CSW_PASS          = u8(0)
+const MSC_CSW_FAIL          = u8(1)
+const MSC_CSW_PHASE_ERR     = u8(2)
+
+const MSC_ST_IDLE           = u8(0)
+const MSC_ST_DATA_IN_BUF    = u8(1)
+const MSC_ST_READ_SD        = u8(2)
+const MSC_ST_WRITE_SD       = u8(3)
+const MSC_ST_CSW_WAIT       = u8(4)
+const MSC_ST_HALT_WAIT      = u8(5)
+
+const MSC_DEV_DESC [18]u8 = [18]u8{
+    u8(18), u8(0x01),
+    u8(0x00), u8(0x02),
+    u8(0x00), u8(0x00), u8(0x00),
+    u8(64),
+    u8(0x3A), u8(0x30),
+    u8(0x05), u8(0x40),
+    u8(0x00), u8(0x01),
+    u8(1), u8(2), u8(3),
+    u8(1)
+}
+
+const MSC_QUAL_DESC [10]u8 = [10]u8{
+    u8(10), u8(0x06),
+    u8(0x00), u8(0x02),
+    u8(0x00), u8(0x00), u8(0x00),
+    u8(64),
+    u8(1),
+    u8(0)
+}
+
+const MSC_CFG_DESC [32]u8 = [32]u8{
+    // Configuration Descriptor (9 bytes)
+    u8(9), u8(0x02),
+    u8(32), u8(0),
+    u8(1),
+    u8(1),
+    u8(0),
+    u8(0x80),
+    u8(250),
+    // Interface 0: MSC / SCSI / BBB (9 bytes)
+    u8(9), u8(0x04),
+    u8(0), u8(0),
+    u8(2),
+    u8(0x08), u8(0x06), u8(0x50),
+    u8(0),
+    // Endpoint 1 IN Bulk (7 bytes) -> wMaxPacketSize at off 22..23
+    u8(7), u8(0x05),
+    u8(0x81),
+    u8(0x02),
+    u8(0x00), u8(0x02),
+    u8(0),
+    // Endpoint 1 OUT Bulk (7 bytes) -> wMaxPacketSize at off 29..30
+    u8(7), u8(0x05),
+    u8(0x01),
+    u8(0x02),
+    u8(0x00), u8(0x02),
+    u8(0)
+}
+
+const MSC_INQUIRY_RESP [36]u8 = [36]u8{
+    u8(0x00), u8(0x80), u8(0x04), u8(0x02),
+    u8(31), u8(0x00), u8(0x00), u8(0x00),
+    // Vendor ID: "XuOS    "
+    u8(0x58), u8(0x75), u8(0x4F), u8(0x53), u8(0x20), u8(0x20), u8(0x20), u8(0x20),
+    // Product ID: "SD Card Drive   "
+    u8(0x53), u8(0x44), u8(0x20), u8(0x43), u8(0x61), u8(0x72), u8(0x64), u8(0x20),
+    u8(0x44), u8(0x72), u8(0x69), u8(0x76), u8(0x65), u8(0x20), u8(0x20), u8(0x20),
+    // Product Revision: "1.00"
+    u8(0x31), u8(0x2E), u8(0x30), u8(0x30)
+}
+
+const MSC_STR_MFG [5]u8 = [5]u8{ u8(0x58), u8(0x75), u8(0x4F), u8(0x53), u8(0) } // "XuOS"
+const MSC_STR_PROD [14]u8 = [14]u8{
+    u8(0x58), u8(0x75), u8(0x4F), u8(0x53), u8(0x20),
+    u8(0x53), u8(0x44), u8(0x20),
+    u8(0x44), u8(0x72), u8(0x69), u8(0x76), u8(0x65), u8(0)
+} // "XuOS SD Drive"
+
+static $s_msc_out_done sync.AtomicU32
+static $s_msc_in_done sync.AtomicU32
+static $s_msc_halt_cleared sync.AtomicU32
+static $s_msc_bomsr_req sync.AtomicU32
+
+static $s_msc_out_req_len u32 = u32(0)
+static $s_msc_out_got u32 = u32(0)
+static $s_msc_mps u32 = u32(512)
+
+static $s_msc_cfg u8 = u8(0)
+static $s_msc_state u8 = MSC_ST_IDLE
+static $s_msc_in_stalled u8 = u8(0)
+static $s_msc_out_stalled u8 = u8(0)
+static $s_msc_active u8 = u8(0)
+static $s_msc_ejected u8 = u8(0)
+static $s_msc_unit_attn u8 = u8(1)
+static $s_msc_csw_pending u8 = u8(0)
+static $s_msc_in_need_halt u8 = u8(0)
+
+static $s_msc_csw_tag u32 = u32(0)
+static $s_msc_csw_res u32 = u32(0)
+static $s_msc_csw_st u8 = u8(0)
+
+static $s_msc_rw_lba u32 = u32(0)
+static $s_msc_rw_rem u32 = u32(0)
+static $s_msc_rw_chunk u32 = u32(0)
+
+static $s_msc_sense_key u8 = u8(0)
+static $s_msc_sense_asc u8 = u8(0)
+static $s_msc_sense_ascq u8 = u8(0)
+
+static $s_msc_read_sectors u32 = u32(0)
+static $s_msc_write_sectors u32 = u32(0)
+
+pub fn usb_msc_p4_preinit_sync() {
+    unsafe {
+        s_msc_out_done = sync.atomic_u32_new(u32(0))
+        s_msc_in_done = sync.atomic_u32_new(u32(0))
+        s_msc_halt_cleared = sync.atomic_u32_new(u32(0))
+        s_msc_bomsr_req = sync.atomic_u32_new(u32(0))
+        s_msc_active = u8(0)
+        s_msc_cfg = u8(0)
+        s_msc_state = MSC_ST_IDLE
+    }
+}
+
+fn msc_dma_cbw() usize {
+    usb_dma_init_ptrs()
+    unsafe { << s_usb_dma_base + usize(3328) }
+}
+
+fn msc_dma_csw() usize {
+    usb_dma_init_ptrs()
+    unsafe { << s_usb_dma_base + usize(3840) }
+}
+
+fn msc_dma_data() usize {
+    usb_dma_init_ptrs()
+    unsafe { << s_usb_dma_base + usize(3968) }
+}
+
+fn msc_rd16_be(p *raw u8) u16 {
+    unsafe { << (u16(*(p + 0)) << u16(8)) | u16(*(p + 1)) }
+}
+
+fn msc_rd32_be(p *raw u8) u32 {
+    unsafe { << (u32(*(p + 0)) << u32(24)) | (u32(*(p + 1)) << u32(16)) | (u32(*(p + 2)) << u32(8)) | u32(*(p + 3)) }
+}
+
+fn msc_wr32_be(p *raw u8, v u32) {
+    unsafe {
+        *(p + 0) = u8((v >> u32(24)) & u32(0xFF))
+        *(p + 1) = u8((v >> u32(16)) & u32(0xFF))
+        *(p + 2) = u8((v >> u32(8)) & u32(0xFF))
+        *(p + 3) = u8(v & u32(0xFF))
+    }
+}
+
+fn msc_set_sense(key u8, asc u8, ascq u8) {
+    unsafe {
+        s_msc_sense_key = key
+        s_msc_sense_asc = asc
+        s_msc_sense_ascq = ascq
+    }
+}
+
+fn msc_arm_ep1_in(phys_addr usize, byte_len u32) {
+    unsafe {
+        $mps := s_msc_mps
+        if mps == u32(0) { mps = u32(512) }
+        $pkts := u32(1)
+        if byte_len > u32(0) {
+            pkts = (byte_len + mps - u32(1)) / mps
+        }
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+        s_msc_in_done.store(u32(0))
+        dwc_w(dwc_dieptsiz(MSC_EP_IN_NUM), (pkts << u32(19)) | byte_len)
+        dwc_w(dwc_diepdma(MSC_EP_IN_NUM), u32(phys_addr))
+        ctl := (dwc_r(dwc_diepctl(MSC_EP_IN_NUM)) & ((EPCTL_STALL | EPCTL_EPDIS) ^ u32(0xFFFFFFFF))) | EPCTL_EPENA | EPCTL_CNAK
+        dwc_w(dwc_diepctl(MSC_EP_IN_NUM), ctl)
+    }
+}
+
+fn msc_arm_ep1_out(phys_addr usize, byte_len u32) {
+    unsafe {
+        $mps := s_msc_mps
+        if mps == u32(0) { mps = u32(512) }
+        $pkts := (byte_len + mps - u32(1)) / mps
+        if pkts == u32(0) { pkts = u32(1) }
+        s_msc_out_req_len = byte_len
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+        s_msc_out_done.store(u32(0))
+        dwc_w(dwc_doeptsiz(MSC_EP_OUT_NUM), (pkts << u32(19)) | byte_len)
+        dwc_w(dwc_doepdma(MSC_EP_OUT_NUM), u32(phys_addr))
+        ctl := (dwc_r(dwc_doepctl(MSC_EP_OUT_NUM)) & ((EPCTL_STALL | EPCTL_EPDIS) ^ u32(0xFFFFFFFF))) | EPCTL_EPENA | EPCTL_CNAK
+        dwc_w(dwc_doepctl(MSC_EP_OUT_NUM), ctl)
+    }
+}
+
+fn msc_arm_cbw_rx() {
+    unsafe {
+        if s_msc_cfg == u8(0) || s_msc_out_stalled != u8(0) { << }
+        $mps := s_msc_mps
+        if mps == u32(0) { mps = u32(512) }
+        msc_arm_ep1_out(msc_dma_cbw(), mps)
+    }
+}
+
+fn msc_stall_ep1_in() {
+    unsafe {
+        prev := usb_lock($&s_usb_lock)
+        s_msc_in_stalled = u8(1)
+        dwc_w(dwc_diepctl(MSC_EP_IN_NUM), dwc_r(dwc_diepctl(MSC_EP_IN_NUM)) | EPCTL_STALL | EPCTL_SNAK)
+        usb_unlock($&s_usb_lock, prev)
+    }
+}
+
+fn msc_stall_ep1_out() {
+    unsafe {
+        prev := usb_lock($&s_usb_lock)
+        s_msc_out_stalled = u8(1)
+        dwc_w(dwc_doepctl(MSC_EP_OUT_NUM), dwc_r(dwc_doepctl(MSC_EP_OUT_NUM)) | EPCTL_STALL | EPCTL_SNAK)
+        usb_unlock($&s_usb_lock, prev)
+    }
+}
+
+fn msc_send_csw(tag u32, residue u32, status u8) {
+    unsafe {
+        csw := usb_nc(msc_dma_csw()) as *raw u8
+        u_wr32_le(csw + 0, MSC_CSW_SIG)
+        u_wr32_le(csw + 4, tag)
+        u_wr32_le(csw + 8, residue)
+        *(csw + 12) = status
+        s_msc_csw_pending = u8(0)
+        s_msc_state = MSC_ST_CSW_WAIT
+        msc_arm_ep1_in(msc_dma_csw(), u32(13))
+    }
+}
+
+fn msc_queue_halt_csw(stall_in bool, stall_out bool, tag u32, residue u32, status u8) {
+    unsafe {
+        s_msc_csw_tag = tag
+        s_msc_csw_res = residue
+        s_msc_csw_st = status
+        s_msc_csw_pending = u8(1)
+        s_msc_state = MSC_ST_HALT_WAIT
+    }
+    if stall_in { msc_stall_ep1_in() }
+    if stall_out { msc_stall_ep1_out() }
+}
+
+fn msc_build_str_desc(idx u8, out *raw u8, cap u16) u16 {
+    if idx == u8(0) {
+        if cap < u16(4) { << u16(0) }
+        unsafe {
+            *(out + 0) = u8(4)
+            *(out + 1) = u8(0x03)
+            *(out + 2) = u8(0x09)
+            *(out + 3) = u8(0x04)
+        }
+        << u16(4)
+    }
+    $s_ptr := usize(0)
+    unsafe {
+        if idx == u8(1) { s_ptr = ((&MSC_STR_MFG[0]) as *raw u8) as usize }
+        else if idx == u8(2) { s_ptr = ((&MSC_STR_PROD[0]) as *raw u8) as usize }
+        else if idx == u8(3) { s_ptr = (($&s_str_serial[0]) as *raw u8) as usize }
+        else { << u16(0) }
+    }
+    $slen := usb_cstr_len(s_ptr)
+    $max_chars := u32((cap - u16(2)) >> u16(1))
+    if slen > max_chars { slen = max_chars }
+    total := u16(u32(2) + slen * u32(2))
+    unsafe {
+        *(out + 0) = u8(total & u16(0xFF))
+        *(out + 1) = u8(0x03)
+        sp := s_ptr as *raw u8
+        $i := u32(0)
+        while i < slen {
+            *(out + int(u32(2) + i * u32(2))) = *(sp + int(i))
+            *(out + int(u32(2) + i * u32(2) + u32(1))) = u8(0)
+            i += u32(1)
+        }
+    }
+    << total
+}
+
+fn msc_send_cfg_desc(is_other_speed bool, w_len u16) {
+    unsafe {
+        tx := usb_nc(usb_dma_ep0_tx()) as *raw u8
+        usb_memcpy(tx as usize, ((&MSC_CFG_DESC[0]) as *raw u8) as usize, u32(32))
+        if is_other_speed {
+            *(tx + 1) = u8(0x07)
+        }
+        is_fs := (s_enum_hs == u8(0)) != is_other_speed
+        if is_fs {
+            *(tx + 22) = u8(64)
+            *(tx + 23) = u8(0)
+            *(tx + 29) = u8(64)
+            *(tx + 30) = u8(0)
+        }
+    }
+    ep0_start_in(usize(0), u16(32), w_len)
+}
+
+fn msc_ep1_activate() {
+    unsafe {
+        $mps := u32(512)
+        if s_enum_hs == u8(0) { mps = u32(64) }
+        s_msc_mps = mps
+        s_msc_in_stalled = u8(0)
+        s_msc_out_stalled = u8(0)
+
+        ctl_in := mps | EPCTL_USBACTEP | (u32(2) << u32(18)) | (MSC_EP_IN_NUM << u32(22)) | EPCTL_SNAK | EPCTL_SETD0PID
+        dwc_w(dwc_diepctl(MSC_EP_IN_NUM), ctl_in)
+        ctl_out := mps | EPCTL_USBACTEP | (u32(2) << u32(18)) | EPCTL_SNAK | EPCTL_SETD0PID
+        dwc_w(dwc_doepctl(MSC_EP_OUT_NUM), ctl_out)
+        dwc_w(DWC_DAINTMSK, u32(0x00030003))
+    }
+}
+
+fn msc_ep1_disable() {
+    $ep := MSC_EP_IN_NUM
+    ctl_in := dwc_r(dwc_diepctl(ep))
+    if (ctl_in & EPCTL_EPENA) != u32(0) {
+        dwc_w(dwc_diepctl(ep), ctl_in | EPCTL_SNAK)
+        $i := 0
+        while i < 64 {
+            if (dwc_r(dwc_diepint(ep)) & (u32(1) << u32(6))) != u32(0) { <- }
+            i += 1
+        }
+        dwc_w(dwc_diepctl(ep), dwc_r(dwc_diepctl(ep)) | EPCTL_EPDIS | EPCTL_SNAK)
+        i = 0
+        while i < 128 {
+            if (dwc_r(dwc_diepint(ep)) & (u32(1) << u32(1))) != u32(0) { <- }
+            i += 1
+        }
+        dwc_w(dwc_diepint(ep), u32(0xFFFFFFFF))
+    }
+    dwc_flush_tx(ep)
+    dwc_w(dwc_diepctl(ep), EPCTL_SNAK)
+
+    ctl_out := dwc_r(dwc_doepctl(MSC_EP_OUT_NUM))
+    if (ctl_out & EPCTL_EPENA) != u32(0) {
+        dwc_w(dwc_doepctl(MSC_EP_OUT_NUM), ctl_out | EPCTL_EPDIS | EPCTL_SNAK)
+        $j := 0
+        while j < 128 {
+            if (dwc_r(dwc_doepint(MSC_EP_OUT_NUM)) & (u32(1) << u32(1))) != u32(0) { <- }
+            j += 1
+        }
+        dwc_w(dwc_doepint(MSC_EP_OUT_NUM), u32(0xFFFFFFFF))
+    }
+    dwc_w(dwc_doepctl(MSC_EP_OUT_NUM), EPCTL_SNAK)
+    dwc_w(DWC_DAINTMSK, u32(0x00010001))
+}
+
+fn usb_msc_p4_bus_reset() {
+    unsafe {
+        s_msc_cfg = u8(0)
+        s_msc_state = MSC_ST_IDLE
+        s_msc_in_stalled = u8(0)
+        s_msc_out_stalled = u8(0)
+        s_msc_csw_pending = u8(0)
+        s_msc_in_need_halt = u8(0)
+        s_msc_out_done.store(u32(0))
+        s_msc_in_done.store(u32(0))
+        s_msc_halt_cleared.store(u32(0))
+        s_msc_bomsr_req.store(u32(0))
+        s_ep0_tx_len = u16(0)
+        s_ep0_tx_pos = u16(0)
+        s_ep0_tx_need_zlp = u8(0)
+        s_ep0_in_is_status = u8(0)
+        s_ep0_rx_need = u16(0)
+        s_ep0_rx_got = u16(0)
+        s_ep0_rx_xact = u16(0)
+        s_ep0_out_mode = u8(0)
+    }
+
+    $i := u32(0)
+    while i < u32(16) {
+        dwc_w(dwc_doepctl(i), dwc_r(dwc_doepctl(i)) | EPCTL_SNAK)
+        if (dwc_r(dwc_diepctl(i)) & EPCTL_EPENA) != u32(0) {
+            dwc_w(dwc_diepctl(i), dwc_r(dwc_diepctl(i)) | EPCTL_SNAK | EPCTL_EPDIS)
+        }
+        dwc_w(dwc_diepint(i), u32(0xFFFFFFFF))
+        dwc_w(dwc_doepint(i), u32(0xFFFFFFFF))
+        i += u32(1)
+    }
+
+    dwc_w(DWC_DAINTMSK, u32(0x00010001))
+    dwc_w(DWC_DOEPMSK, DOEPINT_B2BSTUP | DOEPINT_SETUP | DOEPINT_XFRC)
+    dwc_w(DWC_DIEPMSK, (u32(1) << u32(3)) | u32(1))
+    dwc_w(DWC_DIEPEMPMSK, u32(0))
+
+    dwc_flush_tx(u32(0x10))
+    dwc_flush_rx()
+
+    /* Allocate 896-word DFIFO for MSC: RX=256w, TX0=64w, TX1(Bulk IN 0x81)=256w */
+    dwc_w(DWC_GDFIFOCFG, (u32(896) << u32(16)) | u32(896))
+    dwc_w(DWC_GRXFSIZ, u32(256))
+    dwc_w(DWC_GNPTXFSIZ, (u32(64) << u32(16)) | u32(256))
+    dwc_w(dwc_dieptxf(u32(1)), (u32(256) << u32(16)) | u32(320))
+
+    dwc_w(DWC_DTHRCTL, dwc_r(DWC_DTHRCTL) & (DTHRCTL_DIS_MASK ^ u32(0xFFFFFFFF)))
+    dwc_w(DWC_DCTL, dwc_r(DWC_DCTL) | DCTL_IGNRFRMNUM)
+
+    dwc_w(DWC_DCFG, dwc_r(DWC_DCFG) & ((u32(0x7F) << u32(4)) ^ u32(0xFFFFFFFF)))
+    dwc_w(dwc_diepctl(u32(0)), u32(0))
+    dwc_w(dwc_doepctl(u32(0)), u32(0))
+    ep0_dma_setup_prepare()
+}
+
+fn msc_handle_setup_packet() {
+    unsafe {
+        bm_req := s_setup_pkt[0]
+        b_req := s_setup_pkt[1]
+        w_val := u_rd16_le(($&s_setup_pkt[2]) as *raw u8)
+        w_idx := u_rd16_le(($&s_setup_pkt[4]) as *raw u8)
+        w_len := u_rd16_le(($&s_setup_pkt[6]) as *raw u8)
+        req_type := (bm_req >> u8(5)) & u8(0x03)
+        recip := bm_req & u8(0x1F)
+
+        s_ep0_rx_need = u16(0)
+        s_ep0_rx_got = u16(0)
+
+        if (bm_req & u8(0x80)) == u8(0) && w_len > u16(0) {
+            if w_len > u16(128) {
+                ep0_stall()
+                <<
+            }
+            s_ep0_rx_need = w_len
+            s_ep0_rx_got = u16(0)
+            ep0_arm_out_data_chunk()
+            <<
+        }
+
+        if req_type == u8(0) {
+            if b_req == u8(0x06) { /* GET_DESCRIPTOR */
+                dtype := u8((w_val >> u16(8)) & u16(0xFF))
+                didx := u8(w_val & u16(0xFF))
+                if dtype == u8(0x01) {
+                    ep0_start_in(((&MSC_DEV_DESC[0]) as *raw u8) as usize, u16(18), w_len)
+                } else if dtype == u8(0x06) {
+                    ep0_start_in(((&MSC_QUAL_DESC[0]) as *raw u8) as usize, u16(10), w_len)
+                } else if dtype == u8(0x02) {
+                    msc_send_cfg_desc(false, w_len)
+                } else if dtype == u8(0x07) {
+                    msc_send_cfg_desc(true, w_len)
+                } else if dtype == u8(0x03) {
+                    $sbuf := [96]u8{}
+                    sp := ($&sbuf[0]) as *raw u8
+                    slen := msc_build_str_desc(didx, sp, u16(96))
+                    if slen > u16(0) {
+                        ep0_start_in(sp as usize, slen, w_len)
+                    } else {
+                        ep0_stall()
+                    }
+                } else {
+                    ep0_stall()
+                }
+                <<
+            }
+            if b_req == u8(0x05) { /* SET_ADDRESS */
+                $dcfg := dwc_r(DWC_DCFG) & ((u32(0x7F) << u32(4)) ^ u32(0xFFFFFFFF))
+                dcfg = dcfg | (u32(w_val & u16(0x7F)) << u32(4))
+                dwc_w(DWC_DCFG, dcfg)
+                ep0_send_zlp_status()
+                <<
+            }
+            if b_req == u8(0x09) { /* SET_CONFIGURATION */
+                cfg := u8(w_val & u16(0xFF))
+                s_msc_cfg = cfg
+                if cfg == u8(0) {
+                    msc_ep1_disable()
+                    s_msc_state = MSC_ST_IDLE
+                    s_msc_csw_pending = u8(0)
+                } else {
+                    msc_ep1_activate()
+                    s_msc_state = MSC_ST_IDLE
+                    s_msc_csw_pending = u8(0)
+                    msc_arm_cbw_rx()
+                }
+                ep0_send_zlp_status()
+                <<
+            }
+            if b_req == u8(0x08) { /* GET_CONFIGURATION */
+                p_cfg := ($&s_msc_cfg) as *raw u8
+                ep0_start_in(p_cfg as usize, u16(1), w_len)
+                <<
+            }
+            if b_req == u8(0x0A) { /* GET_INTERFACE */
+                $z := u8(0)
+                ep0_start_in((($&z) as *raw u8) as usize, u16(1), w_len)
+                <<
+            }
+            if b_req == u8(0x0B) { /* SET_INTERFACE */
+                if (w_idx & u16(0xFF)) == u16(0) && (w_val & u16(0xFF)) == u16(0) {
+                    ep0_send_zlp_status()
+                } else {
+                    ep0_stall()
+                }
+                <<
+            }
+            if b_req == u8(0x00) { /* GET_STATUS */
+                $st := [2]u8{ u8(0), u8(0) }
+                if recip == u8(0x02) {
+                    ep := u8(w_idx & u16(0xFF))
+                    if (ep == u8(0x81) && s_msc_in_stalled != u8(0)) ||
+                       (ep == u8(0x01) && s_msc_out_stalled != u8(0)) {
+                        st[0] = u8(1)
+                    }
+                }
+                ep0_start_in((($&st[0]) as *raw u8) as usize, u16(2), w_len)
+                <<
+            }
+            if b_req == u8(0x01) { /* CLEAR_FEATURE */
+                if recip == u8(0x02) && w_val == u16(0) {
+                    ep := u8(w_idx & u16(0xFF))
+                    if ep == u8(0x81) {
+                        ctl := dwc_r(dwc_diepctl(MSC_EP_IN_NUM))
+                        if (ctl & EPCTL_EPENA) != u32(0) {
+                            dwc_w(dwc_diepctl(MSC_EP_IN_NUM), ctl | EPCTL_EPDIS | EPCTL_SNAK)
+                        }
+                        dwc_flush_tx(MSC_EP_IN_NUM)
+                        dwc_w(dwc_diepctl(MSC_EP_IN_NUM),
+                            (dwc_r(dwc_diepctl(MSC_EP_IN_NUM)) & (EPCTL_STALL ^ u32(0xFFFFFFFF))) | EPCTL_SETD0PID | EPCTL_SNAK)
+                        s_msc_in_stalled = u8(0)
+                        s_msc_halt_cleared.store(u32(1))
+                    } else if ep == u8(0x01) {
+                        ctl := dwc_r(dwc_doepctl(MSC_EP_OUT_NUM))
+                        if (ctl & EPCTL_STALL) == u32(0) && (ctl & EPCTL_EPENA) != u32(0) {
+                            dwc_w(dwc_doepctl(MSC_EP_OUT_NUM),
+                                (ctl & (EPCTL_STALL ^ u32(0xFFFFFFFF))) | EPCTL_SETD0PID | EPCTL_CNAK)
+                        } else {
+                            dwc_w(dwc_doepctl(MSC_EP_OUT_NUM),
+                                (ctl & (EPCTL_STALL ^ u32(0xFFFFFFFF))) | EPCTL_SETD0PID | EPCTL_SNAK)
+                        }
+                        s_msc_out_stalled = u8(0)
+                        s_msc_halt_cleared.store(u32(1))
+                    }
+                }
+                ep0_send_zlp_status()
+                <<
+            }
+            if b_req == u8(0x03) { /* SET_FEATURE */
+                if recip == u8(0x02) && w_val == u16(0) {
+                    ep := u8(w_idx & u16(0xFF))
+                    if ep == u8(0x81) {
+                        s_msc_in_stalled = u8(1)
+                        dwc_w(dwc_diepctl(MSC_EP_IN_NUM), dwc_r(dwc_diepctl(MSC_EP_IN_NUM)) | EPCTL_STALL | EPCTL_SNAK)
+                    } else if ep == u8(0x01) {
+                        s_msc_out_stalled = u8(1)
+                        dwc_w(dwc_doepctl(MSC_EP_OUT_NUM), dwc_r(dwc_doepctl(MSC_EP_OUT_NUM)) | EPCTL_STALL | EPCTL_SNAK)
+                    }
+                }
+                ep0_send_zlp_status()
+                <<
+            }
+        } else if req_type == u8(1) && recip == u8(0x01) && (w_idx & u16(0xFF)) == u16(0) {
+            if b_req == u8(0xFE) && bm_req == u8(0xA1) && w_val == u16(0) && w_len >= u16(1) {
+                $lun := u8(0)
+                ep0_start_in((($&lun) as *raw u8) as usize, u16(1), w_len)
+                <<
+            }
+            if b_req == u8(0xFF) && bm_req == u8(0x21) && w_val == u16(0) && w_len == u16(0) {
+                s_msc_bomsr_req.store(u32(1))
+                ep0_send_zlp_status()
+                <<
+            }
+        }
+    }
+    ep0_stall()
+}
+
+pub fn usb_msc_p4_irq_handler() i32 {
+    sts := dwc_r(DWC_GINTSTS) & dwc_r(DWC_GINTMSK)
+    if sts == u32(0) { << i32(0) }
+
+    if (sts & GINT_USBRST) != u32(0) {
+        dwc_w(DWC_GINTSTS, GINT_USBRST)
+        usb_msc_p4_bus_reset()
+    }
+    if (sts & GINT_ENUMDNE) != u32(0) {
+        dwc_w(DWC_GINTSTS, GINT_ENUMDNE)
+        spd := (dwc_r(DWC_DSTS) >> u32(1)) & u32(0x3)
+        unsafe {
+            if spd == u32(0) {
+                s_enum_hs = u8(1)
+                s_msc_mps = u32(512)
+            } else {
+                s_enum_hs = u8(0)
+                s_msc_mps = u32(64)
+            }
+        }
+    }
+    if (sts & GINT_USBSUSP) != u32(0) {
+        dwc_w(DWC_GINTSTS, GINT_USBSUSP)
+    }
+    if (sts & GINT_WKUINT) != u32(0) {
+        dwc_w(DWC_GINTSTS, GINT_WKUINT)
+    }
+    if (sts & GINT_OTGINT) != u32(0) {
+        otg := dwc_r(DWC_GOTGINT)
+        dwc_w(DWC_GOTGINT, otg)
+        if (otg & (u32(1) << u32(2))) != u32(0) {
+            unsafe {
+                s_msc_cfg = u8(0)
+                s_msc_state = MSC_ST_IDLE
+                s_msc_csw_pending = u8(0)
+            }
+        }
+    }
+
+    if (sts & GINT_IEPINT) != u32(0) {
+        ia := dwc_r(DWC_DAINT) & u32(0xFFFF)
+        if (ia & (u32(1) << MSC_EP_IN_NUM)) != u32(0) {
+            di := dwc_r(dwc_diepint(MSC_EP_IN_NUM))
+            dwc_w(dwc_diepint(MSC_EP_IN_NUM), di)
+            if (di & u32(1)) != u32(0) {
+                unsafe { s_msc_in_done.store(u32(1)) }
+            }
+        }
+        if (ia & u32(1)) != u32(0) {
+            _ := handle_dwc2_ep0_in()
+        }
+    }
+
+    if (sts & GINT_OEPINT) != u32(0) {
+        oa := (dwc_r(DWC_DAINT) >> u32(16)) & u32(0xFFFF)
+        if (oa & (u32(1) << MSC_EP_OUT_NUM)) != u32(0) {
+            doep := dwc_r(dwc_doepint(MSC_EP_OUT_NUM))
+            dwc_w(dwc_doepint(MSC_EP_OUT_NUM), doep)
+            if (doep & DOEPINT_XFRC) != u32(0) {
+                rem := dwc_r(dwc_doeptsiz(MSC_EP_OUT_NUM)) & u32(0x7FFFF)
+                unsafe {
+                    if rem <= s_msc_out_req_len {
+                        s_msc_out_got = s_msc_out_req_len - rem
+                    } else {
+                        s_msc_out_got = u32(0)
+                    }
+                    s_msc_out_done.store(u32(1))
+                }
+            }
+        }
+        if (oa & u32(1)) != u32(0) {
+            doep0 := dwc_r(dwc_doepint(u32(0)))
+            dwc_w(dwc_doepint(u32(0)), doep0)
+            if (doep0 & DOEPINT_SETUP) != u32(0) {
+                ctl0 := dwc_r(dwc_diepctl(u32(0)))
+                if (ctl0 & EPCTL_EPENA) != u32(0) {
+                    dwc_w(dwc_diepctl(u32(0)), ctl0 | EPCTL_SNAK)
+                    $i := 0
+                    while i < 400 {
+                        if (dwc_r(dwc_diepint(u32(0))) & (u32(1) << u32(6))) != u32(0) { <- }
+                        i += 1
+                    }
+                    dwc_w(dwc_diepctl(u32(0)), dwc_r(dwc_diepctl(u32(0))) | EPCTL_EPDIS | EPCTL_SNAK)
+                    i = 0
+                    while i < 400 {
+                        if (dwc_r(dwc_diepint(u32(0))) & (u32(1) << u32(1))) != u32(0) { <- }
+                        i += 1
+                    }
+                    dwc_w(dwc_diepint(u32(0)), u32(0xFFFFFFFF))
+                    dwc_flush_tx(u32(0))
+                }
+                _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                dma_cur := dwc_r(dwc_doepdma(u32(0)))
+                sb := usb_dma_setup_buf()
+                $src := sb
+                if dma_cur >= u32(sb) + u32(8) && dma_cur <= u32(sb) + u32(64) {
+                    src = usize(dma_cur - u32(8))
+                }
+                unsafe {
+                    usb_memcpy((($&s_setup_pkt[0]) as *raw u8) as usize, usb_nc(src), u32(8))
+                    s_ep0_out_mode = u8(0)
+                    s_ep0_in_is_status = u8(0)
+                    w_len := u_rd16_le(($&s_setup_pkt[6]) as *raw u8)
+                    msc_handle_setup_packet()
+                    if w_len == u16(0) {
+                        ep0_dma_setup_prepare()
+                    }
+                }
+            } else if (doep0 & DOEPINT_XFRC) != u32(0) && (doep0 & (DOEPINT_STSPHSRX | DOEPINT_STPKTRX)) == u32(0) {
+                unsafe {
+                    if s_ep0_out_mode == u8(2) {
+                        s_ep0_out_mode = u8(0)
+                        ep0_dma_setup_prepare()
+                    } else if s_ep0_out_mode == u8(1) {
+                        rem0 := dwc_r(dwc_doeptsiz(u32(0))) & u32(0x7F)
+                        $rcvd := s_ep0_rx_xact
+                        if u16(rem0) <= rcvd { rcvd = rcvd - u16(rem0) } else { rcvd = u16(0) }
+                        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                        s_ep0_rx_got += rcvd
+                        if s_ep0_rx_got < s_ep0_rx_need && rcvd == u16(64) {
+                            ep0_arm_out_data_chunk()
+                        } else {
+                            s_ep0_out_mode = u8(0)
+                            ep0_send_zlp_status()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    << i32(1)
+}
+
+fn msc_start_in_buf(tag u32, host_dlen u32, resp_len u32, status u8) {
+    $tx_len := resp_len
+    if host_dlen < tx_len { tx_len = host_dlen }
+    unsafe {
+        $res := u32(0)
+        if host_dlen > tx_len { res = host_dlen - tx_len }
+        s_msc_csw_tag = tag
+        s_msc_csw_res = res
+        s_msc_csw_st = status
+        if tx_len == u32(0) {
+            if host_dlen > u32(0) {
+                s_msc_in_need_halt = u8(0)
+                msc_queue_halt_csw(true, false, tag, host_dlen, status)
+            } else {
+                msc_send_csw(tag, u32(0), status)
+            }
+            <<
+        }
+        $mps := s_msc_mps
+        if mps == u32(0) { mps = u32(512) }
+        if tx_len < host_dlen && (tx_len % mps) == u32(0) {
+            s_msc_in_need_halt = u8(1)
+        } else {
+            s_msc_in_need_halt = u8(0)
+        }
+        s_msc_state = MSC_ST_DATA_IN_BUF
+        msc_arm_ep1_in(msc_dma_data(), tx_len)
+    }
+}
+
+fn msc_handle_cbw() {
+    _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+    unsafe {
+        got := s_msc_out_got
+        cbw := usb_nc(msc_dma_cbw()) as *raw u8
+        sig := u_rd32_le(cbw + 0)
+        lun := *(cbw + 13) & u8(0x0F)
+        cblen := *(cbw + 14) & u8(0x1F)
+        if got != u32(31) || sig != MSC_CBW_SIG || lun != u8(0) || cblen == u8(0) || cblen > u8(16) {
+            msc_queue_halt_csw(true, true, u32(0), u32(0), MSC_CSW_PHASE_ERR)
+            <<
+        }
+
+        tag := u_rd32_le(cbw + 4)
+        dlen := u_rd32_le(cbw + 8)
+        flags := *(cbw + 12)
+        op := *(cbw + 15)
+        is_dir_in := (flags & u8(0x80)) != u8(0)
+        dp := usb_nc(msc_dma_data()) as *raw u8
+
+        if op == u8(0x00) { /* TEST UNIT READY */
+            if dlen != u32(0) {
+                msc_set_sense(u8(0x05), u8(0x24), u8(0x00))
+                msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_FAIL)
+                <<
+            }
+            if s_msc_ejected != u8(0) || !sdcard_p4_card_ready() {
+                msc_set_sense(u8(0x02), u8(0x3A), u8(0x00))
+                msc_send_csw(tag, u32(0), MSC_CSW_FAIL)
+            } else if s_msc_unit_attn != u8(0) {
+                s_msc_unit_attn = u8(0)
+                msc_set_sense(u8(0x06), u8(0x28), u8(0x00))
+                msc_send_csw(tag, u32(0), MSC_CSW_FAIL)
+            } else {
+                msc_send_csw(tag, u32(0), MSC_CSW_PASS)
+            }
+            <<
+        }
+
+        if op == u8(0x03) { /* REQUEST SENSE */
+            if dlen > u32(0) && !is_dir_in {
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            usb_memset(dp as usize, u32(0), u32(18))
+            *(dp + 0) = u8(0x70)
+            *(dp + 2) = s_msc_sense_key
+            *(dp + 7) = u8(10)
+            *(dp + 12) = s_msc_sense_asc
+            *(dp + 13) = s_msc_sense_ascq
+            msc_set_sense(u8(0), u8(0), u8(0))
+            msc_start_in_buf(tag, dlen, u32(18), MSC_CSW_PASS)
+            <<
+        }
+
+        if op == u8(0x12) { /* INQUIRY */
+            if dlen > u32(0) && !is_dir_in {
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            evpd := (*(cbw + 16) & u8(0x01)) != u8(0)
+            page := *(cbw + 17)
+            if evpd {
+                if page == u8(0x00) {
+                    *(dp + 0) = u8(0x00)
+                    *(dp + 1) = u8(0x00)
+                    *(dp + 2) = u8(0x00)
+                    *(dp + 3) = u8(0x02)
+                    *(dp + 4) = u8(0x00)
+                    *(dp + 5) = u8(0x80)
+                    msc_start_in_buf(tag, dlen, u32(6), MSC_CSW_PASS)
+                } else if page == u8(0x80) {
+                    *(dp + 0) = u8(0x00)
+                    *(dp + 1) = u8(0x80)
+                    *(dp + 2) = u8(0x00)
+                    *(dp + 3) = u8(8)
+                    usb_memcpy((dp + 4) as usize, (($&s_str_serial[0]) as *raw u8) as usize, u32(8))
+                    msc_start_in_buf(tag, dlen, u32(12), MSC_CSW_PASS)
+                } else {
+                    msc_set_sense(u8(0x05), u8(0x24), u8(0x00))
+                    msc_queue_halt_csw(dlen > u32(0), false, tag, dlen, MSC_CSW_FAIL)
+                }
+                <<
+            }
+            usb_memcpy(dp as usize, ((&MSC_INQUIRY_RESP[0]) as *raw u8) as usize, u32(36))
+            msc_start_in_buf(tag, dlen, u32(36), MSC_CSW_PASS)
+            <<
+        }
+
+        if op == u8(0x1A) { /* MODE SENSE (6) */
+            if dlen > u32(0) && !is_dir_in {
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            *(dp + 0) = u8(0x03)
+            *(dp + 1) = u8(0x00)
+            *(dp + 2) = u8(0x00)
+            *(dp + 3) = u8(0x00)
+            msc_start_in_buf(tag, dlen, u32(4), MSC_CSW_PASS)
+            <<
+        }
+
+        if op == u8(0x5A) { /* MODE SENSE (10) */
+            if dlen > u32(0) && !is_dir_in {
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            usb_memset(dp as usize, u32(0), u32(8))
+            *(dp + 1) = u8(0x06)
+            msc_start_in_buf(tag, dlen, u32(8), MSC_CSW_PASS)
+            <<
+        }
+
+        if op == u8(0x1B) { /* START STOP UNIT */
+            act := *(cbw + 19) & u8(0x03)
+            if act == u8(0x02) {
+                s_msc_ejected = u8(1)
+            } else if act == u8(0x03) || act == u8(0x01) {
+                if sdcard_p4_card_ready() { s_msc_ejected = u8(0) }
+            }
+            if dlen > u32(0) {
+                msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_PASS)
+            } else {
+                msc_send_csw(tag, u32(0), MSC_CSW_PASS)
+            }
+            <<
+        }
+
+        if op == u8(0x1E) || op == u8(0x2F) || op == u8(0x35) { /* PREVENT/ALLOW, VERIFY(10), SYNCHRONIZE CACHE(10) */
+            if dlen > u32(0) {
+                msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_PASS)
+            } else {
+                msc_send_csw(tag, u32(0), MSC_CSW_PASS)
+            }
+            <<
+        }
+
+        if op == u8(0x23) { /* READ FORMAT CAPACITIES */
+            if dlen > u32(0) && !is_dir_in {
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            secs := sdcard_p4_total_sectors()
+            usb_memset(dp as usize, u32(0), u32(12))
+            *(dp + 3) = u8(0x08)
+            msc_wr32_be(dp + 4, secs)
+            $dtype := u32(0x03)
+            if sdcard_p4_card_ready() && s_msc_ejected == u8(0) { dtype = u32(0x02) }
+            msc_wr32_be(dp + 8, (dtype << u32(24)) | u32(512))
+            msc_start_in_buf(tag, dlen, u32(12), MSC_CSW_PASS)
+            <<
+        }
+
+        if op == u8(0x25) { /* READ CAPACITY (10) */
+            if dlen > u32(0) && !is_dir_in {
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            secs := sdcard_p4_total_sectors()
+            if s_msc_ejected != u8(0) || !sdcard_p4_card_ready() || secs == u32(0) {
+                msc_set_sense(u8(0x02), u8(0x3A), u8(0x00))
+                if dlen > u32(0) {
+                    msc_queue_halt_csw(true, false, tag, dlen, MSC_CSW_FAIL)
+                } else {
+                    msc_send_csw(tag, u32(0), MSC_CSW_FAIL)
+                }
+                <<
+            }
+            msc_wr32_be(dp + 0, secs - u32(1))
+            msc_wr32_be(dp + 4, u32(512))
+            msc_start_in_buf(tag, dlen, u32(8), MSC_CSW_PASS)
+            <<
+        }
+
+        if op == u8(0x28) { /* READ (10) */
+            lba := msc_rd32_be(cbw + 17)
+            blocks := u32(msc_rd16_be(cbw + 22))
+            if blocks == u32(0) {
+                if dlen > u32(0) {
+                    msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_PASS)
+                } else {
+                    msc_send_csw(tag, u32(0), MSC_CSW_PASS)
+                }
+                <<
+            }
+            if !is_dir_in || dlen < (blocks * u32(512)) {
+                msc_set_sense(u8(0x05), u8(0x24), u8(0x00))
+                msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            secs := sdcard_p4_total_sectors()
+            if s_msc_ejected != u8(0) || !sdcard_p4_card_ready() || secs == u32(0) {
+                msc_set_sense(u8(0x02), u8(0x3A), u8(0x00))
+                msc_queue_halt_csw(true, false, tag, dlen, MSC_CSW_FAIL)
+                <<
+            }
+            if lba >= secs || blocks > (secs - lba) {
+                msc_set_sense(u8(0x05), u8(0x21), u8(0x00))
+                msc_queue_halt_csw(true, false, tag, dlen, MSC_CSW_FAIL)
+                <<
+            }
+            $chunk := blocks
+            if chunk > MSC_MAX_RW_SECTORS { chunk = MSC_MAX_RW_SECTORS }
+            if sdcard_p4_read_sectors_raw(lba, chunk, usb_nc(msc_dma_data())) != i32(0) {
+                msc_set_sense(u8(0x03), u8(0x11), u8(0x00))
+                msc_queue_halt_csw(true, false, tag, dlen, MSC_CSW_FAIL)
+                <<
+            }
+            s_msc_read_sectors += chunk
+            s_msc_csw_tag = tag
+            s_msc_csw_res = dlen - blocks * u32(512)
+            s_msc_csw_st = MSC_CSW_PASS
+            s_msc_rw_lba = lba + chunk
+            s_msc_rw_rem = blocks - chunk
+            s_msc_rw_chunk = chunk
+            s_msc_in_need_halt = u8(0)
+            if s_msc_csw_res > u32(0) { s_msc_in_need_halt = u8(1) }
+            s_msc_state = MSC_ST_READ_SD
+            msc_arm_ep1_in(msc_dma_data(), chunk * u32(512))
+            <<
+        }
+
+        if op == u8(0x2A) { /* WRITE (10) */
+            lba := msc_rd32_be(cbw + 17)
+            blocks := u32(msc_rd16_be(cbw + 22))
+            if blocks == u32(0) {
+                if dlen > u32(0) {
+                    msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_PASS)
+                } else {
+                    msc_send_csw(tag, u32(0), MSC_CSW_PASS)
+                }
+                <<
+            }
+            if is_dir_in || dlen < (blocks * u32(512)) {
+                msc_set_sense(u8(0x05), u8(0x24), u8(0x00))
+                msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_PHASE_ERR)
+                <<
+            }
+            secs := sdcard_p4_total_sectors()
+            if s_msc_ejected != u8(0) || !sdcard_p4_card_ready() || secs == u32(0) {
+                msc_set_sense(u8(0x02), u8(0x3A), u8(0x00))
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_FAIL)
+                <<
+            }
+            if lba >= secs || blocks > (secs - lba) {
+                msc_set_sense(u8(0x05), u8(0x21), u8(0x00))
+                msc_queue_halt_csw(false, true, tag, dlen, MSC_CSW_FAIL)
+                <<
+            }
+            $chunk := blocks
+            if chunk > MSC_MAX_RW_SECTORS { chunk = MSC_MAX_RW_SECTORS }
+            s_msc_csw_tag = tag
+            s_msc_csw_res = dlen - blocks * u32(512)
+            s_msc_csw_st = MSC_CSW_PASS
+            s_msc_rw_lba = lba
+            s_msc_rw_rem = blocks
+            s_msc_rw_chunk = chunk
+            s_msc_state = MSC_ST_WRITE_SD
+            msc_arm_ep1_out(msc_dma_data(), chunk * u32(512))
+            <<
+        }
+
+        /* Unsupported SCSI opcode */
+        msc_set_sense(u8(0x05), u8(0x20), u8(0x00))
+        if dlen > u32(0) {
+            msc_queue_halt_csw(is_dir_in, !is_dir_in, tag, dlen, MSC_CSW_FAIL)
+        } else {
+            msc_send_csw(tag, u32(0), MSC_CSW_FAIL)
+        }
+    }
+}
+
+pub fn usb_msc_p4_poll() i32 {
+    unsafe {
+        if s_msc_bomsr_req.swap(u32(0)) != u32(0) {
+            s_msc_state = MSC_ST_IDLE
+            s_msc_csw_pending = u8(0)
+            s_msc_in_need_halt = u8(0)
+            s_msc_in_done.store(u32(0))
+            s_msc_out_done.store(u32(0))
+            if s_msc_cfg != u8(0) && s_msc_out_stalled == u8(0) {
+                msc_arm_cbw_rx()
+            }
+            << i32(1)
+        }
+
+        if s_msc_halt_cleared.swap(u32(0)) != u32(0) {
+            if s_msc_state == MSC_ST_HALT_WAIT &&
+               s_msc_in_stalled == u8(0) && s_msc_out_stalled == u8(0) &&
+               s_msc_csw_pending != u8(0) {
+                msc_send_csw(s_msc_csw_tag, s_msc_csw_res, s_msc_csw_st)
+                << i32(1)
+            } else if s_msc_state == MSC_ST_IDLE && s_msc_cfg != u8(0) && s_msc_out_stalled == u8(0) {
+                if (dwc_r(dwc_doepctl(MSC_EP_OUT_NUM)) & EPCTL_EPENA) == u32(0) {
+                    msc_arm_cbw_rx()
+                }
+            }
+        }
+
+        if s_msc_cfg == u8(0) { << i32(0) }
+
+        st := s_msc_state
+        if st == MSC_ST_IDLE {
+            if s_msc_out_done.swap(u32(0)) != u32(0) {
+                msc_handle_cbw()
+                << i32(1)
+            }
+            << i32(0)
+        }
+
+        if st == MSC_ST_DATA_IN_BUF {
+            if s_msc_in_done.swap(u32(0)) != u32(0) {
+                if s_msc_in_need_halt != u8(0) {
+                    s_msc_in_need_halt = u8(0)
+                    msc_queue_halt_csw(true, false, s_msc_csw_tag, s_msc_csw_res, s_msc_csw_st)
+                } else {
+                    msc_send_csw(s_msc_csw_tag, s_msc_csw_res, s_msc_csw_st)
+                }
+                << i32(1)
+            }
+            << i32(1)
+        }
+
+        if st == MSC_ST_READ_SD {
+            if s_msc_in_done.swap(u32(0)) != u32(0) {
+                if s_msc_rw_rem == u32(0) {
+                    if s_msc_in_need_halt != u8(0) {
+                        s_msc_in_need_halt = u8(0)
+                        msc_queue_halt_csw(true, false, s_msc_csw_tag, s_msc_csw_res, s_msc_csw_st)
+                    } else {
+                        msc_send_csw(s_msc_csw_tag, s_msc_csw_res, s_msc_csw_st)
+                    }
+                    << i32(1)
+                }
+                $chunk := s_msc_rw_rem
+                if chunk > MSC_MAX_RW_SECTORS { chunk = MSC_MAX_RW_SECTORS }
+                if sdcard_p4_read_sectors_raw(s_msc_rw_lba, chunk, usb_nc(msc_dma_data())) != i32(0) {
+                    msc_set_sense(u8(0x03), u8(0x11), u8(0x00))
+                    msc_queue_halt_csw(true, false, s_msc_csw_tag, s_msc_csw_res + s_msc_rw_rem * u32(512), MSC_CSW_FAIL)
+                    << i32(1)
+                }
+                s_msc_read_sectors += chunk
+                s_msc_rw_lba += chunk
+                s_msc_rw_rem -= chunk
+                s_msc_rw_chunk = chunk
+                msc_arm_ep1_in(msc_dma_data(), chunk * u32(512))
+                << i32(1)
+            }
+            << i32(1)
+        }
+
+        if st == MSC_ST_WRITE_SD {
+            if s_msc_out_done.swap(u32(0)) != u32(0) {
+                _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                chunk := s_msc_rw_chunk
+                if sdcard_p4_write_sectors(s_msc_rw_lba, chunk, usb_nc(msc_dma_data())) != i32(0) {
+                    msc_set_sense(u8(0x03), u8(0x0C), u8(0x00))
+                    s_msc_rw_rem = u32(0)
+                    msc_queue_halt_csw(false, true, s_msc_csw_tag, s_msc_csw_res, MSC_CSW_FAIL)
+                    << i32(1)
+                }
+                s_msc_write_sectors += chunk
+                s_msc_rw_lba += chunk
+                s_msc_rw_rem -= chunk
+                if s_msc_rw_rem == u32(0) {
+                    msc_send_csw(s_msc_csw_tag, s_msc_csw_res, s_msc_csw_st)
+                    << i32(1)
+                }
+                $next_c := s_msc_rw_rem
+                if next_c > MSC_MAX_RW_SECTORS { next_c = MSC_MAX_RW_SECTORS }
+                s_msc_rw_chunk = next_c
+                msc_arm_ep1_out(msc_dma_data(), next_c * u32(512))
+                << i32(1)
+            }
+            << i32(1)
+        }
+
+        if st == MSC_ST_CSW_WAIT {
+            if s_msc_in_done.swap(u32(0)) != u32(0) {
+                s_msc_state = MSC_ST_IDLE
+                msc_arm_cbw_rx()
+                << i32(1)
+            }
+            << i32(1)
+        }
+    }
+    << i32(0)
+}
+
+pub fn usb_msc_p4_enter() {
+    usb_dma_init_ptrs()
+    usb_init_serial_from_efuse()
+    unsafe {
+        s_msc_read_sectors = u32(0)
+        s_msc_write_sectors = u32(0)
+        s_msc_ejected = u8(0)
+        s_msc_unit_attn = u8(1)
+        s_msc_sense_key = u8(0)
+        s_msc_sense_asc = u8(0)
+        s_msc_sense_ascq = u8(0)
+        s_msc_active = u8(1)
+    }
+    dwc_w(DWC_GINTMSK, GINT_USBRST | GINT_ENUMDNE | GINT_USBSUSP | GINT_WKUINT | GINT_IEPINT | GINT_OEPINT | GINT_OTGINT)
+    dwc_w(DWC_GINTSTS, u32(0xFFFFFFFF))
+    usb_msc_p4_bus_reset()
+    usb_log_str("[usb_msc] enter\n")
+}
+
+pub fn usb_msc_p4_exit() {
+    unsafe {
+        s_msc_active = u8(0)
+        s_msc_cfg = u8(0)
+        s_msc_state = MSC_ST_IDLE
+        s_msc_csw_pending = u8(0)
+    }
+    msc_ep1_disable()
+    dwc_flush_rx()
+    usb_log_str("[usb_msc] exit\n")
+}
+
+pub fn usb_msc_p4_set_enabled(en i32) i32 {
+    if en != i32(0) {
+        if usb_p4_get_mode() == i32(USB_MODE_MSC) && !usb_p4_mode_req_pending() {
+            << i32(1)
+        }
+        if sdcard_p4_set_usb_exclusive(true) == i32(0) {
+            << i32(0)
+        }
+        if usb_p4_set_mode(i32(USB_MODE_MSC)) == i32(0) {
+            _ := sdcard_p4_set_usb_exclusive(false)
+            << i32(0)
+        }
+        $t := 0
+        while t < 120 {
+            if !usb_p4_mode_req_pending() { <- }
+            xuos_p4_sleep_ms_raw(u32(5))
+            t += 1
+        }
+        << i32(1)
+    }
+    def_m := usb_p4_default_mode()
+    _ := usb_p4_set_mode(def_m)
+    $t := 0
+    while t < 120 {
+        if !usb_p4_mode_req_pending() && usb_p4_get_mode() != i32(USB_MODE_MSC) { <- }
+        xuos_p4_sleep_ms_raw(u32(5))
+        t += 1
+    }
+    _ := sdcard_p4_set_usb_exclusive(false)
+    << i32(1)
+}
+
+pub fn usb_msc_p4_get_stat(key i32) i32 {
+    unsafe {
+        if key == i32(0) {
+            if s_msc_active != u8(0) || usb_p4_get_mode() == i32(USB_MODE_MSC) { << i32(1) }
+            << i32(0)
+        }
+        if key == i32(1) {
+            if s_msc_cfg != u8(0) { << i32(1) }
+            << i32(0)
+        }
+        if key == i32(2) { << i32(s_msc_read_sectors >> u32(1)) }
+        if key == i32(3) { << i32(s_msc_write_sectors >> u32(1)) }
+        if key == i32(4) {
+            if s_msc_ejected != u8(0) { << i32(1) }
+            << i32(0)
+        }
+        if key == i32(5) {
+            if sdcard_p4_card_ready() { << i32(1) }
+            << i32(0)
+        }
+        if key == i32(6) {
+            << i32(sdcard_p4_total_sectors() >> u32(11))
+        }
+    }
+    << i32(0)
+}

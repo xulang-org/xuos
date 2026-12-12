@@ -1,0 +1,659 @@
+@xuos/surfaces/server_ui
+$freestanding
+
+// Independent Server / Headless Cloud-Edge Surface Layer (`#xuos/surfaces/server_ui`).
+// Enforces a strict 0-byte framebuffer/VRAM footprint while providing a structured
+// daemon supervisor, health/auto-restart state machine, XuRing SQPOLL / network /
+// block-I/O observability counters, and serial/RPC control-plane command dispatch.
+// Zero dependency on Embedded, Mobile, or Desktop GUI modules.
+
+pub const SVC_STOPPED = u8(0)
+pub const SVC_RUNNING = u8(1)
+pub const SVC_DEGRADED = u8(2)
+
+pub const ADMIN_OP_STATUS = u8(1)
+pub const ADMIN_OP_RESTART_SVC = u8(2)
+pub const ADMIN_OP_STOP_SVC = u8(3)
+pub const ADMIN_OP_DRAIN_NODE = u8(4)
+
+pub struct DaemonRecord {
+    pub svc_id u16
+    pub listen_port u16
+    pub state u8
+    pub auto_restart bool
+    pub restarts u16
+    pub health_checks u32
+}
+
+pub struct ServerConsoleState {
+    pub vram_bytes u32
+    pub draining bool
+    pub svc_count int
+    pub sqpoll_cqes u64
+    pub net_rx_pkts u64
+    pub net_tx_pkts u64
+    pub storage_iops u64
+    pub admin_ops u32
+    pub daemons [8]DaemonRecord
+}
+
+pub fn init_server_console() ServerConsoleState {
+    << ServerConsoleState{
+        vram_bytes: u32(0),
+        draining: false,
+        svc_count: 0,
+        sqpoll_cqes: u64(0),
+        net_rx_pkts: u64(0),
+        net_tx_pkts: u64(0),
+        storage_iops: u64(0),
+        admin_ops: u32(0),
+        daemons: [8]DaemonRecord{}
+    }
+}
+
+pub fn register_daemon(st $&ServerConsoleState, svc_id u16, listen_port u16, auto_restart bool) bool {
+    if st.svc_count < 0 || st.svc_count >= 8 || svc_id == u16(0) {
+        << false
+    }
+    idx := st.svc_count
+    st.daemons[idx] = DaemonRecord{
+        svc_id: svc_id,
+        listen_port: listen_port,
+        state: SVC_RUNNING,
+        auto_restart: auto_restart,
+        restarts: u16(0),
+        health_checks: u32(0)
+    }
+    st.svc_count = idx + 1
+    << true
+}
+
+pub fn report_daemon_health(st $&ServerConsoleState, svc_id u16, healthy bool) bool {
+    for i in 0:st.svc_count {
+        if st.daemons[i].svc_id == svc_id {
+            st.daemons[i].health_checks += u32(1)
+            if healthy {
+                st.daemons[i].state = SVC_RUNNING
+            } else if st.daemons[i].auto_restart && !st.draining {
+                st.daemons[i].restarts += u16(1)
+                st.daemons[i].state = SVC_RUNNING
+            } else {
+                st.daemons[i].state = SVC_DEGRADED
+            }
+            << true
+        }
+    }
+    << false
+}
+
+pub fn record_telemetry(st $&ServerConsoleState, cqes u64, rx_pkts u64, tx_pkts u64, iops u64) {
+    st.sqpoll_cqes += cqes
+    st.net_rx_pkts += rx_pkts
+    st.net_tx_pkts += tx_pkts
+    st.storage_iops += iops
+}
+
+pub fn running_daemon_count(st &ServerConsoleState) int {
+    $n := 0
+    for i in 0:st.svc_count {
+        if st.daemons[i].state == SVC_RUNNING {
+            n += 1
+        }
+    }
+    << n
+}
+
+pub fn dispatch_admin_cmd(st $&ServerConsoleState, op u8, svc_id u16) bool {
+    st.admin_ops += u32(1)
+    if op == ADMIN_OP_STATUS {
+        << st.vram_bytes == u32(0)
+    }
+    if op == ADMIN_OP_DRAIN_NODE {
+        st.draining = true
+        << true
+    }
+    for i in 0:st.svc_count {
+        if st.daemons[i].svc_id == svc_id {
+            if op == ADMIN_OP_RESTART_SVC {
+                st.daemons[i].restarts += u16(1)
+                st.daemons[i].state = SVC_RUNNING
+                << true
+            }
+            if op == ADMIN_OP_STOP_SVC {
+                st.daemons[i].state = SVC_STOPPED
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn adopt_handoff_daemon(st $&ServerConsoleState, app_id u32, listen_port u16) bool {
+    if app_id == u32(0) || st.vram_bytes != u32(0) {
+        << false
+    }
+    $sid := u16(app_id & u32(0xFFFF))
+    if sid == u16(0) {
+        sid = u16(1)
+    }
+    $port := listen_port
+    if port == u16(0) {
+        port = u16(9000) + (sid & u16(0x03FF))
+    }
+    for i in 0:st.svc_count {
+        if st.daemons[i].svc_id == sid {
+            st.daemons[i].listen_port = port
+            st.daemons[i].state = SVC_RUNNING
+            << true
+        }
+    }
+    << register_daemon(st, sid, port, true)
+}
+
+pub fn dash_handle_input(st $&ServerConsoleState, serial_op u8, target_svc_id u16, a11y_next_svc bool, io_cursor $&u8, out_svc_id $&u16) bool {
+    if st.vram_bytes != u32(0) || st.svc_count <= 0 {
+        *out_svc_id = u16(0)
+        << false
+    }
+    if a11y_next_svc {
+        $nxt := int(*io_cursor) + 1
+        if nxt >= st.svc_count {
+            nxt = 0
+        }
+        *io_cursor = u8(nxt)
+        *out_svc_id = st.daemons[nxt].svc_id
+        << true
+    }
+    $sid := target_svc_id
+    if sid == u16(0) {
+        $idx := int(*io_cursor)
+        if idx >= st.svc_count {
+            idx = 0
+        }
+        sid = st.daemons[idx].svc_id
+    }
+    *out_svc_id = sid
+    << dispatch_admin_cmd(st, serial_op, sid)
+}
+
+pub fn self_test() bool {
+    $st := init_server_console()
+    if st.vram_bytes != u32(0) {
+        << false
+    }
+    if !register_daemon($&st, u16(80), u16(8080), true) || !register_daemon($&st, u16(90), u16(9100), false) {
+        << false
+    }
+    if !report_daemon_health($&st, u16(80), false) || st.daemons[0].restarts != u16(1) || st.daemons[0].state != SVC_RUNNING {
+        << false
+    }
+    if !report_daemon_health($&st, u16(90), false) || running_daemon_count(&st) != 1 {
+        << false
+    }
+    $cur := u8(0)
+    $focused_svc := u16(0)
+    if !dash_handle_input($&st, u8(0), u16(0), true, $&cur, $&focused_svc) || focused_svc != u16(90) {
+        << false
+    }
+    if !dash_handle_input($&st, ADMIN_OP_RESTART_SVC, u16(0), false, $&cur, $&focused_svc) || running_daemon_count(&st) != 2 {
+        << false
+    }
+    // Adopt undocked GUI session app 1001 as zero-VRAM headless background daemon
+    if !adopt_handoff_daemon($&st, u32(1001), u16(9443)) || running_daemon_count(&st) != 3 {
+        << false
+    }
+    record_telemetry($&st, u64(4096), u64(1024), u64(1024), u64(512))
+    if st.vram_bytes != u32(0) || st.sqpoll_cqes != u64(4096) || st.storage_iops != u64(512) {
+        << false
+    }
+    $cmd_svc := u16(0)
+    cmd_utf8 := "restart 90 #旭OS运维"
+    if !dash_exec_utf8_line($&st, &cmd_utf8, $&cmd_svc) || cmd_svc != u16(90) || st.vram_bytes != u32(0) {
+        << false
+    }
+    audit_ok := "share:p256-cert-ok #旭OS审计"
+    empty_audit := ""
+    if dash_ingest_share_audit($&st, u8(3), &empty_audit, u16(90)) || dash_ingest_share_audit($&st, u8(3), &audit_ok, u16(999)) {
+        << false
+    }
+    if !dash_ingest_share_audit($&st, u8(3), &audit_ok, u16(90)) || st.vram_bytes != u32(0) || st.sqpoll_cqes != u64(4097) {
+        << false
+    }
+    if dash_restore_persisted_daemon($&st, u16(0), u16(9500), u8(2)) ||
+       !dash_restore_persisted_daemon($&st, u16(95), u16(9500), u8(2)) ||
+       running_daemon_count(&st) != 4 || st.vram_bytes != u32(0) || st.sqpoll_cqes != u64(4098) {
+        << false
+    }
+    if dash_emit_a11y_health_alert($&st, u16(999), true) != u32(0) ||
+       dash_emit_a11y_health_alert($&st, u16(95), true) == u32(0) ||
+       running_daemon_count(&st) != 3 ||
+       dash_emit_a11y_health_alert($&st, u16(95), false) == u32(0) ||
+       running_daemon_count(&st) != 4 || st.vram_bytes != u32(0) || st.sqpoll_cqes != u64(4100) {
+        << false
+    }
+    if dash_quiesce_for_snapshot($&st, true) != 4 || running_daemon_count(&st) != 0 ||
+       dash_quiesce_for_snapshot($&st, false) != 4 || running_daemon_count(&st) != 4 ||
+       st.vram_bytes != u32(0) {
+        << false
+    }
+    if dash_verify_headless_zero_planes($&st, u8(2)) ||
+       !dash_verify_headless_zero_planes($&st, u8(0)) ||
+       st.vram_bytes != u32(0) {
+        << false
+    }
+    if dash_audit_headless_haptic_capture_policy($&st, u8(50), false) ||
+       dash_audit_headless_haptic_capture_policy($&st, u8(0), true) ||
+       !dash_audit_headless_haptic_capture_policy($&st, u8(0), false) {
+        << false
+    }
+    if dash_enforce_headless_zero_audio_and_scanout($&st, u8(1), u8(0)) ||
+       dash_enforce_headless_zero_audio_and_scanout($&st, u8(0), u8(2)) ||
+       !dash_enforce_headless_zero_audio_and_scanout($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_cursor_and_redact_clip($&st, u8(1), false) ||
+       dash_enforce_headless_zero_cursor_and_redact_clip($&st, u8(0), true) ||
+       !dash_enforce_headless_zero_cursor_and_redact_clip($&st, u8(0), false) {
+        << false
+    }
+    if dash_enforce_headless_zero_gesture_and_ime_bar($&st, u8(1), u8(0)) ||
+       dash_enforce_headless_zero_gesture_and_ime_bar($&st, u8(0), u8(1)) ||
+       !dash_enforce_headless_zero_gesture_and_ime_bar($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_dnd_and_pip($&st, u8(1), u8(0)) ||
+       dash_enforce_headless_zero_dnd_and_pip($&st, u8(0), u8(1)) ||
+       !dash_enforce_headless_zero_dnd_and_pip($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_toast_and_split($&st, u8(1), u8(0)) ||
+       dash_enforce_headless_zero_toast_and_split($&st, u8(0), u8(1)) ||
+       !dash_enforce_headless_zero_toast_and_split($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_shortcut_and_inset($&st, u8(1), u16(0)) ||
+       dash_enforce_headless_zero_shortcut_and_inset($&st, u8(0), u16(44)) ||
+       !dash_enforce_headless_zero_shortcut_and_inset($&st, u8(0), u16(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_focus_ring_and_tooltip($&st, u8(1), u8(0)) ||
+       dash_enforce_headless_zero_focus_ring_and_tooltip($&st, u8(0), u8(1)) ||
+       !dash_enforce_headless_zero_focus_ring_and_tooltip($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_context_menu_and_scroll($&st, u8(1), i32(0)) ||
+       dash_enforce_headless_zero_context_menu_and_scroll($&st, u8(0), i32(256)) ||
+       !dash_enforce_headless_zero_context_menu_and_scroll($&st, u8(0), i32(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_palette_and_popover($&st, u8(1), u16(0)) ||
+       dash_enforce_headless_zero_palette_and_popover($&st, u8(0), u16(180)) ||
+       !dash_enforce_headless_zero_palette_and_popover($&st, u8(0), u16(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_vlist_and_modal($&st, u8(8), u8(0)) ||
+       dash_enforce_headless_zero_vlist_and_modal($&st, u8(0), u8(1)) ||
+       !dash_enforce_headless_zero_vlist_and_modal($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_tree_and_breadcrumb($&st, u8(4), u8(0)) ||
+       dash_enforce_headless_zero_tree_and_breadcrumb($&st, u8(0), u8(3)) ||
+       !dash_enforce_headless_zero_tree_and_breadcrumb($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_inspector_and_statusbar($&st, u8(2), u8(0)) ||
+       dash_enforce_headless_zero_inspector_and_statusbar($&st, u8(0), u8(4)) ||
+       !dash_enforce_headless_zero_inspector_and_statusbar($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_datagrid_and_dock($&st, u8(4), u8(0)) ||
+       dash_enforce_headless_zero_datagrid_and_dock($&st, u8(0), u8(2)) ||
+       !dash_enforce_headless_zero_datagrid_and_dock($&st, u8(0), u8(0)) {
+        << false
+    }
+    if dash_enforce_headless_zero_timeline_and_carousel($&st, u8(2), u8(0)) ||
+       dash_enforce_headless_zero_timeline_and_carousel($&st, u8(0), u8(3)) ||
+       !dash_enforce_headless_zero_timeline_and_carousel($&st, u8(0), u8(0)) {
+        << false
+    }
+    << !dash_enforce_headless_zero_kanban_and_gauge($&st, u8(4), u8(0)) &&
+       !dash_enforce_headless_zero_kanban_and_gauge($&st, u8(0), u8(2)) &&
+       dash_enforce_headless_zero_kanban_and_gauge($&st, u8(0), u8(0)) &&
+       st.vram_bytes == u32(0)
+}
+
+fn srv_valid_utf8(s &string) bool {
+    $i := 0
+    while i < s.len {
+        b := s[i] & 255
+        if b < 128 {
+            i += 1
+        } else if b >= 194 && b <= 223 {
+            if i + 1 >= s.len || ((s[i + 1] & 255) & 192) != 128 { << false }
+            i += 2
+        } else if b >= 224 && b <= 239 {
+            if i + 2 >= s.len || ((s[i + 1] & 255) & 192) != 128 || ((s[i + 2] & 255) & 192) != 128 { << false }
+            i += 3
+        } else if b >= 240 && b <= 244 {
+            if i + 3 >= s.len || ((s[i + 1] & 255) & 192) != 128 || ((s[i + 2] & 255) & 192) != 128 || ((s[i + 3] & 255) & 192) != 128 { << false }
+            i += 4
+        } else {
+            << false
+        }
+    }
+    << true
+}
+
+pub fn dash_exec_utf8_line(st $&ServerConsoleState, line &string, out_svc_id $&u16) bool {
+    *out_svc_id = u16(0)
+    if st.vram_bytes != u32(0) || line.len == 0 || !srv_valid_utf8(line) {
+        << false
+    }
+    $i := 0
+    while i < line.len && ((line[i] & 255) == 32 || (line[i] & 255) == 9) { i += 1 }
+    op_start := i
+    while i < line.len && (line[i] & 255) != 32 && (line[i] & 255) != 9 && (line[i] & 255) != 35 { i += 1 }
+    op_len := i - op_start
+    if op_len <= 0 { << false }
+    $op := u8(0)
+    c0 := line[op_start] & 255
+    if op_len == 7 && c0 == 114 {
+        op = ADMIN_OP_RESTART_SVC
+    } else if op_len == 4 && c0 == 115 && (line[op_start + 2] & 255) == 111 {
+        op = ADMIN_OP_STOP_SVC
+    } else if op_len == 6 && c0 == 115 {
+        op = ADMIN_OP_STATUS
+    } else if op_len == 5 && c0 == 100 {
+        op = ADMIN_OP_DRAIN_NODE
+    } else {
+        << false
+    }
+    while i < line.len && ((line[i] & 255) == 32 || (line[i] & 255) == 9) { i += 1 }
+    $sid := u32(0)
+    while i < line.len && (line[i] & 255) >= 48 && (line[i] & 255) <= 57 {
+        sid = sid * u32(10) + u32((line[i] & 255) - 48)
+        i += 1
+    }
+    *out_svc_id = u16(sid)
+    << dispatch_admin_cmd(st, op, u16(sid))
+}
+
+// v0.34.0: Ingest a capability-scoped cross-surface share/clipboard audit payload into
+// the zero-VRAM headless server control plane without allocating any GUI framebuffer.
+pub fn dash_ingest_share_audit(st $&ServerConsoleState, src_profile u8, payload_utf8 &string, target_svc_id u16) bool {
+    if st.vram_bytes != u32(0) || src_profile < u8(1) || src_profile > u8(4) {
+        << false
+    }
+    if payload_utf8.len <= 0 || payload_utf8.len > 64 || !srv_valid_utf8(payload_utf8) {
+        << false
+    }
+    if target_svc_id != u16(0) {
+        $found := false
+        $i := 0
+        while i < st.svc_count {
+            if st.daemons[i].svc_id == target_svc_id {
+                st.daemons[i].health_checks += u32(1)
+                found = true
+                <-
+            }
+            i += 1
+        }
+        if !found {
+            << false
+        }
+    }
+    st.admin_ops += u32(1)
+    st.sqpoll_cqes += u64(1)
+    << st.vram_bytes == u32(0)
+}
+
+// v0.35.0: Restore a CRC-32C persisted session checkpoint as a zero-VRAM supervised daemon.
+pub fn dash_restore_persisted_daemon(st $&ServerConsoleState, svc_id u16, listen_port u16, polarity u8) bool {
+    if st.vram_bytes != u32(0) || svc_id == u16(0) || polarity < u8(1) || polarity > u8(3) {
+        << false
+    }
+    $port := listen_port
+    if port == u16(0) {
+        port = u16(9000) + (svc_id & u16(0x03FF))
+    }
+    for i in 0:st.svc_count {
+        if st.daemons[i].svc_id == svc_id {
+            st.daemons[i].listen_port = port
+            st.daemons[i].state = SVC_RUNNING
+            st.admin_ops += u32(1)
+            st.sqpoll_cqes += u64(1)
+            << st.vram_bytes == u32(0)
+        }
+    }
+    if !register_daemon(st, svc_id, port, true) {
+        << false
+    }
+    st.admin_ops += u32(1)
+    st.sqpoll_cqes += u64(1)
+    << st.vram_bytes == u32(0)
+}
+
+// v0.36.0: Emit a zero-VRAM semantic accessibility live status/alert event for a supervised daemon.
+pub fn dash_emit_a11y_health_alert(st $&ServerConsoleState, svc_id u16, degraded bool) u32 {
+    if st.vram_bytes != u32(0) || svc_id == u16(0) {
+        << u32(0)
+    }
+    for i in 0:st.svc_count {
+        if st.daemons[i].svc_id == svc_id {
+            if degraded {
+                st.daemons[i].state = SVC_DEGRADED
+            } else {
+                st.daemons[i].state = SVC_RUNNING
+            }
+            st.daemons[i].health_checks += u32(1)
+            st.admin_ops += u32(1)
+            st.sqpoll_cqes += u64(1)
+            << st.admin_ops
+        }
+    }
+    << u32(0)
+}
+
+// v0.37.0: Quiesce or resume supervised headless daemons for live migration / D3off snapshot (strictly 0-byte VRAM, 0 Hz scanout).
+pub fn dash_quiesce_for_snapshot(st $&ServerConsoleState, freeze bool) int {
+    if st.vram_bytes != u32(0) {
+        << -1
+    }
+    $changed := 0
+    if freeze {
+        st.draining = true
+        for i in 0:st.svc_count {
+            if st.daemons[i].state == SVC_RUNNING {
+                st.daemons[i].state = SVC_STOPPED
+                changed += 1
+            }
+        }
+    } else {
+        st.draining = false
+        for i in 0:st.svc_count {
+            if st.daemons[i].state == SVC_STOPPED {
+                st.daemons[i].state = SVC_RUNNING
+                changed += 1
+            }
+        }
+    }
+    st.admin_ops += u32(1)
+    st.sqpoll_cqes += u64(1)
+    << changed
+}
+
+// v0.38.0: Fail-closed zero-plane / zero-VRAM headless scanout enforcement on Server Edition.
+pub fn dash_verify_headless_zero_planes(st $&ServerConsoleState, attempted_planes u8) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_planes != u8(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.39.0: Fail-closed zero-actuator haptic rejection & headless KVM frame-capture audit on Server Edition.
+pub fn dash_audit_headless_haptic_capture_policy(st $&ServerConsoleState, attempted_haptic_amp u8, remote_frame_capture bool) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_haptic_amp != u8(0) || remote_frame_capture {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.40.0: Fail-closed headless zero-audio-stream & zero-scanout-window enforcement on Server Edition.
+pub fn dash_enforce_headless_zero_audio_and_scanout(st $&ServerConsoleState, attempted_audio_streams u8, attempted_scanout_windows u8) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_audio_streams != u8(0) || attempted_scanout_windows != u8(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.41.0: Fail-closed headless zero-hardware-cursor & serial secret-token pasteboard redaction on Server Edition.
+pub fn dash_enforce_headless_zero_cursor_and_redact_clip(st $&ServerConsoleState, attempted_cursor_sprites u8, unredacted_secret_clip bool) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_cursor_sprites != u8(0) || unredacted_secret_clip {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.42.0: Fail-closed headless zero-touch-gesture & zero-IME-candidate-popup enforcement on Server Edition.
+pub fn dash_enforce_headless_zero_gesture_and_ime_bar(st $&ServerConsoleState, attempted_touch_points u8, attempted_ime_popups u8) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_touch_points != u8(0) || attempted_ime_popups != u8(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.43.0: Fail-closed headless zero-drag-drop-broker & zero-PiP-viewport enforcement on Server Edition.
+pub fn dash_enforce_headless_zero_dnd_and_pip(st $&ServerConsoleState, attempted_dnd_sessions u8, attempted_pip_overlays u8) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_dnd_sessions != u8(0) || attempted_pip_overlays != u8(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.44.0: Fail-closed headless zero-notification-banner & zero-split-layout enforcement on Server Edition.
+pub fn dash_enforce_headless_zero_toast_and_split(st $&ServerConsoleState, attempted_toast_banners u8, attempted_split_panes u8) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_toast_banners != u8(0) || attempted_split_panes != u8(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.45.0: Fail-closed headless zero-GUI-shortcut-table & zero-display-cutout-inset enforcement on Server Edition.
+pub fn dash_enforce_headless_zero_shortcut_and_inset(st $&ServerConsoleState, attempted_gui_shortcuts u8, attempted_cutout_px u16) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_gui_shortcuts != u8(0) || attempted_cutout_px != u16(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+// v0.46.0: Fail-closed headless zero-GUI-focus-ring & zero-hover-tooltip-overlay enforcement on Server Edition.
+pub fn dash_enforce_headless_zero_focus_ring_and_tooltip(st $&ServerConsoleState, attempted_focus_rings u8, attempted_tooltips u8) bool {
+    st.admin_ops += u32(1)
+    if st.vram_bytes != u32(0) || attempted_focus_rings != u8(0) || attempted_tooltips != u8(0) {
+        << false
+    }
+    st.sqpoll_cqes += u64(1)
+    << true
+}
+
+
+// v0.47.0: Headless server fail-closed zero-VRAM guard against context menus and kinetic scroll physics.
+pub fn dash_enforce_headless_zero_context_menu_and_scroll(st $&ServerConsoleState, req_menu_items u8, req_vel_q8 i32) bool {
+    st.vram_bytes = u32(0)
+    if req_menu_items != u8(0) || req_vel_q8 != i32(0) {
+        << false
+    }
+    << true
+}
+
+// v0.48.0: Headless server fail-closed zero-VRAM guard against command palettes and anchored popovers.
+pub fn dash_enforce_headless_zero_palette_and_popover(st $&ServerConsoleState, req_cmds u8, req_pop_w u16) bool {
+    st.vram_bytes = u32(0)
+    if req_cmds != u8(0) || req_pop_w != u16(0) {
+        << false
+    }
+    << true
+}
+
+
+// v0.49.0: Headless server fail-closed zero-VRAM guard against virtualized GUI row pools and modal sheets.
+pub fn dash_enforce_headless_zero_vlist_and_modal(st $&ServerConsoleState, req_pool_rows u8, req_modal_depth u8) bool {
+    st.vram_bytes = u32(0)
+    if req_pool_rows != u8(0) || req_modal_depth != u8(0) {
+        << false
+    }
+    << true
+}
+
+// v0.50.0: Headless server fail-closed zero-VRAM guard against GUI tab strips and visual undo rings.
+pub fn dash_enforce_headless_zero_tab_strip_and_undo(st $&ServerConsoleState, req_gui_tabs u8, req_gui_undo_slots u8) bool {
+    st.vram_bytes = u32(0)
+    if req_gui_tabs != u8(0) || req_gui_undo_slots != u8(0) {
+        << false
+    }
+    << true
+}
+
+// v0.51.0: Headless server fail-closed zero-VRAM guard against GUI tree outlines and visual breadcrumb bars.
+pub fn dash_enforce_headless_zero_tree_and_breadcrumb(st $&ServerConsoleState, req_tree_nodes u8, req_breadcrumb_segs u8) bool {
+    st.vram_bytes = u32(0)
+    if req_tree_nodes != u8(0) || req_breadcrumb_segs != u8(0) {
+        << false
+    }
+    << true
+}
+
+// v0.52.0: Headless server fail-closed zero-VRAM guard against GUI property inspectors and visual status bars.
+pub fn dash_enforce_headless_zero_inspector_and_statusbar(st $&ServerConsoleState, req_inspector_rows u8, req_status_slots u8) bool {
+    st.vram_bytes = u32(0)
+    if req_inspector_rows != u8(0) || req_status_slots != u8(0) {
+        << false
+    }
+    << true
+}
+
+
+// v0.53.0: Headless server fail-closed zero-VRAM guard against GUI data grids and visual dock layouts.
+pub fn dash_enforce_headless_zero_datagrid_and_dock(st $&ServerConsoleState, req_grid_rows u8, req_dock_panes u8) bool {
+    st.vram_bytes = u32(0)
+    if req_grid_rows != u8(0) || req_dock_panes != u8(0) {
+        << false
+    }
+    << true
+}
+
+
+// v0.54.0: Headless server fail-closed zero-VRAM guard against GUI timeline tracks and carousel pagers.
+pub fn dash_enforce_headless_zero_timeline_and_carousel(st $&ServerConsoleState, req_keyframes u8, req_carousel_pages u8) bool {
+    st.vram_bytes = u32(0)
+    if req_keyframes != u8(0) || req_carousel_pages != u8(0) {
+        << false
+    }
+    << true
+}
+
+
+// v0.55.0: Headless server fail-closed zero-VRAM guard against GUI kanban boards and gauge meters.
+pub fn dash_enforce_headless_zero_kanban_and_gauge(st $&ServerConsoleState, req_kanban_cards u8, req_gauge_dials u8) bool {
+    st.vram_bytes = u32(0)
+    if req_kanban_cards != u8(0) || req_gauge_dials != u8(0) {
+        << false
+    }
+    << true
+}

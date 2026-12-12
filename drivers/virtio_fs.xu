@@ -1,0 +1,411 @@
+@xuos/drivers
+$freestanding
+
+// VirtIO-FS 1.2 Shared-Memory DAX Cache Window & FUSE High-Priority FORGET Batch Controller:
+// Non-Overlapping BAR Shared-Memory Aperture Guard, Generation-Checked FUSE_SETUPMAPPING,
+// Fail-Closed Pinned/Read-Only Eviction & Write Protection, and Zero-Copy Batch FORGET Ring.
+// Zero-heap, freestanding, and strictly decoupled from CPU/MMU substrate layers.
+
+pub const MAX_VIRTIO_FS_MOUNTS = 4
+pub const MAX_VIRTIO_FS_DAX_WINDOWS = 16
+pub const MAX_VIRTIO_FS_FORGET_BATCH = 8
+
+pub const DAX_WIN_EMPTY = u8(0)
+pub const DAX_WIN_MAPPED_RO = u8(1)
+pub const DAX_WIN_MAPPED_RW = u8(2)
+pub const DAX_WIN_DIRTY_PINNED = u8(3)
+
+pub struct VirtioFsDaxWindow {
+    pub state u8
+    pub pad0 u8
+    pub ref_count u16
+    pub map_gen u32
+    pub nodeid u64
+    pub file_offset u64
+}
+
+pub struct VirtioFsForgetEntry {
+    pub active bool
+    pub nodeid u64
+    pub nlookup u64
+}
+
+pub struct VirtioFsMount {
+    pub active bool
+    pub window_count u8
+    pub mapped_windows u8
+    pub request_queues u8
+    pub forget_pending u8
+    pub drv_id u16
+    pub tag_hash u32
+    pub lookup_gen u32
+    pub setup_ops u32
+    pub fence_flushes u32
+    pub evict_busy_errors u32
+    pub perm_violation_errors u32
+    pub shm_bar_base u64
+    pub window_bytes u64
+    pub windows [16]VirtioFsDaxWindow
+    pub forgets [8]VirtioFsForgetEntry
+}
+
+pub struct VirtioFsTable {
+    pub active_mounts int
+    pub mounts [4]VirtioFsMount
+}
+
+fn vfs_dax_zero_win() VirtioFsDaxWindow {
+    << VirtioFsDaxWindow{
+        state: DAX_WIN_EMPTY,
+        pad0: u8(0),
+        ref_count: u16(0),
+        map_gen: u32(0),
+        nodeid: u64(0),
+        file_offset: u64(0)
+    }
+}
+
+fn vfs_dax_zero_forget() VirtioFsForgetEntry {
+    << VirtioFsForgetEntry{
+        active: false,
+        nodeid: u64(0),
+        nlookup: u64(0)
+    }
+}
+
+fn vfs_dax_zero_mount() VirtioFsMount {
+    $m := VirtioFsMount{
+        active: false,
+        window_count: u8(0),
+        mapped_windows: u8(0),
+        request_queues: u8(0),
+        forget_pending: u8(0),
+        drv_id: u16(0),
+        tag_hash: u32(0),
+        lookup_gen: u32(1),
+        setup_ops: u32(0),
+        fence_flushes: u32(0),
+        evict_busy_errors: u32(0),
+        perm_violation_errors: u32(0),
+        shm_bar_base: u64(0),
+        window_bytes: u64(0),
+        windows: [16]VirtioFsDaxWindow{},
+        forgets: [8]VirtioFsForgetEntry{}
+    }
+    for i in 0:MAX_VIRTIO_FS_DAX_WINDOWS {
+        m.windows[i] = vfs_dax_zero_win()
+    }
+    for j in 0:MAX_VIRTIO_FS_FORGET_BATCH {
+        m.forgets[j] = vfs_dax_zero_forget()
+    }
+    << m
+}
+
+pub fn virtio_fs_table_new() VirtioFsTable {
+    $t := VirtioFsTable{
+        active_mounts: 0,
+        mounts: [4]VirtioFsMount{}
+    }
+    for i in 0:MAX_VIRTIO_FS_MOUNTS {
+        t.mounts[i] = vfs_dax_zero_mount()
+    }
+    << t
+}
+
+pub fn virtio_fs_register_mount(tbl $&VirtioFsTable, drv_id u16, tag_hash u32, shm_bar_base u64, window_count u8, window_bytes u64, request_queues u8) int {
+    if tag_hash == u32(0) || shm_bar_base == u64(0) ||
+       window_count == u8(0) || int(window_count) > MAX_VIRTIO_FS_DAX_WINDOWS ||
+       request_queues == u8(0) || request_queues > u8(8) ||
+       window_bytes < u64(2097152) || (window_bytes & (window_bytes - u64(1))) != u64(0) ||
+       (shm_bar_base & (window_bytes - u64(1))) != u64(0) {
+        << -1
+    }
+    span := u64(window_count) * window_bytes
+    end_pa := shm_bar_base + span
+    if end_pa <= shm_bar_base {
+        << -1
+    }
+    for i in 0:MAX_VIRTIO_FS_MOUNTS {
+        if tbl.mounts[i].active {
+            if tbl.mounts[i].tag_hash == tag_hash {
+                << -1
+            }
+            ob := tbl.mounts[i].shm_bar_base
+            oe := ob + u64(tbl.mounts[i].window_count) * tbl.mounts[i].window_bytes
+            if shm_bar_base < oe && end_pa > ob {
+                << -1
+            }
+        }
+    }
+    for i in 0:MAX_VIRTIO_FS_MOUNTS {
+        if !tbl.mounts[i].active {
+            tbl.mounts[i] = vfs_dax_zero_mount()
+            tbl.mounts[i].active = true
+            tbl.mounts[i].drv_id = drv_id
+            tbl.mounts[i].tag_hash = tag_hash
+            tbl.mounts[i].shm_bar_base = shm_bar_base
+            tbl.mounts[i].window_count = window_count
+            tbl.mounts[i].window_bytes = window_bytes
+            tbl.mounts[i].request_queues = request_queues
+            tbl.mounts[i].lookup_gen = u32(1)
+            tbl.active_mounts += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_fs_setup_mapping(tbl $&VirtioFsTable, fs_idx int, win_idx int, nodeid u64, file_offset u64, writable bool, expected_gen u32, out_shm_pa $&u64) bool {
+    *out_shm_pa = u64(0)
+    if fs_idx < 0 || fs_idx >= MAX_VIRTIO_FS_MOUNTS || !tbl.mounts[fs_idx].active ||
+       win_idx < 0 || win_idx >= int(tbl.mounts[fs_idx].window_count) || nodeid == u64(0) {
+        << false
+    }
+    wbytes := tbl.mounts[fs_idx].window_bytes
+    if (file_offset & (wbytes - u64(1))) != u64(0) || expected_gen != tbl.mounts[fs_idx].lookup_gen {
+        << false
+    }
+    cur_st := tbl.mounts[fs_idx].windows[win_idx].state
+    if tbl.mounts[fs_idx].windows[win_idx].ref_count > u16(0) || cur_st == DAX_WIN_DIRTY_PINNED {
+        tbl.mounts[fs_idx].evict_busy_errors += u32(1)
+        << false
+    }
+    if cur_st == DAX_WIN_EMPTY {
+        tbl.mounts[fs_idx].mapped_windows += u8(1)
+    }
+    $nst := DAX_WIN_MAPPED_RO
+    if writable {
+        nst = DAX_WIN_MAPPED_RW
+    }
+    tbl.mounts[fs_idx].windows[win_idx] = VirtioFsDaxWindow{
+        state: nst,
+        pad0: u8(0),
+        ref_count: u16(0),
+        map_gen: expected_gen,
+        nodeid: nodeid,
+        file_offset: file_offset
+    }
+    tbl.mounts[fs_idx].setup_ops += u32(1)
+    *out_shm_pa = tbl.mounts[fs_idx].shm_bar_base + u64(win_idx) * wbytes
+    << true
+}
+
+pub fn virtio_fs_pin_window(tbl $&VirtioFsTable, fs_idx int, win_idx int, for_write bool) bool {
+    if fs_idx < 0 || fs_idx >= MAX_VIRTIO_FS_MOUNTS || !tbl.mounts[fs_idx].active ||
+       win_idx < 0 || win_idx >= int(tbl.mounts[fs_idx].window_count) {
+        << false
+    }
+    st := tbl.mounts[fs_idx].windows[win_idx].state
+    if st == DAX_WIN_EMPTY {
+        << false
+    }
+    if for_write && st == DAX_WIN_MAPPED_RO {
+        tbl.mounts[fs_idx].perm_violation_errors += u32(1)
+        << false
+    }
+    tbl.mounts[fs_idx].windows[win_idx].ref_count += u16(1)
+    if for_write {
+        tbl.mounts[fs_idx].windows[win_idx].state = DAX_WIN_DIRTY_PINNED
+    }
+    << true
+}
+
+pub fn virtio_fs_unpin_and_sync(tbl $&VirtioFsTable, fs_idx int, win_idx int, flush_fence bool) bool {
+    if fs_idx < 0 || fs_idx >= MAX_VIRTIO_FS_MOUNTS || !tbl.mounts[fs_idx].active ||
+       win_idx < 0 || win_idx >= int(tbl.mounts[fs_idx].window_count) ||
+       tbl.mounts[fs_idx].windows[win_idx].ref_count == u16(0) {
+        << false
+    }
+    tbl.mounts[fs_idx].windows[win_idx].ref_count -= u16(1)
+    if tbl.mounts[fs_idx].windows[win_idx].ref_count == u16(0) &&
+       tbl.mounts[fs_idx].windows[win_idx].state == DAX_WIN_DIRTY_PINNED && flush_fence {
+        tbl.mounts[fs_idx].windows[win_idx].state = DAX_WIN_MAPPED_RW
+        tbl.mounts[fs_idx].fence_flushes += u32(1)
+    }
+    << true
+}
+
+pub fn virtio_fs_remove_mapping(tbl $&VirtioFsTable, fs_idx int, win_idx int) bool {
+    if fs_idx < 0 || fs_idx >= MAX_VIRTIO_FS_MOUNTS || !tbl.mounts[fs_idx].active ||
+       win_idx < 0 || win_idx >= int(tbl.mounts[fs_idx].window_count) {
+        << false
+    }
+    st := tbl.mounts[fs_idx].windows[win_idx].state
+    if st == DAX_WIN_EMPTY {
+        << false
+    }
+    if tbl.mounts[fs_idx].windows[win_idx].ref_count > u16(0) || st == DAX_WIN_DIRTY_PINNED {
+        tbl.mounts[fs_idx].evict_busy_errors += u32(1)
+        << false
+    }
+    tbl.mounts[fs_idx].windows[win_idx] = vfs_dax_zero_win()
+    if tbl.mounts[fs_idx].mapped_windows > u8(0) {
+        tbl.mounts[fs_idx].mapped_windows -= u8(1)
+    }
+    tbl.mounts[fs_idx].lookup_gen += u32(1)
+    << true
+}
+
+pub fn virtio_fs_queue_forget(tbl $&VirtioFsTable, fs_idx int, nodeid u64, nlookup u64) bool {
+    if fs_idx < 0 || fs_idx >= MAX_VIRTIO_FS_MOUNTS || !tbl.mounts[fs_idx].active ||
+       nodeid == u64(0) || nlookup == u64(0) {
+        << false
+    }
+    // Coalesce duplicate nodeid nlookup counts in-place inside the hiprio FORGET ring
+    for i in 0:MAX_VIRTIO_FS_FORGET_BATCH {
+        if tbl.mounts[fs_idx].forgets[i].active && tbl.mounts[fs_idx].forgets[i].nodeid == nodeid {
+            tbl.mounts[fs_idx].forgets[i].nlookup += nlookup
+            << true
+        }
+    }
+    for i in 0:MAX_VIRTIO_FS_FORGET_BATCH {
+        if !tbl.mounts[fs_idx].forgets[i].active {
+            tbl.mounts[fs_idx].forgets[i] = VirtioFsForgetEntry{
+                active: true,
+                nodeid: nodeid,
+                nlookup: nlookup
+            }
+            tbl.mounts[fs_idx].forget_pending += u8(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_fs_drain_forget_batch(tbl $&VirtioFsTable, fs_idx int, out_nodes $&u8, out_total_lookups $&u64) bool {
+    *out_nodes = u8(0)
+    *out_total_lookups = u64(0)
+    if fs_idx < 0 || fs_idx >= MAX_VIRTIO_FS_MOUNTS || !tbl.mounts[fs_idx].active ||
+       tbl.mounts[fs_idx].forget_pending == u8(0) {
+        << false
+    }
+    $cnt := u8(0)
+    $tot := u64(0)
+    for i in 0:MAX_VIRTIO_FS_FORGET_BATCH {
+        if tbl.mounts[fs_idx].forgets[i].active {
+            cnt += u8(1)
+            tot += tbl.mounts[fs_idx].forgets[i].nlookup
+            tbl.mounts[fs_idx].forgets[i] = vfs_dax_zero_forget()
+        }
+    }
+    tbl.mounts[fs_idx].forget_pending = u8(0)
+    tbl.mounts[fs_idx].lookup_gen += u32(1)
+    *out_nodes = cnt
+    *out_total_lookups = tot
+    << true
+}
+
+static $g_vfs_dax_table VirtioFsTable
+static $g_vfs_dax_inited bool = false
+
+fn ensure_global_virtio_fs() {
+    unsafe {
+        if !g_vfs_dax_inited {
+            g_vfs_dax_table = virtio_fs_table_new()
+            g_vfs_dax_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_fs_reset() {
+    unsafe {
+        g_vfs_dax_table = virtio_fs_table_new()
+        g_vfs_dax_inited = true
+    }
+}
+
+pub fn global_virtio_fs_register_mount(drv_id u16, tag_hash u32, shm_bar_base u64, window_count u8, window_bytes u64, request_queues u8) int {
+    ensure_global_virtio_fs()
+    $idx := -1
+    unsafe {
+        idx = virtio_fs_register_mount($&g_vfs_dax_table, drv_id, tag_hash, shm_bar_base, window_count, window_bytes, request_queues)
+    }
+    << idx
+}
+
+pub fn global_virtio_fs_setup_mapping(fs_idx int, win_idx int, nodeid u64, file_offset u64, writable bool, expected_gen u32, out_shm_pa $&u64) bool {
+    ensure_global_virtio_fs()
+    $ok := false
+    unsafe {
+        ok = virtio_fs_setup_mapping($&g_vfs_dax_table, fs_idx, win_idx, nodeid, file_offset, writable, expected_gen, out_shm_pa)
+    }
+    << ok
+}
+
+pub fn global_virtio_fs_active_mounts() int {
+    ensure_global_virtio_fs()
+    $n := 0
+    unsafe {
+        n = g_vfs_dax_table.active_mounts
+    }
+    << n
+}
+
+pub fn virtio_fs_self_test() bool {
+    $tbl := virtio_fs_table_new()
+    // Reject non-2MiB-aligned BAR, non-power-of-two window size, or >16 windows
+    if virtio_fs_register_mount($&tbl, u16(1), u32(0x58554653), u64(0x2000100000), u8(16), u64(2097152), u8(4)) >= 0 ||
+       virtio_fs_register_mount($&tbl, u16(1), u32(0x58554653), u64(0x2000000000), u8(16), u64(3000000), u8(4)) >= 0 ||
+       virtio_fs_register_mount($&tbl, u16(1), u32(0x58554653), u64(0x2000000000), u8(20), u64(2097152), u8(4)) >= 0 {
+        << false
+    }
+    // Mount 0: 16 x 32 MiB = 512 MiB DAX shared-memory cache aperture at 0x20_0000_0000, 4 FUSE request queues
+    m0 := virtio_fs_register_mount($&tbl, u16(1), u32(0x58554653), u64(0x2000000000), u8(16), u64(33554432), u8(4))
+    if m0 != 0 || tbl.active_mounts != 1 {
+        << false
+    }
+    // Overlapping DAX BAR aperture or duplicate tag_hash MUST fail-closed!
+    if virtio_fs_register_mount($&tbl, u16(2), u32(0x58554654), u64(0x2010000000), u8(8), u64(33554432), u8(2)) >= 0 ||
+       virtio_fs_register_mount($&tbl, u16(2), u32(0x58554653), u64(0x2040000000), u8(8), u64(33554432), u8(2)) >= 0 {
+        << false
+    }
+    // Stale generation (expected_gen=99 != 1) or misaligned file_offset MUST fail-closed
+    $pa0 := u64(0)
+    $pa1 := u64(0)
+    if virtio_fs_setup_mapping($&tbl, m0, 0, u64(1001), u64(0), false, u32(99), $&pa0) ||
+       virtio_fs_setup_mapping($&tbl, m0, 0, u64(1001), u64(4096), false, u32(1), $&pa0) {
+        << false
+    }
+    // Map slot 0 read-only & slot 1 read-write
+    if !virtio_fs_setup_mapping($&tbl, m0, 0, u64(1001), u64(0), false, u32(1), $&pa0) ||
+       !virtio_fs_setup_mapping($&tbl, m0, 1, u64(1002), u64(33554432), true, u32(1), $&pa1) ||
+       pa0 != u64(0x2000000000) || pa1 != u64(0x2002000000) || tbl.mounts[m0].mapped_windows != u8(2) {
+        << false
+    }
+    // Write-pinning a read-only DAX window MUST fail-closed and record perm_violation_errors!
+    if virtio_fs_pin_window($&tbl, m0, 0, true) || tbl.mounts[m0].perm_violation_errors != u32(1) {
+        << false
+    }
+    // Write-pin slot 1 -> DIRTY_PINNED; eviction / remove_mapping while pinned or dirty MUST fail-closed!
+    if !virtio_fs_pin_window($&tbl, m0, 1, true) ||
+       tbl.mounts[m0].windows[1].state != DAX_WIN_DIRTY_PINNED ||
+       virtio_fs_remove_mapping($&tbl, m0, 1) ||
+       virtio_fs_setup_mapping($&tbl, m0, 1, u64(1003), u64(0), true, u32(1), $&pa1) ||
+       tbl.mounts[m0].evict_busy_errors != u32(2) {
+        << false
+    }
+    // Unpin WITHOUT fence flush keeps DIRTY_PINNED protected; unpin WITH fence flush transitions to MAPPED_RW and allows coherent removal!
+    if !virtio_fs_unpin_and_sync($&tbl, m0, 1, false) ||
+       virtio_fs_remove_mapping($&tbl, m0, 1) ||
+       !virtio_fs_pin_window($&tbl, m0, 1, true) ||
+       !virtio_fs_unpin_and_sync($&tbl, m0, 1, true) ||
+       tbl.mounts[m0].fence_flushes != u32(1) ||
+       !virtio_fs_remove_mapping($&tbl, m0, 1) ||
+       tbl.mounts[m0].mapped_windows != u8(1) ||
+       tbl.mounts[m0].lookup_gen != u32(2) {
+        << false
+    }
+    // High-priority FUSE_BATCH_FORGET coalesces duplicate nodeids and advances lookup_gen on drain
+    $fnodes := u8(0)
+    $flookups := u64(0)
+    if !virtio_fs_queue_forget($&tbl, m0, u64(1001), u64(3)) ||
+       !virtio_fs_queue_forget($&tbl, m0, u64(1002), u64(5)) ||
+       !virtio_fs_queue_forget($&tbl, m0, u64(1001), u64(4)) ||
+       tbl.mounts[m0].forget_pending != u8(2) ||
+       !virtio_fs_drain_forget_batch($&tbl, m0, $&fnodes, $&flookups) ||
+       fnodes != u8(2) || flookups != u64(12) ||
+       tbl.mounts[m0].lookup_gen != u32(3) {
+        << false
+    }
+    << true
+}

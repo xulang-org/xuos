@@ -52,6 +52,38 @@ make gui-console
 
 # Launch headless UART shell in QEMU
 make qemu
+
+# Static check & QEMU AArch64 (`virt`, `-smp 2`) end-to-end verification (`arm64-none` + `xuos-arm64` EL0 `.xex`)
+make check-arm64
+make verify-arm64
+```
+
+## 6-Layer Modular Kernel, Driver & Multi-Surface Directory Layout
+
+- `main.xu` & `arch/{x86_64,arm64,esp32p4,qemu32,embedded}/` (**Layer 0: Architecture & Board Boot**): Freestanding boot entry, architecture assembly/linker scripts, AArch64 MMU/PSCI/EL0 `.xex` target, physical ESP32-P4 SMP/XUNP stack, and 32-bit RV32/Cortex-M4 PMP/MPU targets.
+- `hal/{cpu,mm,fs,net}/` (**Layer 1: Core Hardware Substrate**): CPU/IDT/SMP/XSAVE/PKU (`hal/cpu/`), PMM/VMM/Buddy/Slab/WKdm (`hal/mm/`), XuFS & VirtIO-9P (`hal/fs/`), and hardware-decoupled DHCP-DNS/HTTP/Socket protocol stack (`hal/net/`).
+- `drivers/{mod.xu,bus,storage,display,input,net,audio,entropy}/` (**Layer 2: Unified Hardware Driver Layer**): Cross-architecture zero-heap bus/class/power registry (`#xuos/drivers`) and domain-categorized hardware drivers (`drivers/bus/{pci,xhci}.xu`, `drivers/storage/{blk,nvme,ahci}.xu`, `drivers/display/{fb,vgpu,font}.xu`, `drivers/input/input.xu`, `drivers/net/virtio_net.xu`, `drivers/audio/audio.xu`, `drivers/entropy/rng.xu`).
+- `xkernel/` & `proc/` (**Layer 3: XuCore Capability Microkernel & Process Execution**): `OwnedFrame`, `Vmo`, `HandleTable`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `.xex`/`.xapp` (`surfaces = [...]` form-factor policy) paired with Ring-3 VMAR/process execution (`proc/`).
+- `surfaces/{mod.xu,embedded_ui,mobile_ui,desktop_ui,server_ui}/` & `bridge/{macos,windows}/` (**Layer 4: Independent Multi-Platform UI Surfaces & OS Bridges**): Hardware-negotiated surface contract (`#xuos/surfaces`) + four zero-coupled platform UI stacks (`embedded_ui` strip-DMA HUD, `mobile_ui` safe-area & edge-gesture card stage, `desktop_ui` multi-window z-order & snap compositor, `server_ui` 0-VRAM daemon supervisor & telemetry console; see `docs/DRIVER_AND_SURFACE_ARCHITECTURE.md`) alongside Darwin/Windows personality bridges.
+- `apps/` & `shell/` (**Layer 5: Native `.xapp` Bundles & Ring-0 Diagnostic Console**): Native applications (`apps/desktop`, `Horizon`, `apps/hosted`, etc.) and 111-command Ring-0 interactive shell + 94-part verification suite (`shell/{shell,user_selftest}.xu`, `drvinfo`, `surfinfo`).
+
+## Embedded XuOS & ESP-IDF Integration
+
+`make verify-embedded` exercises `xkernel`, the cooperative dispatcher (`arch/embedded/scheduler.xu`), and the SMP preemptive scheduler (`arch/embedded/preempt_sched.xu`) on RV32 QEMU `virt` and Cortex-M4 QEMU `mps2-an386`. Set `XU` to a Xu 0.17.1 compiler with the embedded backend changes.
+
+With ESP-IDF 6.1.1's toolchain active, `make esp32p4` builds `build/esp32p4/xuos.bin` for ESP32-P4 rev. 3.x and a 64 KiB flash-page bootloader. The standalone image starts at the ESP-IDF second-stage bootloader handoff, initializes CLIC interrupts + 1 ms `SYSTIMER` preemption + CPU1 SMP startup, and runs `xkernel` self-tests, time-sliced preemption, and cross-core `XuChannel` + IPI wakeups without FreeRTOS.
+
+For full ESP-IDF driver stack integration, `idf/components/` provides:
+- `xuos_kernel`: compiles `xkernel/*.xu` + `arch/embedded/hal.xu` + `xuos_idf_bridge.xu` for `esp32p4` with isolated runtime symbols (`xuos_k_rt_init_sized`), exposing `xuos_kernel.h`.
+- `freertos`: a drop-in ESP-IDF `freertos` component override backed by `xuos_kernel` (`xuos_tasks.c`, `xuos_queue.c`, `xuos_event_groups.c`, `xuos_timers.c`, `xuos_stream_buffer.c`) while reusing ESP-IDF's RISC-V port assembly (`port.c`, `portasm.S`, `port_systick.c`, `app_startup.c`).
+
+To build the standalone ESP-IDF example (`idf/examples/p4_xuos_idf`) or the full `zb` firmware on XuOS:
+```bash
+# Standalone ESP-IDF + XuOS dual-core example
+cd idf/examples/p4_xuos_idf && idf.py set-target esp32p4 && idf.py build
+
+# Full zb firmware backed by XuOS (from ../zb)
+make xuos-idf-build
 ```
 
 ## Assets & License

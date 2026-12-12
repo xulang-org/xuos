@@ -1,0 +1,414 @@
+@xuos/drivers
+$freestanding
+
+// VirtIO-Socket 1.2 (virtio-vsock) Stream Multiplexer & Credit-Based Zero-Copy Flow Controller:
+// Unique Guest CID Enforcement, RX/TX/Event Triple-Virtqueue Contract, 4-Tuple Stream Isolation,
+// Monotonic Credit Window Accounting (peer_buf_alloc / tx_cnt / peer_fwd_cnt), Half-Close Shutdown,
+// and Live-Migration TRANSPORT_RESET Containment.
+// Zero-heap, freestanding, and strictly decoupled from CPU/MMU substrate layers.
+
+pub const MAX_VIRTIO_VSOCK_TRANSPORTS = 4
+pub const MAX_VIRTIO_VSOCK_CONNS = 16
+pub const MAX_VIRTIO_VSOCK_EVENTS = 8
+
+pub const VSOCK_CID_HYPERVISOR = u64(0)
+pub const VSOCK_CID_LOCAL = u64(1)
+pub const VSOCK_CID_HOST = u64(2)
+pub const VSOCK_CID_GUEST_MIN = u64(3)
+pub const VSOCK_CID_ANY = u64(0xFFFFFFFF)
+
+pub const VSOCK_CONN_CLOSED = u8(0)
+pub const VSOCK_CONN_CONNECTING = u8(1)
+pub const VSOCK_CONN_ESTABLISHED = u8(2)
+pub const VSOCK_CONN_CLOSING = u8(3)
+
+pub const VSOCK_SHUT_RD = u8(1)
+pub const VSOCK_SHUT_WR = u8(2)
+pub const VSOCK_SHUT_RDWR = u8(3)
+
+pub const VSOCK_EVT_TRANSPORT_RESET = u32(0)
+
+pub struct VirtioVsockConn {
+    pub state u8
+    pub shut_flags u8
+    pub pad0 u16
+    pub local_port u32
+    pub peer_port u32
+    pub peer_cid u64
+    pub peer_buf_alloc u32
+    pub peer_fwd_cnt u32
+    pub tx_cnt u32
+    pub rx_buf_alloc u32
+    pub rx_fwd_cnt u32
+    pub rx_queued u32
+}
+
+pub struct VirtioVsockTransport {
+    pub active bool
+    pub event_queues u8
+    pub drv_id u16
+    pub active_conns u8
+    pub pending_events u8
+    pub pad0 u16
+    pub guest_cid u64
+    pub default_buf_alloc u32
+    pub transport_epoch u32
+    pub credit_stall_rejects u32
+    pub credit_proto_errors u32
+    pub priv_port_denials u32
+    pub reset_count u32
+    pub tx_packets u64
+    pub rx_packets u64
+    pub event_ring [8]u32
+    pub conns [16]VirtioVsockConn
+}
+
+pub struct VirtioVsockTable {
+    pub active_transports int
+    pub transports [4]VirtioVsockTransport
+}
+
+fn vsock_zero_conn() VirtioVsockConn {
+    << VirtioVsockConn{
+        state: VSOCK_CONN_CLOSED,
+        shut_flags: u8(0),
+        pad0: u16(0),
+        local_port: u32(0),
+        peer_port: u32(0),
+        peer_cid: u64(0),
+        peer_buf_alloc: u32(0),
+        peer_fwd_cnt: u32(0),
+        tx_cnt: u32(0),
+        rx_buf_alloc: u32(0),
+        rx_fwd_cnt: u32(0),
+        rx_queued: u32(0)
+    }
+}
+
+fn vsock_zero_transport() VirtioVsockTransport {
+    << VirtioVsockTransport{
+        active: false,
+        event_queues: u8(0),
+        drv_id: u16(0),
+        active_conns: u8(0),
+        pending_events: u8(0),
+        pad0: u16(0),
+        guest_cid: u64(0),
+        default_buf_alloc: u32(0),
+        transport_epoch: u32(0),
+        credit_stall_rejects: u32(0),
+        credit_proto_errors: u32(0),
+        priv_port_denials: u32(0),
+        reset_count: u32(0),
+        tx_packets: u64(0),
+        rx_packets: u64(0),
+        event_ring: [8]u32{},
+        conns: [16]VirtioVsockConn{}
+    }
+}
+
+pub fn virtio_vsock_table_new() VirtioVsockTable {
+    << VirtioVsockTable{
+        active_transports: 0,
+        transports: [4]VirtioVsockTransport{}
+    }
+}
+
+pub fn virtio_vsock_register_transport(tbl $&VirtioVsockTable, drv_id u16, guest_cid u64, buf_alloc_bytes u32, event_queues u8) int {
+    // VirtIO 1.2 Section 5.10 requires 3 queues (RX, TX, Event), valid guest CID >= 3 (not 0xFFFFFFFF),
+    // and 4KiB-aligned credit buffer between 4 KiB and 16 MiB.
+    if drv_id == u16(0) ||
+       guest_cid < VSOCK_CID_GUEST_MIN ||
+       guest_cid == VSOCK_CID_ANY ||
+       event_queues != u8(3) ||
+       buf_alloc_bytes < u32(4096) ||
+       buf_alloc_bytes > u32(16777216) ||
+       (buf_alloc_bytes & u32(4095)) != u32(0) {
+        << -1
+    }
+    for i in 0:MAX_VIRTIO_VSOCK_TRANSPORTS {
+        if tbl.transports[i].active && tbl.transports[i].guest_cid == guest_cid {
+            << -1
+        }
+    }
+    for i in 0:MAX_VIRTIO_VSOCK_TRANSPORTS {
+        if !tbl.transports[i].active {
+            $tr := vsock_zero_transport()
+            tr.active = true
+            tr.drv_id = drv_id
+            tr.guest_cid = guest_cid
+            tr.default_buf_alloc = buf_alloc_bytes
+            tr.event_queues = event_queues
+            tr.transport_epoch = u32(1)
+            tbl.transports[i] = tr
+            tbl.active_transports += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_vsock_open_stream(tbl $&VirtioVsockTable, tr_idx int, local_port u32, peer_cid u64, peer_port u32, peer_buf_alloc u32, allow_priv_port bool) int {
+    if tr_idx < 0 || tr_idx >= MAX_VIRTIO_VSOCK_TRANSPORTS || !tbl.transports[tr_idx].active {
+        << -1
+    }
+    if local_port == u32(0) || peer_port == u32(0) || peer_cid == VSOCK_CID_HYPERVISOR || peer_cid == VSOCK_CID_ANY || peer_buf_alloc < u32(4096) {
+        << -1
+    }
+    if local_port < u32(1024) && !allow_priv_port {
+        tbl.transports[tr_idx].priv_port_denials += u32(1)
+        << -1
+    }
+    // Loopback CID must be VSOCK_CID_LOCAL (1) or guest's own CID; prevent duplicate 4-tuple
+    $norm_peer := peer_cid
+    if norm_peer == tbl.transports[tr_idx].guest_cid {
+        norm_peer = VSOCK_CID_LOCAL
+    }
+    for i in 0:MAX_VIRTIO_VSOCK_CONNS {
+        c := &tbl.transports[tr_idx].conns[i]
+        if c.state != VSOCK_CONN_CLOSED &&
+           c.local_port == local_port &&
+           c.peer_cid == norm_peer &&
+           c.peer_port == peer_port {
+            << -1
+        }
+    }
+    for i in 0:MAX_VIRTIO_VSOCK_CONNS {
+        if tbl.transports[tr_idx].conns[i].state == VSOCK_CONN_CLOSED {
+            tbl.transports[tr_idx].conns[i] = VirtioVsockConn{
+                state: VSOCK_CONN_ESTABLISHED,
+                shut_flags: u8(0),
+                pad0: u16(0),
+                local_port: local_port,
+                peer_port: peer_port,
+                peer_cid: norm_peer,
+                peer_buf_alloc: peer_buf_alloc,
+                peer_fwd_cnt: u32(0),
+                tx_cnt: u32(0),
+                rx_buf_alloc: tbl.transports[tr_idx].default_buf_alloc,
+                rx_fwd_cnt: u32(0),
+                rx_queued: u32(0)
+            }
+            tbl.transports[tr_idx].active_conns += u8(1)
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_vsock_peer_credit_avail(c &VirtioVsockConn) u32 {
+    inflight := c.tx_cnt - c.peer_fwd_cnt
+    if inflight >= c.peer_buf_alloc {
+        << u32(0)
+    }
+    << c.peer_buf_alloc - inflight
+}
+
+pub fn virtio_vsock_tx_stream(tbl $&VirtioVsockTable, tr_idx int, conn_idx int, payload_bytes u32) bool {
+    if tr_idx < 0 || tr_idx >= MAX_VIRTIO_VSOCK_TRANSPORTS || !tbl.transports[tr_idx].active ||
+       conn_idx < 0 || conn_idx >= MAX_VIRTIO_VSOCK_CONNS || payload_bytes == u32(0) {
+        << false
+    }
+    c := &tbl.transports[tr_idx].conns[conn_idx]
+    if c.state != VSOCK_CONN_ESTABLISHED || (c.shut_flags & VSOCK_SHUT_WR) != u8(0) {
+        << false
+    }
+    avail := virtio_vsock_peer_credit_avail(c)
+    if payload_bytes > avail {
+        tbl.transports[tr_idx].credit_stall_rejects += u32(1)
+        << false
+    }
+    tbl.transports[tr_idx].conns[conn_idx].tx_cnt += payload_bytes
+    tbl.transports[tr_idx].tx_packets += u64(1)
+    << true
+}
+
+pub fn virtio_vsock_update_peer_credit(tbl $&VirtioVsockTable, tr_idx int, conn_idx int, new_buf_alloc u32, new_fwd_cnt u32) bool {
+    if tr_idx < 0 || tr_idx >= MAX_VIRTIO_VSOCK_TRANSPORTS || !tbl.transports[tr_idx].active ||
+       conn_idx < 0 || conn_idx >= MAX_VIRTIO_VSOCK_CONNS || new_buf_alloc < u32(4096) {
+        << false
+    }
+    c := &tbl.transports[tr_idx].conns[conn_idx]
+    if c.state == VSOCK_CONN_CLOSED {
+        << false
+    }
+    // Fail-closed on regressing peer_fwd_cnt or advancing past sent tx_cnt
+    if new_fwd_cnt < c.peer_fwd_cnt || new_fwd_cnt > c.tx_cnt {
+        tbl.transports[tr_idx].credit_proto_errors += u32(1)
+        << false
+    }
+    tbl.transports[tr_idx].conns[conn_idx].peer_buf_alloc = new_buf_alloc
+    tbl.transports[tr_idx].conns[conn_idx].peer_fwd_cnt = new_fwd_cnt
+    << true
+}
+
+pub fn virtio_vsock_rx_enqueue_and_consume(tbl $&VirtioVsockTable, tr_idx int, conn_idx int, rx_bytes u32, consume_bytes u32) bool {
+    if tr_idx < 0 || tr_idx >= MAX_VIRTIO_VSOCK_TRANSPORTS || !tbl.transports[tr_idx].active ||
+       conn_idx < 0 || conn_idx >= MAX_VIRTIO_VSOCK_CONNS {
+        << false
+    }
+    c := &tbl.transports[tr_idx].conns[conn_idx]
+    if c.state != VSOCK_CONN_ESTABLISHED || (c.shut_flags & VSOCK_SHUT_RD) != u8(0) {
+        << false
+    }
+    if c.rx_queued + rx_bytes > c.rx_buf_alloc || consume_bytes > (c.rx_queued + rx_bytes) {
+        tbl.transports[tr_idx].credit_proto_errors += u32(1)
+        << false
+    }
+    nq := c.rx_queued + rx_bytes - consume_bytes
+    tbl.transports[tr_idx].conns[conn_idx].rx_queued = nq
+    tbl.transports[tr_idx].conns[conn_idx].rx_fwd_cnt += consume_bytes
+    if rx_bytes > u32(0) {
+        tbl.transports[tr_idx].rx_packets += u64(1)
+    }
+    << true
+}
+
+pub fn virtio_vsock_shutdown_conn(tbl $&VirtioVsockTable, tr_idx int, conn_idx int, flags u8) bool {
+    if tr_idx < 0 || tr_idx >= MAX_VIRTIO_VSOCK_TRANSPORTS || !tbl.transports[tr_idx].active ||
+       conn_idx < 0 || conn_idx >= MAX_VIRTIO_VSOCK_CONNS || (flags & VSOCK_SHUT_RDWR) == u8(0) {
+        << false
+    }
+    if tbl.transports[tr_idx].conns[conn_idx].state == VSOCK_CONN_CLOSED {
+        << false
+    }
+    nf := tbl.transports[tr_idx].conns[conn_idx].shut_flags | (flags & VSOCK_SHUT_RDWR)
+    tbl.transports[tr_idx].conns[conn_idx].shut_flags = nf
+    if nf == VSOCK_SHUT_RDWR {
+        tbl.transports[tr_idx].conns[conn_idx] = vsock_zero_conn()
+        if tbl.transports[tr_idx].active_conns > u8(0) {
+            tbl.transports[tr_idx].active_conns -= u8(1)
+        }
+    }
+    << true
+}
+
+pub fn virtio_vsock_handle_transport_reset(tbl $&VirtioVsockTable, tr_idx int) int {
+    if tr_idx < 0 || tr_idx >= MAX_VIRTIO_VSOCK_TRANSPORTS || !tbl.transports[tr_idx].active {
+        << -1
+    }
+    $closed := 0
+    for i in 0:MAX_VIRTIO_VSOCK_CONNS {
+        if tbl.transports[tr_idx].conns[i].state != VSOCK_CONN_CLOSED {
+            tbl.transports[tr_idx].conns[i] = vsock_zero_conn()
+            closed += 1
+        }
+    }
+    tbl.transports[tr_idx].active_conns = u8(0)
+    tbl.transports[tr_idx].transport_epoch += u32(1)
+    tbl.transports[tr_idx].reset_count += u32(1)
+    ev_slot := int(tbl.transports[tr_idx].pending_events)
+    if ev_slot < MAX_VIRTIO_VSOCK_EVENTS {
+        tbl.transports[tr_idx].event_ring[ev_slot] = VSOCK_EVT_TRANSPORT_RESET
+        tbl.transports[tr_idx].pending_events += u8(1)
+    }
+    << closed
+}
+
+static $g_vsock_inited bool = false
+static $g_vsock_table VirtioVsockTable
+
+fn ensure_global_virtio_vsock() {
+    unsafe {
+        if !g_vsock_inited {
+            g_vsock_table = virtio_vsock_table_new()
+            g_vsock_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_vsock_register_transport(drv_id u16, guest_cid u64, buf_alloc_bytes u32, event_queues u8) int {
+    ensure_global_virtio_vsock()
+    $idx := -1
+    unsafe {
+        idx = virtio_vsock_register_transport($&g_vsock_table, drv_id, guest_cid, buf_alloc_bytes, event_queues)
+    }
+    << idx
+}
+
+pub fn global_virtio_vsock_open_stream(tr_idx int, local_port u32, peer_cid u64, peer_port u32, peer_buf_alloc u32, allow_priv_port bool) int {
+    ensure_global_virtio_vsock()
+    $idx := -1
+    unsafe {
+        idx = virtio_vsock_open_stream($&g_vsock_table, tr_idx, local_port, peer_cid, peer_port, peer_buf_alloc, allow_priv_port)
+    }
+    << idx
+}
+
+pub fn global_virtio_vsock_active_transports() int {
+    ensure_global_virtio_vsock()
+    $n := 0
+    unsafe {
+        n = g_vsock_table.active_transports
+    }
+    << n
+}
+
+pub fn virtio_vsock_self_test() bool {
+    $tbl := virtio_vsock_table_new()
+    // Reject reserved CID (<3 or 0xFFFFFFFF), wrong queue count (!=3), or unaligned buffer
+    if virtio_vsock_register_transport($&tbl, u16(1), VSOCK_CID_HOST, u32(262144), u8(3)) >= 0 ||
+       virtio_vsock_register_transport($&tbl, u16(1), VSOCK_CID_ANY, u32(262144), u8(3)) >= 0 ||
+       virtio_vsock_register_transport($&tbl, u16(1), u64(3), u32(262144), u8(2)) >= 0 ||
+       virtio_vsock_register_transport($&tbl, u16(1), u64(3), u32(5000), u8(3)) >= 0 {
+        << false
+    }
+    t0 := virtio_vsock_register_transport($&tbl, u16(1), u64(3), u32(262144), u8(3))
+    if t0 != 0 || tbl.active_transports != 1 {
+        << false
+    }
+    // Duplicate guest CID 3 MUST fail-closed
+    if virtio_vsock_register_transport($&tbl, u16(2), u64(3), u32(262144), u8(3)) >= 0 {
+        << false
+    }
+    // Privileged port (<1024) without capability MUST fail-closed
+    if virtio_vsock_open_stream($&tbl, t0, u32(443), VSOCK_CID_HOST, u32(9000), u32(65536), false) >= 0 ||
+       tbl.transports[t0].priv_port_denials != u32(1) {
+        << false
+    }
+    // Open host-agent stream (port 4096 -> host CID 2:9000, 16 KiB peer window) and loopback stream (guest CID 3 -> normalized to CID 1)
+    c0 := virtio_vsock_open_stream($&tbl, t0, u32(4096), VSOCK_CID_HOST, u32(9000), u32(16384), false)
+    c1 := virtio_vsock_open_stream($&tbl, t0, u32(512), u64(3), u32(7000), u32(32768), true)
+    if c0 != 0 || c1 != 1 || tbl.transports[t0].conns[c1].peer_cid != VSOCK_CID_LOCAL || tbl.transports[t0].active_conns != u8(2) {
+        << false
+    }
+    // Duplicate 4-tuple MUST fail-closed
+    if virtio_vsock_open_stream($&tbl, t0, u32(4096), VSOCK_CID_HOST, u32(9000), u32(16384), false) >= 0 {
+        << false
+    }
+    // Credit flow control: send 12 KiB succeeds (4 KiB left); sending 8 KiB stalls fail-closed until peer advances fwd_cnt!
+    if !virtio_vsock_tx_stream($&tbl, t0, c0, u32(12288)) ||
+       virtio_vsock_peer_credit_avail(&tbl.transports[t0].conns[c0]) != u32(4096) ||
+       virtio_vsock_tx_stream($&tbl, t0, c0, u32(8192)) ||
+       tbl.transports[t0].credit_stall_rejects != u32(1) {
+        << false
+    }
+    // Bogus peer_fwd_cnt > tx_cnt (16384 > 12288) MUST fail-closed
+    if virtio_vsock_update_peer_credit($&tbl, t0, c0, u32(16384), u32(16384)) ||
+       tbl.transports[t0].credit_proto_errors != u32(1) {
+        << false
+    }
+    // Valid credit update (peer consumed 8 KiB) unlocks 8 KiB TX + RX credit accounting
+    if !virtio_vsock_update_peer_credit($&tbl, t0, c0, u32(16384), u32(8192)) ||
+       !virtio_vsock_tx_stream($&tbl, t0, c0, u32(8192)) ||
+       !virtio_vsock_rx_enqueue_and_consume($&tbl, t0, c0, u32(4096), u32(2048)) ||
+       tbl.transports[t0].conns[c0].rx_fwd_cnt != u32(2048) {
+        << false
+    }
+    // Half-close SHUT_WR blocks TX while allowing RX; adding SHUT_RD tears down connection cleanly
+    if !virtio_vsock_shutdown_conn($&tbl, t0, c0, VSOCK_SHUT_WR) ||
+       virtio_vsock_tx_stream($&tbl, t0, c0, u32(64)) ||
+       !virtio_vsock_rx_enqueue_and_consume($&tbl, t0, c0, u32(1024), u32(3072)) ||
+       !virtio_vsock_shutdown_conn($&tbl, t0, c0, VSOCK_SHUT_RD) ||
+       tbl.transports[t0].active_conns != u8(1) {
+        << false
+    }
+    // Live-migration TRANSPORT_RESET atomically closes remaining stream c1 and advances epoch
+    if virtio_vsock_handle_transport_reset($&tbl, t0) != 1 ||
+       tbl.transports[t0].active_conns != u8(0) ||
+       tbl.transports[t0].transport_epoch != u32(2) ||
+       tbl.transports[t0].pending_events != u8(1) {
+        << false
+    }
+    << true
+}

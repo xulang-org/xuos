@@ -1,0 +1,418 @@
+@xuos/drivers
+
+$freestanding
+
+// VirtIO 1.2 Section 5.12 IOMMU Device (`VIRTIO_ID_IOMMU = 23`) — Freestanding Zero-Heap Driver.
+// Enforces endpoint-to-domain ATTACH/DETACH isolation, 4KiB page-aligned non-overlapping IOVA->PA
+// MAP/UNMAP intervals, MSI doorbell [0xFEE00000..0xFEEFFFFF] & NULL-page [0..0x1000) reserved-region
+// carve-out protection, fail-closed bypass lockdown (`bypass_allowed = false`), and fault event ring.
+
+pub const VIRTIO_ID_IOMMU = u16(23)
+pub const MAX_VIRTIO_IOMMU_INSTANCES = 4
+pub const MAX_VIRTIO_IOMMU_ENDPOINTS = 8
+pub const MAX_VIRTIO_IOMMU_MAPPINGS = 16
+pub const MAX_VIRTIO_IOMMU_FAULTS = 8
+
+pub const VIOMMU_PERM_READ = u8(1)
+pub const VIOMMU_PERM_WRITE = u8(2)
+pub const VIOMMU_PERM_RW = u8(3)
+
+pub const VIOMMU_RESV_NULL_END = u64(0x1000)
+pub const VIOMMU_RESV_MSI_BASE = u64(0xFEE00000)
+pub const VIOMMU_RESV_MSI_LIMIT = u64(0xFEF00000)
+
+pub const VIOMMU_FAULT_NONE = u32(0)
+pub const VIOMMU_FAULT_UNMAPPED = u32(1)
+pub const VIOMMU_FAULT_PERM = u32(2)
+pub const VIOMMU_FAULT_BYPASS_DENIED = u32(3)
+pub const VIOMMU_FAULT_RESV_CARVEOUT = u32(4)
+
+pub struct VirtioIommuMapping {
+    pub active bool
+    pub perms u8
+    pub pad0 u16
+    pub domain_id u32
+    pub virt_start u64
+    pub virt_end u64
+    pub phys_start u64
+}
+
+pub struct VirtioIommuEndpoint {
+    pub attached bool
+    pub pad0 u8
+    pub pad1 u16
+    pub endpoint_id u32
+    pub domain_id u32
+}
+
+pub struct VirtioIommuInstance {
+    pub active bool
+    pub bypass_allowed bool
+    pub drv_id u16
+    pub attached_eps u8
+    pub active_maps u8
+    pub pending_faults u8
+    pub pad0 u8
+    pub page_size_mask u64
+    pub attach_ops u32
+    pub map_ops u32
+    pub tlb_sync_ops u32
+    pub fault_count u32
+    pub fault_ring [8]u32
+    pub endpoints [8]VirtioIommuEndpoint
+    pub mappings [16]VirtioIommuMapping
+}
+
+pub struct VirtioIommuTable {
+    pub active_instances int
+    pub instances [4]VirtioIommuInstance
+}
+
+pub fn virtio_iommu_table_new() VirtioIommuTable {
+    << VirtioIommuTable{
+        active_instances: 0,
+        instances: [4]VirtioIommuInstance{}
+    }
+}
+
+fn viommu_push_fault(inst $&VirtioIommuInstance, code u32) {
+    inst.fault_count += u32(1)
+    idx := int(inst.pending_faults)
+    if idx < MAX_VIRTIO_IOMMU_FAULTS {
+        inst.fault_ring[idx] = code
+        inst.pending_faults += u8(1)
+    }
+}
+
+fn viommu_overlaps_reserved(vstart u64, vend u64) bool {
+    // Reject NULL guard [0, 0x1000) and x86/PCIe MSI doorbell [0xFEE00000, 0xFEF00000)
+    if vstart < VIOMMU_RESV_NULL_END {
+        << true
+    }
+    if vstart < VIOMMU_RESV_MSI_LIMIT && vend > VIOMMU_RESV_MSI_BASE {
+        << true
+    }
+    << false
+}
+
+pub fn virtio_iommu_register(tbl $&VirtioIommuTable, drv_id u16, page_granule u64, bypass_allowed bool) int {
+    // Fail-closed: require valid drv_id, power-of-two >= 4KiB page granule, and bypass strictly disabled!
+    if drv_id == u16(0) || bypass_allowed || page_granule < u64(4096) || (page_granule & (page_granule - u64(1))) != u64(0) {
+        << -1
+    }
+    for i in 0:MAX_VIRTIO_IOMMU_INSTANCES {
+        if tbl.instances[i].active && tbl.instances[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:MAX_VIRTIO_IOMMU_INSTANCES {
+        if !tbl.instances[i].active {
+            tbl.instances[i] = VirtioIommuInstance{
+                active: true,
+                bypass_allowed: false,
+                drv_id: drv_id,
+                attached_eps: u8(0),
+                active_maps: u8(0),
+                pending_faults: u8(0),
+                pad0: u8(0),
+                page_size_mask: page_granule - u64(1),
+                attach_ops: u32(0),
+                map_ops: u32(0),
+                tlb_sync_ops: u32(0),
+                fault_count: u32(0),
+                fault_ring: [8]u32{},
+                endpoints: [8]VirtioIommuEndpoint{},
+                mappings: [16]VirtioIommuMapping{}
+            }
+            tbl.active_instances += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_iommu_attach(tbl $&VirtioIommuTable, idx int, endpoint_id u32, domain_id u32) bool {
+    if idx < 0 || idx >= MAX_VIRTIO_IOMMU_INSTANCES || !tbl.instances[idx].active ||
+       endpoint_id == u32(0) || domain_id == u32(0) {
+        << false
+    }
+    for i in 0:MAX_VIRTIO_IOMMU_ENDPOINTS {
+        if tbl.instances[idx].endpoints[i].attached && tbl.instances[idx].endpoints[i].endpoint_id == endpoint_id {
+            if tbl.instances[idx].endpoints[i].domain_id == domain_id {
+                << true
+            }
+            // Endpoint already bound to another domain; must detach explicitly first
+            << false
+        }
+    }
+    for i in 0:MAX_VIRTIO_IOMMU_ENDPOINTS {
+        if !tbl.instances[idx].endpoints[i].attached {
+            tbl.instances[idx].endpoints[i] = VirtioIommuEndpoint{
+                attached: true,
+                pad0: u8(0),
+                pad1: u16(0),
+                endpoint_id: endpoint_id,
+                domain_id: domain_id
+            }
+            tbl.instances[idx].attached_eps += u8(1)
+            tbl.instances[idx].attach_ops += u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_iommu_detach(tbl $&VirtioIommuTable, idx int, endpoint_id u32) bool {
+    if idx < 0 || idx >= MAX_VIRTIO_IOMMU_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    for i in 0:MAX_VIRTIO_IOMMU_ENDPOINTS {
+        if tbl.instances[idx].endpoints[i].attached && tbl.instances[idx].endpoints[i].endpoint_id == endpoint_id {
+            dom := tbl.instances[idx].endpoints[i].domain_id
+            tbl.instances[idx].endpoints[i].attached = false
+            tbl.instances[idx].endpoints[i].endpoint_id = u32(0)
+            tbl.instances[idx].endpoints[i].domain_id = u32(0)
+            tbl.instances[idx].attached_eps -= u8(1)
+            // If no other endpoint shares `dom`, flush all remaining mappings in `dom`
+            $still_used := false
+            for j in 0:MAX_VIRTIO_IOMMU_ENDPOINTS {
+                if tbl.instances[idx].endpoints[j].attached && tbl.instances[idx].endpoints[j].domain_id == dom {
+                    still_used = true
+                }
+            }
+            if !still_used {
+                for m in 0:MAX_VIRTIO_IOMMU_MAPPINGS {
+                    if tbl.instances[idx].mappings[m].active && tbl.instances[idx].mappings[m].domain_id == dom {
+                        tbl.instances[idx].mappings[m].active = false
+                        tbl.instances[idx].active_maps -= u8(1)
+                    }
+                }
+                tbl.instances[idx].tlb_sync_ops += u32(1)
+            }
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_iommu_map(tbl $&VirtioIommuTable, idx int, domain_id u32, virt_start u64, size_bytes u64, phys_start u64, perms u8) bool {
+    if idx < 0 || idx >= MAX_VIRTIO_IOMMU_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    mask := tbl.instances[idx].page_size_mask
+    if domain_id == u32(0) || size_bytes == u64(0) || perms == u8(0) || perms > VIOMMU_PERM_RW ||
+       (virt_start & mask) != u64(0) || (size_bytes & mask) != u64(0) || (phys_start & mask) != u64(0) ||
+       virt_start + size_bytes <= virt_start {
+        << false
+    }
+    vend := virt_start + size_bytes
+    if viommu_overlaps_reserved(virt_start, vend) {
+        viommu_push_fault($&tbl.instances[idx], VIOMMU_FAULT_RESV_CARVEOUT)
+        << false
+    }
+    $dom_has_ep := false
+    for e in 0:MAX_VIRTIO_IOMMU_ENDPOINTS {
+        if tbl.instances[idx].endpoints[e].attached && tbl.instances[idx].endpoints[e].domain_id == domain_id {
+            dom_has_ep = true
+        }
+    }
+    if !dom_has_ep {
+        << false
+    }
+    for m in 0:MAX_VIRTIO_IOMMU_MAPPINGS {
+        if tbl.instances[idx].mappings[m].active && tbl.instances[idx].mappings[m].domain_id == domain_id {
+            ms := tbl.instances[idx].mappings[m].virt_start
+            me := tbl.instances[idx].mappings[m].virt_end
+            if virt_start < me && vend > ms {
+                << false
+            }
+        }
+    }
+    for m in 0:MAX_VIRTIO_IOMMU_MAPPINGS {
+        if !tbl.instances[idx].mappings[m].active {
+            tbl.instances[idx].mappings[m] = VirtioIommuMapping{
+                active: true,
+                perms: perms,
+                pad0: u16(0),
+                domain_id: domain_id,
+                virt_start: virt_start,
+                virt_end: vend,
+                phys_start: phys_start
+            }
+            tbl.instances[idx].active_maps += u8(1)
+            tbl.instances[idx].map_ops += u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_iommu_unmap(tbl $&VirtioIommuTable, idx int, domain_id u32, virt_start u64, size_bytes u64) int {
+    if idx < 0 || idx >= MAX_VIRTIO_IOMMU_INSTANCES || !tbl.instances[idx].active ||
+       domain_id == u32(0) || size_bytes == u64(0) || virt_start + size_bytes <= virt_start {
+        << -1
+    }
+    uend := virt_start + size_bytes
+    // VirtIO 1.2 Section 5.12.6.6: UNMAP must not partially bisect an existing mapping!
+    for m in 0:MAX_VIRTIO_IOMMU_MAPPINGS {
+        if tbl.instances[idx].mappings[m].active && tbl.instances[idx].mappings[m].domain_id == domain_id {
+            ms := tbl.instances[idx].mappings[m].virt_start
+            me := tbl.instances[idx].mappings[m].virt_end
+            overlaps := virt_start < me && uend > ms
+            enclosed := virt_start <= ms && uend >= me
+            if overlaps && !enclosed {
+                << -1
+            }
+        }
+    }
+    $removed := 0
+    for m in 0:MAX_VIRTIO_IOMMU_MAPPINGS {
+        if tbl.instances[idx].mappings[m].active && tbl.instances[idx].mappings[m].domain_id == domain_id {
+            ms := tbl.instances[idx].mappings[m].virt_start
+            me := tbl.instances[idx].mappings[m].virt_end
+            if virt_start <= ms && uend >= me {
+                tbl.instances[idx].mappings[m].active = false
+                tbl.instances[idx].active_maps -= u8(1)
+                removed += 1
+            }
+        }
+    }
+    if removed > 0 {
+        tbl.instances[idx].tlb_sync_ops += u32(1)
+    }
+    << removed
+}
+
+pub fn virtio_iommu_translate_dma(tbl $&VirtioIommuTable, idx int, endpoint_id u32, iova u64, len_bytes u64, is_write bool, out_pa $&u64) bool {
+    *out_pa = u64(0)
+    if idx < 0 || idx >= MAX_VIRTIO_IOMMU_INSTANCES || !tbl.instances[idx].active ||
+       len_bytes == u64(0) || iova + len_bytes <= iova {
+        << false
+    }
+    $dom := u32(0)
+    for e in 0:MAX_VIRTIO_IOMMU_ENDPOINTS {
+        if tbl.instances[idx].endpoints[e].attached && tbl.instances[idx].endpoints[e].endpoint_id == endpoint_id {
+            dom = tbl.instances[idx].endpoints[e].domain_id
+        }
+    }
+    if dom == u32(0) {
+        viommu_push_fault($&tbl.instances[idx], VIOMMU_FAULT_BYPASS_DENIED)
+        << false
+    }
+    iend := iova + len_bytes
+    req_p := if_write_perm(is_write)
+    for m in 0:MAX_VIRTIO_IOMMU_MAPPINGS {
+        if tbl.instances[idx].mappings[m].active && tbl.instances[idx].mappings[m].domain_id == dom {
+            ms := tbl.instances[idx].mappings[m].virt_start
+            me := tbl.instances[idx].mappings[m].virt_end
+            if iova >= ms && iend <= me {
+                if (tbl.instances[idx].mappings[m].perms & req_p) != req_p {
+                    viommu_push_fault($&tbl.instances[idx], VIOMMU_FAULT_PERM)
+                    << false
+                }
+                *out_pa = tbl.instances[idx].mappings[m].phys_start + (iova - ms)
+                << true
+            }
+        }
+    }
+    viommu_push_fault($&tbl.instances[idx], VIOMMU_FAULT_UNMAPPED)
+    << false
+}
+
+fn if_write_perm(is_write bool) u8 {
+    if is_write { << VIOMMU_PERM_WRITE }
+    << VIOMMU_PERM_READ
+}
+
+static $g_viommu_inited bool = false
+static $g_viommu_table VirtioIommuTable
+
+fn ensure_global_virtio_iommu() {
+    unsafe {
+        if !g_viommu_inited {
+            g_viommu_table = virtio_iommu_table_new()
+            g_viommu_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_iommu_register(drv_id u16, page_granule u64) int {
+    ensure_global_virtio_iommu()
+    $idx := -1
+    unsafe {
+        idx = virtio_iommu_register($&g_viommu_table, drv_id, page_granule, false)
+    }
+    << idx
+}
+
+pub fn global_virtio_iommu_attach_and_map(idx int, endpoint_id u32, domain_id u32, virt_start u64, size_bytes u64, phys_start u64, perms u8) bool {
+    ensure_global_virtio_iommu()
+    $ok := false
+    unsafe {
+        if virtio_iommu_attach($&g_viommu_table, idx, endpoint_id, domain_id) {
+            ok = virtio_iommu_map($&g_viommu_table, idx, domain_id, virt_start, size_bytes, phys_start, perms)
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_iommu_active_instances() int {
+    ensure_global_virtio_iommu()
+    $n := 0
+    unsafe {
+        n = g_viommu_table.active_instances
+    }
+    << n
+}
+
+pub fn virtio_iommu_self_test() bool {
+    $tbl := virtio_iommu_table_new()
+    // Bypass=true or non-power-of-two granule must fail-closed
+    if virtio_iommu_register($&tbl, u16(31), u64(4096), true) >= 0 ||
+       virtio_iommu_register($&tbl, u16(31), u64(2048), false) >= 0 {
+        << false
+    }
+    vi := virtio_iommu_register($&tbl, u16(31), u64(4096), false)
+    if vi != 0 || virtio_iommu_register($&tbl, u16(31), u64(4096), false) >= 0 {
+        << false
+    }
+    $pa := u64(0)
+    // Unattached endpoint DMA must fail-closed with BYPASS_DENIED fault
+    if virtio_iommu_translate_dma($&tbl, vi, u32(0x100), u64(0x200000), u64(4096), false, $&pa) ||
+       tbl.instances[vi].fault_count != u32(1) {
+        << false
+    }
+    if !virtio_iommu_attach($&tbl, vi, u32(0x100), u32(7)) ||
+       virtio_iommu_attach($&tbl, vi, u32(0x100), u32(8)) {
+        << false
+    }
+    // Reserved NULL [0..0x1000) and MSI doorbell [0xFEE00000..0xFEF00000) mappings MUST fail-closed!
+    if virtio_iommu_map($&tbl, vi, u32(7), u64(0), u64(4096), u64(0x40000000), VIOMMU_PERM_RW) ||
+       virtio_iommu_map($&tbl, vi, u32(7), u64(0xFEE00000), u64(4096), u64(0x40000000), VIOMMU_PERM_RW) {
+        << false
+    }
+    if !virtio_iommu_map($&tbl, vi, u32(7), u64(0x200000), u64(0x10000), u64(0x80400000), VIOMMU_PERM_READ) ||
+       virtio_iommu_map($&tbl, vi, u32(7), u64(0x208000), u64(0x4000), u64(0x80500000), VIOMMU_PERM_RW) {
+        << false
+    }
+    // Read succeeds; write to read-only window fails closed with PERM fault!
+    if !virtio_iommu_translate_dma($&tbl, vi, u32(0x100), u64(0x204000), u64(4096), false, $&pa) ||
+       pa != u64(0x80404000) ||
+       virtio_iommu_translate_dma($&tbl, vi, u32(0x100), u64(0x204000), u64(4096), true, $&pa) {
+        << false
+    }
+    // Partial bisecting UNMAP must fail (-1); full enclosing UNMAP succeeds and bumps tlb_sync_ops
+    if virtio_iommu_unmap($&tbl, vi, u32(7), u64(0x200000), u64(0x4000)) >= 0 ||
+       virtio_iommu_unmap($&tbl, vi, u32(7), u64(0x200000), u64(0x10000)) != 1 ||
+       tbl.instances[vi].tlb_sync_ops != u32(1) {
+        << false
+    }
+    // Re-map and detach last endpoint -> auto-reclaims domain mappings
+    if !virtio_iommu_map($&tbl, vi, u32(7), u64(0x300000), u64(0x4000), u64(0x80600000), VIOMMU_PERM_RW) ||
+       !virtio_iommu_detach($&tbl, vi, u32(0x100)) ||
+       tbl.instances[vi].active_maps != u8(0) ||
+       tbl.instances[vi].attached_eps != u8(0) {
+        << false
+    }
+    << true
+}

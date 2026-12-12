@@ -1,0 +1,796 @@
+@xuos/drivers
+$freestanding
+
+// v0.33.0 Pillar 4A: Refcounted Clock & Power Domain Tree (`DriverPowerDomain`)
+// + Unified Cross-Architecture Hardware Bus Match Table (PCIe / DeviceTree / ACPI / SDIO).
+// Zero heap allocations, zero variable-denominator divisions, strict 8-byte pre-MMU
+// alignment, and strict separation from ISA/MMU HAL (`hal/`) and platform UI surfaces (`surfaces/*`).
+
+pub const MAX_POWER_DOMAINS = 12
+pub const MAX_BUS_MATCH_RULES = 24
+pub const MAX_BUS_APERTURES = 24
+
+pub const PWR_DOM_FLAG_ALWAYS_ON = u8(1)
+pub const PWR_DOM_FLAG_CLK_GATE = u8(2)
+pub const PWR_DOM_FLAG_DVFS = u8(4)
+
+pub const BUS_MATCH_PCI_VEN_DEV = u8(1)
+pub const BUS_MATCH_DT_COMPAT = u8(2)
+pub const BUS_MATCH_ACPI_HID = u8(3)
+pub const BUS_MATCH_SDIO_VID_PID = u8(4)
+
+pub struct DriverPowerDomain {
+    pub id u8
+    pub parent_id u8
+    pub flags u8
+    pub state u8
+    pub refcount u16
+    pub millivolts u16
+    pub nominal_khz u32
+    pub active_khz u32
+    pub transitions u64
+    pub name [20]u8
+    pub name_len u8
+    pub pad0 u8
+    pub pad1 u16
+}
+
+pub struct DriverPowerTree {
+    pub count int
+    pub active_domains int
+    pub domains [12]DriverPowerDomain
+    pub drv_domain [24]u8
+}
+
+pub struct DriverMatchRule {
+    pub active bool
+    pub kind u8
+    pub bus u8
+    pub dev_class u8
+    pub priority u8
+    pub pad0 u8
+    pub vendor_id u16
+    pub device_id u16
+    pub drv_tag u16
+    pub pad1 u32
+    pub compat_hash u64
+}
+
+pub struct DriverMatchTable {
+    pub count int
+    pub reserved int
+    pub rules [24]DriverMatchRule
+}
+
+pub struct BusApertureEntry {
+    pub active bool
+    pub bus u8
+    pub is_io_port bool
+    pub pad0 u8
+    pub drv_id u16
+    pub drv_tag u16
+    pub base u64
+    pub size u64
+}
+
+pub struct BusApertureTable {
+    pub count u32
+    pub conflicts u32
+    pub entries [24]BusApertureEntry
+}
+
+pub struct BusDeviceNode {
+    pub kind u8
+    pub bus u8
+    pub dev_class u8
+    pub power_dom u8
+    pub is_io_port bool
+    pub pad0 u8
+    pub vendor_id u16
+    pub device_id u16
+    pub irq_vec u16
+    pub caps u32
+    pub mmio_base u64
+    pub mmio_size u64
+    pub compat_hash u64
+}
+
+static $g_pwr_tree DriverPowerTree
+static $g_pwr_inited bool = false
+static $g_bus_mt DriverMatchTable
+static $g_bus_ap BusApertureTable
+static $g_selftest_pt DriverPowerTree
+static $g_selftest_mt DriverMatchTable
+static $g_selftest_ap BusApertureTable
+static $g_selftest_pr DriverRegistry
+
+fn empty_power_domain() DriverPowerDomain {
+    << DriverPowerDomain{
+        id: u8(0),
+        parent_id: u8(0),
+        flags: u8(0),
+        state: PWR_D3_OFF,
+        refcount: u16(0),
+        millivolts: u16(0),
+        nominal_khz: u32(0),
+        active_khz: u32(0),
+        transitions: u64(0),
+        name: [20]u8{},
+        name_len: u8(0),
+        pad0: u8(0),
+        pad1: u16(0)
+    }
+}
+
+pub fn pwr_tree_init(t $&DriverPowerTree) {
+    t.count = 0
+    t.active_domains = 0
+    for i in 0:MAX_POWER_DOMAINS {
+        t.domains[i] = empty_power_domain()
+    }
+    for k in 0:MAX_REGISTERED_DRIVERS {
+        t.drv_domain[k] = u8(0)
+    }
+}
+
+pub fn pwr_tree_new() DriverPowerTree {
+    $t := DriverPowerTree{
+        count: 0,
+        active_domains: 0,
+        domains: [12]DriverPowerDomain{},
+        drv_domain: [24]u8{}
+    }
+    pwr_tree_init($&t)
+    << t
+}
+
+fn pwr_recount_active(tree $&DriverPowerTree) {
+    $n := 0
+    for i in 0:tree.count {
+        if tree.domains[i].state == PWR_D0_ACTIVE {
+            n += 1
+        }
+    }
+    tree.active_domains = n
+}
+
+pub fn pwr_register_domain(tree $&DriverPowerTree, name &string, parent_id u8, flags u8, nominal_khz u32, millivolts u16) u8 {
+    if tree.count >= MAX_POWER_DOMAINS || nominal_khz == u32(0) {
+        << u8(0)
+    }
+    if parent_id != u8(0) && int(parent_id) > tree.count {
+        << u8(0)
+    }
+    idx := tree.count
+    id := u8(idx + 1)
+    $d := empty_power_domain()
+    d.id = id
+    d.parent_id = parent_id
+    d.flags = flags
+    d.millivolts = millivolts
+    d.nominal_khz = nominal_khz
+    $nl := name.len
+    if nl > 20 { nl = 20 }
+    d.name_len = u8(nl)
+    for k in 0:nl {
+        d.name[k] = u8(name[k] & 255)
+    }
+    if (flags & PWR_DOM_FLAG_ALWAYS_ON) != u8(0) {
+        d.state = PWR_D0_ACTIVE
+        d.refcount = u16(1)
+        d.active_khz = nominal_khz
+    } else {
+        d.state = PWR_D2_SLEEP
+        d.refcount = u16(0)
+        d.active_khz = u32(0)
+    }
+    tree.domains[idx] = d
+    tree.count = idx + 1
+    if parent_id != u8(0) && (flags & PWR_DOM_FLAG_ALWAYS_ON) != u8(0) {
+        _ := pwr_acquire_domain(tree, parent_id)
+    }
+    pwr_recount_active(tree)
+    << id
+}
+
+pub fn pwr_acquire_domain(tree $&DriverPowerTree, dom_id u8) bool {
+    $cur := dom_id
+    $hops := 0
+    while cur != u8(0) && hops < MAX_POWER_DOMAINS {
+        idx := int(cur) - 1
+        if idx < 0 || idx >= tree.count {
+            << false
+        }
+        was_zero := tree.domains[idx].refcount == u16(0)
+        tree.domains[idx].refcount = tree.domains[idx].refcount + u16(1)
+        if tree.domains[idx].state != PWR_D0_ACTIVE {
+            tree.domains[idx].state = PWR_D0_ACTIVE
+            tree.domains[idx].active_khz = tree.domains[idx].nominal_khz
+            tree.domains[idx].transitions = tree.domains[idx].transitions + u64(1)
+        }
+        if !was_zero {
+            <-
+        }
+        cur = tree.domains[idx].parent_id
+        hops += 1
+    }
+    pwr_recount_active(tree)
+    << true
+}
+
+pub fn pwr_release_domain(tree $&DriverPowerTree, dom_id u8) bool {
+    $cur := dom_id
+    $hops := 0
+    while cur != u8(0) && hops < MAX_POWER_DOMAINS {
+        idx := int(cur) - 1
+        if idx < 0 || idx >= tree.count {
+            << false
+        }
+        always_on := (tree.domains[idx].flags & PWR_DOM_FLAG_ALWAYS_ON) != u8(0)
+        if always_on && tree.domains[idx].refcount <= u16(1) {
+            <-
+        }
+        if tree.domains[idx].refcount == u16(0) {
+            << false
+        }
+        tree.domains[idx].refcount = tree.domains[idx].refcount - u16(1)
+        if tree.domains[idx].refcount > u16(0) {
+            <-
+        }
+        tree.domains[idx].state = PWR_D2_SLEEP
+        if (tree.domains[idx].flags & PWR_DOM_FLAG_CLK_GATE) != u8(0) {
+            tree.domains[idx].active_khz = u32(0)
+        }
+        tree.domains[idx].transitions = tree.domains[idx].transitions + u64(1)
+        cur = tree.domains[idx].parent_id
+        hops += 1
+    }
+    pwr_recount_active(tree)
+    << true
+}
+
+pub fn pwr_set_dvfs_opp(tree $&DriverPowerTree, dom_id u8, freq_khz u32, millivolts u16) bool {
+    idx := int(dom_id) - 1
+    if idx < 0 || idx >= tree.count || freq_khz == u32(0) || millivolts < u16(500) {
+        << false
+    }
+    if (tree.domains[idx].flags & PWR_DOM_FLAG_DVFS) == u8(0) {
+        << false
+    }
+    tree.domains[idx].nominal_khz = freq_khz
+    tree.domains[idx].millivolts = millivolts
+    if tree.domains[idx].state == PWR_D0_ACTIVE {
+        tree.domains[idx].active_khz = freq_khz
+    }
+    tree.domains[idx].transitions = tree.domains[idx].transitions + u64(1)
+    << true
+}
+
+pub fn pwr_bind_driver(tree $&DriverPowerTree, reg &DriverRegistry, drv_id int, dom_id u8) bool {
+    d_idx := drv_id - 1
+    p_idx := int(dom_id) - 1
+    if d_idx < 0 || d_idx >= reg.count || p_idx < 0 || p_idx >= tree.count {
+        << false
+    }
+    if reg.entries[d_idx].state == DRV_STATE_UNBOUND || tree.drv_domain[d_idx] != u8(0) {
+        << false
+    }
+    tree.drv_domain[d_idx] = dom_id
+    if reg.entries[d_idx].power == PWR_D0_ACTIVE {
+        << pwr_acquire_domain(tree, dom_id)
+    }
+    << true
+}
+
+pub fn pwr_on_driver_sleep(tree $&DriverPowerTree, drv_id int) bool {
+    d_idx := drv_id - 1
+    if d_idx < 0 || d_idx >= MAX_REGISTERED_DRIVERS {
+        << false
+    }
+    dom := tree.drv_domain[d_idx]
+    if dom == u8(0) {
+        << false
+    }
+    << pwr_release_domain(tree, dom)
+}
+
+pub fn pwr_on_driver_wake(tree $&DriverPowerTree, drv_id int) bool {
+    d_idx := drv_id - 1
+    if d_idx < 0 || d_idx >= MAX_REGISTERED_DRIVERS {
+        << false
+    }
+    dom := tree.drv_domain[d_idx]
+    if dom == u8(0) {
+        << false
+    }
+    << pwr_acquire_domain(tree, dom)
+}
+
+// 32-bit FNV-1a deterministic identifier hash for DeviceTree `compatible` and ACPI `_HID` strings.
+pub fn bus_compat_hash(s &string) u64 {
+    $h := u64(2166136261)
+    for i in 0:s.len {
+        b := u64(s[i] & 255)
+        h = (h ^ b) * u64(16777619)
+        h = h & u64(0xFFFFFFFF)
+    }
+    if h == u64(0) {
+        << u64(1)
+    }
+    << h
+}
+
+fn empty_match_rule() DriverMatchRule {
+    << DriverMatchRule{
+        active: false,
+        kind: u8(0),
+        bus: u8(0),
+        dev_class: u8(0),
+        priority: u8(0),
+        pad0: u8(0),
+        vendor_id: u16(0),
+        device_id: u16(0),
+        drv_tag: u16(0),
+        pad1: u32(0),
+        compat_hash: u64(0)
+    }
+}
+
+pub fn match_table_init(tbl $&DriverMatchTable) {
+    tbl.count = 0
+    tbl.reserved = 0
+    for i in 0:MAX_BUS_MATCH_RULES {
+        tbl.rules[i] = empty_match_rule()
+    }
+}
+
+pub fn match_table_new() DriverMatchTable {
+    $tbl := DriverMatchTable{
+        count: 0,
+        reserved: 0,
+        rules: [24]DriverMatchRule{}
+    }
+    match_table_init($&tbl)
+    << tbl
+}
+
+pub fn match_register_rule(tbl $&DriverMatchTable, kind u8, bus u8, dev_class u8, vendor_id u16, device_id u16, compat &string, priority u8, drv_tag u16) bool {
+    if tbl.count >= MAX_BUS_MATCH_RULES || drv_tag == u16(0) {
+        << false
+    }
+    if kind < BUS_MATCH_PCI_VEN_DEV || kind > BUS_MATCH_SDIO_VID_PID {
+        << false
+    }
+    $ch := u64(0)
+    if kind == BUS_MATCH_DT_COMPAT || kind == BUS_MATCH_ACPI_HID {
+        if compat.len == 0 {
+            << false
+        }
+        ch = bus_compat_hash(compat)
+    }
+    idx := tbl.count
+    tbl.rules[idx] = DriverMatchRule{
+        active: true,
+        kind: kind,
+        bus: bus,
+        dev_class: dev_class,
+        priority: priority,
+        pad0: u8(0),
+        vendor_id: vendor_id,
+        device_id: device_id,
+        drv_tag: drv_tag,
+        pad1: u32(0),
+        compat_hash: ch
+    }
+    tbl.count = idx + 1
+    << true
+}
+
+pub fn match_probe_id(tbl &DriverMatchTable, kind u8, vendor_id u16, device_id u16) u16 {
+    $best_tag := u16(0)
+    $best_prio := -1
+    for i in 0:tbl.count {
+        r := &tbl.rules[i]
+        if r.active && r.kind == kind && r.vendor_id == vendor_id && (r.device_id == u16(0xFFFF) || r.device_id == device_id) {
+            if int(r.priority) > best_prio {
+                best_prio = int(r.priority)
+                best_tag = r.drv_tag
+            }
+        }
+    }
+    << best_tag
+}
+
+pub fn match_probe_compat(tbl &DriverMatchTable, kind u8, compat &string) u16 {
+    if compat.len == 0 {
+        << u16(0)
+    }
+    target_h := bus_compat_hash(compat)
+    $best_tag := u16(0)
+    $best_prio := -1
+    for i in 0:tbl.count {
+        r := &tbl.rules[i]
+        if r.active && r.kind == kind && r.compat_hash == target_h {
+            if int(r.priority) > best_prio {
+                best_prio = int(r.priority)
+                best_tag = r.drv_tag
+            }
+        }
+    }
+    << best_tag
+}
+
+fn empty_aperture_entry() BusApertureEntry {
+    << BusApertureEntry{
+        active: false,
+        bus: u8(0),
+        is_io_port: false,
+        pad0: u8(0),
+        drv_id: u16(0),
+        drv_tag: u16(0),
+        base: u64(0),
+        size: u64(0)
+    }
+}
+
+pub fn bus_aperture_init(ap $&BusApertureTable) {
+    ap.count = u32(0)
+    ap.conflicts = u32(0)
+    for i in 0:MAX_BUS_APERTURES {
+        ap.entries[i] = empty_aperture_entry()
+    }
+}
+
+pub fn bus_aperture_can_reserve(ap &BusApertureTable, is_io_port bool, base u64, size u64) bool {
+    if size == u64(0) {
+        << true
+    }
+    end := base + size
+    if end <= base {
+        << false
+    }
+    $has_free := false
+    for i in 0:MAX_BUS_APERTURES {
+        e := &ap.entries[i]
+        if !e.active {
+            has_free = true
+        } else if e.is_io_port == is_io_port {
+            e_end := e.base + e.size
+            if !(end <= e.base || e_end <= base) {
+                << false
+            }
+        }
+    }
+    << has_free
+}
+
+pub fn bus_register_aperture(ap $&BusApertureTable, bus u8, is_io_port bool, drv_id u16, drv_tag u16, base u64, size u64) bool {
+    if size == u64(0) {
+        << true
+    }
+    if !bus_aperture_can_reserve(ap, is_io_port, base, size) {
+        ap.conflicts = ap.conflicts + u32(1)
+        << false
+    }
+    for i in 0:MAX_BUS_APERTURES {
+        if !ap.entries[i].active {
+            ap.entries[i] = BusApertureEntry{
+                active: true,
+                bus: bus,
+                is_io_port: is_io_port,
+                pad0: u8(0),
+                drv_id: drv_id,
+                drv_tag: drv_tag,
+                base: base,
+                size: size
+            }
+            ap.count = ap.count + u32(1)
+            << true
+        }
+    }
+    ap.conflicts = ap.conflicts + u32(1)
+    << false
+}
+
+pub fn bus_release_driver_apertures(ap $&BusApertureTable, drv_id u16) int {
+    if drv_id == u16(0) {
+        << 0
+    }
+    $released := 0
+    for i in 0:MAX_BUS_APERTURES {
+        if ap.entries[i].active && ap.entries[i].drv_id == drv_id {
+            ap.entries[i] = empty_aperture_entry()
+            if ap.count > u32(0) {
+                ap.count = ap.count - u32(1)
+            }
+            released += 1
+        }
+    }
+    << released
+}
+
+pub fn bus_device_pci(vendor_id u16, device_id u16, caps u32, bar_base u64, bar_size u64, is_io_port bool, irq_vec u16, power_dom u8) BusDeviceNode {
+    << BusDeviceNode{
+        kind: BUS_MATCH_PCI_VEN_DEV,
+        bus: BUS_PCI_PCIE,
+        dev_class: u8(0),
+        power_dom: power_dom,
+        is_io_port: is_io_port,
+        pad0: u8(0),
+        vendor_id: vendor_id,
+        device_id: device_id,
+        irq_vec: irq_vec,
+        caps: caps,
+        mmio_base: bar_base,
+        mmio_size: bar_size,
+        compat_hash: u64(0)
+    }
+}
+
+pub fn bus_device_dt(bus u8, compat &string, caps u32, mmio_base u64, mmio_size u64, irq_vec u16, power_dom u8) BusDeviceNode {
+    << BusDeviceNode{
+        kind: BUS_MATCH_DT_COMPAT,
+        bus: bus,
+        dev_class: u8(0),
+        power_dom: power_dom,
+        is_io_port: false,
+        pad0: u8(0),
+        vendor_id: u16(0),
+        device_id: u16(0),
+        irq_vec: irq_vec,
+        caps: caps,
+        mmio_base: mmio_base,
+        mmio_size: mmio_size,
+        compat_hash: bus_compat_hash(compat)
+    }
+}
+
+/// Matches a live hardware `BusDeviceNode` against `DriverMatchTable`, enforces
+/// non-overlapping BAR/MMIO or I/O-port windows in `BusApertureTable`, registers
+/// the driver in `DriverRegistry`, and auto-acquires its `DriverPowerTree` domain.
+pub fn bus_auto_probe_and_bind(tbl &DriverMatchTable, reg $&DriverRegistry, pwr $&DriverPowerTree, ap $&BusApertureTable, node &BusDeviceNode, name &string, out_drv_tag $&u16) int {
+    *out_drv_tag = u16(0)
+    $best_idx := -1
+    $best_prio := -1
+    for i in 0:tbl.count {
+        r := &tbl.rules[i]
+        if r.active && r.kind == node.kind {
+            $matched := false
+            if node.kind == BUS_MATCH_PCI_VEN_DEV || node.kind == BUS_MATCH_SDIO_VID_PID {
+                matched = r.vendor_id == node.vendor_id && (r.device_id == u16(0xFFFF) || r.device_id == node.device_id)
+            } else if node.kind == BUS_MATCH_DT_COMPAT || node.kind == BUS_MATCH_ACPI_HID {
+                matched = r.compat_hash != u64(0) && r.compat_hash == node.compat_hash
+            }
+            if matched && int(r.priority) > best_prio {
+                best_prio = int(r.priority)
+                best_idx = i
+            }
+        }
+    }
+    if best_idx < 0 {
+        << -1
+    }
+    $eff_bus := tbl.rules[best_idx].bus
+    if node.bus != u8(0) {
+        eff_bus = node.bus
+    }
+    $eff_cls := tbl.rules[best_idx].dev_class
+    if node.dev_class != u8(0) {
+        eff_cls = node.dev_class
+    }
+    tag := tbl.rules[best_idx].drv_tag
+    if node.mmio_size > u64(0) && !bus_aperture_can_reserve(ap, node.is_io_port, node.mmio_base, node.mmio_size) {
+        ap.conflicts = ap.conflicts + u32(1)
+        << -2
+    }
+    drv_id := reg_register(reg, name, eff_bus, eff_cls, node.caps, node.mmio_base, node.irq_vec)
+    if drv_id < 1 {
+        << -1
+    }
+    if node.mmio_size > u64(0) {
+        _ := bus_register_aperture(ap, eff_bus, node.is_io_port, u16(drv_id), tag, node.mmio_base, node.mmio_size)
+    }
+    if node.power_dom != u8(0) {
+        _ := pwr_bind_driver(pwr, reg, drv_id, node.power_dom)
+    }
+    *out_drv_tag = tag
+    << drv_id
+}
+
+pub fn global_power_reset() {
+    unsafe {
+        pwr_tree_init($&g_pwr_tree)
+        match_table_init($&g_bus_mt)
+        bus_aperture_init($&g_bus_ap)
+        g_pwr_inited = true
+    }
+}
+
+pub fn global_register_power_domain(name &string, parent_id u8, flags u8, nominal_khz u32, millivolts u16) u8 {
+    unsafe {
+        if !g_pwr_inited {
+            global_power_reset()
+        }
+        << pwr_register_domain($&g_pwr_tree, name, parent_id, flags, nominal_khz, millivolts)
+    }
+}
+
+pub fn global_bind_power_domain_for_active(drv_id int, dom_id u8) bool {
+    unsafe {
+        if !g_pwr_inited || drv_id < 1 || drv_id > MAX_REGISTERED_DRIVERS {
+            << false
+        }
+        d_idx := drv_id - 1
+        if g_pwr_tree.drv_domain[d_idx] != u8(0) {
+            << false
+        }
+        g_pwr_tree.drv_domain[d_idx] = dom_id
+        << pwr_acquire_domain($&g_pwr_tree, dom_id)
+    }
+}
+
+pub fn global_active_power_domains() int {
+    unsafe {
+        if !g_pwr_inited {
+            << 0
+        }
+        << g_pwr_tree.active_domains
+    }
+}
+
+pub fn global_register_match_rule(kind u8, bus u8, dev_class u8, vendor_id u16, device_id u16, compat &string, priority u8, drv_tag u16) bool {
+    unsafe {
+        if !g_pwr_inited {
+            global_power_reset()
+        }
+        << match_register_rule($&g_bus_mt, kind, bus, dev_class, vendor_id, device_id, compat, priority, drv_tag)
+    }
+}
+
+pub fn global_register_aperture(bus u8, is_io_port bool, drv_id int, drv_tag u16, base u64, size u64) bool {
+    if drv_id < 1 {
+        << false
+    }
+    unsafe {
+        if !g_pwr_inited {
+            global_power_reset()
+        }
+        << bus_register_aperture($&g_bus_ap, bus, is_io_port, u16(drv_id), drv_tag, base, size)
+    }
+}
+
+pub fn global_release_driver_apertures(drv_id int) int {
+    if drv_id < 1 {
+        << 0
+    }
+    unsafe {
+        if !g_pwr_inited {
+            << 0
+        }
+        << bus_release_driver_apertures($&g_bus_ap, u16(drv_id))
+    }
+}
+
+pub fn global_aperture_count() int {
+    unsafe {
+        if !g_pwr_inited {
+            << 0
+        }
+        << int(g_bus_ap.count)
+    }
+}
+
+pub fn global_match_rule_count() int {
+    unsafe {
+        if !g_pwr_inited {
+            << 0
+        }
+        << g_bus_mt.count
+    }
+}
+
+pub fn global_auto_probe_node(reg $&DriverRegistry, node &BusDeviceNode, name &string, out_tag $&u16) int {
+    unsafe {
+        if !g_pwr_inited {
+            global_power_reset()
+        }
+        << bus_auto_probe_and_bind(&g_bus_mt, reg, $&g_pwr_tree, $&g_bus_ap, node, name, out_tag)
+    }
+}
+
+pub fn power_match_self_test(reg &DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    unsafe {
+        pwr_tree_init($&g_selftest_pt)
+        n_root := "soc_root_pll"
+        n_bus := "axi_periph_bus"
+        n_disp := "disp_mipi_pd"
+        n_io := "hs_io_dma_pd"
+        pd_root := pwr_register_domain($&g_selftest_pt, &n_root, u8(0), PWR_DOM_FLAG_ALWAYS_ON | PWR_DOM_FLAG_DVFS, u32(400000), u16(1100))
+        pd_bus := pwr_register_domain($&g_selftest_pt, &n_bus, pd_root, PWR_DOM_FLAG_CLK_GATE, u32(200000), u16(1000))
+        pd_disp := pwr_register_domain($&g_selftest_pt, &n_disp, pd_bus, PWR_DOM_FLAG_CLK_GATE | PWR_DOM_FLAG_DVFS, u32(148500), u16(950))
+        pd_io := pwr_register_domain($&g_selftest_pt, &n_io, pd_bus, PWR_DOM_FLAG_CLK_GATE, u32(250000), u16(1000))
+        if pd_root != u8(1) || pd_bus != u8(2) || pd_disp != u8(3) || pd_io != u8(4) || g_selftest_pt.active_domains != 1 {
+            << false
+        }
+        if !pwr_bind_driver($&g_selftest_pt, reg, id_dsi, pd_disp) || !pwr_bind_driver($&g_selftest_pt, reg, id_tch, pd_disp) ||
+           !pwr_bind_driver($&g_selftest_pt, reg, id_blk, pd_io) || !pwr_bind_driver($&g_selftest_pt, reg, id_net, pd_io) {
+            << false
+        }
+        if g_selftest_pt.active_domains != 4 || g_selftest_pt.domains[1].refcount != u16(2) || g_selftest_pt.domains[2].refcount != u16(2) {
+            << false
+        }
+        if !pwr_set_dvfs_opp($&g_selftest_pt, pd_disp, u32(74250), u16(850)) || g_selftest_pt.domains[2].active_khz != u32(74250) ||
+           pwr_set_dvfs_opp($&g_selftest_pt, pd_io, u32(100000), u16(850)) {
+            << false
+        }
+        if !pwr_on_driver_sleep($&g_selftest_pt, id_dsi) || g_selftest_pt.domains[2].state != PWR_D0_ACTIVE {
+            << false
+        }
+        if !pwr_on_driver_sleep($&g_selftest_pt, id_tch) || g_selftest_pt.domains[2].state != PWR_D2_SLEEP ||
+           g_selftest_pt.domains[2].active_khz != u32(0) || g_selftest_pt.domains[1].state != PWR_D0_ACTIVE || g_selftest_pt.active_domains != 3 {
+            << false
+        }
+        if !pwr_on_driver_sleep($&g_selftest_pt, id_blk) || !pwr_on_driver_sleep($&g_selftest_pt, id_net) ||
+           g_selftest_pt.domains[1].state != PWR_D2_SLEEP || g_selftest_pt.domains[1].active_khz != u32(0) || g_selftest_pt.active_domains != 1 {
+            << false
+        }
+        if !pwr_on_driver_wake($&g_selftest_pt, id_dsi) || g_selftest_pt.domains[1].state != PWR_D0_ACTIVE || g_selftest_pt.domains[2].active_khz != u32(74250) {
+            << false
+        }
+
+        match_table_init($&g_selftest_mt)
+        s_empty := ""
+        s_dt_dsi := "espressif,esp32p4-mipi-dsi"
+        s_acpi_kbd := "PNP0303"
+        if !match_register_rule($&g_selftest_mt, BUS_MATCH_PCI_VEN_DEV, BUS_PCI_PCIE, DRV_CLASS_STORAGE, u16(0x1AF4), u16(0xFFFF), &s_empty, u8(10), u16(200)) ||
+           !match_register_rule($&g_selftest_mt, BUS_MATCH_PCI_VEN_DEV, BUS_PCI_PCIE, DRV_CLASS_STORAGE, u16(0x1AF4), u16(0x1042), &s_empty, u8(50), u16(202)) ||
+           !match_register_rule($&g_selftest_mt, BUS_MATCH_DT_COMPAT, BUS_MIPI_DSI_CSI, DRV_CLASS_DISPLAY, u16(0), u16(0), &s_dt_dsi, u8(40), u16(301)) ||
+           !match_register_rule($&g_selftest_mt, BUS_MATCH_ACPI_HID, BUS_PLATFORM_MMIO, DRV_CLASS_INPUT, u16(0), u16(0), &s_acpi_kbd, u8(30), u16(401)) ||
+           !match_register_rule($&g_selftest_mt, BUS_MATCH_SDIO_VID_PID, BUS_SDIO_SPI_I2C, DRV_CLASS_NET, u16(0x303A), u16(0xC501), &s_empty, u8(60), u16(501)) {
+            << false
+        }
+        s_miss := "unknown,compat"
+        if match_probe_id(&g_selftest_mt, BUS_MATCH_PCI_VEN_DEV, u16(0x1AF4), u16(0x1042)) != u16(202) ||
+           match_probe_id(&g_selftest_mt, BUS_MATCH_PCI_VEN_DEV, u16(0x1AF4), u16(0x1005)) != u16(200) ||
+           match_probe_compat(&g_selftest_mt, BUS_MATCH_DT_COMPAT, &s_dt_dsi) != u16(301) ||
+           match_probe_compat(&g_selftest_mt, BUS_MATCH_ACPI_HID, &s_acpi_kbd) != u16(401) ||
+           match_probe_id(&g_selftest_mt, BUS_MATCH_SDIO_VID_PID, u16(0x303A), u16(0xC501)) != u16(501) ||
+           match_probe_compat(&g_selftest_mt, BUS_MATCH_DT_COMPAT, &s_miss) != u16(0) {
+            << false
+        }
+
+        // v0.34.0 Pillar 4A: Verify live bus auto-probe, power-domain auto-bind & BAR/MMIO overlap rejection
+        g_selftest_pr = registry_new()
+        bus_aperture_init($&g_selftest_ap)
+        $ptag := u16(0)
+        n_probe_blk := "virtio-blk-modern"
+        dev_pci_blk := bus_device_pci(u16(0x1AF4), u16(0x1042), DRV_CAP_DMA | DRV_CAP_IRQ_MSIX, u64(0xFE000000), u64(0x4000), false, u16(0x50), pd_io)
+        pid_blk := bus_auto_probe_and_bind(&g_selftest_mt, $&g_selftest_pr, $&g_selftest_pt, $&g_selftest_ap, &dev_pci_blk, &n_probe_blk, $&ptag)
+        if pid_blk != 1 || ptag != u16(202) || g_selftest_ap.count != u32(1) || g_selftest_pt.active_domains != 4 {
+            << false
+        }
+        // Overlapping BAR window [0xFE002000, 0xFE003000) in MMIO space is rejected (-2) without polluting registry!
+        n_probe_dup := "virtio-overlap-bad"
+        dev_pci_bad := bus_device_pci(u16(0x1AF4), u16(0x1005), DRV_CAP_DMA, u64(0xFE002000), u64(0x1000), false, u16(0x51), pd_io)
+        if bus_auto_probe_and_bind(&g_selftest_mt, $&g_selftest_pr, $&g_selftest_pt, $&g_selftest_ap, &dev_pci_bad, &n_probe_dup, $&ptag) != -2 ||
+           g_selftest_pr.count != 1 || g_selftest_ap.conflicts != u32(1) {
+            << false
+        }
+        // DeviceTree MIPI-DSI panel at non-overlapping [0x50080000, 0x50090000) binds cleanly; I/O port space is independent
+        n_probe_dsi := "esp32p4-dsi-auto"
+        dev_dt_dsi := bus_device_dt(BUS_MIPI_DSI_CSI, &s_dt_dsi, DRV_CAP_DMA | DRV_CAP_ZERO_COPY_VMO, u64(0x50080000), u64(0x10000), u16(24), u8(0))
+        if bus_auto_probe_and_bind(&g_selftest_mt, $&g_selftest_pr, $&g_selftest_pt, $&g_selftest_ap, &dev_dt_dsi, &n_probe_dsi, $&ptag) != 2 ||
+           ptag != u16(301) || g_selftest_ap.count != u32(2) {
+            << false
+        }
+        if !bus_register_aperture($&g_selftest_ap, BUS_PLATFORM_MMIO, true, u16(2), u16(401), u64(0x3F8), u64(8)) ||
+           bus_register_aperture($&g_selftest_ap, BUS_PLATFORM_MMIO, true, u16(2), u16(401), u64(0x3FC), u64(8)) ||
+           g_selftest_ap.count != u32(3) {
+            << false
+        }
+        if bus_release_driver_apertures($&g_selftest_ap, u16(2)) != 2 || g_selftest_ap.count != u32(1) {
+            << false
+        }
+        << true
+    }
+}

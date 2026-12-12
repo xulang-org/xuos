@@ -1,0 +1,1450 @@
+@main
+$arm64
+$freestanding
+
+// QEMU AArch64 `virt` Unified Hardware Bus Discovery & VirtIO-MMIO Drivers:
+// - VirtIO-MMIO v2/v1 Bus Probe (`0x0A00_0000..0x0A00_3E00`, 32 slots) + `#xuos/drivers` Registry
+// - VirtIO-Blk (`VIRTIO_DEV_BLK = 2`) with 64-sector DMA batching for `XuFS` (`hal/fs/fs.xu`)
+// - VirtIO-GPU 2D (`VIRTIO_DEV_GPU = 16`, `1280x800x32` `B8G8R8X8_UNORM`) + Clean Cursor Overlay
+// - VirtIO-Input (`VIRTIO_DEV_INPUT = 18`) Multi-Device Keyboard + Absolute Tablet + Mouse + Wheel
+// - VirtIO-RNG (`VIRTIO_DEV_RNG = 4`) Hardware Entropy + SplitMix64 CSPRNG Fallback
+// - VirtIO-Net (`VIRTIO_DEV_NET = 1`) MMIO Attachment (`net_init_mmio` in `drivers/net/virtio_net.xu`)
+
+#core/arch
+#core/mem
+#core/sync
+#core/virtio
+#xuos/drivers
+#xuos/xkernel
+
+pub const FB_WIDTH  = 1280
+pub const FB_HEIGHT = 800
+pub const FB_BPP    = 32
+pub const FB_PITCH  = 5120    // 1280 * 4
+pub const FB_BYTES  = 4096000 // 1280 * 800 * 4
+pub const FB_PAGES  = 1000    // 4096000 / 4096
+
+pub const KEY_UP    = 256
+pub const KEY_DOWN  = 257
+pub const KEY_LEFT  = 258
+pub const KEY_RIGHT = 259
+pub const KEY_HOME  = 260
+pub const KEY_END   = 261
+pub const KEY_PGUP  = 262
+pub const KEY_PGDN  = 263
+pub const KEY_DEL   = 264
+pub const KEY_F1    = 270
+pub const KEY_F2    = 271
+pub const KEY_F3    = 272
+pub const KEY_F4    = 273
+pub const KEY_F5    = 274
+
+pub const KMOD_SHIFT = 1
+pub const KMOD_CTRL  = 2
+pub const KMOD_ALT   = 4
+pub const KMOD_CMD   = 8
+
+const EV_RING_SIZE     = 256
+const MAX_VINP_DEVS    = 4
+const VINP_Q_SIZE      = 64
+const MAX_A64_BLK_DEVS = 4
+
+@repr("C")
+pub struct InputEventRec {
+    pub kind i32
+    pub x i32
+    pub y i32
+    pub val i32
+}
+
+@repr("C")
+struct VirtioInputEvent {
+    etype u16
+    code u16
+    value u32
+}
+
+struct Arm64BlkSlot {
+    ready int
+    ver int
+    mmio_base u64
+    q_size u32
+    avail_idx u16
+    last_used u16
+    desc_pa u64
+    avail_pa u64
+    used_pa u64
+    req_pa u64
+    status_pa u64
+    data_pa u64
+    capacity_sectors u64
+}
+
+struct Arm64GpuDev {
+    ready int
+    ver int
+    mmio_base u64
+    q_size u32
+    avail_idx u16
+    last_used u16
+    desc_pa u64
+    avail_pa u64
+    used_pa u64
+    cmd_pa u64
+    resp_pa u64
+    back_pa u64
+    scanout_pa u64
+    cur_x int
+    cur_y int
+    cur_shape int
+    lock sync.IrqSpinlock
+}
+
+struct Arm64VinpSlot {
+    active int
+    ver int
+    mmio_base u64
+    q_size u32
+    avail_idx u16
+    last_used u16
+    desc_pa u64
+    avail_pa u64
+    used_pa u64
+    ev_buf_pa u64
+}
+
+struct Arm64RngDev {
+    ready int
+    ver int
+    mmio_base u64
+    q_size u32
+    avail_idx u16
+    last_used u16
+    desc_pa u64
+    avail_pa u64
+    used_pa u64
+    buf_pa u64
+    prng_state u64
+    lock sync.IrqSpinlock
+}
+
+static $g_a64_blks [MAX_A64_BLK_DEVS]Arm64BlkSlot
+static $g_a64_blk_count int = 0
+static $g_a64_primary_blk int = -1
+static $g_a64_blk_lock sync.IrqSpinlock
+static $g_a64_gpu Arm64GpuDev
+static $g_a64_rng Arm64RngDev
+static $g_a64_vinp [MAX_VINP_DEVS]Arm64VinpSlot
+static $g_a64_vinp_count int = 0
+
+static $g_inp_lock sync.IrqSpinlock
+static $g_ev_ring [EV_RING_SIZE]InputEventRec
+static $g_ev_head int = 0
+static $g_ev_tail int = 0
+static $g_mouse_x int = 640
+static $g_mouse_y int = 400
+static $g_mouse_btns int = 0
+static $g_pending_dx int = 0
+static $g_pending_dy int = 0
+static $g_pending_abs int = 0
+static $g_pending_wheel int = 0
+static $g_shift_down int = 0
+static $g_ctrl_down int = 0
+static $g_alt_down int = 0
+static $g_cmd_down int = 0
+static $g_caps_lock int = 0
+
+// Linux evdev keycodes 0..83 match IBM PC Scancode Set 1
+static a64_keymap_normal [128]u8 = [
+    0,  27, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 45, 61,  8,  9,
+    113,119,101,114,116,121,117,105,111,112,91, 93, 10,  0, 97,115,
+    100,102,103,104,106,107,108,59, 39, 96,  0, 92,122,120, 99,118,
+    98,110,109, 44, 46, 47,  0, 42,  0, 32,  0,  0,  0,  0,  0,  0,
+    0,   0,  0,  0,  0,  0,  0, 55, 56, 57, 45, 52, 53, 54, 43, 49,
+    50, 51, 48, 46,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,   0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,   0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
+]
+
+static a64_keymap_shift [128]u8 = [
+    0,  27, 33, 64, 35, 36, 37, 94, 38, 42, 40, 41, 95, 43,  8,  9,
+    81, 87, 69, 82, 84, 89, 85, 73, 79, 80,123,125, 10,  0, 65, 83,
+    68, 70, 71, 72, 74, 75, 76, 58, 34,126,  0,124, 90, 88, 67, 86,
+    66, 78, 77, 60, 62, 63,  0, 42,  0, 32,  0,  0,  0,  0,  0,  0,
+    0,   0,  0,  0,  0,  0,  0, 55, 56, 57, 45, 52, 53, 54, 43, 49,
+    50, 51, 48, 46,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,   0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+    0,   0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0
+]
+
+// 12x18 crisp pointer cursor bitmap (0=transparent, 1=black border, 2=white fill)
+static a64_cursor_rows [18]u32 = [
+    u32(0x00000001), // 1
+    u32(0x00000005), // 11
+    u32(0x00000019), // 121
+    u32(0x00000069), // 1221
+    u32(0x000001A9), // 12221
+    u32(0x000006A9), // 122221
+    u32(0x00001AA9), // 1222221
+    u32(0x00006AA9), // 12222221
+    u32(0x0001AAA9), // 122222221
+    u32(0x0006AAA9), // 1222222221
+    u32(0x001AAAA9), // 12222222221
+    u32(0x000156A9), // 12222211111
+    u32(0x000019A9), // 12211221
+    u32(0x00006629), // 121.1221
+    u32(0x00006409), // 11..1221
+    u32(0x00019001), // 1....1221
+    u32(0x00019000), // .....1221
+    u32(0x00004000)  // ......11
+]
+
+// ===== Shared VirtIO-MMIO v1/v2 Transport Helpers =====
+
+fn vmmio_r32(base u64, off int) u32 {
+    unsafe {
+        << volatile_read(usize(base + u64(off)) as *raw u32)
+    }
+}
+
+fn vmmio_w32(base u64, off int, val u32) {
+    unsafe {
+        volatile_write(usize(base + u64(off)) as *raw u32, val)
+    }
+}
+
+fn vmmio_ack_irq(base u64) {
+    isr := vmmio_r32(base, virtio.VIRTIO_MMIO_INTERRUPT_STATUS)
+    if isr != u32(0) {
+        vmmio_w32(base, virtio.VIRTIO_MMIO_INTERRUPT_ACK, isr)
+    }
+}
+
+fn vmmio_begin_init(base u64, feat_lo_mask u32) int {
+    if vmmio_r32(base, virtio.VIRTIO_MMIO_MAGIC_VALUE) != u32(virtio.VIRTIO_MAGIC) {
+        << 0
+    }
+    ver := vmmio_r32(base, virtio.VIRTIO_MMIO_VERSION)
+    if ver != u32(2) && ver != u32(1) {
+        << 0
+    }
+    vmmio_w32(base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_RESET))
+    arch.fence()
+    vmmio_w32(base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+    vmmio_w32(base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+    vmmio_w32(base, virtio.VIRTIO_MMIO_DEVICE_FEATURES_SEL, u32(0))
+    dev_lo := vmmio_r32(base, virtio.VIRTIO_MMIO_DEVICE_FEATURES)
+    vmmio_w32(base, virtio.VIRTIO_MMIO_DRIVER_FEATURES_SEL, u32(0))
+    vmmio_w32(base, virtio.VIRTIO_MMIO_DRIVER_FEATURES, dev_lo & feat_lo_mask)
+
+    if ver == u32(2) {
+        vmmio_w32(base, virtio.VIRTIO_MMIO_DEVICE_FEATURES_SEL, u32(1))
+        dev_hi := vmmio_r32(base, virtio.VIRTIO_MMIO_DEVICE_FEATURES)
+        vmmio_w32(base, virtio.VIRTIO_MMIO_DRIVER_FEATURES_SEL, u32(1))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_DRIVER_FEATURES, dev_hi & u32(1))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK))
+        if (vmmio_r32(base, virtio.VIRTIO_MMIO_STATUS) & u32(virtio.VIRTIO_STATUS_FEATURES_OK)) == u32(0) {
+            vmmio_w32(base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_FAILED))
+            << 0
+        }
+    } else {
+        vmmio_w32(base, virtio.VIRTIO_MMIO_GUEST_PAGE_SIZE, u32(4096))
+    }
+    << int(ver)
+}
+
+// Requires 2 contiguous zeroed 4 KiB pages at `q_two_pages_pa` (`req_q <= 64`).
+fn vmmio_setup_queue_2p(base u64, ver int, q_idx u32, q_two_pages_pa u64, req_q u32, out_avail *raw u64, out_used *raw u64) u32 {
+    vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_SEL, q_idx)
+    qmax := vmmio_r32(base, virtio.VIRTIO_MMIO_QUEUE_NUM_MAX)
+    if qmax < u32(4) {
+        << u32(0)
+    }
+    $q := req_q
+    if q > u32(64) { q = u32(64) }
+    if q > qmax { q = qmax }
+
+    desc_pa := q_two_pages_pa
+    avail_pa := q_two_pages_pa + u64(q) * u64(16)
+    used_pa := q_two_pages_pa + u64(0x1000)
+
+    unsafe {
+        mem.memset(usize(q_two_pages_pa) as *raw u8, u8(0), 8192)
+        *out_avail = avail_pa
+        *out_used = used_pa
+    }
+    arch.fence()
+
+    vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_NUM, q)
+    if ver == 2 {
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_DESC_LOW, u32(desc_pa & u64(0xFFFFFFFF)))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_DESC_HIGH, u32(desc_pa >> u64(32)))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_DRIVER_LOW, u32(avail_pa & u64(0xFFFFFFFF)))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_DRIVER_HIGH, u32(avail_pa >> u64(32)))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_DEVICE_LOW, u32(used_pa & u64(0xFFFFFFFF)))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_DEVICE_HIGH, u32(used_pa >> u64(32)))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_READY, u32(1))
+    } else {
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_ALIGN, u32(4096))
+        vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_PFN, u32(desc_pa >> u64(12)))
+    }
+    << q
+}
+
+fn vmmio_finish_init(base u64, ver int) {
+    $st := u32(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_DRIVER_OK)
+    if ver == 2 {
+        st = st | u32(virtio.VIRTIO_STATUS_FEATURES_OK)
+    }
+    vmmio_w32(base, virtio.VIRTIO_MMIO_STATUS, st)
+    arch.mb()
+}
+
+// ===== 1. Multi-Device VirtIO-Blk Driver (Primary `XuFS` + External FAT32/ext2 Auto-Mount) =====
+
+fn blk_init_one(mmio_base u64) bool {
+    unsafe {
+        if g_a64_blk_count >= MAX_A64_BLK_DEVS {
+            << false
+        }
+    }
+    ver := vmmio_begin_init(mmio_base, u32(0))
+    if ver == 0 {
+        << false
+    }
+    // 11 pages = 44 KiB: [0..1] queue (8K), [2] req+status (4K), [3..10] 32 KiB (64-sector) DMA data
+    dma_pa := pmm_alloc_contiguous(11)
+    if dma_pa == u64(0) {
+        << false
+    }
+    $avail_pa := u64(0)
+    $used_pa := u64(0)
+    unsafe {
+        q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), dma_pa, u32(16), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+        if q < u32(4) {
+            pmm_free_contiguous(dma_pa, 11)
+            << false
+        }
+        vmmio_finish_init(mmio_base, ver)
+        cap_lo := u64(vmmio_r32(mmio_base, virtio.VIRTIO_MMIO_CONFIG))
+        cap_hi := u64(vmmio_r32(mmio_base, virtio.VIRTIO_MMIO_CONFIG + 4))
+        idx := g_a64_blk_count
+        g_a64_blks[idx] = Arm64BlkSlot{
+            ready: 1,
+            ver: ver,
+            mmio_base: mmio_base,
+            q_size: q,
+            avail_idx: u16(0),
+            last_used: u16(0),
+            desc_pa: dma_pa,
+            avail_pa: avail_pa,
+            used_pa: used_pa,
+            req_pa: dma_pa + u64(0x2000),
+            status_pa: dma_pa + u64(0x2100),
+            data_pa: dma_pa + u64(0x3000),
+            capacity_sectors: cap_lo | (cap_hi << u64(32))
+        }
+        g_a64_blk_count = idx + 1
+        if g_a64_primary_blk < 0 {
+            g_a64_primary_blk = idx
+        }
+    }
+    << true
+}
+
+fn blk_submit_chunk_idx(idx int, sector u64, count int, buf *raw u8, is_write bool) bool {
+    if count <= 0 || count > 64 || (buf as usize) == usize(0) || idx < 0 || idx >= MAX_A64_BLK_DEVS {
+        << false
+    }
+    nbytes := count * 512
+    unsafe {
+        if idx >= g_a64_blk_count || g_a64_blks[idx].ready == 0 {
+            << false
+        }
+        _g := g_a64_blk_lock.acquire()
+        cap := g_a64_blks[idx].capacity_sectors
+        if sector >= cap || u64(count) > cap - sector {
+            << false
+        }
+        data_pa := g_a64_blks[idx].data_pa
+        req_pa := g_a64_blks[idx].req_pa
+        status_pa := g_a64_blks[idx].status_pa
+        desc_pa := g_a64_blks[idx].desc_pa
+        avail_pa := g_a64_blks[idx].avail_pa
+        used_pa := g_a64_blks[idx].used_pa
+        mmio_base := g_a64_blks[idx].mmio_base
+
+        $rtype := u32(virtio.VIRTIO_BLK_T_IN)
+        $d1_flags := u16(virtio.VIRTQ_DESC_F_NEXT | virtio.VIRTQ_DESC_F_WRITE)
+        if is_write {
+            rtype = u32(virtio.VIRTIO_BLK_T_OUT)
+            d1_flags = u16(virtio.VIRTQ_DESC_F_NEXT)
+            mem.memcpy(usize(data_pa) as *raw u8, buf, nbytes)
+        }
+        req := usize(req_pa) as *raw virtio.VirtioBlkReq
+        *req = virtio.VirtioBlkReq{req_type: rtype, reserved: u32(0), sector: sector}
+        st_p := usize(status_pa) as *raw u8
+        *st_p = u8(0xFF)
+
+        d0 := usize(desc_pa) as *raw virtio.VirtqDesc
+        d1 := usize(desc_pa + u64(16)) as *raw virtio.VirtqDesc
+        d2 := usize(desc_pa + u64(32)) as *raw virtio.VirtqDesc
+        *d0 = virtio.VirtqDesc{addr: req_pa, len: u32(16), flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
+        *d1 = virtio.VirtqDesc{addr: data_pa, len: u32(nbytes), flags: d1_flags, next: u16(2)}
+        *d2 = virtio.VirtqDesc{addr: status_pa, len: u32(1), flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
+
+        slot := u64(g_a64_blks[idx].avail_idx) & u64(g_a64_blks[idx].q_size - u32(1))
+        volatile_write(usize(avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
+        arch.wmb()
+        next_av := u16((u32(g_a64_blks[idx].avail_idx) + u32(1)) & u32(0xFFFF))
+        g_a64_blks[idx].avail_idx = next_av
+        volatile_write(usize(avail_pa + u64(2)) as *raw u16, next_av)
+        arch.mb()
+
+        vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+
+        used_idx_p := usize(used_pa + u64(2)) as *raw u16
+        $spins := 0
+        $cur_used := g_a64_blks[idx].last_used
+        while spins < 20000000 {
+            arch.rmb()
+            cur_used = volatile_read(used_idx_p)
+            if cur_used != g_a64_blks[idx].last_used {
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        vmmio_ack_irq(mmio_base)
+        if cur_used == g_a64_blks[idx].last_used {
+            << false
+        }
+        g_a64_blks[idx].last_used = cur_used
+        arch.rmb()
+        if volatile_read(st_p) != u8(virtio.VIRTIO_BLK_S_OK) {
+            << false
+        }
+        if !is_write {
+            mem.memcpy(buf, usize(data_pa) as *raw u8, nbytes)
+        }
+    }
+    << true
+}
+
+fn blk_read_sectors_idx(idx int, sector u64, count int, buf *raw u8) bool {
+    if count <= 0 || (buf as usize) == usize(0) {
+        << false
+    }
+    $done := 0
+    while done < count {
+        $batch := count - done
+        if batch > 64 { batch = 64 }
+        $ok := false
+        unsafe {
+            dst := ((buf as usize) + usize(done * 512)) as *raw u8
+            ok = blk_submit_chunk_idx(idx, sector + u64(done), batch, dst, false)
+        }
+        if !ok {
+            << false
+        }
+        done += batch
+    }
+    << true
+}
+
+fn blk_write_sectors_idx(idx int, sector u64, count int, buf *raw u8) bool {
+    if count <= 0 || (buf as usize) == usize(0) {
+        << false
+    }
+    $done := 0
+    while done < count {
+        $batch := count - done
+        if batch > 64 { batch = 64 }
+        $ok := false
+        unsafe {
+            src := ((buf as usize) + usize(done * 512)) as *raw u8
+            ok = blk_submit_chunk_idx(idx, sector + u64(done), batch, src, true)
+        }
+        if !ok {
+            << false
+        }
+        done += batch
+    }
+    << true
+}
+
+fn blk_has_magic4(buf *raw u8, b0 u8, b1 u8, b2 u8, b3 u8) bool {
+    unsafe {
+        << *buf == b0 &&
+           *(((buf as usize) + usize(1)) as *raw u8) == b1 &&
+           *(((buf as usize) + usize(2)) as *raw u8) == b2 &&
+           *(((buf as usize) + usize(3)) as *raw u8) == b3
+    }
+}
+
+fn blk_slot_is_xufs_root(idx int) bool {
+    $sbuf := [512]u8{}
+    unsafe {
+        if idx < 0 || idx >= g_a64_blk_count || g_a64_blks[idx].ready == 0 {
+            << false
+        }
+        cap := g_a64_blks[idx].capacity_sectors
+        sp := ($&sbuf[0]) as *raw u8
+        if cap > u64(4) && blk_submit_chunk_idx(idx, u64(3), 1, sp, false) {
+            if blk_has_magic4(sp, u8(88), u8(85), u8(70), u8(83)) { << true }
+        }
+        if cap > u64(5) && blk_submit_chunk_idx(idx, u64(4), 1, sp, false) {
+            if blk_has_magic4(sp, u8(88), u8(85), u8(70), u8(83)) { << true }
+        }
+        if cap > u64(0) && blk_submit_chunk_idx(idx, u64(0), 1, sp, false) {
+            if blk_has_magic4(sp, u8(88), u8(85), u8(70), u8(83)) { << true }
+            if blk_has_magic4(sp, u8(88), u8(85), u8(45), u8(72)) { << true }
+        }
+    }
+    << false
+}
+
+fn blk_select_primary_root_disk() {
+    unsafe {
+        if g_a64_blk_count <= 0 {
+            g_a64_primary_blk = -1
+            <<
+        }
+        $i := 0
+        while i < g_a64_blk_count {
+            if blk_slot_is_xufs_root(i) {
+                g_a64_primary_blk = i
+                <<
+            }
+            i += 1
+        }
+        $best := 0
+        $best_cap := g_a64_blks[0].capacity_sectors
+        $k := 1
+        while k < g_a64_blk_count {
+            if g_a64_blks[k].capacity_sectors > best_cap {
+                best = k
+                best_cap = g_a64_blks[k].capacity_sectors
+            }
+            k += 1
+        }
+        g_a64_primary_blk = best
+    }
+}
+
+pub fn blk_is_ready() bool {
+    unsafe {
+        << g_a64_primary_blk >= 0 && g_a64_primary_blk < g_a64_blk_count && g_a64_blks[g_a64_primary_blk].ready != 0
+    }
+}
+
+pub fn blk_capacity_sectors() u64 {
+    unsafe {
+        if g_a64_primary_blk < 0 || g_a64_primary_blk >= g_a64_blk_count || g_a64_blks[g_a64_primary_blk].ready == 0 {
+            << u64(0)
+        }
+        << g_a64_blks[g_a64_primary_blk].capacity_sectors
+    }
+}
+
+pub fn blk_read_sector(sector u64, buf *raw u8) bool {
+    unsafe {
+        << blk_submit_chunk_idx(g_a64_primary_blk, sector, 1, buf, false)
+    }
+}
+
+pub fn blk_read_sectors(sector u64, count int, buf *raw u8) bool {
+    unsafe {
+        << blk_read_sectors_idx(g_a64_primary_blk, sector, count, buf)
+    }
+}
+
+pub fn blk_write_sector(sector u64, buf *raw u8) bool {
+    unsafe {
+        << blk_submit_chunk_idx(g_a64_primary_blk, sector, 1, buf, true)
+    }
+}
+
+pub fn blk_write_sectors(sector u64, count int, buf *raw u8) bool {
+    unsafe {
+        << blk_write_sectors_idx(g_a64_primary_blk, sector, count, buf)
+    }
+}
+
+pub fn arm64_blk_device_count() int {
+    unsafe { << g_a64_blk_count }
+}
+
+pub fn arm64_ext_blk_count() int {
+    unsafe {
+        if g_a64_blk_count <= 1 { << 0 }
+        << g_a64_blk_count - 1
+    }
+}
+
+fn a64_ext_blk_read_cb(dev_id u32, lba u64, count int, dst *raw u8) int {
+    if blk_read_sectors_idx(int(dev_id), lba, count, dst) {
+        << 1
+    }
+    << 0
+}
+
+fn a64_ext_blk_write_cb(dev_id u32, lba u64, count int, src *raw u8) int {
+    if blk_write_sectors_idx(int(dev_id), lba, count, src) {
+        << 1
+    }
+    << 0
+}
+
+pub fn arm64_mount_external_volumes() int {
+    xkernel.vfs_mount_table_init_defaults()
+    unsafe {
+        $idx := 0
+        while idx < g_a64_blk_count {
+            if idx != g_a64_primary_blk && g_a64_blks[idx].ready != 0 {
+                ops := xkernel.BlkDevOps{
+                    dev_id: u32(idx),
+                    sector_bytes: u32(512),
+                    total_sectors: g_a64_blks[idx].capacity_sectors,
+                    read_sectors: a64_ext_blk_read_cb,
+                    write_sectors: a64_ext_blk_write_cb
+                }
+                $mounted_this := false
+                if !xkernel.vfs_is_fat32_mounted() {
+                    if xkernel.vfs_mount_fat32(ops) {
+                        mounted_this = true
+                    }
+                }
+                if !mounted_this && !xkernel.vfs_is_ext2_mounted() {
+                    $gpt := xkernel.GptPartInfo{valid: u8(0), basic_data_guid: u8(0), pad0: u16(0), entry_count: u32(0), first_lba: u64(0), last_lba: u64(0), hdr_crc32: u32(0), entries_crc32: u32(0)}
+                    $part_start := u64(0)
+                    if xkernel.gpt_parse_first_partition(xkernel.BLKFS_SLOT_EXT2, ops, ($&gpt) as *raw xkernel.GptPartInfo) {
+                        part_start = gpt.first_lba
+                    }
+                    if xkernel.vfs_mount_ext2(ops, part_start) {
+                        mounted_this = true
+                    }
+                }
+            }
+            idx += 1
+        }
+    }
+    $cnt := 0
+    if xkernel.vfs_is_fat32_mounted() { cnt += 1 }
+    if xkernel.vfs_is_ext2_mounted() { cnt += 1 }
+    << cnt
+}
+
+pub fn blk_self_test_arm64() bool {
+    if !blk_is_ready() {
+        << false
+    }
+    $sbuf := [512]u8{}
+    seed := "XU-HOST-SEED-SECTOR0"
+    unsafe {
+        if !blk_read_sector(u64(0), ($&sbuf[0]) as *raw u8) {
+            << false
+        }
+        for i in 0:seed.len {
+            if sbuf[i] != u8(seed[i] & 255) {
+                << false
+            }
+        }
+    }
+    << true
+}
+
+// ===== 2. VirtIO-GPU 2D Scanout Driver (`1280x800x32` + Clean Cursor Overlay) =====
+
+fn gpu_submit_cmd(cmd_len u32, resp_len u32) u32 {
+    unsafe {
+        resp_hdr := usize(g_a64_gpu.resp_pa) as *raw virtio.VirtioGpuCtrlHdr
+        (*resp_hdr).cmd_type = u32(0)
+
+        d0 := usize(g_a64_gpu.desc_pa) as *raw virtio.VirtqDesc
+        d1 := usize(g_a64_gpu.desc_pa + u64(16)) as *raw virtio.VirtqDesc
+        *d0 = virtio.VirtqDesc{addr: g_a64_gpu.cmd_pa, len: cmd_len, flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
+        *d1 = virtio.VirtqDesc{addr: g_a64_gpu.resp_pa, len: resp_len, flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
+
+        slot := u64(g_a64_gpu.avail_idx) & u64(g_a64_gpu.q_size - u32(1))
+        volatile_write(usize(g_a64_gpu.avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
+        arch.wmb()
+        next_av := u16((u32(g_a64_gpu.avail_idx) + u32(1)) & u32(0xFFFF))
+        g_a64_gpu.avail_idx = next_av
+        volatile_write(usize(g_a64_gpu.avail_pa + u64(2)) as *raw u16, next_av)
+        arch.mb()
+
+        vmmio_w32(g_a64_gpu.mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+
+        used_idx_p := usize(g_a64_gpu.used_pa + u64(2)) as *raw u16
+        $spins := 0
+        $cur_used := g_a64_gpu.last_used
+        while spins < 20000000 {
+            arch.rmb()
+            cur_used = volatile_read(used_idx_p)
+            if cur_used != g_a64_gpu.last_used {
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        vmmio_ack_irq(g_a64_gpu.mmio_base)
+        if cur_used == g_a64_gpu.last_used {
+            << u32(0)
+        }
+        g_a64_gpu.last_used = cur_used
+        arch.rmb()
+        << (*resp_hdr).cmd_type
+    }
+}
+
+fn gpu_init_one(mmio_base u64) bool {
+    ver := vmmio_begin_init(mmio_base, u32(0))
+    if ver == 0 {
+        << false
+    }
+    ctrl_pa := pmm_alloc_contiguous(3)
+    if ctrl_pa == u64(0) {
+        << false
+    }
+    back_pa := pmm_alloc_contiguous(FB_PAGES)
+    if back_pa == u64(0) {
+        pmm_free_contiguous(ctrl_pa, 3)
+        << false
+    }
+    scanout_pa := pmm_alloc_contiguous(FB_PAGES)
+    if scanout_pa == u64(0) {
+        pmm_free_contiguous(back_pa, FB_PAGES)
+        pmm_free_contiguous(ctrl_pa, 3)
+        << false
+    }
+    $avail_pa := u64(0)
+    $used_pa := u64(0)
+    unsafe {
+        q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), ctrl_pa, u32(16), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+        if q < u32(4) {
+            pmm_free_contiguous(scanout_pa, FB_PAGES)
+            pmm_free_contiguous(back_pa, FB_PAGES)
+            pmm_free_contiguous(ctrl_pa, 3)
+            << false
+        }
+        vmmio_finish_init(mmio_base, ver)
+        mem.memset(usize(back_pa) as *raw u8, u8(0x12), FB_BYTES)
+        mem.memset(usize(scanout_pa) as *raw u8, u8(0x12), FB_BYTES)
+
+        g_a64_gpu = Arm64GpuDev{
+            ready: 0,
+            ver: ver,
+            mmio_base: mmio_base,
+            q_size: q,
+            avail_idx: u16(0),
+            last_used: u16(0),
+            desc_pa: ctrl_pa,
+            avail_pa: avail_pa,
+            used_pa: used_pa,
+            cmd_pa: ctrl_pa + u64(0x2000),
+            resp_pa: ctrl_pa + u64(0x2800),
+            back_pa: back_pa,
+            scanout_pa: scanout_pa,
+            cur_x: 640,
+            cur_y: 400,
+            cur_shape: 0,
+            lock: sync.irq_spinlock_new()
+        }
+
+        zero_hdr := virtio.VirtioGpuCtrlHdr{
+            cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_CREATE_2D),
+            flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
+        }
+
+        // 1. RESOURCE_CREATE_2D (resource_id=1, 1280x800, B8G8R8X8_UNORM)
+        c2d := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuResourceCreate2d
+        *c2d = virtio.VirtioGpuResourceCreate2d{
+            hdr: zero_hdr,
+            resource_id: u32(1),
+            format: u32(virtio.VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM),
+            width: u32(FB_WIDTH),
+            height: u32(FB_HEIGHT)
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceCreate2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+
+        // 2. RESOURCE_ATTACH_BACKING (1 contiguous 4,096,000-byte entry)
+        ab := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuAttachBacking
+        *ab = virtio.VirtioGpuAttachBacking{
+            hdr: virtio.VirtioGpuCtrlHdr{
+                cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING),
+                flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
+            },
+            resource_id: u32(1),
+            nr_entries: u32(1)
+        }
+        me := usize(g_a64_gpu.cmd_pa + u64(sizeof(virtio.VirtioGpuAttachBacking))) as *raw virtio.VirtioGpuMemEntry
+        *me = virtio.VirtioGpuMemEntry{addr: scanout_pa, length: u32(FB_BYTES), padding: u32(0)}
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuAttachBacking) + sizeof(virtio.VirtioGpuMemEntry)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+
+        // 3. SET_SCANOUT (scanout_id=0 -> resource_id=1)
+        ss := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuSetScanout
+        *ss = virtio.VirtioGpuSetScanout{
+            hdr: virtio.VirtioGpuCtrlHdr{
+                cmd_type: u32(virtio.VIRTIO_GPU_CMD_SET_SCANOUT),
+                flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
+            },
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(FB_WIDTH), height: u32(FB_HEIGHT)},
+            scanout_id: u32(0),
+            resource_id: u32(1)
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuSetScanout)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+
+        g_a64_gpu.ready = 1
+    }
+    _ := fb_present_back_rows(0, FB_HEIGHT)
+    << true
+}
+
+fn gpu_overlay_cursor_rows(y0 int, y1 int, cx int, cy int) {
+    if cy + 18 <= y0 || cy >= y1 {
+        <<
+    }
+    unsafe {
+        for r in 0:18 {
+            py := cy + r
+            if py >= y0 && py < y1 && py >= 0 && py < FB_HEIGHT {
+                row_bits := a64_cursor_rows[r]
+                row_pa := g_a64_gpu.scanout_pa + u64(py * FB_PITCH)
+                for c in 0:12 {
+                    px := cx + c
+                    if px >= 0 && px < FB_WIDTH {
+                        code := (row_bits >> u32(c * 2)) & u32(3)
+                        if code == u32(1) {
+                            *(usize(row_pa + u64(px * 4)) as *raw u32) = u32(0xFF0A0A0E)
+                        } else if code == u32(2) {
+                            *(usize(row_pa + u64(px * 4)) as *raw u32) = u32(0xFFFFFFFF)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn gpu_transfer_and_flush_locked(y0 int, y1 int) bool {
+    if y0 < 0 || y1 > FB_HEIGHT || y0 >= y1 {
+        << false
+    }
+    h := u32(y1 - y0)
+    off := u64(y0) * u64(FB_PITCH)
+    unsafe {
+        tr := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuTransferToHost2d
+        *tr = virtio.VirtioGpuTransferToHost2d{
+            hdr: virtio.VirtioGpuCtrlHdr{
+                cmd_type: u32(virtio.VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D),
+                flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
+            },
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(y0), width: u32(FB_WIDTH), height: h},
+            offset: off,
+            resource_id: u32(1),
+            padding: u32(0)
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuTransferToHost2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+
+        fl := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuResourceFlush
+        *fl = virtio.VirtioGpuResourceFlush{
+            hdr: virtio.VirtioGpuCtrlHdr{
+                cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_FLUSH),
+                flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
+            },
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(y0), width: u32(FB_WIDTH), height: h},
+            resource_id: u32(1),
+            padding: u32(0)
+        }
+        << gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceFlush)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) == u32(virtio.VIRTIO_GPU_RESP_OK_NODATA)
+    }
+}
+
+pub fn fb_is_ready() bool {
+    unsafe { << g_a64_gpu.ready != 0 }
+}
+
+pub fn fb_back_addr() u64 {
+    unsafe { << g_a64_gpu.back_pa }
+}
+
+pub fn fb_set_cursor_shape(shape int) {
+    unsafe { g_a64_gpu.cur_shape = shape }
+}
+
+pub fn fb_present_back_rows(y0 int, y1 int) bool {
+    $ry0 := y0
+    $ry1 := y1
+    if ry0 < 0 { ry0 = 0 }
+    if ry1 > FB_HEIGHT { ry1 = FB_HEIGHT }
+    if ry0 >= ry1 { << false }
+    unsafe {
+        if g_a64_gpu.ready == 0 {
+            << false
+        }
+        _g := g_a64_gpu.lock.acquire()
+        off := u64(ry0) * u64(FB_PITCH)
+        nbytes := (ry1 - ry0) * FB_PITCH
+        mem.memcpy(usize(g_a64_gpu.scanout_pa + off) as *raw u8, usize(g_a64_gpu.back_pa + off) as *raw u8, nbytes)
+        gpu_overlay_cursor_rows(ry0, ry1, g_a64_gpu.cur_x, g_a64_gpu.cur_y)
+        << gpu_transfer_and_flush_locked(ry0, ry1)
+    }
+}
+
+pub fn fb_sync_hw_cursor(mx int, my int) {
+    unsafe {
+        if g_a64_gpu.ready == 0 {
+            <<
+        }
+        _g := g_a64_gpu.lock.acquire()
+        old_x := g_a64_gpu.cur_x
+        old_y := g_a64_gpu.cur_y
+        if mx == old_x && my == old_y {
+            <<
+        }
+        g_a64_gpu.cur_x = mx
+        g_a64_gpu.cur_y = my
+        $min_y := old_y
+        if my < min_y { min_y = my }
+        $max_y := old_y + 18
+        if my + 18 > max_y { max_y = my + 18 }
+        if min_y < 0 { min_y = 0 }
+        if max_y > FB_HEIGHT { max_y = FB_HEIGHT }
+        if min_y < max_y {
+            off := u64(min_y) * u64(FB_PITCH)
+            nbytes := (max_y - min_y) * FB_PITCH
+            mem.memcpy(usize(g_a64_gpu.scanout_pa + off) as *raw u8, usize(g_a64_gpu.back_pa + off) as *raw u8, nbytes)
+            gpu_overlay_cursor_rows(min_y, max_y, mx, my)
+            _ := gpu_transfer_and_flush_locked(min_y, max_y)
+        }
+    }
+}
+
+// ===== 3. VirtIO-Input Multi-Device Keyboard / Tablet / Mouse Driver =====
+
+fn vinp_init_one(mmio_base u64) bool {
+    unsafe {
+        if g_a64_vinp_count >= MAX_VINP_DEVS {
+            << false
+        }
+    }
+    ver := vmmio_begin_init(mmio_base, u32(0))
+    if ver == 0 {
+        << false
+    }
+    // 3 pages: [0..1] eventq (8K), [2] 64 * 8B = 512B event buffer
+    dma_pa := pmm_alloc_contiguous(3)
+    if dma_pa == u64(0) {
+        << false
+    }
+    $avail_pa := u64(0)
+    $used_pa := u64(0)
+    unsafe {
+        q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), dma_pa, u32(VINP_Q_SIZE), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+        if q < u32(4) {
+            pmm_free_contiguous(dma_pa, 3)
+            << false
+        }
+        ev_pa := dma_pa + u64(0x2000)
+        mem.memset(usize(ev_pa) as *raw u8, u8(0), 4096)
+        $i := u32(0)
+        while i < q {
+            d := usize(dma_pa + u64(i) * u64(16)) as *raw virtio.VirtqDesc
+            *d = virtio.VirtqDesc{
+                addr: ev_pa + u64(i) * u64(8),
+                len: u32(8),
+                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                next: u16(0)
+            }
+            volatile_write(usize(avail_pa + u64(4) + u64(i) * u64(2)) as *raw u16, u16(i))
+            i += u32(1)
+        }
+        arch.wmb()
+        volatile_write(usize(avail_pa + u64(2)) as *raw u16, u16(q))
+        arch.mb()
+
+        vmmio_finish_init(mmio_base, ver)
+        vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+
+        idx := g_a64_vinp_count
+        g_a64_vinp[idx] = Arm64VinpSlot{
+            active: 1,
+            ver: ver,
+            mmio_base: mmio_base,
+            q_size: q,
+            avail_idx: u16(q),
+            last_used: u16(0),
+            desc_pa: dma_pa,
+            avail_pa: avail_pa,
+            used_pa: used_pa,
+            ev_buf_pa: ev_pa
+        }
+        g_a64_vinp_count = idx + 1
+    }
+    << true
+}
+
+fn a64_cur_mods() int {
+    unsafe {
+        $m := 0
+        if g_shift_down != 0 { m = m | KMOD_SHIFT }
+        if g_ctrl_down != 0 { m = m | KMOD_CTRL }
+        if g_alt_down != 0 { m = m | KMOD_ALT }
+        if g_cmd_down != 0 { m = m | KMOD_CMD }
+        << m
+    }
+}
+
+fn a64_ev_push_locked(kind i32, x i32, y i32, val i32) {
+    unsafe {
+        head := g_ev_head
+        tail := g_ev_tail
+        if head != tail {
+            prev := (head - 1) & (EV_RING_SIZE - 1)
+            if kind == i32(1) && g_ev_ring[prev].kind == i32(1) {
+                g_ev_ring[prev] = InputEventRec{kind: kind, x: x, y: y, val: val}
+                <<
+            }
+            if kind == i32(7) && g_ev_ring[prev].kind == i32(7) {
+                g_ev_ring[prev] = InputEventRec{kind: kind, x: x, y: y, val: g_ev_ring[prev].val + val}
+                <<
+            }
+        }
+        next_head := (head + 1) & (EV_RING_SIZE - 1)
+        if next_head != tail {
+            g_ev_ring[head] = InputEventRec{kind: kind, x: x, y: y, val: val}
+            g_ev_head = next_head
+        }
+    }
+}
+
+fn vinp_handle_event_locked(etype int, code int, val int) {
+    unsafe {
+        // EV_SYN (0) -> flush accumulated pointer movement / wheel
+        if etype == 0 {
+            if g_pending_dx != 0 || g_pending_dy != 0 || g_pending_abs != 0 {
+                $nx := g_mouse_x + g_pending_dx
+                $ny := g_mouse_y + g_pending_dy
+                if nx < 0 { nx = 0 }
+                if nx >= FB_WIDTH { nx = FB_WIDTH - 1 }
+                if ny < 0 { ny = 0 }
+                if ny >= FB_HEIGHT { ny = FB_HEIGHT - 1 }
+                g_mouse_x = nx
+                g_mouse_y = ny
+                g_pending_dx = 0
+                g_pending_dy = 0
+                g_pending_abs = 0
+                mval := i32((g_mouse_btns & 0xFFFF) | (a64_cur_mods() << 16))
+                a64_ev_push_locked(i32(1), i32(nx), i32(ny), mval)
+            }
+            if g_pending_wheel != 0 {
+                a64_ev_push_locked(i32(7), i32(g_mouse_x), i32(g_mouse_y), i32(g_pending_wheel))
+                g_pending_wheel = 0
+            }
+            <<
+        }
+
+        // EV_REL (2)
+        if etype == 2 {
+            sval := int(i32(u32(val)))
+            if code == 0 { // REL_X
+                g_pending_dx += sval
+            } else if code == 1 { // REL_Y
+                g_pending_dy += sval
+            } else if code == 8 { // REL_WHEEL
+                g_pending_wheel += sval
+            }
+            <<
+        }
+
+        // EV_ABS (3): QEMU virtio-tablet uses [0..32767] for ABS_X (0) and ABS_Y (1)
+        if etype == 3 {
+            if code == 0 {
+                $ax := (val * FB_WIDTH) / 32768
+                if ax < 0 { ax = 0 }
+                if ax >= FB_WIDTH { ax = FB_WIDTH - 1 }
+                g_mouse_x = ax
+                g_pending_abs = 1
+            } else if code == 1 {
+                $ay := (val * FB_HEIGHT) / 32768
+                if ay < 0 { ay = 0 }
+                if ay >= FB_HEIGHT { ay = FB_HEIGHT - 1 }
+                g_mouse_y = ay
+                g_pending_abs = 1
+            }
+            <<
+        }
+
+        // EV_KEY (1): val == 0 (release), val == 1 (press), val == 2 (autorepeat)
+        if etype == 1 {
+            down := val != 0
+            // Mouse buttons: BTN_LEFT=0x110 (272), BTN_RIGHT=0x111 (273), BTN_MIDDLE=0x112 (274)
+            if code == 0x110 {
+                if val == 2 { << }
+                if down { g_mouse_btns = g_mouse_btns | 1 } else { g_mouse_btns = g_mouse_btns & (0xFFFF ^ 1) }
+                mval := i32((g_mouse_btns & 0xFFFF) | (a64_cur_mods() << 16))
+                if down {
+                    a64_ev_push_locked(i32(2), i32(g_mouse_x), i32(g_mouse_y), mval)
+                } else {
+                    a64_ev_push_locked(i32(3), i32(g_mouse_x), i32(g_mouse_y), mval)
+                }
+                <<
+            }
+            if code == 0x111 {
+                if val == 2 { << }
+                if down { g_mouse_btns = g_mouse_btns | 2 } else { g_mouse_btns = g_mouse_btns & (0xFFFF ^ 2) }
+                mval := i32((g_mouse_btns & 0xFFFF) | (a64_cur_mods() << 16))
+                if down {
+                    a64_ev_push_locked(i32(4), i32(g_mouse_x), i32(g_mouse_y), mval)
+                } else {
+                    a64_ev_push_locked(i32(5), i32(g_mouse_x), i32(g_mouse_y), mval)
+                }
+                <<
+            }
+            if code == 0x112 {
+                if down { g_mouse_btns = g_mouse_btns | 4 } else { g_mouse_btns = g_mouse_btns & (0xFFFF ^ 4) }
+                <<
+            }
+
+            // Modifier keys
+            if code == 42 || code == 54 { // LEFTSHIFT / RIGHTSHIFT
+                if down { g_shift_down = 1 } else { g_shift_down = 0 }
+                <<
+            }
+            if code == 29 || code == 97 { // LEFTCTRL / RIGHTCTRL
+                if down { g_ctrl_down = 1 } else { g_ctrl_down = 0 }
+                <<
+            }
+            if code == 56 || code == 100 { // LEFTALT / RIGHTALT
+                if down { g_alt_down = 1 } else { g_alt_down = 0 }
+                <<
+            }
+            if code == 125 || code == 126 { // LEFTMETA / RIGHTMETA (Command)
+                if down { g_cmd_down = 1 } else { g_cmd_down = 0 }
+                <<
+            }
+            if code == 58 { // CAPSLOCK
+                if val == 1 { g_caps_lock = g_caps_lock ^ 1 }
+                <<
+            }
+            if !down {
+                <<
+            }
+
+            $out_key := 0
+            if code == 103 { out_key = KEY_UP }
+            else if code == 108 { out_key = KEY_DOWN }
+            else if code == 105 { out_key = KEY_LEFT }
+            else if code == 106 { out_key = KEY_RIGHT }
+            else if code == 102 { out_key = KEY_HOME }
+            else if code == 107 { out_key = KEY_END }
+            else if code == 104 { out_key = KEY_PGUP }
+            else if code == 109 { out_key = KEY_PGDN }
+            else if code == 111 { out_key = KEY_DEL }
+            else if code == 59 { out_key = KEY_F1 }
+            else if code == 60 { out_key = KEY_F2 }
+            else if code == 61 { out_key = KEY_F3 }
+            else if code == 62 { out_key = KEY_F4 }
+            else if code == 63 { out_key = KEY_F5 }
+            else if code == 96 { out_key = 10 } // KPENTER
+            else if code == 98 { out_key = 47 } // KPSLASH
+            else if code >= 0 && code < 128 {
+                $ch := int(a64_keymap_normal[code])
+                if g_shift_down != 0 {
+                    ch = int(a64_keymap_shift[code])
+                } else if g_caps_lock != 0 && ch >= 97 && ch <= 122 {
+                    ch = ch - 32
+                }
+                out_key = ch
+            }
+
+            if out_key != 0 {
+                mods := a64_cur_mods()
+                a64_ev_push_locked(i32(6), i32(g_mouse_x), i32(g_mouse_y), i32(out_key | (mods << 16)))
+            }
+        }
+    }
+}
+
+pub fn input_poll_hw() {
+    unsafe {
+        if g_a64_vinp_count <= 0 {
+            <<
+        }
+        _g := g_inp_lock.acquire()
+        for di in 0:g_a64_vinp_count {
+            if g_a64_vinp[di].active != 0 {
+                q := g_a64_vinp[di].q_size
+                used_idx_p := usize(g_a64_vinp[di].used_pa + u64(2)) as *raw u16
+                $reposted := false
+                $guard := 0
+                while guard < 128 {
+                    arch.rmb()
+                    cur_used := volatile_read(used_idx_p)
+                    if cur_used == g_a64_vinp[di].last_used {
+                        <-
+                    }
+                    guard += 1
+                    uslot := u64(g_a64_vinp[di].last_used) & u64(q - u32(1))
+                    elem := usize(g_a64_vinp[di].used_pa + u64(4) + uslot * u64(8)) as *raw virtio.VirtqUsedElem
+                    desc_id := (*elem).id
+                    g_a64_vinp[di].last_used = u16((u32(g_a64_vinp[di].last_used) + u32(1)) & u32(0xFFFF))
+
+                    if desc_id < q {
+                        ev := usize(g_a64_vinp[di].ev_buf_pa + u64(desc_id) * u64(8)) as *raw VirtioInputEvent
+                        vinp_handle_event_locked(int((*ev).etype), int((*ev).code), int((*ev).value))
+
+                        aslot := u64(g_a64_vinp[di].avail_idx) & u64(q - u32(1))
+                        volatile_write(usize(g_a64_vinp[di].avail_pa + u64(4) + aslot * u64(2)) as *raw u16, u16(desc_id))
+                        arch.wmb()
+                        next_av := u16((u32(g_a64_vinp[di].avail_idx) + u32(1)) & u32(0xFFFF))
+                        g_a64_vinp[di].avail_idx = next_av
+                        volatile_write(usize(g_a64_vinp[di].avail_pa + u64(2)) as *raw u16, next_av)
+                        reposted = true
+                    }
+                }
+                if reposted {
+                    arch.mb()
+                    vmmio_w32(g_a64_vinp[di].mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+                }
+                vmmio_ack_irq(g_a64_vinp[di].mmio_base)
+            }
+        }
+    }
+}
+
+pub fn input_read_events(out *raw u8, max_bytes int) int {
+    if (out as usize) == usize(0) || max_bytes < 16 {
+        << 0
+    }
+    input_poll_hw()
+    rec_sz := 16
+    max_recs := max_bytes / rec_sz
+    $copied := 0
+    unsafe {
+        _g := g_inp_lock.acquire()
+        while copied < max_recs && g_ev_tail != g_ev_head {
+            ev := g_ev_ring[g_ev_tail]
+            g_ev_tail = (g_ev_tail + 1) & (EV_RING_SIZE - 1)
+            dst := ((out as usize) + usize(copied * rec_sz)) as *raw InputEventRec
+            *dst = ev
+            copied += 1
+        }
+    }
+    << copied * rec_sz
+}
+
+pub fn mouse_get_x() int {
+    unsafe { << g_mouse_x }
+}
+
+pub fn mouse_get_y() int {
+    unsafe { << g_mouse_y }
+}
+
+pub fn input_device_count_arm64() int {
+    unsafe { << g_a64_vinp_count }
+}
+
+// ===== 4. VirtIO-RNG Hardware Entropy + SplitMix64 Fallback =====
+
+fn rng_init_one(mmio_base u64) bool {
+    ver := vmmio_begin_init(mmio_base, u32(0))
+    if ver == 0 {
+        << false
+    }
+    dma_pa := pmm_alloc_contiguous(3)
+    if dma_pa == u64(0) {
+        << false
+    }
+    $avail_pa := u64(0)
+    $used_pa := u64(0)
+    unsafe {
+        q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), dma_pa, u32(8), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+        if q < u32(2) {
+            pmm_free_contiguous(dma_pa, 3)
+            << false
+        }
+        vmmio_finish_init(mmio_base, ver)
+        g_a64_rng = Arm64RngDev{
+            ready: 1,
+            ver: ver,
+            mmio_base: mmio_base,
+            q_size: q,
+            avail_idx: u16(0),
+            last_used: u16(0),
+            desc_pa: dma_pa,
+            avail_pa: avail_pa,
+            used_pa: used_pa,
+            buf_pa: dma_pa + u64(0x2000),
+            prng_state: arch.arm64_cntpct() ^ 0x9E3779B97F4A7C15u64,
+            lock: sync.irq_spinlock_new()
+        }
+    }
+    << true
+}
+
+pub fn rng_is_ready() bool {
+    unsafe { << g_a64_rng.ready != 0 }
+}
+
+pub fn rng_fill_bytes(dst *raw u8, len int) int {
+    if (dst as usize) == usize(0) || len <= 0 {
+        << 0
+    }
+    unsafe {
+        if g_a64_rng.ready != 0 {
+            _g := g_a64_rng.lock.acquire()
+            $done := 0
+            while done < len {
+                $chunk := len - done
+                if chunk > 256 { chunk = 256 }
+                d0 := usize(g_a64_rng.desc_pa) as *raw virtio.VirtqDesc
+                *d0 = virtio.VirtqDesc{
+                    addr: g_a64_rng.buf_pa,
+                    len: u32(chunk),
+                    flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                    next: u16(0)
+                }
+                slot := u64(g_a64_rng.avail_idx) & u64(g_a64_rng.q_size - u32(1))
+                volatile_write(usize(g_a64_rng.avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
+                arch.wmb()
+                next_av := u16((u32(g_a64_rng.avail_idx) + u32(1)) & u32(0xFFFF))
+                g_a64_rng.avail_idx = next_av
+                volatile_write(usize(g_a64_rng.avail_pa + u64(2)) as *raw u16, next_av)
+                arch.mb()
+                vmmio_w32(g_a64_rng.mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+
+                used_idx_p := usize(g_a64_rng.used_pa + u64(2)) as *raw u16
+                $spins := 0
+                $cur_used := g_a64_rng.last_used
+                while spins < 5000000 {
+                    arch.rmb()
+                    cur_used = volatile_read(used_idx_p)
+                    if cur_used != g_a64_rng.last_used { <- }
+                    arch.pause()
+                    spins += 1
+                }
+                vmmio_ack_irq(g_a64_rng.mmio_base)
+                if cur_used == g_a64_rng.last_used {
+                    <-
+                }
+                g_a64_rng.last_used = cur_used
+                mem.memcpy(((dst as usize) + usize(done)) as *raw u8, usize(g_a64_rng.buf_pa) as *raw u8, chunk)
+                done += chunk
+            }
+            if done == len {
+                << len
+            }
+        }
+        // Deterministic SplitMix64 hardware-counter mixed fallback
+        $s := g_a64_rng.prng_state ^ arch.arm64_cntpct()
+        for i in 0:len {
+            s = s + 0x9E3779B97F4A7C15u64
+            $z := s
+            z = (z ^ (z >> u64(30))) * 0xBF58476D1CE4E5B9u64
+            z = (z ^ (z >> u64(27))) * 0x94D049BB133111EBu64
+            z = z ^ (z >> u64(31))
+            *(((dst as usize) + usize(i)) as *raw u8) = u8(z & u64(0xFF))
+        }
+        g_a64_rng.prng_state = s
+    }
+    << len
+}
+
+pub fn audio_write_pcm16(src_pa u64, len int) int {
+    _ := src_pa
+    if len <= 0 { << 0 }
+    << len
+}
+
+pub fn audio_ctl(cmd int, arg int) int {
+    _ := arg
+    if cmd == 0 { << 1 }
+    << 0
+}
+
+// ===== 5. Unified ARM64 `virt` Platform & VirtIO-MMIO Discovery =====
+
+pub fn arm64_init_hardware_drivers() {
+    unsafe {
+        g_a64_blk_lock = sync.irq_spinlock_new()
+        g_a64_blk_count = 0
+        g_a64_primary_blk = -1
+        g_inp_lock = sync.irq_spinlock_new()
+        g_a64_rng.prng_state = arch.arm64_cntpct() ^ 0x9E3779B97F4A7C15u64
+        g_a64_rng.lock = sync.irq_spinlock_new()
+    }
+    drivers.global_reset()
+    n_pd_soc := "arm64_virt_soc_pll"
+    n_pd_mmio := "virtio_mmio_bus_pd"
+    n_pd_disp := "virtio_gpu_disp_pd"
+    pd_soc := drivers.global_register_power_domain(&n_pd_soc, u8(0), drivers.PWR_DOM_FLAG_ALWAYS_ON | drivers.PWR_DOM_FLAG_DVFS, u32(2400000), u16(1000))
+    pd_mmio := drivers.global_register_power_domain(&n_pd_mmio, pd_soc, drivers.PWR_DOM_FLAG_CLK_GATE, u32(1000000), u16(950))
+    pd_disp := drivers.global_register_power_domain(&n_pd_disp, pd_mmio, drivers.PWR_DOM_FLAG_CLK_GATE | drivers.PWR_DOM_FLAG_DVFS, u32(600000), u16(900))
+
+    n_uart := "arm-pl011-uart0"
+    id_uart := drivers.global_register(&n_uart, drivers.BUS_PLATFORM_MMIO, drivers.DRV_CLASS_SERIAL, u32(0x00041011), PL011_UART0, u16(33))
+    _ := drivers.global_bind_power_domain_for_active(id_uart, pd_soc)
+    _ := drivers.global_register_aperture(drivers.BUS_PLATFORM_MMIO, false, id_uart, u16(201), PL011_UART0, u64(0x1000))
+
+    n_rtc := "arm-pl031-rtc0"
+    id_rtc := drivers.global_register(&n_rtc, drivers.BUS_PLATFORM_MMIO, drivers.DRV_CLASS_POWER_SENSOR, u32(0x00041031), PL031_RTC_DR, u16(34))
+    _ := drivers.global_bind_power_domain_for_active(id_rtc, pd_soc)
+    _ := drivers.global_register_aperture(drivers.BUS_PLATFORM_MMIO, false, id_rtc, u16(202), PL031_RTC_DR, u64(0x1000))
+
+    for slot in 0:VIRTIO_MMIO_SLOTS {
+        base := VIRTIO_MMIO_BASE + u64(slot) * VIRTIO_MMIO_STRIDE
+        irq := u16(48 + slot)
+        if vmmio_r32(base, virtio.VIRTIO_MMIO_MAGIC_VALUE) == u32(virtio.VIRTIO_MAGIC) {
+            dev_id := vmmio_r32(base, virtio.VIRTIO_MMIO_DEVICE_ID)
+            if dev_id == u32(virtio.VIRTIO_DEV_BLK) && arm64_blk_device_count() < MAX_A64_BLK_DEVS {
+                if blk_init_one(base) {
+                    n_blk := "virtio-mmio-blk"
+                    id_b := drivers.global_register(&n_blk, drivers.BUS_VIRTIO, drivers.DRV_CLASS_STORAGE, u32(0x1AF40002), base, irq)
+                    _ := drivers.global_bind_power_domain_for_active(id_b, pd_mmio)
+                    _ := drivers.global_register_aperture(drivers.BUS_VIRTIO, false, id_b, u16(300 + slot), base, VIRTIO_MMIO_STRIDE)
+                }
+            } else if dev_id == u32(virtio.VIRTIO_DEV_GPU) && !fb_is_ready() {
+                if gpu_init_one(base) {
+                    n_gpu := "virtio-mmio-gpu2d"
+                    id_g := drivers.global_register(&n_gpu, drivers.BUS_VIRTIO, drivers.DRV_CLASS_DISPLAY, u32(0x1AF40010), base, irq)
+                    _ := drivers.global_bind_power_domain_for_active(id_g, pd_disp)
+                    _ := drivers.global_register_aperture(drivers.BUS_VIRTIO, false, id_g, u16(300 + slot), base, VIRTIO_MMIO_STRIDE)
+                }
+            } else if dev_id == u32(virtio.VIRTIO_DEV_INPUT) {
+                if vinp_init_one(base) {
+                    n_inp := "virtio-mmio-input"
+                    id_i := drivers.global_register(&n_inp, drivers.BUS_VIRTIO, drivers.DRV_CLASS_INPUT, u32(0x1AF40012), base, irq)
+                    _ := drivers.global_bind_power_domain_for_active(id_i, pd_mmio)
+                    _ := drivers.global_register_aperture(drivers.BUS_VIRTIO, false, id_i, u16(300 + slot), base, VIRTIO_MMIO_STRIDE)
+                }
+            } else if dev_id == u32(virtio.VIRTIO_DEV_NET) {
+                if net_init_mmio(base) {
+                    n_net := "virtio-mmio-net"
+                    id_n := drivers.global_register(&n_net, drivers.BUS_VIRTIO, drivers.DRV_CLASS_NET, u32(0x1AF40001), base, irq)
+                    _ := drivers.global_bind_power_domain_for_active(id_n, pd_mmio)
+                    _ := drivers.global_register_aperture(drivers.BUS_VIRTIO, false, id_n, u16(300 + slot), base, VIRTIO_MMIO_STRIDE)
+                }
+            } else if dev_id == u32(virtio.VIRTIO_DEV_RNG) && !rng_is_ready() {
+                if rng_init_one(base) {
+                    n_rng := "virtio-mmio-rng"
+                    id_r := drivers.global_register(&n_rng, drivers.BUS_VIRTIO, drivers.DRV_CLASS_CRYPTO_RNG, u32(0x1AF40004), base, irq)
+                    _ := drivers.global_bind_power_domain_for_active(id_r, pd_mmio)
+                    _ := drivers.global_register_aperture(drivers.BUS_VIRTIO, false, id_r, u16(300 + slot), base, VIRTIO_MMIO_STRIDE)
+                }
+            }
+        }
+    }
+    blk_select_primary_root_disk()
+}

@@ -1,9 +1,10 @@
 @xuos/xkernel
 $freestanding
 
-// XuCore Capability Handle & HandleTable (Zero-GC RAII).
-// Every kernel object (VMO, Channel, WaitSet) is referenced via a generational
-// capability handle carrying explicit least-privilege rights bits.
+// XuCore Capability Handle, Borrowed HandleTableRef & Owning HandleTable (Zero-GC RAII).
+// Every kernel object (VMO, Channel, WaitSet, XuRing) is referenced via a generational
+// capability handle carrying explicit least-privilege rights bits, enforcing monotonic
+// rights attenuation across duplication and cross-channel capability transfer.
 
 #core/mem
 #core/sync
@@ -20,6 +21,7 @@ pub const OBJ_NONE = u8(0)
 pub const OBJ_VMO = u8(1)
 pub const OBJ_CHANNEL = u8(2)
 pub const OBJ_WAITSET = u8(3)
+pub const OBJ_XURING = u8(4)
 
 pub const HANDLE_TABLE_MAX = 16
 pub const HANDLE_SLOTS = 32
@@ -60,7 +62,7 @@ pub fn handle_table_active_count() u32 {
     }
 }
 
-fn retain_object(kind u8, obj_id u32) bool {
+pub fn cap_retain_object(kind u8, obj_id u32) bool {
     if kind == OBJ_VMO {
         << vmo_retain_id(obj_id)
     }
@@ -70,16 +72,21 @@ fn retain_object(kind u8, obj_id u32) bool {
     if kind == OBJ_WAITSET {
         << waitset_retain_id(obj_id)
     }
+    if kind == OBJ_XURING {
+        << xuring_retain_id(obj_id)
+    }
     << false
 }
 
-fn release_object(kind u8, obj_id u32) {
+pub fn cap_release_object(kind u8, obj_id u32) {
     if kind == OBJ_VMO {
         vmo_release_id(obj_id)
     } else if kind == OBJ_CHANNEL {
         chan_release_ep(obj_id)
     } else if kind == OBJ_WAITSET {
         waitset_release_id(obj_id)
+    } else if kind == OBJ_XURING {
+        xuring_release_id(obj_id)
     }
 }
 
@@ -102,43 +109,22 @@ fn decode_handle_gen(h int) u16 {
     << u16((h >> 8) & 0xFFFF)
 }
 
-pub struct HandleTable {
+// ===== Zero-Destructor Borrowed View: HandleTableRef (No drop(), Zero State Spill) =====
+
+pub struct HandleTableRef {
     pub id u64
 }
 
-pub fn handle_table_create() HandleTable {
-    $slot := -1
-    unsafe {
-        _g := g_ht_lock.acquire()
-        $i := 0
-        while i < HANDLE_TABLE_MAX {
-            if g_hts[i].active == u8(0) {
-                mem.memset((($&g_hts[i]) as *raw HandleTablePoolEntry) as *raw u8, u8(0), sizeof(HandleTablePoolEntry))
-                g_hts[i].active = u8(1)
-                $s := 0
-                while s < HANDLE_SLOTS {
-                    g_hts[i].slots[s].gen = u16(1)
-                    s += 1
-                }
-                g_ht_active_count += u32(1)
-                slot = i
-                <-
-            }
-            i += 1
-        }
-    }
-    if slot < 0 {
-        << HandleTable{id: u64(0)}
-    }
-    << HandleTable{id: u64(slot + 1)}
+pub fn handle_table_ref(id u32) HandleTableRef {
+    << HandleTableRef{id: u64(id)}
 }
 
-pub fn (ht &HandleTable) is_valid() bool {
+pub fn (ht &HandleTableRef) is_valid() bool {
     << ht.id != u64(0) && ht.id <= u64(HANDLE_TABLE_MAX)
 }
 
 /// Inserts an owned object ID into the capability table. Transfers 1 ref into the table.
-pub fn (ht &HandleTable) insert(kind u8, obj_id u32, rights u8) int {
+pub fn (ht &HandleTableRef) insert(kind u8, obj_id u32, rights u8) int {
     if !ht.is_valid() || kind == OBJ_NONE || obj_id == u32(0) {
         << KERR_INVALID_ARG
     }
@@ -165,7 +151,35 @@ pub fn (ht &HandleTable) insert(kind u8, obj_id u32, rights u8) int {
 }
 
 /// Resolves a capability handle, enforcing generation match, object kind, and required rights.
-pub fn (ht &HandleTable) resolve(h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+pub fn (ht &HandleTableRef) resolve(h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+    << ht.resolve_full(h, want_kind, req_rights, 0 as *raw u8, 0 as *raw u8, out_obj_id)
+}
+
+/// Inspects raw slot `slot` (`0..HANDLE_SLOTS-1`) for hardware PMP/MPU capability domain synthesis.
+pub fn (ht &HandleTableRef) inspect_slot(slot int, out_kind *raw u8, out_rights *raw u8, out_obj_id *raw u32) bool {
+    if !ht.is_valid() || slot < 0 || slot >= HANDLE_SLOTS {
+        << false
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << false
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.obj_id == u32(0) {
+            << false
+        }
+        if (out_kind as usize) != usize(0) { *out_kind = ent.kind }
+        if (out_rights as usize) != usize(0) { *out_rights = ent.rights }
+        if (out_obj_id as usize) != usize(0) { *out_obj_id = ent.obj_id }
+    }
+    << true
+}
+
+/// Resolves a capability handle and outputs its exact `(kind, rights, obj_id)` for attenuated transfer.
+pub fn (ht &HandleTableRef) resolve_full(h int, want_kind u8, req_rights u8,
+                                         out_kind *raw u8, out_rights *raw u8, out_obj_id *raw u32) int {
     if !ht.is_valid() || (out_obj_id as usize) == usize(0) {
         << KERR_INVALID_ARG
     }
@@ -190,13 +204,19 @@ pub fn (ht &HandleTable) resolve(h int, want_kind u8, req_rights u8, out_obj_id 
         if (ent.rights & req_rights) != req_rights {
             << KERR_ACCESS_DENIED
         }
+        if (out_kind as usize) != usize(0) {
+            *out_kind = ent.kind
+        }
+        if (out_rights as usize) != usize(0) {
+            *out_rights = ent.rights
+        }
         *out_obj_id = ent.obj_id
     }
     << KERR_OK
 }
 
 /// Duplicates a handle with strictly attenuated rights (never allows privilege escalation).
-pub fn (ht &HandleTable) dup_with_rights(h int, new_rights u8) int {
+pub fn (ht &HandleTableRef) dup_with_rights(h int, new_rights u8) int {
     if !ht.is_valid() {
         << KERR_INVALID_ARG
     }
@@ -231,19 +251,19 @@ pub fn (ht &HandleTable) dup_with_rights(h int, new_rights u8) int {
             eff_rights = new_rights & ent.rights
         }
     }
-    if !retain_object(kind, obj_id) {
+    if !cap_retain_object(kind, obj_id) {
         << KERR_BAD_HANDLE
     }
     new_h := ht.insert(kind, obj_id, eff_rights)
     if new_h < 0 {
-        release_object(kind, obj_id)
+        cap_release_object(kind, obj_id)
         << new_h
     }
     << new_h
 }
 
 /// Closes a handle, bumping its generation so stale handles are immediately rejected.
-pub fn (ht &HandleTable) close(h int) int {
+pub fn (ht &HandleTableRef) close(h int) int {
     if !ht.is_valid() {
         << KERR_INVALID_ARG
     }
@@ -279,8 +299,75 @@ pub fn (ht &HandleTable) close(h int) int {
             }
         }
     }
-    release_object(kind, obj_id)
+    cap_release_object(kind, obj_id)
     << KERR_OK
+}
+
+// ===== Owning RAII HandleTable =====
+
+pub struct HandleTable {
+    pub id u64
+}
+
+pub fn handle_table_create() HandleTable {
+    $slot := -1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        $i := 0
+        while i < HANDLE_TABLE_MAX {
+            if g_hts[i].active == u8(0) {
+                mem.memset((($&g_hts[i]) as *raw HandleTablePoolEntry) as *raw u8, u8(0), sizeof(HandleTablePoolEntry))
+                g_hts[i].active = u8(1)
+                $s := 0
+                while s < HANDLE_SLOTS {
+                    g_hts[i].slots[s].gen = u16(1)
+                    s += 1
+                }
+                g_ht_active_count += u32(1)
+                slot = i
+                <-
+            }
+            i += 1
+        }
+    }
+    if slot < 0 {
+        << HandleTable{id: u64(0)}
+    }
+    << HandleTable{id: u64(slot + 1)}
+}
+
+pub fn (ht &HandleTable) as_ref() HandleTableRef {
+    << HandleTableRef{id: ht.id}
+}
+
+pub fn (ht &HandleTable) is_valid() bool {
+    << ht.id != u64(0) && ht.id <= u64(HANDLE_TABLE_MAX)
+}
+
+pub fn (ht &HandleTable) insert(kind u8, obj_id u32, rights u8) int {
+    r := HandleTableRef{id: ht.id}
+    << r.insert(kind, obj_id, rights)
+}
+
+pub fn (ht &HandleTable) resolve(h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+    r := HandleTableRef{id: ht.id}
+    << r.resolve(h, want_kind, req_rights, out_obj_id)
+}
+
+pub fn (ht &HandleTable) dup_with_rights(h int, new_rights u8) int {
+    r := HandleTableRef{id: ht.id}
+    << r.dup_with_rights(h, new_rights)
+}
+
+pub fn (ht &HandleTable) close(h int) int {
+    r := HandleTableRef{id: ht.id}
+    << r.close(h)
+}
+
+pub fn (ht $&HandleTable) into_raw() u32 {
+    raw := u32(ht.id)
+    ht.id = u64(0)
+    << raw
 }
 
 /// Deterministic Zero-GC destructor: closes all remaining handles and reclaims all owned objects.
@@ -288,8 +375,11 @@ pub fn (ht $&HandleTable) drop() {
     if !ht.is_valid() {
         <<
     }
+    raw_ht_id := u32(ht.id)
     tidx := int(ht.id) - 1
     ht.id = u64(0)
+    // Detach any SQPOLL XuRings bound to this HandleTable and drain in-flight AP passes first.
+    xuring_detach_ht(raw_ht_id)
     $rel_kinds := [32]u8{}
     $rel_objs := [32]u32{}
     $rel_cnt := 0
@@ -319,7 +409,7 @@ pub fn (ht $&HandleTable) drop() {
     }
     $i := 0
     while i < rel_cnt {
-        release_object(rel_kinds[i], rel_objs[i])
+        cap_release_object(rel_kinds[i], rel_objs[i])
         i += 1
     }
 }

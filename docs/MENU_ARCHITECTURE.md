@@ -23,7 +23,7 @@ dock_menu = "Open xulang.org|br:xulang,New Portal Tab|br:horizon://home,Horizon 
 - **Least-Privilege Preserved**: `xkernel/xapp.xu` validates `caps = [...]` strictly (fail-closed) and ignores declarative UI metadata keys.
 - **Dynamic Dispatch in Lattice**: Lattice parses `manifest.xun` directly from `/apps/<App>.xapp/manifest.xun` when rendering Harbor (Dock) right-click menus and Tray extras, merging app-owned items above the divider with system-owned items below.
 
-## 3. Horizon Browser (`apps/browser/`) — Chrome-Style Chrome Layout
+## 3. Horizon Browser (`../horizon/`) — Chrome-Style Chrome Layout
 
 Horizon (**观澜 / Horizon**, `org.xulang.horizon`) adopts a Chrome-inspired layout:
 - **Top Tab Strip**: Rounded browser tabs with close (`x`) buttons, `+` new tab button, and `Cmd+1..6` / `Cmd+T` / `Cmd+W` shortcuts.

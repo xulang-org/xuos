@@ -1,0 +1,572 @@
+@xuos/drivers
+$freestanding
+
+// CXL 3.0 Type-3 Memory Expander, HDM Interleave Decoder, Media Poison Scrubber &
+// Dynamic Capacity Device (DCD) Extent Lifecycle (`@xuos/drivers`).
+// Zero-heap, freestanding, and strictly decoupled from ISA/MMU HAL (zero HAL imports).
+
+pub const MAX_CXL_DEVS = 4
+pub const MAX_CXL_HDM_DECODERS = 4
+pub const MAX_CXL_POISON_RECORDS = 16
+pub const MAX_CXL_DCD_EXTENTS = 8
+
+pub const CXL_HDM_ALIGN_BYTES = u64(0x10000000)      // 256 MiB CXL 3.0 HDM alignment
+pub const CXL_HDM_ALIGN_MASK = u64(0x0FFFFFFF)
+pub const CXL_CACHELINE_MASK = 0xFFFFFFFFFFFFFFC0u64
+
+pub const CXL_INTERLEAVE_1WAY = u8(1)
+pub const CXL_INTERLEAVE_2WAY = u8(2)
+pub const CXL_INTERLEAVE_4WAY = u8(4)
+pub const CXL_INTERLEAVE_8WAY = u8(8)
+
+pub const CXL_POISON_SRC_EXTERNAL = u8(1)
+pub const CXL_POISON_SRC_INTERNAL_SCRUB = u8(2)
+pub const CXL_POISON_SRC_INJECTED = u8(3)
+
+pub struct CxlHdmDecoder {
+    pub active bool
+    pub locked bool
+    pub interleave_ways u8
+    pub gran_shift u8
+    pub way_index u8
+    pub hpa_base u64
+    pub size_bytes u64
+    pub dpa_base u64
+}
+
+pub struct CxlPoisonEntry {
+    pub active bool
+    pub scrubbed bool
+    pub dev_idx u8
+    pub source_kind u8
+    pub dpa_line u64
+    pub hpa_line u64
+}
+
+pub struct CxlDcdExtent {
+    pub active bool
+    pub dev_idx u8
+    pub tag_id u16
+    pub active_vmo_refs u16
+    pub dpa_offset u64
+    pub length_bytes u64
+}
+
+pub struct CxlMemDevice {
+    pub active bool
+    pub drv_id u16
+    pub serial_lo u32
+    pub volatile_bytes u64
+    pub persistent_bytes u64
+    pub dcd_pool_bytes u64
+    pub decoders [4]CxlHdmDecoder
+}
+
+pub struct CxlMemManager {
+    pub dev_count int
+    pub active_decoders int
+    pub poison_count int
+    pub scrubbed_lines u32
+    pub active_extents int
+    pub devs [4]CxlMemDevice
+    pub poison [16]CxlPoisonEntry
+    pub extents [8]CxlDcdExtent
+}
+
+static $g_cxl_mgr CxlMemManager
+static $g_cxl_inited bool = false
+
+pub fn empty_cxl_hdm_decoder() CxlHdmDecoder {
+    << CxlHdmDecoder{
+        active: false, locked: false, interleave_ways: u8(0), gran_shift: u8(0),
+        way_index: u8(0), hpa_base: u64(0), size_bytes: u64(0), dpa_base: u64(0)
+    }
+}
+
+pub fn empty_cxl_poison_entry() CxlPoisonEntry {
+    << CxlPoisonEntry{
+        active: false, scrubbed: false, dev_idx: u8(0), source_kind: u8(0),
+        dpa_line: u64(0), hpa_line: u64(0)
+    }
+}
+
+pub fn empty_cxl_dcd_extent() CxlDcdExtent {
+    << CxlDcdExtent{
+        active: false, dev_idx: u8(0), tag_id: u16(0), active_vmo_refs: u16(0),
+        dpa_offset: u64(0), length_bytes: u64(0)
+    }
+}
+
+pub fn empty_cxl_mem_device() CxlMemDevice {
+    $d := CxlMemDevice{
+        active: false, drv_id: u16(0), serial_lo: u32(0),
+        volatile_bytes: u64(0), persistent_bytes: u64(0), dcd_pool_bytes: u64(0),
+        decoders: [4]CxlHdmDecoder{}
+    }
+    for i in 0:MAX_CXL_HDM_DECODERS {
+        d.decoders[i] = empty_cxl_hdm_decoder()
+    }
+    << d
+}
+
+pub fn cxl_manager_new() CxlMemManager {
+    $mgr := CxlMemManager{
+        dev_count: 0, active_decoders: 0, poison_count: 0,
+        scrubbed_lines: u32(0), active_extents: 0,
+        devs: [4]CxlMemDevice{},
+        poison: [16]CxlPoisonEntry{},
+        extents: [8]CxlDcdExtent{}
+    }
+    for i in 0:MAX_CXL_DEVS {
+        mgr.devs[i] = empty_cxl_mem_device()
+    }
+    for p in 0:MAX_CXL_POISON_RECORDS {
+        mgr.poison[p] = empty_cxl_poison_entry()
+    }
+    for e in 0:MAX_CXL_DCD_EXTENTS {
+        mgr.extents[e] = empty_cxl_dcd_extent()
+    }
+    << mgr
+}
+
+fn cxl_valid_ways(ways u8) bool {
+    << ways == CXL_INTERLEAVE_1WAY || ways == CXL_INTERLEAVE_2WAY ||
+       ways == CXL_INTERLEAVE_4WAY || ways == CXL_INTERLEAVE_8WAY
+}
+
+fn cxl_is_256m_aligned(v u64) bool {
+    << (v & CXL_HDM_ALIGN_MASK) == u64(0)
+}
+
+pub fn cxl_register_device(
+    mgr $&CxlMemManager,
+    drv_id u16,
+    serial_lo u32,
+    volatile_bytes u64,
+    persistent_bytes u64,
+    dcd_pool_bytes u64
+) int {
+    total_static := volatile_bytes + persistent_bytes
+    if drv_id == u16(0) || mgr.dev_count >= MAX_CXL_DEVS ||
+       (total_static == u64(0) && dcd_pool_bytes == u64(0)) ||
+       total_static < volatile_bytes ||
+       !cxl_is_256m_aligned(volatile_bytes) ||
+       !cxl_is_256m_aligned(persistent_bytes) ||
+       !cxl_is_256m_aligned(dcd_pool_bytes) {
+        << -1
+    }
+    for i in 0:MAX_CXL_DEVS {
+        if mgr.devs[i].active && mgr.devs[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for slot in 0:MAX_CXL_DEVS {
+        if !mgr.devs[slot].active {
+            mgr.devs[slot] = empty_cxl_mem_device()
+            mgr.devs[slot].active = true
+            mgr.devs[slot].drv_id = drv_id
+            mgr.devs[slot].serial_lo = serial_lo
+            mgr.devs[slot].volatile_bytes = volatile_bytes
+            mgr.devs[slot].persistent_bytes = persistent_bytes
+            mgr.devs[slot].dcd_pool_bytes = dcd_pool_bytes
+            mgr.dev_count += 1
+            << slot
+        }
+    }
+    << -1
+}
+
+pub fn cxl_program_hdm_decoder(
+    mgr $&CxlMemManager,
+    dev_idx int,
+    dec_slot int,
+    hpa_base u64,
+    size_bytes u64,
+    dpa_base u64,
+    ways u8,
+    way_index u8,
+    gran_shift u8,
+    lock_now bool
+) bool {
+    if dev_idx < 0 || dev_idx >= MAX_CXL_DEVS || !mgr.devs[dev_idx].active ||
+       dec_slot < 0 || dec_slot >= MAX_CXL_HDM_DECODERS ||
+       !cxl_valid_ways(ways) || way_index >= ways ||
+       gran_shift < u8(8) || gran_shift > u8(16) ||
+       size_bytes < CXL_HDM_ALIGN_BYTES ||
+       !cxl_is_256m_aligned(hpa_base) || !cxl_is_256m_aligned(size_bytes) || !cxl_is_256m_aligned(dpa_base) {
+        << false
+    }
+    if mgr.devs[dev_idx].decoders[dec_slot].locked {
+        << false
+    }
+    hpa_end := hpa_base + size_bytes
+    if hpa_end <= hpa_base {
+        << false
+    }
+    dev_slice := size_bytes / u64(ways)
+    dev_cap := mgr.devs[dev_idx].volatile_bytes + mgr.devs[dev_idx].persistent_bytes + mgr.devs[dev_idx].dcd_pool_bytes
+    if dev_slice == u64(0) || dpa_base + dev_slice > dev_cap || dpa_base + dev_slice < dpa_base {
+        << false
+    }
+    // Check HPA non-overlap across all active HDM decoders (multi-way peers must share exact HPA window & ways, with distinct way_index).
+    for d in 0:MAX_CXL_DEVS {
+        if mgr.devs[d].active {
+            for s in 0:MAX_CXL_HDM_DECODERS {
+                if !(d == dev_idx && s == dec_slot) && mgr.devs[d].decoders[s].active {
+                    oth := mgr.devs[d].decoders[s]
+                    oth_end := oth.hpa_base + oth.size_bytes
+                    overlaps := hpa_base < oth_end && oth.hpa_base < hpa_end
+                    if overlaps {
+                        same_peer_group := d != dev_idx &&
+                                           oth.hpa_base == hpa_base &&
+                                           oth.size_bytes == size_bytes &&
+                                           oth.interleave_ways == ways &&
+                                           oth.gran_shift == gran_shift &&
+                                           oth.way_index != way_index
+                        if !same_peer_group {
+                            << false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Check DPA non-overlap on the same CXL Type-3 device.
+    dpa_end := dpa_base + dev_slice
+    for s2 in 0:MAX_CXL_HDM_DECODERS {
+        if s2 != dec_slot && mgr.devs[dev_idx].decoders[s2].active {
+            od := mgr.devs[dev_idx].decoders[s2]
+            od_end := od.dpa_base + (od.size_bytes / u64(od.interleave_ways))
+            if dpa_base < od_end && od.dpa_base < dpa_end {
+                << false
+            }
+        }
+    }
+    was_active := mgr.devs[dev_idx].decoders[dec_slot].active
+    mgr.devs[dev_idx].decoders[dec_slot] = CxlHdmDecoder{
+        active: true,
+        locked: lock_now,
+        interleave_ways: ways,
+        gran_shift: gran_shift,
+        way_index: way_index,
+        hpa_base: hpa_base,
+        size_bytes: size_bytes,
+        dpa_base: dpa_base
+    }
+    if !was_active {
+        mgr.active_decoders += 1
+    }
+    << true
+}
+
+pub fn cxl_lock_hdm_decoder(mgr $&CxlMemManager, dev_idx int, dec_slot int) bool {
+    if dev_idx < 0 || dev_idx >= MAX_CXL_DEVS || !mgr.devs[dev_idx].active ||
+       dec_slot < 0 || dec_slot >= MAX_CXL_HDM_DECODERS || !mgr.devs[dev_idx].decoders[dec_slot].active {
+        << false
+    }
+    mgr.devs[dev_idx].decoders[dec_slot].locked = true
+    << true
+}
+
+fn cxl_is_dpa_poisoned(mgr &CxlMemManager, dev_idx int, dpa_addr u64) bool {
+    line := dpa_addr & CXL_CACHELINE_MASK
+    for i in 0:MAX_CXL_POISON_RECORDS {
+        if mgr.poison[i].active && !mgr.poison[i].scrubbed &&
+           int(mgr.poison[i].dev_idx) == dev_idx && mgr.poison[i].dpa_line == line {
+            << true
+        }
+    }
+    << false
+}
+
+pub fn cxl_inject_poison(
+    mgr $&CxlMemManager,
+    dev_idx int,
+    dpa_addr u64,
+    hpa_addr u64,
+    source_kind u8
+) bool {
+    if dev_idx < 0 || dev_idx >= MAX_CXL_DEVS || !mgr.devs[dev_idx].active ||
+       source_kind < CXL_POISON_SRC_EXTERNAL || source_kind > CXL_POISON_SRC_INJECTED {
+        << false
+    }
+    dev_cap := mgr.devs[dev_idx].volatile_bytes + mgr.devs[dev_idx].persistent_bytes + mgr.devs[dev_idx].dcd_pool_bytes
+    if dpa_addr >= dev_cap {
+        << false
+    }
+    dline := dpa_addr & CXL_CACHELINE_MASK
+    hline := hpa_addr & CXL_CACHELINE_MASK
+    for i in 0:MAX_CXL_POISON_RECORDS {
+        if mgr.poison[i].active && int(mgr.poison[i].dev_idx) == dev_idx && mgr.poison[i].dpa_line == dline {
+            << true
+        }
+    }
+    for slot in 0:MAX_CXL_POISON_RECORDS {
+        if !mgr.poison[slot].active {
+            mgr.poison[slot] = CxlPoisonEntry{
+                active: true,
+                scrubbed: false,
+                dev_idx: u8(dev_idx),
+                source_kind: source_kind,
+                dpa_line: dline,
+                hpa_line: hline
+            }
+            mgr.poison_count += 1
+            << true
+        }
+    }
+    << false
+}
+
+pub fn cxl_scrub_poison_line(mgr $&CxlMemManager, dev_idx int, dpa_addr u64) bool {
+    if dev_idx < 0 || dev_idx >= MAX_CXL_DEVS || !mgr.devs[dev_idx].active {
+        << false
+    }
+    dline := dpa_addr & CXL_CACHELINE_MASK
+    for i in 0:MAX_CXL_POISON_RECORDS {
+        if mgr.poison[i].active && int(mgr.poison[i].dev_idx) == dev_idx && mgr.poison[i].dpa_line == dline {
+            mgr.poison[i].scrubbed = true
+            mgr.poison[i].active = false
+            if mgr.poison_count > 0 {
+                mgr.poison_count -= 1
+            }
+            mgr.scrubbed_lines += u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn cxl_translate_hpa_to_dpa(
+    mgr &CxlMemManager,
+    hpa_addr u64,
+    out_dev_idx $&int,
+    out_dpa_addr $&u64
+) bool {
+    *out_dev_idx = -1
+    *out_dpa_addr = u64(0)
+    for d in 0:MAX_CXL_DEVS {
+        if mgr.devs[d].active {
+            for s in 0:MAX_CXL_HDM_DECODERS {
+                dec := mgr.devs[d].decoders[s]
+                if dec.active && hpa_addr >= dec.hpa_base && hpa_addr < dec.hpa_base + dec.size_bytes {
+                    off := hpa_addr - dec.hpa_base
+                    gran := u64(1) << u64(dec.gran_shift)
+                    chunk_idx := off >> u64(dec.gran_shift)
+                    way := u8(chunk_idx % u64(dec.interleave_ways))
+                    if way == dec.way_index {
+                        stripe := chunk_idx / u64(dec.interleave_ways)
+                        in_gran := off & (gran - u64(1))
+                        dpa := dec.dpa_base + (stripe << u64(dec.gran_shift)) + in_gran
+                        if cxl_is_dpa_poisoned(mgr, d, dpa) {
+                            << false
+                        }
+                        *out_dev_idx = d
+                        *out_dpa_addr = dpa
+                        << true
+                    }
+                }
+            }
+        }
+    }
+    << false
+}
+
+pub fn cxl_dcd_add_extent(
+    mgr $&CxlMemManager,
+    dev_idx int,
+    tag_id u16,
+    dpa_offset u64,
+    length_bytes u64,
+    initial_vmo_refs u16
+) int {
+    if dev_idx < 0 || dev_idx >= MAX_CXL_DEVS || !mgr.devs[dev_idx].active ||
+       tag_id == u16(0) || length_bytes < CXL_HDM_ALIGN_BYTES ||
+       !cxl_is_256m_aligned(dpa_offset) || !cxl_is_256m_aligned(length_bytes) {
+        << -1
+    }
+    dcd_base := mgr.devs[dev_idx].volatile_bytes + mgr.devs[dev_idx].persistent_bytes
+    dcd_limit := dcd_base + mgr.devs[dev_idx].dcd_pool_bytes
+    ext_end := dpa_offset + length_bytes
+    if dpa_offset < dcd_base || ext_end > dcd_limit || ext_end <= dpa_offset {
+        << -1
+    }
+    for i in 0:MAX_CXL_DCD_EXTENTS {
+        if mgr.extents[i].active && int(mgr.extents[i].dev_idx) == dev_idx {
+            o_start := mgr.extents[i].dpa_offset
+            o_end := o_start + mgr.extents[i].length_bytes
+            if dpa_offset < o_end && o_start < ext_end {
+                << -1
+            }
+        }
+    }
+    for slot in 0:MAX_CXL_DCD_EXTENTS {
+        if !mgr.extents[slot].active {
+            mgr.extents[slot] = CxlDcdExtent{
+                active: true,
+                dev_idx: u8(dev_idx),
+                tag_id: tag_id,
+                active_vmo_refs: initial_vmo_refs,
+                dpa_offset: dpa_offset,
+                length_bytes: length_bytes
+            }
+            mgr.active_extents += 1
+            << slot
+        }
+    }
+    << -1
+}
+
+pub fn cxl_dcd_set_vmo_refs(mgr $&CxlMemManager, ext_idx int, vmo_refs u16) bool {
+    if ext_idx < 0 || ext_idx >= MAX_CXL_DCD_EXTENTS || !mgr.extents[ext_idx].active {
+        << false
+    }
+    mgr.extents[ext_idx].active_vmo_refs = vmo_refs
+    << true
+}
+
+pub fn cxl_dcd_release_extent(mgr $&CxlMemManager, ext_idx int, expected_tag u16) bool {
+    if ext_idx < 0 || ext_idx >= MAX_CXL_DCD_EXTENTS || !mgr.extents[ext_idx].active ||
+       mgr.extents[ext_idx].tag_id != expected_tag || mgr.extents[ext_idx].active_vmo_refs != u16(0) {
+        << false
+    }
+    mgr.extents[ext_idx] = empty_cxl_dcd_extent()
+    if mgr.active_extents > 0 {
+        mgr.active_extents -= 1
+    }
+    << true
+}
+
+fn ensure_global_cxl() {
+    unsafe {
+        if !g_cxl_inited {
+            g_cxl_mgr = cxl_manager_new()
+            g_cxl_inited = true
+        }
+    }
+}
+
+pub fn global_cxl_register_device(drv_id u16, serial_lo u32, volatile_bytes u64, persistent_bytes u64, dcd_pool_bytes u64) int {
+    ensure_global_cxl()
+    $res := -1
+    unsafe {
+        res = cxl_register_device($&g_cxl_mgr, drv_id, serial_lo, volatile_bytes, persistent_bytes, dcd_pool_bytes)
+    }
+    << res
+}
+
+pub fn global_cxl_program_hdm_decoder(dev_idx int, dec_slot int, hpa_base u64, size_bytes u64, dpa_base u64, ways u8, way_index u8, gran_shift u8, lock_now bool) bool {
+    ensure_global_cxl()
+    $ok := false
+    unsafe {
+        ok = cxl_program_hdm_decoder($&g_cxl_mgr, dev_idx, dec_slot, hpa_base, size_bytes, dpa_base, ways, way_index, gran_shift, lock_now)
+    }
+    << ok
+}
+
+pub fn global_cxl_dcd_add_extent(dev_idx int, tag_id u16, dpa_offset u64, length_bytes u64, initial_vmo_refs u16) int {
+    ensure_global_cxl()
+    $res := -1
+    unsafe {
+        res = cxl_dcd_add_extent($&g_cxl_mgr, dev_idx, tag_id, dpa_offset, length_bytes, initial_vmo_refs)
+    }
+    << res
+}
+
+pub fn global_cxl_dev_count() int {
+    ensure_global_cxl()
+    $n := 0
+    unsafe { n = g_cxl_mgr.dev_count }
+    << n
+}
+
+pub fn global_cxl_active_decoder_count() int {
+    ensure_global_cxl()
+    $n := 0
+    unsafe { n = g_cxl_mgr.active_decoders }
+    << n
+}
+
+pub fn global_cxl_poison_count() int {
+    ensure_global_cxl()
+    $n := 0
+    unsafe { n = g_cxl_mgr.poison_count }
+    << n
+}
+
+pub fn global_cxl_active_extent_count() int {
+    ensure_global_cxl()
+    $n := 0
+    unsafe { n = g_cxl_mgr.active_extents }
+    << n
+}
+
+pub fn cxl_mem_self_test() bool {
+    $mgr := cxl_manager_new()
+    // 1. Reject unaligned capacity; register two CXL 3.0 Type-3 expanders (1 GiB volatile + 512 MiB DCD each)
+    if cxl_register_device($&mgr, u16(31), u32(0xC301), u64(0x10001000), u64(0), u64(0)) != -1 {
+        << false
+    }
+    d0 := cxl_register_device($&mgr, u16(31), u32(0xC3000001), u64(0x40000000), u64(0), u64(0x20000000))
+    d1 := cxl_register_device($&mgr, u16(32), u32(0xC3000002), u64(0x40000000), u64(0), u64(0x20000000))
+    if d0 != 0 || d1 != 1 || mgr.dev_count != 2 {
+        << false
+    }
+    // 2. Program 2-way 256B-interleaved HDM window [0x10_0000_0000 .. +1 GiB) across d0 (way 0) & d1 (way 1), plus locked 1-way window
+    if !cxl_program_hdm_decoder($&mgr, d0, 0, u64(0x1000000000), u64(0x40000000), u64(0), CXL_INTERLEAVE_2WAY, u8(0), u8(8), false) ||
+       !cxl_program_hdm_decoder($&mgr, d1, 0, u64(0x1000000000), u64(0x40000000), u64(0), CXL_INTERLEAVE_2WAY, u8(1), u8(8), true) {
+        << false
+    }
+    // Reject overlapping HPA window & locked-decoder reprogram
+    if cxl_program_hdm_decoder($&mgr, d0, 1, u64(0x1010000000), u64(0x20000000), u64(0x20000000), CXL_INTERLEAVE_1WAY, u8(0), u8(8), false) ||
+       cxl_program_hdm_decoder($&mgr, d1, 0, u64(0x2000000000), u64(0x20000000), u64(0), CXL_INTERLEAVE_1WAY, u8(0), u8(8), false) {
+        << false
+    }
+    if !cxl_lock_hdm_decoder($&mgr, d0, 0) ||
+       cxl_program_hdm_decoder($&mgr, d0, 0, u64(0x2000000000), u64(0x20000000), u64(0), CXL_INTERLEAVE_1WAY, u8(0), u8(8), false) {
+        << false
+    }
+    // 3. Verify 2-way HPA->DPA interleave routing (chunk 0 -> d0@0x40, chunk 1 -> d1@0x18, chunk 2 -> d0@0x100)
+    $td := -1
+    $tdpa := u64(0)
+    if !cxl_translate_hpa_to_dpa(&mgr, u64(0x1000000040), $&td, $&tdpa) || td != d0 || tdpa != u64(0x40) {
+        << false
+    }
+    if !cxl_translate_hpa_to_dpa(&mgr, u64(0x1000000118), $&td, $&tdpa) || td != d1 || tdpa != u64(0x18) {
+        << false
+    }
+    if !cxl_translate_hpa_to_dpa(&mgr, u64(0x1000000208), $&td, $&tdpa) || td != d0 || tdpa != u64(0x108) {
+        << false
+    }
+    // 4. Media poison quarantine (fail-closed HPA->DPA) & cache-line scrub recovery
+    if !cxl_inject_poison($&mgr, d1, u64(0x18), u64(0x1000000118), CXL_POISON_SRC_INTERNAL_SCRUB) ||
+       mgr.poison_count != 1 {
+        << false
+    }
+    if cxl_translate_hpa_to_dpa(&mgr, u64(0x1000000118), $&td, $&tdpa) {
+        << false
+    }
+    if !cxl_scrub_poison_line($&mgr, d1, u64(0x18)) || mgr.poison_count != 0 || mgr.scrubbed_lines != u32(1) {
+        << false
+    }
+    if !cxl_translate_hpa_to_dpa(&mgr, u64(0x1000000118), $&td, $&tdpa) || td != d1 || tdpa != u64(0x18) {
+        << false
+    }
+    // 5. DCD Dynamic Capacity Extent hot-add, busy-VMO release refusal & tag-verified release
+    e0 := cxl_dcd_add_extent($&mgr, d0, u16(0xDC01), u64(0x40000000), u64(0x20000000), u16(2))
+    if e0 != 0 || mgr.active_extents != 1 {
+        << false
+    }
+    // Reject overlapping DCD extent, mismatched tag, and busy VMO release
+    if cxl_dcd_add_extent($&mgr, d0, u16(0xDC02), u64(0x40000000), u64(0x10000000), u16(0)) != -1 ||
+       cxl_dcd_release_extent($&mgr, e0, u16(0xDC01)) {
+        << false
+    }
+    if !cxl_dcd_set_vmo_refs($&mgr, e0, u16(0)) ||
+       cxl_dcd_release_extent($&mgr, e0, u16(0x9999)) ||
+       !cxl_dcd_release_extent($&mgr, e0, u16(0xDC01)) ||
+       mgr.active_extents != 0 {
+        << false
+    }
+    << true
+}

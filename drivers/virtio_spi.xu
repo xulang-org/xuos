@@ -1,0 +1,685 @@
+@xuos/drivers
+
+$freestanding
+
+// ===== v0.55.0 Pillar 4A: VirtIO 1.3 SPI Master Controller (VIRTIO_ID_SPI = 45) =====
+// Freestanding, zero-heap, zero-HAL, architecture-independent OASIS VirtIO 1.3 SPI
+// (requestq) master controller:
+//   - 4 VirtIO-SPI controller busses (spi0..spi3) x 4 chip-select slave slots (CS0..CS3),
+//   - SPI Mode 0..3 (CPHA/CPOL), CS_HIGH, LSB_FIRST bit-order, and hardware LOOPBACK,
+//   - Word sizes 8 / 16 / 32 bits and bus widths 1 / 2 / 4 / 8 (Single/Dual/Quad/Octal),
+//   - Half-duplex TX, half-duplex RX, full-duplex TX+RX, and multi-segment cs_change chains,
+//   - JEDEC SPI NOR Flash RDID (0x9F -> EF 40 18) + 64-byte slave register file (0x02/0x03),
+//   - Fail-closed VIRTIO_SPI_PARAM_ERR parameter guard and inflight requestq hot-detach guard.
+
+pub const VIRTIO_ID_SPI = u16(45)
+pub const VIRTIO_SPI_MAX_INSTANCES = 4
+pub const VIRTIO_SPI_MAX_SLAVES = 4
+pub const VIRTIO_SPI_MAX_SEGS = 4
+
+pub const VIRTIO_SPI_CPHA = u32(1)
+pub const VIRTIO_SPI_CPOL = u32(2)
+pub const VIRTIO_SPI_CS_HIGH = u32(4)
+pub const VIRTIO_SPI_MODE_LSB_FIRST = u32(8)
+pub const VIRTIO_SPI_MODE_LOOP = u32(16)
+
+const VIRTIO_SPI_VALID_MODE_MASK = u32(31)
+
+pub const VIRTIO_SPI_F_DUAL = u32(1)
+pub const VIRTIO_SPI_F_QUAD = u32(2)
+pub const VIRTIO_SPI_F_OCTAL = u32(4)
+pub const VIRTIO_SPI_F_CS_TIMING = u32(8)
+pub const VIRTIO_SPI_F_LOOP = u32(16)
+
+pub const VIRTIO_SPI_TRANS_OK = u8(0)
+pub const VIRTIO_SPI_TRANS_ERR = u8(1)
+pub const VIRTIO_SPI_PARAM_ERR = u8(2)
+
+pub struct VirtioSpiConfig {
+    pub bus_num u16
+    pub chip_select_max_number u16
+    pub cs_timing_setting_enable u8
+    pub reserved [3]u8
+}
+
+pub struct VirtioSpiTransferHead {
+    pub slave_id u8
+    pub bits_per_word u8
+    pub cs_change u8
+    pub tx_nbits u8
+    pub rx_nbits u8
+    pub reserved [3]u8
+    pub mode u32
+    pub freq u32
+    pub word_delay_ns u32
+    pub cs_setup_ns u32
+    pub cs_delay_hold_ns u32
+    pub cs_change_delay_inactive_ns u32
+}
+
+pub struct VirtioSpiReq {
+    pub head VirtioSpiTransferHead
+    pub has_tx bool
+    pub has_rx bool
+    pub result u8
+    pub pad0 u8
+    pub len u16
+    pub tx_buf [64]u8
+    pub rx_buf [64]u8
+}
+
+pub struct VirtioSpiSlave {
+    pub attached bool
+    pub jedec_mfr u8
+    pub jedec_type u8
+    pub jedec_cap u8
+    pub reg_cursor u8
+    pub pad0 u8
+    pub pad1 u16
+    pub max_freq_hz u32
+    pub mode_mask u32
+    pub xfer_count u32
+    pub regs [64]u8
+}
+
+pub struct VirtioSpiInstance {
+    pub active bool
+    pub cs_asserted bool
+    pub active_cs u8
+    pub in_flight_req u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub vq_depth u16
+    pub pad0 u16
+    pub features u32
+    pub xfer_ok u32
+    pub param_rejects u32
+    pub trans_errors u32
+    pub detach_rejects u32
+    pub cfg VirtioSpiConfig
+    pub slaves [4]VirtioSpiSlave
+}
+
+pub struct VirtioSpiTable {
+    pub instances [4]VirtioSpiInstance
+    pub active_count int
+}
+
+static $g_vspi_table VirtioSpiTable
+static $g_vspi_inited bool = false
+
+fn vspi_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+fn vspi_reverse_bits8(v u8) u8 {
+    $x := int(v) & 255
+    x = ((x & 0xf0) >> 4) | ((x & 0x0f) << 4)
+    x = ((x & 0xcc) >> 2) | ((x & 0x33) << 2)
+    x = ((x & 0xaa) >> 1) | ((x & 0x55) << 1)
+    << u8(x & 255)
+}
+
+fn vspi_valid_nbits(nb u8, features u32) bool {
+    if nb == u8(0) || nb == u8(1) {
+        << true
+    }
+    if nb == u8(2) {
+        << (features & VIRTIO_SPI_F_DUAL) != u32(0)
+    }
+    if nb == u8(4) {
+        << (features & VIRTIO_SPI_F_QUAD) != u32(0)
+    }
+    if nb == u8(8) {
+        << (features & VIRTIO_SPI_F_OCTAL) != u32(0)
+    }
+    << false
+}
+
+fn vspi_slave_init(sl $&VirtioSpiSlave) {
+    sl.attached = false
+    sl.jedec_mfr = u8(0)
+    sl.jedec_type = u8(0)
+    sl.jedec_cap = u8(0)
+    sl.reg_cursor = u8(0)
+    sl.pad0 = u8(0)
+    sl.pad1 = u16(0)
+    sl.max_freq_hz = u32(0)
+    sl.mode_mask = u32(0)
+    sl.xfer_count = u32(0)
+    for r in 0:64 {
+        sl.regs[r] = u8(0)
+    }
+}
+
+pub fn virtio_spi_head_zero() VirtioSpiTransferHead {
+    << VirtioSpiTransferHead{
+        slave_id: u8(0),
+        bits_per_word: u8(8),
+        cs_change: u8(0),
+        tx_nbits: u8(1),
+        rx_nbits: u8(1),
+        reserved: [3]u8{},
+        mode: u32(0),
+        freq: u32(10000000),
+        word_delay_ns: u32(0),
+        cs_setup_ns: u32(0),
+        cs_delay_hold_ns: u32(0),
+        cs_change_delay_inactive_ns: u32(0)
+    }
+}
+
+pub fn virtio_spi_req_zero() VirtioSpiReq {
+    << VirtioSpiReq{
+        head: virtio_spi_head_zero(),
+        has_tx: false,
+        has_rx: false,
+        result: VIRTIO_SPI_PARAM_ERR,
+        pad0: u8(0),
+        len: u16(0),
+        tx_buf: [64]u8{},
+        rx_buf: [64]u8{}
+    }
+}
+
+fn vspi_inst_init(inst $&VirtioSpiInstance, active bool, drv_id u16, bus_num u16, cs_max u16, vq_depth u16, features u32) {
+    inst.active = active
+    inst.cs_asserted = false
+    inst.active_cs = u8(0)
+    inst.in_flight_req = u8(0)
+    inst.drv_id = drv_id
+    inst.virtio_dev_id = VIRTIO_ID_SPI
+    inst.vq_depth = vq_depth
+    inst.pad0 = u16(0)
+    inst.features = features
+    inst.xfer_ok = u32(0)
+    inst.param_rejects = u32(0)
+    inst.trans_errors = u32(0)
+    inst.detach_rejects = u32(0)
+    inst.cfg.bus_num = bus_num
+    inst.cfg.chip_select_max_number = cs_max
+    if (features & VIRTIO_SPI_F_CS_TIMING) != u32(0) {
+        inst.cfg.cs_timing_setting_enable = u8(1)
+    } else {
+        inst.cfg.cs_timing_setting_enable = u8(0)
+    }
+    for r in 0:3 {
+        inst.cfg.reserved[r] = u8(0)
+    }
+    for si in 0:VIRTIO_SPI_MAX_SLAVES {
+        vspi_slave_init($&inst.slaves[si])
+    }
+}
+
+pub fn virtio_spi_table_init(tbl $&VirtioSpiTable) {
+    tbl.active_count = 0
+    for i in 0:VIRTIO_SPI_MAX_INSTANCES {
+        vspi_inst_init($&tbl.instances[i], false, u16(0), u16(0), u16(VIRTIO_SPI_MAX_SLAVES), u16(0), u32(0))
+    }
+}
+
+pub fn virtio_spi_register(tbl $&VirtioSpiTable, drv_id u16, bus_num u16, cs_max u16, vq_depth u16, features u32) int {
+    if drv_id == u16(0) || cs_max == u16(0) || int(cs_max) > VIRTIO_SPI_MAX_SLAVES || !vspi_valid_vq_depth(vq_depth) {
+        << -1
+    }
+    for k in 0:VIRTIO_SPI_MAX_INSTANCES {
+        if tbl.instances[k].active && (tbl.instances[k].drv_id == drv_id || tbl.instances[k].cfg.bus_num == bus_num) {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_SPI_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            vspi_inst_init($&tbl.instances[i], true, drv_id, bus_num, cs_max, vq_depth, features)
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_spi_attach_slave(tbl $&VirtioSpiTable, idx int, cs u8, max_freq_hz u32, mode_mask u32, jedec_mfr u8, jedec_type u8, jedec_cap u8) bool {
+    if idx < 0 || idx >= VIRTIO_SPI_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    csi := int(cs)
+    if csi < 0 || u16(csi) >= tbl.instances[idx].cfg.chip_select_max_number ||
+       max_freq_hz == u32(0) || mode_mask > VIRTIO_SPI_VALID_MODE_MASK {
+        << false
+    }
+    vspi_slave_init($&tbl.instances[idx].slaves[csi])
+    tbl.instances[idx].slaves[csi].attached = true
+    tbl.instances[idx].slaves[csi].jedec_mfr = jedec_mfr
+    tbl.instances[idx].slaves[csi].jedec_type = jedec_type
+    tbl.instances[idx].slaves[csi].jedec_cap = jedec_cap
+    tbl.instances[idx].slaves[csi].max_freq_hz = max_freq_hz
+    tbl.instances[idx].slaves[csi].mode_mask = mode_mask
+    // Pre-seed signature bytes "XuOS" at regs[0..3]
+    tbl.instances[idx].slaves[csi].regs[0] = u8(0x58)
+    tbl.instances[idx].slaves[csi].regs[1] = u8(0x75)
+    tbl.instances[idx].slaves[csi].regs[2] = u8(0x4f)
+    tbl.instances[idx].slaves[csi].regs[3] = u8(0x53)
+    << true
+}
+
+pub fn virtio_spi_transfer(tbl $&VirtioSpiTable, idx int, req $&VirtioSpiReq) u8 {
+    req.result = VIRTIO_SPI_PARAM_ERR
+    if idx < 0 || idx >= VIRTIO_SPI_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    csi := int(req.head.slave_id)
+    if csi < 0 || u16(csi) >= tbl.instances[idx].cfg.chip_select_max_number {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    nbytes := int(req.len)
+    if (!req.has_tx && !req.has_rx) || nbytes <= 0 || nbytes > 64 {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    $bpw := int(req.head.bits_per_word)
+    if bpw == 0 {
+        bpw = 8
+    }
+    if (bpw != 8 && bpw != 16 && bpw != 32) || (nbytes % (bpw / 8)) != 0 {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    if req.head.cs_change > u8(1) {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    feat := tbl.instances[idx].features
+    if !vspi_valid_nbits(req.head.tx_nbits, feat) || !vspi_valid_nbits(req.head.rx_nbits, feat) {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    if (!req.has_tx && req.head.tx_nbits > u8(1)) || (!req.has_rx && req.head.rx_nbits > u8(1)) {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    mode := req.head.mode
+    if mode > VIRTIO_SPI_VALID_MODE_MASK {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    is_loop := (mode & VIRTIO_SPI_MODE_LOOP) != u32(0)
+    if is_loop && (feat & VIRTIO_SPI_F_LOOP) == u32(0) {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    if tbl.instances[idx].cfg.cs_timing_setting_enable == u8(0) &&
+       (req.head.cs_setup_ns != u32(0) || req.head.cs_delay_hold_ns != u32(0) || req.head.cs_change_delay_inactive_ns != u32(0)) {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    if !tbl.instances[idx].slaves[csi].attached {
+        tbl.instances[idx].trans_errors = tbl.instances[idx].trans_errors + u32(1)
+        req.result = VIRTIO_SPI_TRANS_ERR
+        << VIRTIO_SPI_TRANS_ERR
+    }
+    if req.head.freq == u32(0) || req.head.freq > tbl.instances[idx].slaves[csi].max_freq_hz {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+    mode_non_loop := mode & (VIRTIO_SPI_VALID_MODE_MASK ^ VIRTIO_SPI_MODE_LOOP)
+    if (mode_non_loop & (VIRTIO_SPI_VALID_MODE_MASK ^ tbl.instances[idx].slaves[csi].mode_mask)) != u32(0) {
+        tbl.instances[idx].param_rejects = tbl.instances[idx].param_rejects + u32(1)
+        << VIRTIO_SPI_PARAM_ERR
+    }
+
+    lsb := (mode & VIRTIO_SPI_MODE_LSB_FIRST) != u32(0)
+    for z in 0:64 {
+        req.rx_buf[z] = u8(0)
+    }
+
+    if is_loop {
+        if req.has_rx {
+            for k in 0:nbytes {
+                $b := u8(0)
+                if req.has_tx {
+                    b = req.tx_buf[k]
+                }
+                if lsb {
+                    b = vspi_reverse_bits8(b)
+                }
+                req.rx_buf[k] = b
+            }
+        }
+    } else if req.has_tx && req.has_rx {
+        cmd := req.tx_buf[0]
+        if cmd == u8(0x9f) {
+            req.rx_buf[0] = u8(0x00)
+            if nbytes > 1 { req.rx_buf[1] = tbl.instances[idx].slaves[csi].jedec_mfr }
+            if nbytes > 2 { req.rx_buf[2] = tbl.instances[idx].slaves[csi].jedec_type }
+            if nbytes > 3 { req.rx_buf[3] = tbl.instances[idx].slaves[csi].jedec_cap }
+            for k in 4:nbytes {
+                req.rx_buf[k] = tbl.instances[idx].slaves[csi].regs[(k - 4) & 63]
+            }
+        } else if cmd == u8(0x02) && nbytes >= 3 {
+            base_reg := int(req.tx_buf[1]) & 63
+            for k in 2:nbytes {
+                tbl.instances[idx].slaves[csi].regs[(base_reg + k - 2) & 63] = req.tx_buf[k]
+            }
+            tbl.instances[idx].slaves[csi].reg_cursor = u8((base_reg + nbytes - 2) & 63)
+        } else if cmd == u8(0x03) && nbytes >= 2 {
+            base_reg := int(req.tx_buf[1]) & 63
+            for k in 2:nbytes {
+                $rb := tbl.instances[idx].slaves[csi].regs[(base_reg + k - 2) & 63]
+                if lsb { rb = vspi_reverse_bits8(rb) }
+                req.rx_buf[k] = rb
+            }
+            tbl.instances[idx].slaves[csi].reg_cursor = u8((base_reg + nbytes - 2) & 63)
+        } else {
+            cur := int(tbl.instances[idx].slaves[csi].reg_cursor) & 63
+            for k in 0:nbytes {
+                $rb := tbl.instances[idx].slaves[csi].regs[(cur + k) & 63]
+                if lsb { rb = vspi_reverse_bits8(rb) }
+                req.rx_buf[k] = rb
+            }
+        }
+    } else if req.has_tx {
+        cmd := req.tx_buf[0]
+        if cmd == u8(0x02) && nbytes >= 3 {
+            base_reg := int(req.tx_buf[1]) & 63
+            for k in 2:nbytes {
+                tbl.instances[idx].slaves[csi].regs[(base_reg + k - 2) & 63] = req.tx_buf[k]
+            }
+            tbl.instances[idx].slaves[csi].reg_cursor = u8((base_reg + nbytes - 2) & 63)
+        } else if cmd == u8(0x03) && nbytes >= 2 {
+            tbl.instances[idx].slaves[csi].reg_cursor = u8(int(req.tx_buf[1]) & 63)
+        } else if nbytes == 1 {
+            tbl.instances[idx].slaves[csi].reg_cursor = u8(int(cmd) & 63)
+        } else {
+            base_reg := int(cmd) & 63
+            for k in 1:nbytes {
+                tbl.instances[idx].slaves[csi].regs[(base_reg + k - 1) & 63] = req.tx_buf[k]
+            }
+            tbl.instances[idx].slaves[csi].reg_cursor = u8((base_reg + nbytes - 1) & 63)
+        }
+    } else {
+        cur := int(tbl.instances[idx].slaves[csi].reg_cursor) & 63
+        for k in 0:nbytes {
+            $rb := tbl.instances[idx].slaves[csi].regs[(cur + k) & 63]
+            if lsb { rb = vspi_reverse_bits8(rb) }
+            req.rx_buf[k] = rb
+        }
+        tbl.instances[idx].slaves[csi].reg_cursor = u8((cur + nbytes) & 63)
+    }
+
+    tbl.instances[idx].cs_asserted = req.head.cs_change == u8(0)
+    tbl.instances[idx].active_cs = req.head.slave_id
+    tbl.instances[idx].slaves[csi].xfer_count = tbl.instances[idx].slaves[csi].xfer_count + u32(1)
+    tbl.instances[idx].xfer_ok = tbl.instances[idx].xfer_ok + u32(1)
+    req.result = VIRTIO_SPI_TRANS_OK
+    << VIRTIO_SPI_TRANS_OK
+}
+
+pub fn virtio_spi_submit_pair(tbl $&VirtioSpiTable, idx int, seg0 $&VirtioSpiReq, seg1 $&VirtioSpiReq) u8 {
+    r0 := virtio_spi_transfer(tbl, idx, seg0)
+    if r0 != VIRTIO_SPI_TRANS_OK {
+        << r0
+    }
+    r1 := virtio_spi_transfer(tbl, idx, seg1)
+    if r1 == VIRTIO_SPI_TRANS_OK {
+        tbl.instances[idx].cs_asserted = false
+    }
+    << r1
+}
+
+pub fn virtio_spi_set_inflight(tbl $&VirtioSpiTable, idx int, inflight u8) bool {
+    if idx < 0 || idx >= VIRTIO_SPI_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if u16(inflight) > tbl.instances[idx].vq_depth {
+        << false
+    }
+    tbl.instances[idx].in_flight_req = inflight
+    << true
+}
+
+pub fn virtio_spi_detach(tbl $&VirtioSpiTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_SPI_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].in_flight_req != u8(0) {
+        tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].active = false
+    tbl.instances[idx].cs_asserted = false
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_spi() {
+    unsafe {
+        if !g_vspi_inited {
+            virtio_spi_table_init($&g_vspi_table)
+            g_vspi_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_spi_reset() {
+    unsafe {
+        virtio_spi_table_init($&g_vspi_table)
+        g_vspi_inited = true
+    }
+}
+
+pub fn global_virtio_spi_register(drv_id u16, bus_num u16, vq_depth u16, features u32) int {
+    ensure_global_virtio_spi()
+    $idx := -1
+    unsafe {
+        idx = virtio_spi_register($&g_vspi_table, drv_id, bus_num, u16(VIRTIO_SPI_MAX_SLAVES), vq_depth, features)
+    }
+    << idx
+}
+
+pub fn global_virtio_spi_seed_bus(idx int) bool {
+    ensure_global_virtio_spi()
+    $ok := false
+    unsafe {
+        if virtio_spi_attach_slave($&g_vspi_table, idx, u8(0), u32(50000000), u32(15), u8(0xef), u8(0x40), u8(0x18)) &&
+           virtio_spi_attach_slave($&g_vspi_table, idx, u8(1), u32(25000000), u32(15), u8(0xc2), u8(0x20), u8(0x17)) {
+            $req := virtio_spi_req_zero()
+            req.head.slave_id = u8(0)
+            req.head.bits_per_word = u8(8)
+            req.head.tx_nbits = u8(1)
+            req.head.rx_nbits = u8(1)
+            req.head.freq = u32(20000000)
+            req.has_tx = true
+            req.has_rx = true
+            req.len = u16(4)
+            req.tx_buf[0] = u8(0x9f)
+            if virtio_spi_transfer($&g_vspi_table, idx, $&req) == VIRTIO_SPI_TRANS_OK &&
+               req.rx_buf[1] == u8(0xef) && req.rx_buf[2] == u8(0x40) && req.rx_buf[3] == u8(0x18) {
+                ok = true
+            }
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_spi_active_instances() int {
+    ensure_global_virtio_spi()
+    $n := 0
+    unsafe {
+        n = g_vspi_table.active_count
+    }
+    << n
+}
+
+pub fn global_virtio_spi_total_xfers() u32 {
+    ensure_global_virtio_spi()
+    $tot := u32(0)
+    unsafe {
+        for i in 0:VIRTIO_SPI_MAX_INSTANCES {
+            if g_vspi_table.instances[i].active {
+                tot = tot + g_vspi_table.instances[i].xfer_ok
+            }
+        }
+    }
+    << tot
+}
+
+static $g_vspi_st VirtioSpiTable
+
+pub fn virtio_spi_self_test() bool {
+    $ok := false
+    unsafe {
+        virtio_spi_table_init($&g_vspi_st)
+        ok = virtio_spi_self_test_on($&g_vspi_st)
+    }
+    << ok
+}
+
+fn virtio_spi_self_test_on(tbl $&VirtioSpiTable) bool {
+    all_feat := VIRTIO_SPI_F_DUAL | VIRTIO_SPI_F_QUAD | VIRTIO_SPI_F_OCTAL | VIRTIO_SPI_F_CS_TIMING | VIRTIO_SPI_F_LOOP
+    basic_feat := VIRTIO_SPI_F_DUAL
+
+    // 1. Registration guards: zero drv_id, invalid cs_max, non-power-of-two vq_depth, duplicate bus_num/drv_id
+    if virtio_spi_register(tbl, u16(0), u16(0), u16(4), u16(64), all_feat) >= 0 ||
+       virtio_spi_register(tbl, u16(95), u16(0), u16(0), u16(64), all_feat) >= 0 ||
+       virtio_spi_register(tbl, u16(95), u16(0), u16(5), u16(64), all_feat) >= 0 ||
+       virtio_spi_register(tbl, u16(95), u16(0), u16(4), u16(24), all_feat) >= 0 {
+        << false
+    }
+    b0 := virtio_spi_register(tbl, u16(95), u16(0), u16(4), u16(64), all_feat)
+    b1 := virtio_spi_register(tbl, u16(96), u16(1), u16(2), u16(32), basic_feat)
+    if b0 != 0 || b1 != 1 ||
+       virtio_spi_register(tbl, u16(95), u16(2), u16(4), u16(32), all_feat) >= 0 ||
+       virtio_spi_register(tbl, u16(97), u16(0), u16(4), u16(32), all_feat) >= 0 {
+        << false
+    }
+
+    // 2. Attach JEDEC NOR Flash on spi0.0 (50 MHz, Modes 0..3 + CS_HIGH + LSB_FIRST) & spi1.0 (10 MHz, Mode 0 only)
+    if virtio_spi_attach_slave(tbl, b0, u8(4), u32(50000000), u32(15), u8(0xef), u8(0x40), u8(0x18)) ||
+       virtio_spi_attach_slave(tbl, b0, u8(0), u32(0), u32(15), u8(0xef), u8(0x40), u8(0x18)) ||
+       !virtio_spi_attach_slave(tbl, b0, u8(0), u32(50000000), u32(15), u8(0xef), u8(0x40), u8(0x18)) ||
+       !virtio_spi_attach_slave(tbl, b1, u8(0), u32(10000000), u32(0), u8(0xc2), u8(0x20), u8(0x17)) {
+        << false
+    }
+
+    // 3. Fail-closed VIRTIO_SPI_PARAM_ERR & VIRTIO_SPI_TRANS_ERR checks
+    $bad := virtio_spi_req_zero()
+    bad.has_tx = true
+    bad.len = u16(0)
+    if virtio_spi_transfer(tbl, b0, $&bad) != VIRTIO_SPI_PARAM_ERR {
+        << false
+    }
+    // Unaligned 16-bit word transfer (len = 3 not divisible by 2)
+    bad = virtio_spi_req_zero()
+    bad.has_tx = true
+    bad.len = u16(3)
+    bad.head.bits_per_word = u8(16)
+    if virtio_spi_transfer(tbl, b0, $&bad) != VIRTIO_SPI_PARAM_ERR {
+        << false
+    }
+    // Quad rx_nbits=4 on b1 (which only negotiated DUAL) -> PARAM_ERR
+    bad = virtio_spi_req_zero()
+    bad.has_rx = true
+    bad.len = u16(4)
+    bad.head.rx_nbits = u8(4)
+    bad.head.freq = u32(5000000)
+    if virtio_spi_transfer(tbl, b1, $&bad) != VIRTIO_SPI_PARAM_ERR {
+        << false
+    }
+    // Non-zero cs_setup_ns when cs_timing_setting_enable == 0 on b1 -> PARAM_ERR
+    bad = virtio_spi_req_zero()
+    bad.has_tx = true
+    bad.len = u16(2)
+    bad.head.freq = u32(5000000)
+    bad.head.cs_setup_ns = u32(50)
+    if virtio_spi_transfer(tbl, b1, $&bad) != VIRTIO_SPI_PARAM_ERR {
+        << false
+    }
+    // Unattached CS1 on b0 -> VIRTIO_SPI_TRANS_ERR
+    bad = virtio_spi_req_zero()
+    bad.has_tx = true
+    bad.len = u16(2)
+    bad.head.slave_id = u8(1)
+    if virtio_spi_transfer(tbl, b0, $&bad) != VIRTIO_SPI_TRANS_ERR {
+        << false
+    }
+
+    // 4. Full-duplex JEDEC RDID (0x9F) & Quad/Octal + CS timing multi-segment write/readback
+    $rdid := virtio_spi_req_zero()
+    rdid.has_tx = true
+    rdid.has_rx = true
+    rdid.len = u16(8)
+    rdid.head.mode = VIRTIO_SPI_CPHA | VIRTIO_SPI_CPOL
+    rdid.head.freq = u32(40000000)
+    rdid.head.cs_setup_ns = u32(20)
+    rdid.head.cs_delay_hold_ns = u32(20)
+    rdid.tx_buf[0] = u8(0x9f)
+    if virtio_spi_transfer(tbl, b0, $&rdid) != VIRTIO_SPI_TRANS_OK ||
+       rdid.rx_buf[1] != u8(0xef) || rdid.rx_buf[2] != u8(0x40) || rdid.rx_buf[3] != u8(0x18) ||
+       rdid.rx_buf[4] != u8(0x58) || rdid.rx_buf[7] != u8(0x53) {
+        << false
+    }
+
+    // 2-segment atomic pair: half-duplex Quad TX write [0x10: A5, 5A, 3C, C3] (cs_change=0) -> Octal RX read 4B!
+    $seg_w := virtio_spi_req_zero()
+    seg_w.has_tx = true
+    seg_w.len = u16(6)
+    seg_w.head.tx_nbits = u8(4)
+    seg_w.head.freq = u32(25000000)
+    seg_w.tx_buf[0] = u8(0x02)
+    seg_w.tx_buf[1] = u8(0x10)
+    seg_w.tx_buf[2] = u8(0xa5)
+    seg_w.tx_buf[3] = u8(0x5a)
+    seg_w.tx_buf[4] = u8(0x3c)
+    seg_w.tx_buf[5] = u8(0xc3)
+    if virtio_spi_transfer(tbl, b0, $&seg_w) != VIRTIO_SPI_TRANS_OK {
+        << false
+    }
+
+    $seg_addr := virtio_spi_req_zero()
+    seg_addr.has_tx = true
+    seg_addr.len = u16(2)
+    seg_addr.head.cs_change = u8(0)
+    seg_addr.head.freq = u32(25000000)
+    seg_addr.tx_buf[0] = u8(0x03)
+    seg_addr.tx_buf[1] = u8(0x10)
+
+    $seg_r := virtio_spi_req_zero()
+    seg_r.has_rx = true
+    seg_r.len = u16(4)
+    seg_r.head.bits_per_word = u8(32)
+    seg_r.head.rx_nbits = u8(8)
+    seg_r.head.cs_change = u8(1)
+    seg_r.head.freq = u32(25000000)
+    if virtio_spi_submit_pair(tbl, b0, $&seg_addr, $&seg_r) != VIRTIO_SPI_TRANS_OK ||
+       seg_r.rx_buf[0] != u8(0xa5) || seg_r.rx_buf[1] != u8(0x5a) ||
+       seg_r.rx_buf[2] != u8(0x3c) || seg_r.rx_buf[3] != u8(0xc3) {
+        << false
+    }
+
+    // 5. Hardware LOOP + LSB_FIRST bit-order reversal verification (0x81 -> 0x81, 0xB2 = 1011_0010 -> 0100_1101 = 0x4D)
+    $lp := virtio_spi_req_zero()
+    lp.has_tx = true
+    lp.has_rx = true
+    lp.len = u16(2)
+    lp.head.bits_per_word = u8(16)
+    lp.head.mode = VIRTIO_SPI_MODE_LOOP | VIRTIO_SPI_MODE_LSB_FIRST
+    lp.head.freq = u32(20000000)
+    lp.tx_buf[0] = u8(0xb2)
+    lp.tx_buf[1] = u8(0x81)
+    if virtio_spi_transfer(tbl, b0, $&lp) != VIRTIO_SPI_TRANS_OK ||
+       lp.rx_buf[0] != u8(0x4d) || lp.rx_buf[1] != u8(0x81) {
+        << false
+    }
+
+    // 6. Hot-detach inflight guard
+    if !virtio_spi_set_inflight(tbl, b0, u8(2)) ||
+       virtio_spi_detach(tbl, b0) ||
+       tbl.instances[b0].detach_rejects != u32(1) ||
+       !virtio_spi_set_inflight(tbl, b0, u8(0)) ||
+       !virtio_spi_detach(tbl, b0) ||
+       tbl.active_count != 1 {
+        << false
+    }
+    << true
+}

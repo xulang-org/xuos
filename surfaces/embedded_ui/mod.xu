@@ -1,0 +1,956 @@
+@xuos/surfaces/embedded_ui
+$freestanding
+
+// Independent Embedded UI Surface Layer (`#xuos/surfaces/embedded_ui`).
+// Zero-heap strip-DMA presenter & hardware key/rotary/single-touch HUD
+// engineered for ESP32-P4 MIPI-DSI Lattice, RV32, and Cortex-M4 SPI/RGB panels.
+// Zero dependency on Mobile, Desktop, or Server UI modules.
+
+pub const EMB_PIX_RGB565 = u8(1)
+pub const EMB_PIX_ARGB8888 = u8(2)
+
+pub const EMB_KEY_NEXT = u8(1)
+pub const EMB_KEY_PREV = u8(2)
+pub const EMB_KEY_SELECT = u8(3)
+pub const EMB_KEY_BACK = u8(4)
+
+pub struct EmbeddedHudSlot {
+    pub id u16
+    pub x u16
+    pub y u16
+    pub w u16
+    pub h u16
+    pub value i32
+}
+
+pub struct EmbeddedPanelState {
+    pub width u16
+    pub height u16
+    pub strip_h u16
+    pub strip_count u16
+    pub pixel_fmt u8
+    pub backlight_pwm u8
+    pub focus_idx u8
+    pub slot_count u8
+    pub dirty_strip_mask u32
+    pub flushed_strips u32
+    pub active_slot_id u16
+    pub slots [8]EmbeddedHudSlot
+}
+
+fn strip_index_of(y int, sh int) int {
+    if sh == 32 { << y >> 5 }
+    if sh == 16 { << y >> 4 }
+    $idx := 0
+    $acc := sh
+    while acc <= y && idx < 31 {
+        acc += sh
+        idx += 1
+    }
+    << idx
+}
+
+pub fn init_panel(width u16, height u16, strip_h u16, pixel_fmt u8) EmbeddedPanelState {
+    $sh := strip_h
+    if sh == u16(0) {
+        sh = u16(32)
+    }
+    $sc := u16(1)
+    if height > u16(0) {
+        sc = u16(strip_index_of(int(height) - 1, int(sh)) + 1)
+    }
+    if sc > u16(32) {
+        sc = u16(32)
+    }
+    $mask := u32(0)
+    for i in 0:int(sc) {
+        mask = mask | (u32(1) << u32(i))
+    }
+    << EmbeddedPanelState{
+        width: width,
+        height: height,
+        strip_h: sh,
+        strip_count: sc,
+        pixel_fmt: pixel_fmt,
+        backlight_pwm: u8(220),
+        focus_idx: u8(0),
+        slot_count: u8(0),
+        dirty_strip_mask: mask,
+        flushed_strips: u32(0),
+        active_slot_id: u16(0),
+        slots: [8]EmbeddedHudSlot{}
+    }
+}
+
+pub fn strip_pingpong_bytes(st &EmbeddedPanelState) u32 {
+    $bpp := u32(2)
+    if st.pixel_fmt == EMB_PIX_ARGB8888 {
+        bpp = u32(4)
+    }
+    << u32(st.width) * u32(st.strip_h) * bpp * u32(2)
+}
+
+pub fn add_hud_slot(st $&EmbeddedPanelState, id u16, x u16, y u16, w u16, h u16, initial i32) bool {
+    idx := int(st.slot_count)
+    if idx < 0 || idx >= 8 {
+        << false
+    }
+    st.slots[idx] = EmbeddedHudSlot{id: id, x: x, y: y, w: w, h: h, value: initial}
+    st.slot_count = u8(idx + 1)
+    invalidate_rect(st, x, y, w, h)
+    << true
+}
+
+pub fn invalidate_rect(st $&EmbeddedPanelState, x u16, y u16, w u16, h u16) {
+    _ := x
+    sh := st.strip_h
+    if w == u16(0) || h == u16(0) || y >= st.height || sh == u16(0) {
+        <<
+    }
+    $y_end := y + h
+    if y_end > st.height {
+        y_end = st.height
+    }
+    first := strip_index_of(int(y), int(sh))
+    $last := strip_index_of(int(y_end - u16(1)), int(sh))
+    if last >= int(st.strip_count) {
+        last = int(st.strip_count) - 1
+    }
+    $s := first
+    while s <= last {
+        st.dirty_strip_mask = st.dirty_strip_mask | (u32(1) << u32(s))
+        s += 1
+    }
+}
+
+pub fn pop_next_dirty_strip(st $&EmbeddedPanelState, out_y $&u16, out_h $&u16) bool {
+    if st.dirty_strip_mask == u32(0) {
+        *out_y = u16(0)
+        *out_h = u16(0)
+        << false
+    }
+    for i in 0:int(st.strip_count) {
+        bit := u32(1) << u32(i)
+        if (st.dirty_strip_mask & bit) != u32(0) {
+            st.dirty_strip_mask = st.dirty_strip_mask & (bit ^ u32(0xFFFFFFFF))
+            y0 := u16(i) * st.strip_h
+            $h0 := st.strip_h
+            if y0 + h0 > st.height {
+                h0 = st.height - y0
+            }
+            *out_y = y0
+            *out_h = h0
+            st.flushed_strips += u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn handle_hw_key(st $&EmbeddedPanelState, key u8, rotary_delta int) u16 {
+    n := int(st.slot_count)
+    if n <= 0 {
+        << u16(0)
+    }
+    $cur := int(st.focus_idx)
+    if key == EMB_KEY_NEXT || rotary_delta > 0 {
+        cur += 1
+        if cur >= n { cur = 0 }
+    } else if key == EMB_KEY_PREV || rotary_delta < 0 {
+        cur -= 1
+        if cur < 0 { cur = n - 1 }
+    } else if key == EMB_KEY_SELECT {
+        st.active_slot_id = st.slots[cur].id
+    }
+    if cur != int(st.focus_idx) {
+        old := int(st.focus_idx)
+        invalidate_rect(st, st.slots[old].x, st.slots[old].y, st.slots[old].w, st.slots[old].h)
+        st.focus_idx = u8(cur)
+        invalidate_rect(st, st.slots[cur].x, st.slots[cur].y, st.slots[cur].w, st.slots[cur].h)
+    }
+    << st.slots[cur].id
+}
+
+fn emb_u32_div(num u32, den u32) u32 {
+    if den == u32(0) {
+        << u32(0)
+    }
+    $q := u32(0)
+    $r := u32(0)
+    $bit := 31
+    while bit >= 0 {
+        r = (r << u32(1)) | ((num >> u32(bit)) & u32(1))
+        if r >= den {
+            r = r - den
+            q = q | (u32(1) << u32(bit))
+        }
+        bit -= 1
+    }
+    << q
+}
+
+pub fn scene_handle_input(st $&EmbeddedPanelState, rotary_delta int, key_code u8, a11y_cycle bool) u16 {
+    if st.slot_count == u8(0) {
+        << u16(0)
+    }
+    if a11y_cycle {
+        old := int(st.focus_idx)
+        $nxt := old + 1
+        if nxt >= int(st.slot_count) {
+            nxt = 0
+        }
+        if nxt != old {
+            invalidate_rect(st, st.slots[old].x, st.slots[old].y, st.slots[old].w, st.slots[old].h)
+            st.focus_idx = u8(nxt)
+            invalidate_rect(st, st.slots[nxt].x, st.slots[nxt].y, st.slots[nxt].w, st.slots[nxt].h)
+        }
+        << st.slots[nxt].id
+    }
+    << handle_hw_key(st, key_code, rotary_delta)
+}
+
+pub fn export_handoff_state(st &EmbeddedPanelState, out_focus $&u8, out_slot_id $&u16, out_scroll_permille $&u16) {
+    *out_focus = st.focus_idx
+    *out_slot_id = st.active_slot_id
+    if st.strip_count <= u16(1) || int(st.focus_idx) >= int(st.slot_count) {
+        *out_scroll_permille = u16(0)
+        <<
+    }
+    fy := u32(st.slots[int(st.focus_idx)].y)
+    if st.height == u16(0) {
+        *out_scroll_permille = u16(0)
+    } else {
+        $pm := emb_u32_div(fy * u32(1000), u32(st.height))
+        if pm > u32(1000) { pm = u32(1000) }
+        *out_scroll_permille = u16(pm)
+    }
+}
+
+pub fn import_handoff_state(st $&EmbeddedPanelState, focus_idx u8, slot_id u16, scroll_permille u16) bool {
+    _ := scroll_permille
+    if st.slot_count == u8(0) {
+        st.active_slot_id = slot_id
+        << true
+    }
+    $target := int(focus_idx)
+    for i in 0:int(st.slot_count) {
+        if st.slots[i].id == slot_id {
+            target = i
+            <-
+        }
+    }
+    if target < 0 || target >= int(st.slot_count) {
+        target = int(st.slot_count) - 1
+    }
+    st.focus_idx = u8(target)
+    st.active_slot_id = st.slots[target].id
+    invalidate_rect(st, st.slots[target].x, st.slots[target].y, st.slots[target].w, st.slots[target].h)
+    << true
+}
+
+pub fn self_test() bool {
+    $st := init_panel(u16(480), u16(320), u16(32), EMB_PIX_RGB565)
+    if st.strip_count != u16(10) || strip_pingpong_bytes(&st) != u32(61440) {
+        << false
+    }
+    $sy := u16(0)
+    $sh := u16(0)
+    $initial_flushed := 0
+    while pop_next_dirty_strip($&st, $&sy, $&sh) {
+        initial_flushed += 1
+    }
+    if initial_flushed != 10 || st.dirty_strip_mask != u32(0) {
+        << false
+    }
+    if !add_hud_slot($&st, u16(101), u16(8), u16(4), u16(120), u16(24), i32(25)) {
+        << false
+    }
+    if !add_hud_slot($&st, u16(102), u16(8), u16(100), u16(120), u16(24), i32(80)) {
+        << false
+    }
+    while pop_next_dirty_strip($&st, $&sy, $&sh) {}
+    focused := handle_hw_key($&st, u8(0), 1)
+    if focused != u16(102) || st.dirty_strip_mask != (u32(1) | (u32(1) << u32(3))) {
+        << false
+    }
+    _ := handle_hw_key($&st, EMB_KEY_SELECT, 0)
+    if st.active_slot_id != u16(102) {
+        << false
+    }
+    $hf := u8(0)
+    $hid := u16(0)
+    $hpm := u16(0)
+    export_handoff_state(&st, $&hf, $&hid, $&hpm)
+    if hf != u8(1) || hid != u16(102) || hpm != u16(312) {
+        << false
+    }
+    $st2 := init_panel(u16(320), u16(240), u16(32), EMB_PIX_RGB565)
+    _ := add_hud_slot($&st2, u16(101), u16(4), u16(4), u16(96), u16(20), i32(25))
+    _ := add_hud_slot($&st2, u16(102), u16(4), u16(72), u16(96), u16(20), i32(80))
+    if !import_handoff_state($&st2, hf, hid, hpm) || st2.active_slot_id != u16(102) || st2.focus_idx != u8(1) {
+        << false
+    }
+    if scene_handle_input($&st2, 0, u8(0), true) != u16(101) || st2.focus_idx != u8(0) {
+        << false
+    }
+    while pop_next_dirty_strip($&st2, $&sy, $&sh) {}
+    $imy := u16(0)
+    $imh := u16(0)
+    if scene_step_frame_ime($&st2, u32(8000), u8(6), $&imy, $&imh) {
+        << false
+    }
+    if !scene_step_frame_ime($&st2, u32(17000), u8(0), $&imy, $&imh) || imh != u16(32) {
+        << false
+    }
+    while pop_next_dirty_strip($&st2, $&sy, $&sh) {}
+    if scene_apply_telemetry_share($&st2, u16(999), i32(42)) ||
+       !scene_apply_telemetry_share($&st2, u16(102), i32(365)) ||
+       st2.slots[1].value != i32(365) || st2.dirty_strip_mask == u32(0) {
+        << false
+    }
+    while pop_next_dirty_strip($&st2, $&sy, $&sh) {}
+    $pwm_cap := u8(0)
+    if scene_apply_theme_tokens($&st2, u8(0), false, $&pwm_cap) ||
+       !scene_apply_theme_tokens($&st2, u8(2), true, $&pwm_cap) ||
+       pwm_cap != u8(160) || st2.backlight_pwm != u8(160) {
+        << false
+    }
+    while pop_next_dirty_strip($&st2, $&sy, $&sh) {}
+    if scene_announce_a11y_alert($&st2, u16(999), i32(99), true) ||
+       !scene_announce_a11y_alert($&st2, u16(102), i32(911), true) ||
+       st2.active_slot_id != u16(102) || st2.slots[1].value != i32(911) ||
+       st2.backlight_pwm != u8(255) || st2.dirty_strip_mask == u32(0) {
+        << false
+    }
+    if scene_select_psr_refresh_hz(&st2, u16(8)) != u16(60) {
+        << false
+    }
+    while pop_next_dirty_strip($&st2, $&sy, $&sh) {}
+    if scene_select_psr_refresh_hz(&st2, u16(1)) != u16(30) ||
+       scene_select_psr_refresh_hz(&st2, u16(6)) != u16(1) {
+        << false
+    }
+    $gq8 := u16(0)
+    if scene_bind_lut_overlay($&st2, u16(999), u16(1500), $&gq8) ||
+       !scene_bind_lut_overlay($&st2, u16(101), u16(1500), $&gq8) ||
+       gq8 != u16(208) || st2.backlight_pwm != u8(255) || st2.dirty_strip_mask == u32(0) {
+        << false
+    }
+    $pwm_d := u8(0)
+    if !scene_drive_pwm_haptic_and_blank($&st2, u8(65), false, $&pwm_d) || pwm_d != u8(65) ||
+       scene_drive_pwm_haptic_and_blank($&st2, u8(80), true, $&pwm_d) || pwm_d != u8(0) || st2.backlight_pwm != u8(0) {
+        << false
+    }
+    st2.backlight_pwm = u8(200)
+    invalidate_rect($&st2, u16(0), u16(0), u16(320), u16(128))
+    $bgm_q8 := u16(0)
+    rem_mask := scene_duck_alarm_audio_and_cull_strips($&st2, true, u16(32), u16(64), $&bgm_q8)
+    if bgm_q8 != u16(64) || rem_mask != (u32(1) | (u32(1) << u32(3))) {
+        << false
+    }
+    $cx := u16(0)
+    $cy := u16(0)
+    if !scene_move_crosshair_and_clamp_clip($&st2, i32(450), i32(70), u32(512), $&cx, $&cy) ||
+       cx != u16(319) || cy != u16(70) ||
+       scene_move_crosshair_and_clamp_clip($&st2, i32(10), i32(10), u32(2048), $&cx, $&cy) {
+        << false
+    }
+    $gs_slot := u16(0)
+    $gs_page := u8(0)
+    if scene_route_touch_swipe_and_ime_page($&st2, i32(40), i32(0), u8(40), false, u8(9), i32(1), $&gs_slot, $&gs_page) ||
+       !scene_route_touch_swipe_and_ime_page($&st2, i32(40), i32(0), u8(12), false, u8(9), i32(2), $&gs_slot, $&gs_page) ||
+       gs_slot == u16(0) || gs_page != u8(2) ||
+       !scene_route_touch_swipe_and_ime_page($&st2, i32(0), i32(0), u8(10), true, u8(9), i32(1), $&gs_slot, $&gs_page) ||
+       gs_page != u8(0) {
+        << false
+    }
+    $epx := u16(0)
+    $epy := u16(0)
+    if scene_dock_alert_pip_and_drop_tag($&st2, u16(120), u16(72), true, u16(102), u32(4096), $&epx, $&epy) ||
+       !scene_dock_alert_pip_and_drop_tag($&st2, u16(120), u16(72), true, u16(102), u32(256), $&epx, $&epy) ||
+       st2.slots[1].value != i32(256) || epx != u16(192) || epy != u16(160) {
+        << false
+    }
+    $ebh := u16(0)
+    $elw := u16(0)
+    if scene_post_alarm_toast_and_split_strip($&st2, u8(2), true, u16(500), u16(4), $&ebh, $&elw) ||
+       !scene_post_alarm_toast_and_split_strip($&st2, u8(4), true, u16(510), u16(4), $&ebh, $&elw) ||
+       ebh != u16(24) || elw != u16(158) {
+        << false
+    }
+    $esw := u16(0)
+    $esh := u16(0)
+    if scene_bind_hw_chord_and_safe_hud($&st2, u8(1), false, true, u16(16), u16(12), $&esw, $&esh) ||
+       !scene_bind_hw_chord_and_safe_hud($&st2, u8(3), true, true, u16(16), u16(12), $&esw, $&esh) ||
+       esw != u16(304) || esh != u16(212) {
+        << false
+    }
+    $ef_id := u16(0)
+    $etx := u16(0)
+    $ety := u16(0)
+    if scene_step_rotary_focus_and_hud_callout($&st2, 1, u32(120), u16(96), u16(24), $&ef_id, $&etx, $&ety) ||
+       !scene_step_rotary_focus_and_hud_callout($&st2, 1, u32(450), u16(96), u16(24), $&ef_id, $&etx, $&ety) ||
+       ef_id == u16(0) || etx > (st2.width - u16(96)) {
+        << false
+    }
+    $es_pos := i32(0)
+    $eqx := u16(0)
+    $eqy := u16(0)
+    if scene_step_rotary_detent_scroll_and_quick_menu($&st2, 0, i32(20), i32(100), u8(5), u16(88), u16(48), $&es_pos, $&eqx, $&eqy) ||
+       !scene_step_rotary_detent_scroll_and_quick_menu($&st2, 3, i32(80), i32(120), u8(4), u16(88), u16(48), $&es_pos, $&eqx, $&eqy) ||
+       es_pos != i32(120) || eqx > (st2.width - u16(88)) {
+        << false
+    }
+    $esel_idx := u8(0)
+    $epop_x := u16(0)
+    $epop_y := u16(0)
+    if scene_open_quick_cmd_filter_and_badge_popover($&st2, u8(5), u8(1), u16(280), u16(200), u16(120), u16(56), $&esel_idx, $&epop_x, $&epop_y) ||
+       !scene_open_quick_cmd_filter_and_badge_popover($&st2, u8(3), u8(1), u16(280), u16(200), u16(120), u16(56), $&esel_idx, $&epop_x, $&epop_y) ||
+       esel_idx != u8(1) || epop_x != u16(196) || epop_y != u16(140) {
+        << false
+    }
+    $efirst := u32(0)
+    $evis := u8(0)
+    $eax := u16(0)
+    $eay := u16(0)
+    if scene_virtual_strip_list_and_alert_modal($&st2, u32(5000), u32(240), u8(10), u16(200), u16(96), $&efirst, $&evis, $&eax, $&eay) ||
+       !scene_virtual_strip_list_and_alert_modal($&st2, u32(5000), u32(240), u8(8), u16(200), u16(96), $&efirst, $&evis, $&eax, $&eay) ||
+       efirst != u32(10) || evis != u8(8) || eax != u16(60) || eay != u16(72) {
+        << false
+    }
+    $et_cur := u8(0)
+    $et_ind := u16(0)
+    $et_ell := false
+    if scene_compact_tree_and_breadcrumb_hud($&st2, u8(0), u8(0), i8(1), u8(2), u8(4), $&et_cur, $&et_ind, $&et_ell) ||
+       !scene_compact_tree_and_breadcrumb_hud($&st2, u8(5), u8(4), i8(1), u8(3), u8(5), $&et_cur, $&et_ind, $&et_ell) ||
+       et_cur != u8(0) || et_ind != u16(24) || !et_ell {
+        << false
+    }
+    $ep_val := i32(0)
+    $ep_dirty := false
+    $esb_vis := u8(0)
+    if scene_rotary_inspector_and_hud_statusbar($&st2, i32(10), i32(0), i32(100), i8(1), i32(5), true, u8(4), u16(90), $&ep_val, $&ep_dirty, $&esb_vis) ||
+       !scene_rotary_inspector_and_hud_statusbar($&st2, i32(50), i32(0), i32(100), i8(3), i32(5), false, u8(4), u16(90), $&ep_val, $&ep_dirty, $&esb_vis) ||
+       ep_val != i32(65) || !ep_dirty || esb_vis != u8(3) {
+        << false
+    }
+    $eg_row := u8(0)
+    $eg_sw := u16(0)
+    $eg_ch := u16(0)
+    if scene_rotary_datagrid_and_split_dock($&st2, u8(8), u8(7), i8(2), u16(80), u16(160), u16(120), $&eg_row, $&eg_sw, $&eg_ch) ||
+       !scene_rotary_datagrid_and_split_dock($&st2, u8(8), u8(7), i8(2), u16(80), u16(60), u16(120), $&eg_row, $&eg_sw, $&eg_ch) ||
+       eg_row != u8(1) || eg_sw != u16(240) || eg_ch != u16(180) {
+        << false
+    }
+    $etl_ms := u32(0)
+    $ecp_pg := u8(0)
+    if scene_rotary_timeline_and_carousel_card($&st2, u32(0), u32(500), i8(1), u32(50), u8(5), u8(4), $&etl_ms, $&ecp_pg) ||
+       !scene_rotary_timeline_and_carousel_card($&st2, u32(1000), u32(950), i8(2), u32(50), u8(5), u8(4), $&etl_ms, $&ecp_pg) ||
+       etl_ms != u32(50) || ecp_pg != u8(1) {
+        << false
+    }
+    $ekb_col := u8(0)
+    $egm_deg := u16(0)
+    << !scene_rotary_kanban_column_and_gauge_arc($&st2, u8(5), u8(1), i8(1), u16(500), $&ekb_col, $&egm_deg) &&
+       scene_rotary_kanban_column_and_gauge_arc($&st2, u8(4), u8(3), i8(2), u16(600), $&ekb_col, $&egm_deg) &&
+       ekb_col == u8(1) && egm_deg == u16(162)
+}
+
+pub fn scene_step_frame_ime(st $&EmbeddedPanelState, elapsed_us u32, utf8_badge_len u8, out_strip_y $&u16, out_strip_h $&u16) bool {
+    if utf8_badge_len > u8(0) && st.slot_count > u8(0) {
+        $f := int(st.focus_idx)
+        if f < 0 || f >= int(st.slot_count) { f = 0 }
+        st.slots[f].value = st.slots[f].value + i32(utf8_badge_len)
+        invalidate_rect(st, st.slots[f].x, st.slots[f].y, st.slots[f].w, st.slots[f].h)
+    }
+    if elapsed_us < u32(16666) {
+        *out_strip_y = u16(0)
+        *out_strip_h = u16(0)
+        << false
+    }
+    << pop_next_dirty_strip(st, out_strip_y, out_strip_h)
+}
+
+pub fn scene_apply_telemetry_share(st $&EmbeddedPanelState, target_slot_id u16, metric_val i32) bool {
+    if target_slot_id == u16(0) || st.slot_count == u8(0) {
+        << false
+    }
+    for i in 0:int(st.slot_count) {
+        if st.slots[i].id == target_slot_id {
+            st.slots[i].value = metric_val
+            invalidate_rect(st, st.slots[i].x, st.slots[i].y, st.slots[i].w, st.slots[i].h)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn scene_apply_theme_tokens(st $&EmbeddedPanelState, polarity u8, reduce_motion bool, out_pwm_cap $&u8) bool {
+    if polarity < u8(1) || polarity > u8(3) {
+        *out_pwm_cap = st.backlight_pwm
+        << false
+    }
+    $cap := u8(220)
+    if polarity == u8(2) {
+        cap = u8(160)
+    } else if polarity == u8(3) {
+        cap = u8(255)
+    }
+    if reduce_motion {
+        st.backlight_pwm = cap
+    } else {
+        st.backlight_pwm = u8((u16(st.backlight_pwm) + u16(cap)) >> u16(1))
+        if polarity == u8(3) {
+            st.backlight_pwm = u8(255)
+        }
+    }
+    *out_pwm_cap = cap
+    for i in 0:int(st.slot_count) {
+        invalidate_rect(st, st.slots[i].x, st.slots[i].y, st.slots[i].w, st.slots[i].h)
+    }
+    << true
+}
+
+pub fn scene_announce_a11y_alert(st $&EmbeddedPanelState, slot_id u16, alert_val i32, urgent bool) bool {
+    if slot_id == u16(0) || st.slot_count == u8(0) {
+        << false
+    }
+    for i in 0:int(st.slot_count) {
+        if st.slots[i].id == slot_id {
+            st.focus_idx = u8(i)
+            st.active_slot_id = slot_id
+            st.slots[i].value = alert_val
+            if urgent {
+                st.backlight_pwm = u8(255)
+            }
+            invalidate_rect(st, st.slots[i].x, st.slots[i].y, st.slots[i].w, st.slots[i].h)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn scene_select_psr_refresh_hz(st &EmbeddedPanelState, idle_ticks u16) u16 {
+    if st.backlight_pwm == u8(0) {
+        << u16(0)
+    }
+    if st.dirty_strip_mask != u32(0) {
+        << u16(60)
+    }
+    if idle_ticks >= u16(4) {
+        << u16(1)
+    }
+    << u16(30)
+}
+
+pub fn scene_bind_lut_overlay(st $&EmbeddedPanelState, slot_id u16, ambient_lux u16, out_gamma_q8 $&u16) bool {
+    *out_gamma_q8 = u16(256)
+    if slot_id == u16(0) || st.slot_count == u8(0) {
+        << false
+    }
+    for i in 0:int(st.slot_count) {
+        if st.slots[i].id == slot_id {
+            if ambient_lux >= u16(1000) {
+                *out_gamma_q8 = u16(208)
+                st.backlight_pwm = u8(255)
+            } else if ambient_lux <= u16(20) {
+                *out_gamma_q8 = u16(288)
+                st.backlight_pwm = u8(96)
+            } else {
+                *out_gamma_q8 = u16(256)
+                st.backlight_pwm = u8(200)
+            }
+            invalidate_rect(st, st.slots[i].x, st.slots[i].y, st.slots[i].w, st.slots[i].h)
+            << true
+        }
+    }
+    << false
+}
+
+// v0.39.0: Embedded PWM piezo/LRA tactile buzzer drive & fail-closed protected-scanout strip blanking.
+pub fn scene_drive_pwm_haptic_and_blank(st $&EmbeddedPanelState, duty_pct u8, protect_capture_attempt bool, out_pwm_duty $&u8) bool {
+    *out_pwm_duty = u8(0)
+    if protect_capture_attempt {
+        st.backlight_pwm = u8(0)
+        st.dirty_strip_mask = u32(0)
+        << false
+    }
+    if st.backlight_pwm == u8(0) || st.slot_count == u8(0) {
+        << false
+    }
+    $d := duty_pct
+    if d > u8(100) {
+        d = u8(100)
+    }
+    *out_pwm_duty = d
+    << true
+}
+
+// v0.40.0: Embedded alarm chime Q8 audio ducking & strip-DMA occlusion culling behind opaque modal HUD overlays.
+pub fn scene_duck_alarm_audio_and_cull_strips(st $&EmbeddedPanelState, alarm_active bool, modal_y u16, modal_h u16, out_bgm_gain_q8 $&u16) u32 {
+    if st.backlight_pwm == u8(0) {
+        *out_bgm_gain_q8 = u16(0)
+    } else if alarm_active {
+        *out_bgm_gain_q8 = u16(64)
+    } else {
+        *out_bgm_gain_q8 = u16(256)
+    }
+    if modal_h > u16(0) && st.strip_h > u16(0) {
+        m_end := modal_y + modal_h
+        for i in 0:int(st.strip_count) {
+            sy0 := u16(i) * st.strip_h
+            sy1 := sy0 + st.strip_h
+            if sy0 >= modal_y && sy1 <= m_end {
+                bit := u32(1) << u32(i)
+                st.dirty_strip_mask = st.dirty_strip_mask & (bit ^ u32(0xFFFFFFFF))
+            }
+        }
+    }
+    << st.dirty_strip_mask
+}
+
+// v0.41.0: Embedded reticle cursor clamping, strip invalidation & 1 KiB fixed pasteboard quota enforcement.
+pub fn scene_move_crosshair_and_clamp_clip(st $&EmbeddedPanelState, target_x i32, target_y i32, clip_bytes u32, out_cx $&u16, out_cy $&u16) bool {
+    *out_cx = u16(0)
+    *out_cy = u16(0)
+    if st.backlight_pwm == u8(0) || st.width == u16(0) || st.height == u16(0) || clip_bytes > u32(1024) {
+        << false
+    }
+    $x := target_x
+    if x < i32(0) { x = i32(0) }
+    if x >= i32(st.width) { x = i32(st.width) - i32(1) }
+    $y := target_y
+    if y < i32(0) { y = i32(0) }
+    if y >= i32(st.height) { y = i32(st.height) - i32(1) }
+    *out_cx = u16(x)
+    *out_cy = u16(y)
+    invalidate_rect(st, u16(x), u16(y), u16(1), u16(1))
+    << true
+}
+
+// v0.42.0: Embedded capacitive swipe focus routing with palm-radius guard & 4-per-page compact IME candidate paging (password suppressed).
+pub fn scene_route_touch_swipe_and_ime_page(st $&EmbeddedPanelState, dx i32, dy i32, contact_radius_px u8, password_mode bool, cand_total u8, page_step i32, out_slot_id $&u16, out_cand_page $&u8) bool {
+    *out_slot_id = u16(0)
+    *out_cand_page = u8(0)
+    if st.backlight_pwm == u8(0) || st.slot_count == u8(0) || contact_radius_px > u8(28) {
+        << false
+    }
+    $adx := dx
+    if adx < i32(0) { adx = i32(0) - adx }
+    $ady := dy
+    if ady < i32(0) { ady = i32(0) - ady }
+    if adx >= i32(24) || ady >= i32(24) {
+        $step := 1
+        if (adx >= ady && dx < i32(0)) || (ady > adx && dy < i32(0)) {
+            step = -1
+        }
+        *out_slot_id = handle_hw_key(st, u8(0), step)
+    } else {
+        *out_slot_id = st.active_slot_id
+    }
+    if !password_mode && cand_total > u8(0) {
+        max_page := (int(cand_total) - 1) / 4
+        $pg := int(page_step)
+        if pg < 0 { pg = 0 }
+        if pg > max_page { pg = max_page }
+        *out_cand_page = u8(pg)
+    }
+    << true
+}
+
+// v0.43.0: Embedded corner alert PiP inset & bounded 512B tag drop onto HUD slot.
+pub fn scene_dock_alert_pip_and_drop_tag(st $&EmbeddedPanelState, pip_w u16, pip_h u16, bottom_right bool, drop_slot_id u16, payload_bytes u32, out_pip_x $&u16, out_pip_y $&u16) bool {
+    *out_pip_x = u16(0)
+    *out_pip_y = u16(0)
+    if st.backlight_pwm == u8(0) || pip_w == u16(0) || pip_h == u16(0) ||
+       pip_w > (st.width / u16(2)) || pip_h > (st.height / u16(2)) ||
+       payload_bytes == u32(0) || payload_bytes > u32(512) {
+        << false
+    }
+    if !scene_apply_telemetry_share(st, drop_slot_id, i32(payload_bytes)) {
+        << false
+    }
+    $px := u16(8)
+    $py := u16(8)
+    if bottom_right {
+        px = st.width - pip_w - u16(8)
+        py = st.height - pip_h - u16(8)
+    }
+    *out_pip_x = px
+    *out_pip_y = py
+    invalidate_rect(st, px, py, pip_w, pip_h)
+    << true
+}
+
+// v0.44.0: Embedded DND-guarded critical alarm banner strip & 50/50 or 33/67 dual-gauge split layout.
+pub fn scene_post_alarm_toast_and_split_strip(st $&EmbeddedPanelState, prio u8, dnd_on bool, req_permille u16, gutter_px u16, out_banner_h $&u16, out_left_w $&u16) bool {
+    *out_banner_h = u16(0)
+    *out_left_w = u16(0)
+    if st.backlight_pwm == u8(0) || st.width < u16(160) || st.height < u16(96) || prio == u8(0) || prio > u8(4) {
+        << false
+    }
+    if dnd_on && prio < u8(4) {
+        << false
+    }
+    $sp := u16(500)
+    if req_permille < u16(416) { sp = u16(333) }
+    else if req_permille > u16(583) { sp = u16(667) }
+    usable := int(st.width) - int(gutter_px)
+    if usable < 120 {
+        << false
+    }
+    lw := u16((usable * int(sp)) / 1000)
+    *out_banner_h = u16(24)
+    *out_left_w = lw
+    invalidate_rect(st, u16(0), u16(0), st.width, u16(24))
+    << true
+}
+
+// v0.45.0: Embedded hardware Fn-chord modal guard & rounded-bezel HUD safe viewport solver.
+pub fn scene_bind_hw_chord_and_safe_hud(st $&EmbeddedPanelState, chord_mods u8, system_chord bool, modal_alarm_lock bool, corner_radius_px u16, bezel_top_px u16, out_safe_w $&u16, out_safe_h $&u16) bool {
+    *out_safe_w = u16(0)
+    *out_safe_h = u16(0)
+    if st.backlight_pwm == u8(0) || chord_mods == u8(0) || st.width < u16(96) || st.height < u16(64) {
+        << false
+    }
+    if modal_alarm_lock && !system_chord {
+        << false
+    }
+    pad := int(corner_radius_px) >> 1
+    $top := int(bezel_top_px)
+    if pad > top { top = pad }
+    sw := int(st.width) - pad * 2
+    sh := int(st.height) - top - pad * 2
+    if sw < 64 || sh < 48 {
+        << false
+    }
+    if st.slot_count > u8(0) {
+        _ := handle_hw_key(st, EMB_KEY_NEXT, 0)
+    }
+    *out_safe_w = u16(sw)
+    *out_safe_h = u16(sh)
+    invalidate_rect(st, u16(pad), u16(top), u16(sw), u16(sh))
+    << true
+}
+
+// v0.46.0: Embedded rotary encoder HUD focus-ring step & clamped parameter callout tooltip.
+pub fn scene_step_rotary_focus_and_hud_callout(st $&EmbeddedPanelState, step_dir int, hold_ms u32, callout_w u16, callout_h u16, out_slot_id $&u16, out_tip_x $&u16, out_tip_y $&u16) bool {
+    *out_slot_id = u16(0)
+    *out_tip_x = u16(0)
+    *out_tip_y = u16(0)
+    if st.backlight_pwm == u8(0) || st.slot_count == u8(0) || hold_ms < u32(350) ||
+       callout_w == u16(0) || callout_h == u16(0) || callout_w > st.width || callout_h > st.height {
+        << false
+    }
+    sid := handle_hw_key(st, u8(0), step_dir)
+    if sid == u16(0) {
+        << false
+    }
+    fi := int(st.focus_idx)
+    $tx := int(st.slots[fi].x)
+    if tx + int(callout_w) > int(st.width) - 4 {
+        tx = int(st.width) - int(callout_w) - 4
+    }
+    if tx < 4 { tx = 4 }
+    $ty := int(st.slots[fi].y) + int(st.slots[fi].h) + 4
+    if ty + int(callout_h) > int(st.height) - 4 {
+        ty = int(st.slots[fi].y) - int(callout_h) - 4
+        if ty < 4 { ty = 4 }
+    }
+    *out_slot_id = sid
+    *out_tip_x = u16(tx)
+    *out_tip_y = u16(ty)
+    invalidate_rect(st, u16(tx), u16(ty), callout_w, callout_h)
+    << true
+}
+
+
+// v0.47.0: Embedded rotary detent zero-overscroll stepped scroll & compact 4-item quick popup menu.
+pub fn scene_step_rotary_detent_scroll_and_quick_menu(st $&EmbeddedPanelState, detents int, cur_scroll i32, max_scroll i32, item_count u8, menu_w u16, menu_h u16, out_scroll $&i32, out_mx $&u16, out_my $&u16) bool {
+    *out_scroll = cur_scroll
+    *out_mx = u16(0)
+    *out_my = u16(0)
+    if st.backlight_pwm == u8(0) || detents == 0 || item_count == u8(0) || item_count > u8(4) ||
+       max_scroll < i32(0) || menu_w == u16(0) || menu_h == u16(0) || menu_w > st.width || menu_h > st.height {
+        << false
+    }
+    // Zero rubber-band overscroll on 60 KiB strip-DMA HUD panels: strictly clamp [0, max_scroll]
+    $ns := cur_scroll + i32(detents * 24)
+    if ns < i32(0) { ns = i32(0) }
+    if ns > max_scroll { ns = max_scroll }
+    mx := int(st.width) - int(menu_w) - 4
+    my := int(st.height) - int(menu_h) - 4
+    *out_scroll = ns
+    *out_mx = u16(mx)
+    *out_my = u16(my)
+    invalidate_rect(st, u16(mx), u16(my), menu_w, menu_h)
+    << true
+}
+
+// v0.48.0: Embedded 4-slot rotary quick command filter & HUD border-clamped status badge popover.
+pub fn scene_open_quick_cmd_filter_and_badge_popover(st $&EmbeddedPanelState, cmd_count u8, rotary_step u8, anchor_x u16, anchor_y u16, pop_w u16, pop_h u16, out_sel $&u8, out_px $&u16, out_py $&u16) bool {
+    *out_sel = u8(0)
+    *out_px = u16(0)
+    *out_py = u16(0)
+    if st.backlight_pwm == u8(0) || cmd_count == u8(0) || cmd_count > u8(4) ||
+       pop_w == u16(0) || pop_h == u16(0) || int(pop_w) + 8 > int(st.width) || int(pop_h) + 8 > int(st.height) {
+        << false
+    }
+    *out_sel = u8(int(rotary_step) % int(cmd_count))
+    $px := int(anchor_x) - (int(pop_w) / 2)
+    if px < 4 { px = 4 }
+    if px + int(pop_w) > int(st.width) - 4 { px = int(st.width) - 4 - int(pop_w) }
+    $py := int(anchor_y) + 24
+    if py + int(pop_h) > int(st.height) - 4 {
+        if int(anchor_y) - 4 - int(pop_h) >= 4 { py = int(anchor_y) - 4 - int(pop_h) } else { py = int(st.height) - 4 - int(pop_h) }
+    }
+    *out_px = u16(px)
+    *out_py = u16(py)
+    invalidate_rect(st, u16(px), u16(py), pop_w, pop_h)
+    << true
+}
+
+
+// v0.49.0: Embedded 24px 8-slot SRAM-bounded virtual list & centered hardware-key alert modal.
+pub fn scene_virtual_strip_list_and_alert_modal(st $&EmbeddedPanelState, total_rows u32, scroll_px u32, pool_slots u8, alert_w u16, alert_h u16, out_first $&u32, out_vis $&u8, out_ax $&u16, out_ay $&u16) bool {
+    *out_first = u32(0)
+    *out_vis = u8(0)
+    *out_ax = u16(0)
+    *out_ay = u16(0)
+    if st.backlight_pwm == u8(0) || pool_slots == u8(0) || pool_slots > u8(8) ||
+       alert_w == u16(0) || alert_h == u16(0) || int(alert_w) + 8 > int(st.width) || int(alert_h) + 8 > int(st.height) {
+        << false
+    }
+    first := scroll_px / u32(24)
+    $rem := u32(0)
+    if total_rows > first { rem = total_rows - first }
+    $vis := pool_slots
+    if rem < u32(vis) { vis = u8(rem) }
+    ax := (int(st.width) - int(alert_w)) / 2
+    ay := (int(st.height) - int(alert_h)) / 2
+    *out_first = first
+    *out_vis = vis
+    *out_ax = u16(ax)
+    *out_ay = u16(ay)
+    invalidate_rect(st, u16(ax), u16(ay), alert_w, alert_h)
+    << true
+}
+
+// v0.50.0: Embedded 4-tab rotary HUD strip & 8-slot SRAM-bounded undo indicator.
+pub fn scene_rotary_tab_strip_and_undo_ring(st $&EmbeddedPanelState, tab_count u8, active_idx u8, rotary_delta i8, tab_w u16, undo_depth u8, is_dirty bool, out_next_idx $&u8, out_indicator_x $&u16, out_can_undo $&bool) bool {
+    *out_next_idx = u8(0)
+    *out_indicator_x = u16(0)
+    *out_can_undo = false
+    if st.backlight_pwm == u8(0) || tab_count == u8(0) || tab_count > u8(4) || active_idx >= tab_count ||
+       tab_w < u16(24) || int(tab_count) * int(tab_w) > int(st.width) || undo_depth > u8(8) {
+        << false
+    }
+    $nxt := (int(active_idx) + int(rotary_delta)) % int(tab_count)
+    if nxt < 0 { nxt = nxt + int(tab_count) }
+    ix := nxt * int(tab_w)
+    *out_next_idx = u8(nxt)
+    *out_indicator_x = u16(ix)
+    *out_can_undo = undo_depth > u8(0) && is_dirty
+    invalidate_rect(st, u16(0), u16(0), u16(int(tab_count) * int(tab_w)), u16(24))
+    << true
+}
+
+// v0.51.0: Embedded 8px-indent rotary tree outline & 3-crumb HUD ellipsis header.
+pub fn scene_compact_tree_and_breadcrumb_hud(st $&EmbeddedPanelState, visible_nodes u8, cursor_idx u8, rotary_delta i8, indent_depth u8, crumb_depth u8, out_next_cursor $&u8, out_indent_px $&u16, out_ellipsis $&bool) bool {
+    *out_next_cursor = u8(0)
+    *out_indent_px = u16(0)
+    *out_ellipsis = false
+    if st.backlight_pwm == u8(0) || visible_nodes == u8(0) || visible_nodes > u8(16) ||
+       cursor_idx >= visible_nodes || indent_depth > u8(6) || crumb_depth == u8(0) || crumb_depth > u8(8) {
+        << false
+    }
+    $nxt := (int(cursor_idx) + int(rotary_delta)) % int(visible_nodes)
+    if nxt < 0 { nxt = nxt + int(visible_nodes) }
+    *out_next_cursor = u8(nxt)
+    *out_indent_px = u16(int(indent_depth) * 8)
+    *out_ellipsis = crumb_depth > u8(3)
+    invalidate_rect(st, u16(0), u16(0), st.width, u16(48))
+    << true
+}
+
+// v0.52.0: Embedded rotary key/value property inspector step & bottom 16px HUD status bar slot budget.
+pub fn scene_rotary_inspector_and_hud_statusbar(st $&EmbeddedPanelState, cur_val i32, min_val i32, max_val i32, rotary_steps i8, step_size i32, read_only bool, total_slots u8, slot_w u16, out_val $&i32, out_dirty $&bool, out_vis_slots $&u8) bool {
+    *out_val = cur_val
+    *out_dirty = false
+    *out_vis_slots = u8(0)
+    if st.backlight_pwm == u8(0) || read_only || min_val > max_val || step_size <= i32(0) ||
+       total_slots == u8(0) || total_slots > u8(8) || slot_w < u16(24) || st.height < u16(32) {
+        << false
+    }
+    $nv := cur_val + i32(rotary_steps) * step_size
+    if nv < min_val { nv = min_val }
+    if nv > max_val { nv = max_val }
+    max_fit := int(st.width) / int(slot_w)
+    $vis := int(total_slots)
+    if vis > max_fit { vis = max_fit }
+    if vis <= 0 {
+        << false
+    }
+    *out_val = nv
+    *out_dirty = nv != cur_val
+    *out_vis_slots = u8(vis)
+    invalidate_rect(st, u16(0), st.height - u16(16), st.width, u16(16))
+    << true
+}
+
+
+// v0.53.0: Embedded rotary pinned-column data grid row stepper & split HUD dock canvas guard.
+pub fn scene_rotary_datagrid_and_split_dock(st $&EmbeddedPanelState, row_count u8, cursor_row u8, rotary_delta i8, pinned_w u16, dock_top_h u16, min_center_h u16, out_next_row $&u8, out_scroll_avail_w $&u16, out_center_h $&u16) bool {
+    *out_next_row = u8(0)
+    *out_scroll_avail_w = u16(0)
+    *out_center_h = u16(0)
+    if st.backlight_pwm == u8(0) || row_count == u8(0) || row_count > u8(16) || cursor_row >= row_count ||
+       pinned_w < u16(24) || int(pinned_w) + 48 > int(st.width) || min_center_h < u16(32) ||
+       int(dock_top_h) + int(min_center_h) > int(st.height) {
+        << false
+    }
+    $nxt := (int(cursor_row) + int(rotary_delta)) % int(row_count)
+    if nxt < 0 { nxt = nxt + int(row_count) }
+    *out_next_row = u8(nxt)
+    *out_scroll_avail_w = u16(int(st.width) - int(pinned_w))
+    *out_center_h = u16(int(st.height) - int(dock_top_h))
+    invalidate_rect(st, u16(0), dock_top_h, st.width, u16(int(st.height) - int(dock_top_h)))
+    << true
+}
+
+
+// v0.54.0: Embedded rotary timeline playhead jogger & circular carousel card stepper.
+pub fn scene_rotary_timeline_and_carousel_card(st $&EmbeddedPanelState, duration_ms u32, playhead_ms u32, rotary_delta i8, jog_step_ms u32, page_count u8, active_page u8, out_playhead_ms $&u32, out_next_page $&u8) bool {
+    *out_playhead_ms = u32(0)
+    *out_next_page = u8(0)
+    if st.backlight_pwm == u8(0) || duration_ms == u32(0) || jog_step_ms == u32(0) ||
+       playhead_ms > duration_ms || page_count == u8(0) || page_count > u8(12) || active_page >= page_count {
+        << false
+    }
+    dur := int(duration_ms)
+    $nt := (int(playhead_ms) + int(rotary_delta) * int(jog_step_ms)) % dur
+    if nt < 0 { nt = nt + dur }
+    $np := (int(active_page) + int(rotary_delta)) % int(page_count)
+    if np < 0 { np = np + int(page_count) }
+    *out_playhead_ms = u32(nt)
+    *out_next_page = u8(np)
+    invalidate_rect(st, u16(0), u16(0), st.width, st.height)
+    << true
+}
+
+
+// v0.55.0: Embedded rotary kanban stage-column cycler & 270-degree circular gauge arc solver.
+pub fn scene_rotary_kanban_column_and_gauge_arc(st $&EmbeddedPanelState, col_count u8, active_col u8, rotary_delta i8, permille u16, out_next_col $&u8, out_sweep_deg $&u16) bool {
+    *out_next_col = u8(0)
+    *out_sweep_deg = u16(0)
+    if st.backlight_pwm == u8(0) || col_count < u8(2) || col_count > u8(4) ||
+       active_col >= col_count || permille > u16(1000) {
+        << false
+    }
+    $nxt := (int(active_col) + int(rotary_delta)) % int(col_count)
+    if nxt < 0 { nxt = nxt + int(col_count) }
+    *out_next_col = u8(nxt)
+    *out_sweep_deg = u16((int(permille) * 270) / 1000)
+    invalidate_rect(st, u16(0), u16(0), st.width, st.height)
+    << true
+}

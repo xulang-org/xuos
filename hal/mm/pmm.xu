@@ -1,0 +1,550 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#core/sync
+
+pub const PAGE_SIZE = 4096
+const PMM_BITMAP_BYTES = 16384
+const PMM_MAX_FRAMES = 131072
+const PMM_RESERVED_FRAMES = 4224 // 0x0000_0000 .. 0x0108_0000 (16.5 MiB; [16,16.5) MiB holds supervisor tables)
+const PCP_MAX_CPUS = 2
+const PCP_MAG_CAP = 32
+const PCP_BATCH = 16
+
+@repr("C")
+pub struct PmmState {
+    pub mem_bytes u64
+    pub total_frames int
+    pub free_frames int
+    pub used_frames int
+    pub reserved_frames int
+    pub next_hint int
+    pub lock sync.IrqSpinlock
+}
+
+// Cacheline-aligned Per-CPU Page Frame Magazine Cache (Scalable Commutativity Rule):
+// Single-page alloc/free hits the local CPU's 32-frame magazine in O(1) without
+// contending on the global bitmap spinlock, while maintaining 100% exact global
+// free_frames/used_frames accounting via atomic deltas.
+@repr("C")
+@align(64)
+pub struct PcpMagazine {
+    pub lock sync.IrqSpinlock
+    pub count int
+    pub alloc_hits u64
+    pub free_hits u64
+    pub refills u64
+    pub flushes u64
+    pub frames [PCP_MAG_CAP]int
+}
+
+static $g_pmm_state PmmState
+static $g_pcp [PCP_MAX_CPUS]PcpMagazine
+
+@align(64)
+static $pmm_bitmap [PMM_BITMAP_BYTES]u8
+fn pmm_refcnt_ptr(frame int) *raw u16 {
+    << (usize(0x01000000) + usize(frame * 2)) as *raw u16
+}
+
+pub fn pmm_state() *raw PmmState {
+    unsafe {
+        << ($&g_pmm_state) as *raw PmmState
+    }
+}
+
+fn pmm_acct_alloc(n int) {
+    unsafe {
+        _ := arch.atomic_fetch_sub_u64(($&g_pmm_state.free_frames) as *raw u64, u64(n))
+        _ := arch.atomic_fetch_add_u64(($&g_pmm_state.used_frames) as *raw u64, u64(n))
+    }
+}
+
+fn pmm_acct_free(n int) {
+    unsafe {
+        _ := arch.atomic_fetch_add_u64(($&g_pmm_state.free_frames) as *raw u64, u64(n))
+        _ := arch.atomic_fetch_sub_u64(($&g_pmm_state.used_frames) as *raw u64, u64(n))
+    }
+}
+
+fn bitmap_byte(idx int) *raw u8 {
+    unsafe {
+        base := (($&pmm_bitmap[0]) as *raw u8) as usize
+        << (base + usize(idx)) as *raw u8
+    }
+}
+
+fn pmm_test_bit(frame int) bool {
+    unsafe {
+        b := *bitmap_byte(frame >> 3)
+        << (int(b) & (1 << (frame & 7))) != 0
+    }
+}
+
+fn pmm_set_bit(frame int) {
+    unsafe {
+        p := bitmap_byte(frame >> 3)
+        *p = u8(int(*p) | (1 << (frame & 7)))
+    }
+}
+
+fn pmm_clear_bit(frame int) {
+    unsafe {
+        p := bitmap_byte(frame >> 3)
+        *p = u8(int(*p) & (255 ^ (1 << (frame & 7))))
+    }
+}
+
+pub fn pmm_init() {
+    unsafe {
+        mem.memset((($&g_pmm_state) as *raw PmmState) as *raw u8, u8(0), sizeof(PmmState))
+        mem.memset((($&g_pcp[0]) as *raw PcpMagazine) as *raw u8, u8(0), sizeof([PCP_MAX_CPUS]PcpMagazine))
+        $ci := 0
+        while ci < PCP_MAX_CPUS {
+            g_pcp[ci].lock = sync.irq_spinlock_new()
+            ci += 1
+        }
+        mem.memset(($&pmm_bitmap[0]) as *raw u8, u8(0xFF), PMM_BITMAP_BYTES)
+        mem.memset(usize(0x01000000) as *raw u8, u8(0), 524288)
+        $rf := 0
+        while rf < PMM_RESERVED_FRAMES {
+            *pmm_refcnt_ptr(rf) = u16(1)
+            rf += 1
+        }
+        bi := boot_info()
+        total_kb := int((*bi).mem_upper_kb) + 1024
+        $frames := total_kb / 4
+        if frames < 4096 {
+            frames = 4096
+        }
+        if frames > PMM_MAX_FRAMES {
+            frames = PMM_MAX_FRAMES
+        }
+
+        $f := PMM_RESERVED_FRAMES
+        while f < frames {
+            pmm_clear_bit(f)
+            f += 1
+        }
+
+        st := pmm_state()
+        *st = PmmState{
+            mem_bytes: u64(frames) * u64(PAGE_SIZE),
+            total_frames: frames,
+            free_frames: frames - PMM_RESERVED_FRAMES,
+            used_frames: PMM_RESERVED_FRAMES,
+            reserved_frames: PMM_RESERVED_FRAMES,
+            next_hint: PMM_RESERVED_FRAMES,
+            lock: sync.irq_spinlock_new()
+        }
+    }
+}
+
+pub fn pmm_free_frames() int {
+    unsafe {
+        << int(arch.atomic_load_u64(($&g_pmm_state.free_frames) as *raw u64))
+    }
+}
+
+// Drains all Per-CPU magazines back to the global bitmap without ever nesting locks.
+pub fn pmm_drain_all_pcp() {
+    $batch := [32]int{}
+    $c := 0
+    while c < PCP_MAX_CPUS {
+        $n := 0
+        unsafe {
+            if true {
+                _mg := g_pcp[c].lock.acquire()
+                n = g_pcp[c].count
+                $i := 0
+                while i < n {
+                    batch[i] = g_pcp[c].frames[i]
+                    i += 1
+                }
+                g_pcp[c].count = 0
+                if n > 0 {
+                    g_pcp[c].flushes += u64(1)
+                }
+            }
+            if n > 0 {
+                st := pmm_state()
+                _sg := (*st).lock.acquire()
+                $k := 0
+                while k < n {
+                    f := batch[k]
+                    pmm_clear_bit(f)
+                    if f < (*st).next_hint {
+                        (*st).next_hint = f
+                    }
+                    k += 1
+                }
+            }
+        }
+        c += 1
+    }
+}
+
+fn pmm_claim_bitmap_batch(out_frames *raw int, max_count int) int {
+    $got := 0
+    unsafe {
+        st := pmm_state()
+        _sg := (*st).lock.acquire()
+        total := (*st).total_frames
+        $checked := 0
+        $f := (*st).next_hint
+        if f < PMM_RESERVED_FRAMES || f >= total {
+            f = PMM_RESERVED_FRAMES
+        }
+        while checked < total - PMM_RESERVED_FRAMES && got < max_count {
+            if (f & 7) == 0 && f + 8 <= total {
+                b := *bitmap_byte(f >> 3)
+                if b == u8(0xFF) {
+                    f += 8
+                    checked += 8
+                    if f >= total {
+                        f = PMM_RESERVED_FRAMES
+                    }
+                    ->
+                }
+            }
+            if !pmm_test_bit(f) {
+                pmm_set_bit(f)
+                arch.atomic_store_u16(pmm_refcnt_ptr(f), u16(0))
+                *(((out_frames as usize) + usize(got * 8)) as *raw int) = f
+                got += 1
+            }
+            f += 1
+            checked += 1
+            if f >= total {
+                f = PMM_RESERVED_FRAMES
+            }
+        }
+        (*st).next_hint = f
+    }
+    << got
+}
+
+pub fn pmm_alloc_frame() u64 {
+    $cpu := smp_current_cpu_idx()
+    if cpu < 0 || cpu >= PCP_MAX_CPUS {
+        cpu = 0
+    }
+    $addr := u64(0)
+    unsafe {
+        st := pmm_state()
+        // 1. Per-CPU magazine O(1) fastpath (zero global bitmap lock!)
+        if true {
+            _mg := g_pcp[cpu].lock.acquire()
+            if g_pcp[cpu].count > 0 {
+                g_pcp[cpu].count -= 1
+                f := g_pcp[cpu].frames[g_pcp[cpu].count]
+                g_pcp[cpu].alloc_hits += u64(1)
+                arch.atomic_store_u16(pmm_refcnt_ptr(f), u16(1))
+                pmm_acct_alloc(1)
+                addr = u64(f) * u64(PAGE_SIZE)
+            }
+        }
+        if addr != u64(0) {
+            mem.memset(addr as *raw u8, u8(0), PAGE_SIZE)
+            << addr
+        }
+
+        // 2. Magazine empty -> batch-refill up to PCP_BATCH frames from global bitmap
+        $batch := [16]int{}
+        $got := pmm_claim_bitmap_batch(($&batch[0]) as *raw int, PCP_BATCH)
+        if got == 0 {
+            // Drain remote CPU magazines and retry single frame claim
+            pmm_drain_all_pcp()
+            got = pmm_claim_bitmap_batch(($&batch[0]) as *raw int, 1)
+        }
+        if got <= 0 {
+            << u64(0)
+        }
+
+        f0 := batch[0]
+        arch.atomic_store_u16(pmm_refcnt_ptr(f0), u16(1))
+        pmm_acct_alloc(1)
+        addr = u64(f0) * u64(PAGE_SIZE)
+
+        if got > 1 {
+            $pushed := 1
+            if true {
+                _mg := g_pcp[cpu].lock.acquire()
+                g_pcp[cpu].refills += u64(1)
+                while pushed < got && g_pcp[cpu].count < PCP_MAG_CAP {
+                    g_pcp[cpu].frames[g_pcp[cpu].count] = batch[pushed]
+                    g_pcp[cpu].count += 1
+                    pushed += 1
+                }
+            }
+            if pushed < got {
+                _sg := (*st).lock.acquire()
+                while pushed < got {
+                    uf := batch[pushed]
+                    pmm_clear_bit(uf)
+                    if uf < (*st).next_hint {
+                        (*st).next_hint = uf
+                    }
+                    pushed += 1
+                }
+            }
+        }
+    }
+    if addr != u64(0) {
+        mem.memset(addr as *raw u8, u8(0), PAGE_SIZE)
+    }
+    << addr
+}
+
+fn pmm_alloc_contiguous_locked(count int) u64 {
+    $addr := u64(0)
+    unsafe {
+        st := pmm_state()
+        _sg := (*st).lock.acquire()
+        total := (*st).total_frames
+        $run_start := PMM_RESERVED_FRAMES
+        $run_len := 0
+        $f := PMM_RESERVED_FRAMES
+        while f < total {
+            if !pmm_test_bit(f) {
+                if run_len == 0 {
+                    run_start = f
+                }
+                run_len += 1
+                if run_len == count {
+                    $k := 0
+                    while k < count {
+                        idx := run_start + k
+                        pmm_set_bit(idx)
+                        arch.atomic_store_u16(pmm_refcnt_ptr(idx), u16(1))
+                        k += 1
+                    }
+                    pmm_acct_alloc(count)
+                    addr = u64(run_start) * u64(PAGE_SIZE)
+                    <-
+                }
+            } else {
+                run_len = 0
+            }
+            f += 1
+        }
+    }
+    << addr
+}
+
+pub fn pmm_alloc_contiguous(count int) u64 {
+    if count <= 0 {
+        << u64(0)
+    }
+    if count == 1 {
+        << pmm_alloc_frame()
+    }
+    $addr := pmm_alloc_contiguous_locked(count)
+    if addr == u64(0) {
+        pmm_drain_all_pcp()
+        addr = pmm_alloc_contiguous_locked(count)
+    }
+    if addr != u64(0) {
+        mem.memset(addr as *raw u8, u8(0), count * PAGE_SIZE)
+    }
+    << addr
+}
+
+pub fn pmm_ref_inc(addr u64) u16 {
+    if (addr & u64(PAGE_SIZE - 1)) != u64(0) {
+        << u16(0)
+    }
+    frame := int(addr >> u64(12))
+    unsafe {
+        st := pmm_state()
+        if frame < PMM_RESERVED_FRAMES || frame >= (*st).total_frames {
+            << u16(0)
+        }
+        rp := pmm_refcnt_ptr(frame)
+        while true {
+            cur := arch.atomic_load_u16(rp)
+            if cur == u16(0) {
+                << u16(0)
+            }
+            if cur == u16(0xFFFF) {
+                << cur
+            }
+            nxt := cur + u16(1)
+            if arch.atomic_cas_u16(rp, cur, nxt) == cur {
+                << nxt
+            }
+            arch.pause()
+        }
+    }
+    << u16(0)
+}
+
+pub fn pmm_ref_dec(addr u64) u16 {
+    if (addr & u64(PAGE_SIZE - 1)) != u64(0) {
+        << u16(0)
+    }
+    frame := int(addr >> u64(12))
+    unsafe {
+        st := pmm_state()
+        if frame < PMM_RESERVED_FRAMES || frame >= (*st).total_frames {
+            << u16(0)
+        }
+        rp := pmm_refcnt_ptr(frame)
+        while true {
+            cur := arch.atomic_load_u16(rp)
+            if cur == u16(0) {
+                << u16(0)
+            }
+            if cur > u16(1) {
+                nxt := cur - u16(1)
+                if arch.atomic_cas_u16(rp, cur, nxt) == cur {
+                    << nxt
+                }
+                arch.pause()
+                ->
+            }
+            if arch.atomic_cas_u16(rp, u16(1), u16(0)) == u16(1) {
+                <-
+            }
+            arch.pause()
+        }
+
+        // Last reference dropped (1 -> 0): account free immediately, then cache in Per-CPU magazine!
+        pmm_acct_free(1)
+        $cpu := smp_current_cpu_idx()
+        if cpu < 0 || cpu >= PCP_MAX_CPUS {
+            cpu = 0
+        }
+        $flush := [16]int{}
+        $flush_n := 0
+        if true {
+            _mg := g_pcp[cpu].lock.acquire()
+            if g_pcp[cpu].count < PCP_MAG_CAP {
+                g_pcp[cpu].frames[g_pcp[cpu].count] = frame
+                g_pcp[cpu].count += 1
+                g_pcp[cpu].free_hits += u64(1)
+                << u16(0)
+            }
+            // Magazine full -> flush PCP_BATCH frames (frame + 15 cached frames) back to bitmap
+            flush[0] = frame
+            flush_n = 1
+            while flush_n < PCP_BATCH && g_pcp[cpu].count > 0 {
+                g_pcp[cpu].count -= 1
+                flush[flush_n] = g_pcp[cpu].frames[g_pcp[cpu].count]
+                flush_n += 1
+            }
+            g_pcp[cpu].flushes += u64(1)
+        }
+
+        if flush_n > 0 {
+            _sg := (*st).lock.acquire()
+            $k := 0
+            while k < flush_n {
+                ff := flush[k]
+                pmm_clear_bit(ff)
+                if ff < (*st).next_hint {
+                    (*st).next_hint = ff
+                }
+                k += 1
+            }
+        }
+        << u16(0)
+    }
+}
+
+pub fn pmm_ref_count(addr u64) u16 {
+    if (addr & u64(PAGE_SIZE - 1)) != u64(0) {
+        << u16(0)
+    }
+    frame := int(addr >> u64(12))
+    unsafe {
+        st := pmm_state()
+        if frame < 0 || frame >= (*st).total_frames {
+            << u16(0)
+        }
+        << arch.atomic_load_u16(pmm_refcnt_ptr(frame))
+    }
+}
+
+pub fn pmm_free_frame(addr u64) {
+    _ := pmm_ref_dec(addr)
+}
+
+pub fn pmm_free_contiguous(addr u64, count int) {
+    $i := 0
+    while i < count {
+        pmm_free_frame(addr + u64(i * PAGE_SIZE))
+        i += 1
+    }
+}
+
+pub fn pmm_pcp_stats(out_alloc_hits *raw u64, out_free_hits *raw u64, out_refills *raw u64, out_flushes *raw u64) {
+    $ah := u64(0)
+    $fh := u64(0)
+    $rf := u64(0)
+    $fl := u64(0)
+    $c := 0
+    unsafe {
+        while c < PCP_MAX_CPUS {
+            _mg := g_pcp[c].lock.acquire()
+            ah += g_pcp[c].alloc_hits
+            fh += g_pcp[c].free_hits
+            rf += g_pcp[c].refills
+            fl += g_pcp[c].flushes
+            c += 1
+        }
+        if (out_alloc_hits as usize) != usize(0) { *out_alloc_hits = ah }
+        if (out_free_hits as usize) != usize(0) { *out_free_hits = fh }
+        if (out_refills as usize) != usize(0) { *out_refills = rf }
+        if (out_flushes as usize) != usize(0) { *out_flushes = fl }
+    }
+}
+
+pub fn pmm_self_test() bool {
+    before := pmm_free_frames()
+    $ah0 := u64(0)
+    $fh0 := u64(0)
+    unsafe {
+        pmm_pcp_stats(($&ah0) as *raw u64, ($&fh0) as *raw u64, 0 as *raw u64, 0 as *raw u64)
+    }
+    f1 := pmm_alloc_frame()
+    f2 := pmm_alloc_frame()
+    blk := pmm_alloc_contiguous(4)
+
+    if f1 == u64(0) || f2 == u64(0) || blk == u64(0) {
+        << false
+    }
+    if f1 == f2 || f1 < u64(0x00800000) || f2 < u64(0x00800000) || blk < u64(0x00800000) {
+        << false
+    }
+    if pmm_free_frames() != before - 6 {
+        << false
+    }
+
+    unsafe {
+        p := f1 as *raw u64
+        *p = u64(0x5A5AA5A5F0F00F0F)
+        if *p != u64(0x5A5AA5A5F0F00F0F) {
+            << false
+        }
+    }
+
+    pmm_free_frame(f1)
+    pmm_free_frame(f2)
+    pmm_free_contiguous(blk, 4)
+
+    $ah1 := u64(0)
+    $fh1 := u64(0)
+    unsafe {
+        pmm_pcp_stats(($&ah1) as *raw u64, ($&fh1) as *raw u64, 0 as *raw u64, 0 as *raw u64)
+    }
+    if ah1 <= ah0 || fh1 <= fh0 {
+        << false
+    }
+    if pmm_free_frames() != before {
+        << false
+    }
+    << true
+}
