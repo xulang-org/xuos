@@ -411,6 +411,7 @@ def main() -> int:
                 "apfstest",
                 "codesigntest",
                 "sandboxtest",
+                "sechardentest",
                 "vmcomptest",
                 "launchdtest",
                 "notifytest",
@@ -1356,6 +1357,10 @@ def main() -> int:
             out_wdrv = sess.send_cmd("windrvtest")
             must_contain(out_wdrv, "[WINDRV] pe_sys=OK wx_relro=OK iat=ntoskrnl+ndis mmio_cap=OK nt_dev=OK leak=0", "windrvtest")
             must_contain(out_wdrv, "[WINDRV] PASS", "windrvtest")
+
+            out_sec = sess.send_cmd("sechardentest")
+            must_contain(out_sec, "[SECHARDEN] checks=9/9", "sechardentest")
+            must_contain(out_sec, "[SECHARDEN] PASS", "sechardentest")
 
             out_lctl = sess.send_cmd("launchctl")
             must_contain(out_lctl, "org.xulang.lattice", "launchctl")

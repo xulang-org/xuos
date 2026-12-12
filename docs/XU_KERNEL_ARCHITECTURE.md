@@ -160,3 +160,15 @@ xuos/
 2. **新增内核能力先做原生，再做桥接**：新功能（如音频、GPU 合成、多进程剪贴板、安全沙箱）一律先设计为 XuCore 原生对象与 `XuChannel` 协议，三大桥接层按需映射。
 3. **`unsafe` 只减不增**：`xkernel/` 与 `bridge/` 新代码默认禁止裸指针算术；需要跨 Ring 3 拷贝或硬件操作时，统一调用 `hal/` 提供的安全封装。
 4. **测试门禁不退化**：每个 Phase 合入 `dev` 前必须通过 `make check`、`make all` 与 `make verify`。
+
+---
+
+## 7. 当前安全模型（P1）
+
+在全面迁入每进程 `XuProcess`（P4）之前，现有会话级隔离遵循以下安全边界：
+
+1. **沙箱继承与衰减**：`syscall_session_inherit` 确保沙箱父进程通过 `user_exec_with_argv` 拉起的子进程继续保持沙箱身份且能力不超出父进程；只有位于 `/apps/` 根目录且不含 `..` 路径穿越的可信 `.xapp` bundle 允许使用自身 `manifest.xun` 权限，其他路径对父沙箱能力取交集；所有 `.xapp` 在 seed 失败或非 XEX 时仍强制进入沙箱兜底，绝不以非沙箱身份运行。
+2. **策略按进程/会话生效**：`user_vfs_check_ro`、`user_vfs_check_tmp_write` 与网络能力检查同时约束原生 `.xex` 与沙箱内非原生 guest（ELF/Mach-O/PE），并禁止任何沙箱会话打开或写入 `/dev/cmd`。
+3. **XuRing 裸块访问**：`xuring_exec_blk_io`（包括 AP 核 SQPOLL 路径）在沙箱环下禁止所有裸扇区写操作，裸扇区读操作必须持有 `XAPP_CAP_VFS_RO`。
+4. **驱动宿主与诊断 Syscall**：在 P4 引入 `DriverHost` capability handle 之前，`XU_SYS_DRV_MAP_MMIO..XU_SYS_DRV_INFO` 仅开放给由内核直接拉起的非沙箱宿主；`drv_sys_pci_cfg` 禁止 Ring 3 写入 VID/DID、BAR、ROM BAR (`0x30..0x33`) 及 PCI-to-PCI 桥窗口寄存器 (`0x18..0x3C`)；`XU_SYS_DIAG_RUN` 对沙箱会话要求 `XAPP_CAP_POWER`。
+5. **遗留 Syscall 隔离**：`SYS_GETINFO` (`2`) 与 `SYS_FS_READ` (`3`) 仅对 native 裸 ELF（`guest_abi == 0`）生效，避免与 Linux `open`/`close` 冲突，且 `SYS_FS_READ` 同样受 `user_vfs_check_ro` 策略约束。
