@@ -397,38 +397,15 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
             << 0xFFFFFFFFFFFFFFFFu64
         }
 
-        cl := cpu_local()
-        tss_ptr := ($&user_tss) as *raw Tss64
-        saved_cl := *cl
-        saved_rsp0 := (*tss_ptr).rsp0
-        saved_fs := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
-        saved_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
-        saved_user_gs := arch.rdmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE))
-        saved_mfc := mmap_free_count
-        $mi := 0
-        while mi < saved_mfc {
-            saved_mmap_slots[mi] = mmap_free_slots[mi]
-            mi += 1
+        pers := proc_infer_personality(abi, ($&epath[0]) as *raw u8, elen)
+        ctx := proc_ctx_push(child_pml4, pers, ($&epath[0]) as *raw u8, elen, from_ring3)
+        if (ctx as usize) == usize(0) {
+            vmm_destroy_user_pml4(child_pml4)
+            << 0xFFFFFFFFFFFFFFFFu64
         }
-        $vi := 0
-        while vi < UFD_CAP {
-            saved_vfd_eof[vi] = vfd_eof[vi]
-            saved_vfd_off[vi] = vfd_off[vi]
-            saved_ufd_table[vi] = ufd_table[vi]
-            vfd_eof[vi] = u8(0)
-            vfd_off[vi] = 0
-            ufd_table[vi] = UfdEntry{kind: u8(UFD_NONE), slot: u8(0), pad: u16(0), flags: u32(0), off: 0}
-            vi += 1
-        }
-        $saved_ht := u32(0)
-        $saved_caps := u32(0)
-        $saved_app_id := [48]u8{}
-        $saved_app_id_len := 0
-        xkernel.syscall_session_get_app_id(($&saved_app_id[0]) as *raw u8, ($&saved_app_id_len) as *raw int)
-        saved_boot_h := xkernel.syscall_session_get_boot_h()
-        xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
-        if saved_app_id_len > 0 && !xapp_bundle_is_trusted(bundle_ptr, bundle_len) {
-            cap_mask = cap_mask & saved_caps
+        saved_aid_ptr := ((ctx as usize) + usize(offsetof(ProcContext, saved_app_id))) as *raw u8
+        if (*ctx).saved_app_id_len > 0 && !xapp_bundle_is_trusted(bundle_ptr, bundle_len) {
+            cap_mask = cap_mask & (*ctx).saved_caps
         }
 
         harden_reset_pkru()
@@ -440,8 +417,9 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
                 $cap_cnt := u32(0)
                 $caps_arr := [16]u64{}
                 if xkernel.syscall_session_seed_xex_ipc(cap_mask, msg_ptr, msg_len, ($&boot_h) as *raw u64, ($&caps_arr[0]) as *raw u64, ($&cap_cnt) as *raw u32, ($&peer_ep) as *raw u32) {
-                    xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, ($&saved_app_id[0]) as *raw u8, saved_app_id_len)
+                    xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, saved_aid_ptr, (*ctx).saved_app_id_len)
                     si := si_pa as *raw xkernel.XexStartInfo
+                    (*si).pid = (*ctx).pid
                     (*si).bootstrap_chan_h = boot_h
                     (*si).cap_count = cap_cnt
                     (*si).cap_handles = caps_arr
@@ -450,13 +428,11 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
         }
         if !xkernel.syscall_session_is_sandboxed() {
             xkernel.syscall_session_attach(u32(0), cap_mask)
-            xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, ($&saved_app_id[0]) as *raw u8, saved_app_id_len)
+            xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, saved_aid_ptr, (*ctx).saved_app_id_len)
         }
 
-        child_kstack_top := 0x010C8000u64 + u64(USER_KSTACK_BYTES)
-        (*tss_ptr).rsp0 = child_kstack_top
-        (*cl).kernel_rsp = child_kstack_top
-        (*cl).ui_smoke_mode = saved_cl.ui_smoke_mode
+        cl := cpu_local()
+        (*cl).ui_smoke_mode = (*ctx).saved_cl.ui_smoke_mode
         init_cl_for_abi(cl, child_pml4, abi, user_rsp)
         if abi == u64(4) {
             si_pw := vmm_translate(child_pml4, USER_XEX_STARTINFO_VA)
@@ -465,7 +441,6 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
             }
         }
 
-        saved_cap_active := app_cap_active
         if capture_out {
             app_cap_len = 0
             app_cap_active = 1
@@ -482,49 +457,16 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
         }
         arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
 
-        $prev_p_set := u8(0)
-        prev_p := proc_get_active_personality_raw(($&prev_p_set) as *raw u8)
-        proc_set_active_personality(proc_infer_personality(abi, ($&epath[0]) as *raw u8, elen))
         rc := user_enter_ring3_raw(entry, user_rsp, cl as u64, child_pml4)
-        proc_restore_active_personality(prev_p, prev_p_set)
 
         arch.cli()
         g_last_nested_syscalls = (*cl).syscall_count
         xkernel.syscall_drain_peer_reply(peer_ep)
-        xkernel.syscall_session_cleanup()
-        app_cap_active = saved_cap_active
         if capture_out {
             app_last_rc = rc
         }
-        harden_reset_pkru()
-        ufd_close_all()
 
-        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), saved_fs)
-        if from_ring3 {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), cl as u64)
-            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), saved_user_gs)
-        } else {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), saved_gs)
-            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
-        }
-        (*tss_ptr).rsp0 = saved_rsp0
-        *cl = saved_cl
-        mmap_free_count = saved_mfc
-        $ri := 0
-        while ri < saved_mfc {
-            mmap_free_slots[ri] = saved_mmap_slots[ri]
-            ri += 1
-        }
-        $vj := 0
-        while vj < UFD_CAP {
-            vfd_eof[vj] = saved_vfd_eof[vj]
-            vfd_off[vj] = saved_vfd_off[vj]
-            ufd_table[vj] = saved_ufd_table[vj]
-            vj += 1
-        }
-        xkernel.syscall_session_attach(saved_ht, saved_caps)
-        xkernel.syscall_session_set_boot_h(saved_boot_h)
-        xkernel.syscall_session_set_app_id(($&saved_app_id[0]) as *raw u8, saved_app_id_len)
+        proc_ctx_pop(ctx, i64(rc), true)
         vmm_destroy_user_pml4(child_pml4)
         if !from_ring3 {
             arch.sti()

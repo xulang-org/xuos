@@ -1,0 +1,285 @@
+@main
+$freestanding
+
+#core/arch
+#core/mem
+#xuos/xkernel
+
+const PROC_CTX_MAX = 16
+const PROC_CTX_PAGES = 2
+const PROC_KSTACK_PAGES = 8
+
+@repr("C")
+pub struct ProcContext {
+    pub pid u32
+    pub parent_pid u32
+    pub personality u8
+    pub prev_personality u8
+    pub prev_personality_set u8
+    pub from_ring3 u8
+    pub saved_cap_active int
+    pub saved_mmap_free_count int
+    pub saved_ht u32
+    pub saved_caps u32
+    pub saved_boot_h u32
+    pub saved_app_id_len int
+    pub pml4 u64
+    pub kstack_base u64
+    pub kstack_top u64
+    pub saved_rsp0 u64
+    pub saved_fs u64
+    pub saved_gs u64
+    pub saved_user_gs u64
+    pub saved_sig_mask u64
+    pub saved_sig_pending u64
+    pub saved_cl CpuLocal
+    pub saved_app_id [48]u8
+    pub saved_ufd_table [UFD_CAP]UfdEntry
+    pub saved_vfd_eof [UFD_CAP]u8
+    pub saved_vfd_off [UFD_CAP]int
+    pub saved_mmap_slots [MMAP_FREE_CAP]MmapFreeSlot
+    pub saved_sig_handlers [32]u64
+    pub saved_sig_restorers [32]u64
+    pub saved_sig_flags [32]u64
+}
+
+static_assert(sizeof(ProcContext) <= PROC_CTX_PAGES * PAGE_SIZE, "ProcContext exceeds 2 pages")
+
+static $g_proc_ctx_stack [PROC_CTX_MAX]*raw ProcContext
+static $g_proc_ctx_depth int
+
+pub fn proc_current_pid() u32 {
+    unsafe {
+        if g_proc_ctx_depth <= 0 {
+            << u32(0)
+        }
+        cur := g_proc_ctx_stack[g_proc_ctx_depth - 1]
+        if (cur as usize) == usize(0) {
+            << u32(0)
+        }
+        << (*cur).pid
+    }
+}
+
+pub fn proc_current_ppid() u32 {
+    unsafe {
+        if g_proc_ctx_depth <= 0 {
+            << u32(0)
+        }
+        cur := g_proc_ctx_stack[g_proc_ctx_depth - 1]
+        if (cur as usize) == usize(0) {
+            << u32(0)
+        }
+        << (*cur).parent_pid
+    }
+}
+
+pub fn proc_ctx_depth() int {
+    unsafe {
+        << g_proc_ctx_depth
+    }
+}
+
+/// Allocates a per-process `ProcContext` and 8-page kernel stack, snapshots parent state,
+/// attaches a real `XuProcess` PID, and switches TSS RSP0 / CpuLocal kernel_rsp.
+pub fn proc_ctx_push(pml4 u64, personality u8, name *raw u8, name_len int, from_ring3 bool) *raw ProcContext {
+    if pml4 == u64(0) {
+        << 0 as *raw ProcContext
+    }
+    unsafe {
+        if g_proc_ctx_depth >= PROC_CTX_MAX {
+            << 0 as *raw ProcContext
+        }
+    }
+    ctx_pa := pmm_alloc_contiguous(PROC_CTX_PAGES)
+    if ctx_pa == u64(0) {
+        << 0 as *raw ProcContext
+    }
+    kstack_base := pmm_alloc_contiguous(PROC_KSTACK_PAGES)
+    if kstack_base == u64(0) {
+        pmm_free_contiguous(ctx_pa, PROC_CTX_PAGES)
+        << 0 as *raw ProcContext
+    }
+
+    ctx := ctx_pa as *raw ProcContext
+    unsafe {
+        mem.memset(ctx as *raw u8, u8(0), sizeof(ProcContext))
+
+        parent_pid := proc_current_pid()
+        $pid := u32(0)
+        if xkernel.proc_attach_existing(parent_pid, personality, pml4, u32(0), name, name_len, ($&pid) as *raw u32) != xkernel.KERR_OK {
+            pmm_free_contiguous(kstack_base, PROC_KSTACK_PAGES)
+            pmm_free_contiguous(ctx_pa, PROC_CTX_PAGES)
+            << 0 as *raw ProcContext
+        }
+
+        cl := cpu_local()
+        tss_ptr := ($&user_tss) as *raw Tss64
+        (*ctx).pid = pid
+        (*ctx).parent_pid = parent_pid
+        (*ctx).personality = personality
+        (*ctx).pml4 = pml4
+        (*ctx).kstack_base = kstack_base
+        (*ctx).kstack_top = kstack_base + u64(PROC_KSTACK_PAGES * PAGE_SIZE)
+        if from_ring3 {
+            (*ctx).from_ring3 = u8(1)
+        } else {
+            (*ctx).from_ring3 = u8(0)
+        }
+
+        (*ctx).saved_cl = *cl
+        (*ctx).saved_rsp0 = (*tss_ptr).rsp0
+        (*ctx).saved_fs = arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+        (*ctx).saved_gs = arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
+        (*ctx).saved_user_gs = arch.rdmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE))
+        (*ctx).saved_cap_active = app_cap_active
+
+        mfc := mmap_free_count
+        (*ctx).saved_mmap_free_count = mfc
+        if mfc > 0 {
+            dst_mmap := ((ctx as usize) + usize(offsetof(ProcContext, saved_mmap_slots))) as *raw u8
+            src_mmap := (($&mmap_free_slots[0]) as *raw MmapFreeSlot) as *raw u8
+            mem.memcpy(dst_mmap, src_mmap, mfc * sizeof(MmapFreeSlot))
+        }
+        mmap_free_count = 0
+
+        dst_ufd := ((ctx as usize) + usize(offsetof(ProcContext, saved_ufd_table))) as *raw u8
+        src_ufd := (($&ufd_table[0]) as *raw UfdEntry) as *raw u8
+        mem.memcpy(dst_ufd, src_ufd, sizeof([UFD_CAP]UfdEntry))
+
+        dst_eof := ((ctx as usize) + usize(offsetof(ProcContext, saved_vfd_eof))) as *raw u8
+        src_eof := ($&vfd_eof[0]) as *raw u8
+        mem.memcpy(dst_eof, src_eof, sizeof([UFD_CAP]u8))
+
+        dst_off := ((ctx as usize) + usize(offsetof(ProcContext, saved_vfd_off))) as *raw u8
+        src_off := (($&vfd_off[0]) as *raw int) as *raw u8
+        mem.memcpy(dst_off, src_off, sizeof([UFD_CAP]int))
+
+        $vi := 0
+        while vi < UFD_CAP {
+            vfd_eof[vi] = u8(0)
+            vfd_off[vi] = 0
+            ufd_table[vi] = UfdEntry{kind: u8(UFD_NONE), slot: u8(0), pad: u16(0), flags: u32(0), off: 0}
+            vi += 1
+        }
+
+        dst_sh := ((ctx as usize) + usize(offsetof(ProcContext, saved_sig_handlers))) as *raw u8
+        mem.memcpy(dst_sh, (($&user_sig_handlers[0]) as *raw u64) as *raw u8, sizeof([32]u64))
+        dst_sr := ((ctx as usize) + usize(offsetof(ProcContext, saved_sig_restorers))) as *raw u8
+        mem.memcpy(dst_sr, (($&user_sig_restorers[0]) as *raw u64) as *raw u8, sizeof([32]u64))
+        dst_sf := ((ctx as usize) + usize(offsetof(ProcContext, saved_sig_flags))) as *raw u8
+        mem.memcpy(dst_sf, (($&user_sig_flags[0]) as *raw u64) as *raw u8, sizeof([32]u64))
+        (*ctx).saved_sig_mask = user_sig_mask
+        (*ctx).saved_sig_pending = user_sig_pending
+
+        mem.memset((($&user_sig_handlers[0]) as *raw u64) as *raw u8, u8(0), sizeof([32]u64))
+        mem.memset((($&user_sig_restorers[0]) as *raw u64) as *raw u8, u8(0), sizeof([32]u64))
+        mem.memset((($&user_sig_flags[0]) as *raw u64) as *raw u8, u8(0), sizeof([32]u64))
+        user_sig_mask = u64(0)
+        user_sig_pending = u64(0)
+
+        $prev_p_set := u8(0)
+        prev_p := proc_get_active_personality_raw(($&prev_p_set) as *raw u8)
+        (*ctx).prev_personality = prev_p
+        (*ctx).prev_personality_set = prev_p_set
+        proc_set_active_personality(personality)
+
+        $saved_ht := u32(0)
+        $saved_caps := u32(0)
+        $saved_aid_len := 0
+        dst_aid := ((ctx as usize) + usize(offsetof(ProcContext, saved_app_id))) as *raw u8
+        xkernel.syscall_session_get_app_id(dst_aid, ($&saved_aid_len) as *raw int)
+        (*ctx).saved_app_id_len = saved_aid_len
+        (*ctx).saved_boot_h = xkernel.syscall_session_get_boot_h()
+        xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
+        (*ctx).saved_ht = saved_ht
+        (*ctx).saved_caps = saved_caps
+
+        (*tss_ptr).rsp0 = (*ctx).kstack_top
+        (*cl).kernel_rsp = (*ctx).kstack_top
+
+        g_proc_ctx_stack[g_proc_ctx_depth] = ctx
+        g_proc_ctx_depth += 1
+        << ctx
+    }
+}
+
+/// Cleans up the active child process resources, restores parent state, and frees the
+/// per-process `ProcContext` and kernel stack.
+pub fn proc_ctx_pop(ctx *raw ProcContext, exit_code i64, restore_full_cl bool) {
+    if (ctx as usize) == usize(0) {
+        <<
+    }
+    unsafe {
+        if g_proc_ctx_depth <= 0 {
+            <<
+        }
+        g_proc_ctx_depth -= 1
+        g_proc_ctx_stack[g_proc_ctx_depth] = 0 as *raw ProcContext
+
+        harden_reset_pkru()
+        ufd_close_all()
+        xkernel.syscall_session_cleanup()
+        _ := xkernel.proc_detach_and_reap((*ctx).pid, exit_code)
+
+        proc_restore_active_personality((*ctx).prev_personality, (*ctx).prev_personality_set)
+
+        cl := cpu_local()
+        tss_ptr := ($&user_tss) as *raw Tss64
+
+        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), (*ctx).saved_fs)
+        if (*ctx).from_ring3 != u8(0) {
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), cl as u64)
+            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), (*ctx).saved_user_gs)
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (*ctx).saved_gs)
+            arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+        }
+
+        (*tss_ptr).rsp0 = (*ctx).saved_rsp0
+        if restore_full_cl || g_proc_ctx_depth > 0 {
+            *cl = (*ctx).saved_cl
+        } else {
+            (*cl).kernel_rsp = (*ctx).saved_cl.kernel_rsp
+            (*cl).active_user_pml4 = u64(0)
+            (*cl).guest_abi = u64(0)
+            (*cl).mmap_cursor = u64(0)
+            (*cl).active_syscall_frame = u64(0)
+            (*cl).sig_deliver_rdi = u64(0)
+            (*cl).sig_deliver_rsi = u64(0)
+        }
+
+        app_cap_active = (*ctx).saved_cap_active
+        mfc := (*ctx).saved_mmap_free_count
+        mmap_free_count = mfc
+        if mfc > 0 {
+            src_mmap := ((ctx as usize) + usize(offsetof(ProcContext, saved_mmap_slots))) as *raw u8
+            dst_mmap := (($&mmap_free_slots[0]) as *raw MmapFreeSlot) as *raw u8
+            mem.memcpy(dst_mmap, src_mmap, mfc * sizeof(MmapFreeSlot))
+        }
+
+        src_ufd := ((ctx as usize) + usize(offsetof(ProcContext, saved_ufd_table))) as *raw u8
+        mem.memcpy((($&ufd_table[0]) as *raw UfdEntry) as *raw u8, src_ufd, sizeof([UFD_CAP]UfdEntry))
+        src_eof := ((ctx as usize) + usize(offsetof(ProcContext, saved_vfd_eof))) as *raw u8
+        mem.memcpy(($&vfd_eof[0]) as *raw u8, src_eof, sizeof([UFD_CAP]u8))
+        src_off := ((ctx as usize) + usize(offsetof(ProcContext, saved_vfd_off))) as *raw u8
+        mem.memcpy((($&vfd_off[0]) as *raw int) as *raw u8, src_off, sizeof([UFD_CAP]int))
+
+        src_sh := ((ctx as usize) + usize(offsetof(ProcContext, saved_sig_handlers))) as *raw u8
+        mem.memcpy((($&user_sig_handlers[0]) as *raw u64) as *raw u8, src_sh, sizeof([32]u64))
+        src_sr := ((ctx as usize) + usize(offsetof(ProcContext, saved_sig_restorers))) as *raw u8
+        mem.memcpy((($&user_sig_restorers[0]) as *raw u64) as *raw u8, src_sr, sizeof([32]u64))
+        src_sf := ((ctx as usize) + usize(offsetof(ProcContext, saved_sig_flags))) as *raw u8
+        mem.memcpy((($&user_sig_flags[0]) as *raw u64) as *raw u8, src_sf, sizeof([32]u64))
+        user_sig_mask = (*ctx).saved_sig_mask
+        user_sig_pending = (*ctx).saved_sig_pending
+
+        xkernel.syscall_session_attach((*ctx).saved_ht, (*ctx).saved_caps)
+        xkernel.syscall_session_set_boot_h((*ctx).saved_boot_h)
+        src_aid := ((ctx as usize) + usize(offsetof(ProcContext, saved_app_id))) as *raw u8
+        xkernel.syscall_session_set_app_id(src_aid, (*ctx).saved_app_id_len)
+
+        pmm_free_contiguous((*ctx).kstack_base, PROC_KSTACK_PAGES)
+        pmm_free_contiguous(ctx as u64, PROC_CTX_PAGES)
+    }
+}
