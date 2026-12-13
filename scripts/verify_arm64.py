@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 
+from verify_helpers import must_match_regex, must_parse_int, must_parse_kv, parse_kv_tokens
+
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_ARM64 = ROOT / "build" / "arm64"
@@ -568,60 +570,58 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 w.stop()
 
         out = completed.stdout.decode("utf-8", errors="replace")
-        required = [
-            "XUOS-ARM64 BOOT: EL1",
-            "XUOS-ARM64 XKERNEL+SCHED: PASS",
-            "XUOS-ARM64 MMU48: PASS",
-            "XUOS-ARM64 SMP2: PASS (sum=2000)",
-            "XUOS-ARM64 XEX PASS [arm64 pid=77",
-            "mlkem=OK",
-            "mldsa=OK",
-            "sm3_sm4=OK",
-            "zuc=OK",
-            "sm2=OK",
-            "secp256k1=OK",
-            "p256=OK",
-            "p384=OK",
-            "p521=OK",
-            "x448=OK",
-            "ed448=OK",
-            "ristretto255=OK",
-            "blake2b=OK",
-            "xchacha20=OK",
-            "hkdf_pbkdf2=OK",
-            "cshake_kmac=OK",
-            "cmac_siv=OK",
-            "gcmsiv_kw=OK",
-            "blake2s_ocb3=OK",
-            "siphash_eax=OK",
-            "ascon=OK",
-            "xts_rmd160=OK",
-            "xsalsa_sha512t=OK",
-            "kt128_drbg=OK",
-            "tuple_ff1=OK",
-            "kt256_ff3=OK",
-            "aegis_drbg=OK",
-            "hashdrbg_kbkdf=OK",
-            "asconcxof_kdm56c=OK",
-            "h2c9380_hpkekdf=OK",
-            "XUOS-ARM64 COW+XEX: PASS",
-            "XUOS-ARM64 BLK+XUFS: PASS",
-            "XUOS-ARM64 EXT-VOLUMES: PASS (fat32=/Volumes/NVMe vfat+rw+rename=OK ext2=/Volumes/SATA multi-bg+dblind300k+bfs_dirs+rename=OK bcache_wb+pdflush+sync=OK)",
-            "XUOS-ARM64 VGPU+INPUT: PASS",
-            "XUOS-ARM64 RNG+RTC: PASS",
-            "XUOS-ARM64 VIRTIO-NET: PASS",
-            "XUOS-ARM64 XUNATIVE.XAPP: PASS",
-            "XUOS-ARM64 XUHOSTED.XAPP: PASS",
-            "XUOS-ARM64 GUI-XAPPS (8/8): PASS",
-            "XUOS-ARM64 VERIFY PASS",
-        ]
-        missing = [m for m in required if m not in out]
-        if missing or completed.returncode != 0:
-            return False, f"rc={completed.returncode}, missing={missing}\n{out.strip()}"
+        if completed.returncode != 0:
+            return False, f"rc={completed.returncode}\n{out.strip()}"
 
-        m = re.search(r"cow_faults=(\d+)", out)
-        if not m or int(m.group(1)) < 1:
-            return False, f"expected cow_faults >= 1 in output:\n{out.strip()}"
+        must_parse_int(out, r"XUOS-ARM64\s+BOOT:\s+EL(\d+)", "arm64_boot", eq_val=1)
+        must_match_regex(out, r"XUOS-ARM64\s+XKERNEL\+SCHED:\s+PASS", "arm64_sched")
+        must_match_regex(out, r"XUOS-ARM64\s+MMU48:\s+PASS", "arm64_mmu48")
+        must_parse_int(out, r"XUOS-ARM64\s+SMP2:\s+PASS\s+\(sum=(\d+)\)", "arm64_smp2", eq_val=2000)
+
+        m_xex = must_match_regex(out, r"XUOS-ARM64\s+XEX\s+PASS\s+\[arm64\s+pid=(\d+)([^\]]*)\]", "arm64_xex")
+        if int(m_xex.group(1), 10) != 77:
+            raise AssertionError(f"[arm64_xex] Expected pid=77, got {m_xex.group(1)}")
+        xex_kv = parse_kv_tokens(m_xex.group(2))
+        required_xex_kv = (
+            "mlkem", "mldsa", "sm3_sm4", "zuc", "sm2", "secp256k1", "p256", "p384",
+            "p521", "x448", "ed448", "ristretto255", "blake2b", "xchacha20",
+            "hkdf_pbkdf2", "cshake_kmac", "cmac_siv", "gcmsiv_kw", "blake2s_ocb3",
+            "siphash_eax", "ascon", "xts_rmd160", "xsalsa_sha512t", "kt128_drbg",
+            "tuple_ff1", "kt256_ff3", "aegis_drbg", "hashdrbg_kbkdf",
+            "asconcxof_kdm56c", "h2c9380_hpkekdf",
+        )
+        bad_xex = {k: xex_kv.get(k) for k in required_xex_kv if xex_kv.get(k) != "OK"}
+        if bad_xex:
+            raise AssertionError(f"[arm64_xex] Missing/failed crypto tokens: {bad_xex}")
+
+        must_parse_int(out, r"XUOS-ARM64\s+COW\+XEX:\s+PASS\s+\([^\)]*cow_faults=(\d+)", "arm64_cow", min_val=1)
+        must_parse_int(out, r"XUOS-ARM64\s+COW\+XEX:\s+PASS\s+\([^\)]*syscalls=(\d+)", "arm64_cow", min_val=1)
+        must_parse_int(out, r"XUOS-ARM64\s+BLK\+XUFS:\s+PASS\s+\(files=(\d+)/", "arm64_blk", min_val=1)
+
+        m_ext = must_match_regex(out, r"XUOS-ARM64\s+EXT-VOLUMES:\s+PASS\s+\(([^)]+)\)", "arm64_ext_volumes")
+        ext_kv = parse_kv_tokens(m_ext.group(1))
+        want_ext = {
+            "fat32": "/Volumes/NVMe",
+            "vfat+rw+rename": "OK",
+            "ext2": "/Volumes/SATA",
+            "multi-bg+dblind300k+bfs_dirs+rename": "OK",
+            "bcache_wb+pdflush+sync": "OK",
+        }
+        for k, v in want_ext.items():
+            if ext_kv.get(k) != v:
+                raise AssertionError(f"[arm64_ext_volumes] Expected {k}={v!r}, got {ext_kv.get(k)!r} in {ext_kv}")
+
+        m_vgpu = must_match_regex(out, r"XUOS-ARM64\s+VGPU\+INPUT:\s+PASS\s+\((\d+)x(\d+)x(\d+)\s+inputs=(\d+)\)", "arm64_vgpu")
+        if (int(m_vgpu.group(1)), int(m_vgpu.group(2)), int(m_vgpu.group(3))) != (1280, 800, 32) or int(m_vgpu.group(4)) < 2:
+            raise AssertionError(f"[arm64_vgpu] Unexpected display/input params: {m_vgpu.groups()}")
+        must_match_regex(out, r"XUOS-ARM64\s+RNG\+RTC:\s+PASS", "arm64_rng_rtc")
+        must_match_regex(out, r"XUOS-ARM64\s+VIRTIO-NET:\s+PASS", "arm64_net")
+        must_match_regex(out, r"XUOS-ARM64\s+XUNATIVE\.XAPP:\s+PASS", "arm64_xunative")
+        must_match_regex(out, r"XUOS-ARM64\s+XUHOSTED\.XAPP:\s+PASS", "arm64_xuhosted")
+        m_gui = must_match_regex(out, r"XUOS-ARM64\s+GUI-XAPPS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_gui_xapps")
+        if int(m_gui.group(1)) != 8 or int(m_gui.group(2)) != 8:
+            raise AssertionError(f"[arm64_gui_xapps] Expected 8/8 GUI apps, got {m_gui.groups()}")
+        must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 
         # Verify on-disk persistence written into VirtIO-Blk XuFS during run
         persisted = subprocess.run(
@@ -742,40 +742,52 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             timeout=20,
         )
         sh_out = shell_run.stdout.decode("utf-8", errors="replace")
-        for tok in (
-            "xuos-arm64>",
-            "XUOS v0.57.0 aarch64",
-            "Registered drivers:",
-            "[DRV-MGR] tree_nodes=",
-            "arm64-virt",
-            "virtio-mmio-blk0",
-            "vda",
-            "hwrng0",
-            "host-vblk0",
-            "[DRVCTL] PASS",
-            "XUFS-PERSIST-OK",
-            "/Volumes/NVMe (fat32, rw, gpt, virtio-mmio-blk)",
-            "/Volumes/SATA (ext2, rw, virtio-mmio-blk)",
-            "bcache_hits=",
-            "bcache_flushes=",
-            "bcache_bg=",
-            "VFS block cache synced",
-            "free_sectors=23878/24576  inodes=15/256  groups=2",
-            "Hello_VFAT_LongDemo.xu",
-            "XU-OS-NVME-FAT32-OK",
-            "CLUSTER2-TAIL-OK",
-            "XUOS-ARM64-FAT32-RW-HEAD!",
-            "FAT32-C2-PERSIST-OK!",
-            "wrote ok",
-            "renamed ok",
-            "SHELL-FAT32-WRITE-OK",
-            "XU-OS-AHCI-EXT2-DMA-OK!",
-            "XUOS-ARM64-EXT2-RW-HEAD!",
-            "EXT2-BLK2-PERSIST-OK!",
-            "SHELL-EXT2-WRITE-OK",
+        must_match_regex(sh_out, r"xuos-arm64>", "arm64_sh_prompt")
+        must_match_regex(sh_out, r"XUOS\s+v\d+\.\d+\.\d+\s+aarch64", "arm64_sh_uname")
+        must_parse_int(sh_out, r"Registered\s+drivers:\s*(\d+)", "arm64_sh_drvinfo", min_val=5)
+        must_parse_kv(sh_out, "DRV-MGR", "arm64_sh_drvinfo", min_ints={"tree_nodes": 6, "drivers": 5, "active": 5, "hosts": 0})
+
+        dt_nodes = set(re.findall(r"(?m)^\s+#\d+\s+p=\d+\s+(\S+)\s+bus=", sh_out))
+        for req_node in ("arm64-virt", "virtio-mmio-blk0"):
+            if req_node not in dt_nodes:
+                raise AssertionError(f"[arm64_sh_dt] Missing node {req_node!r} in {dt_nodes}")
+
+        dc_names = set(re.findall(r"(?m)^\s+(?:blk|net|disp|inp|rng|chr)\[\d+\]\s+(\S+)", sh_out))
+        for req_dev in ("vda", "hwrng0"):
+            if req_dev not in dc_names:
+                raise AssertionError(f"[arm64_sh_dc] Missing device {req_dev!r} in {dc_names}")
+
+        dh_hosts = set(re.findall(r"(?m)^\s+#\d+\s+(\S+)\s+iso=", sh_out))
+        if "host-vblk0" not in dh_hosts:
+            raise AssertionError(f"[arm64_sh_dh] Missing 'host-vblk0' in {dh_hosts}")
+
+        must_match_regex(sh_out, r"\[DRVCTL\]\s+PASS", "arm64_sh_drvctl")
+        must_match_regex(sh_out, r"/Volumes/NVMe\s+\(fat32,\s*rw,\s*gpt,\s*virtio-mmio-blk\)", "arm64_sh_mount_nvme")
+        must_match_regex(sh_out, r"/Volumes/SATA\s+\(ext2,\s*rw,\s*virtio-mmio-blk\)", "arm64_sh_mount_sata")
+
+        must_parse_int(sh_out, r"bcache_hits=(\d+)", "arm64_sh_df", min_val=0)
+        must_parse_int(sh_out, r"bcache_flushes=(\d+)", "arm64_sh_df", min_val=0)
+        must_parse_int(sh_out, r"bcache_bg=(\d+)", "arm64_sh_df", min_val=0)
+        must_parse_int(sh_out, r"VFS\s+block\s+cache\s+synced\s*\([^\)]*total_flushes=(\d+)", "arm64_sh_sync", min_val=1)
+        must_match_regex(sh_out, r"free_sectors=23878/24576\s+inodes=15/256\s+groups=2", "arm64_sh_ext2_df")
+        must_match_regex(sh_out, r"Hello_VFAT_LongDemo\.xu", "arm64_sh_vfat_ls")
+
+        if len(re.findall(r"wrote\s+ok", sh_out)) < 2 or len(re.findall(r"renamed\s+ok", sh_out)) < 2:
+            raise AssertionError(f"[arm64_sh_io] Expected >=2 wrote/renamed acknowledgments:\n{sh_out}")
+
+        for pat_ctx, pat in (
+            ("xufs_persist", r"XUFS-PERSIST-OK"),
+            ("fat32_hello", r"XU-OS-NVME-FAT32-OK"),
+            ("fat32_tail", r"CLUSTER2-TAIL-OK"),
+            ("fat32_head", r"XUOS-ARM64-FAT32-RW-HEAD!"),
+            ("fat32_c2", r"FAT32-C2-PERSIST-OK!"),
+            ("fat32_shell", r"SHELL-FAT32-WRITE-OK"),
+            ("ext2_hello", r"XU-OS-AHCI-EXT2-DMA-OK!"),
+            ("ext2_head", r"XUOS-ARM64-EXT2-RW-HEAD!"),
+            ("ext2_blk2", r"EXT2-BLK2-PERSIST-OK!"),
+            ("ext2_shell", r"SHELL-EXT2-WRITE-OK"),
         ):
-            if tok not in sh_out:
-                return False, f"interactive shell check missing {tok!r}:\n{sh_out}"
+            must_match_regex(sh_out, pat, f"arm64_sh_{pat_ctx}")
 
     return True, out.strip() + "\n  XUOS-ARM64 PERSIST+SHELL: PASS"
 

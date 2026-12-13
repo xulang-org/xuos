@@ -5,11 +5,14 @@ import argparse
 import glob
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import termios
 import time
+
+from verify_helpers import must_match_regex, must_parse_kv
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,8 +47,6 @@ def compile_xu_esp32p4_objects() -> None:
     if not Path(xu).exists():
         xu = str(XU_BIN) if XU_BIN.exists() else (shutil.which("xu") or "xu")
     emb_srcs = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "arch" / "embedded").glob("*.xu"))
-    xk_srcs = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "xkernel").glob("*.xu"))
-    arch_layer_srcs = ["drivers/mod.xu", "drivers/class_ops.xu", "drivers/devmgr.xu", "drivers/drvhost.xu", "drivers/power_match.xu", "drivers/dma_fence.xu", "drivers/iommu_msix.xu", "drivers/suspend_dirty.xu", "drivers/qos_telemetry.xu", "drivers/clk_ras.xu", "drivers/pmu_opp.xu", "drivers/pcie_sriov.xu", "drivers/cxl_mem.xu", "drivers/ufshci_mcq.xu", "drivers/nvme_zns.xu", "drivers/virtio_fs.xu", "drivers/virtio_vsock.xu", "drivers/virtio_iommu.xu", "drivers/virtio_crypto.xu", "drivers/virtio_mem.xu", "drivers/virtio_pmem.xu", "drivers/virtio_snd.xu", "drivers/virtio_gpio.xu", "drivers/virtio_i2c.xu", "drivers/virtio_can.xu", "drivers/virtio_spi.xu", "drivers/virtio_rtc.xu", "drivers/virtio_scmi.xu", "surfaces/mod.xu", "surfaces/embedded_ui/mod.xu"]
     bridge_cmd = [
         xu,
         "build",
@@ -58,8 +59,6 @@ def compile_xu_esp32p4_objects() -> None:
         str(ROOT / "build" / "esp32p4" / "idf_bridge.o"),
         "idf/components/xuos_kernel/xuos_idf_bridge.xu",
         *emb_srcs,
-        *xk_srcs,
-        *arch_layer_srcs,
     ]
     print("[ESP32-P4] Compiling xuos_idf_bridge.xu -> build/esp32p4/idf_bridge.o")
     subprocess.run(bridge_cmd, cwd=str(ROOT), check=True)
@@ -68,6 +67,25 @@ def compile_xu_esp32p4_objects() -> None:
 def flash_via_idf(port: str) -> None:
     print(f"[ESP32-P4] Linking & flashing build/esp32p4/xuos.bin via make esp32p4-flash to {port} ...")
     subprocess.run(["make", f"ESP32P4_PORT={port}", "esp32p4", "esp32p4-flash"], cwd=str(ROOT), check=True)
+
+
+def verify_esp32p4_serial_log(text: str) -> list[str]:
+    failures: list[str] = []
+    checks = (
+        ("SMP PASS", lambda: must_match_regex(text, r"XUOS\s+P4\s+PASS:\s+xkernel,\s+CLIC\s+preemption\s+&\s+dual-core\s+SMP", "p4_smp")),
+        ("ESP32P4-V10", lambda: must_parse_kv(text, "ESP32P4-V10", "p4_v10", eq={"cow_split": "OK", "shm_ring_64": "OK"}, eq_ints={"cpu1_sqpoll_cqe": 4})),
+        ("ESP32P4-V11", lambda: must_parse_kv(text, "ESP32P4-V11", "p4_v11", eq={"xunp_bridge": "18x18_CRC16", "dual_vmo_0trap": "OK"})),
+        ("ESP32P4-V12", lambda: must_parse_kv(text, "ESP32P4-V12", "p4_v12", eq={"xunp_mux": "24x24_UDP_TCP", "sdio_daemon": "READY"})),
+        ("ESP32P4-V13", lambda: must_parse_kv(text, "ESP32P4-V13", "p4_v13", eq={"xunp_full": "32x32_TLS_WIFI_TIME"}, eq_ints={"kstat_tx": 56})),
+        ("ESP32P4-V14", lambda: must_parse_kv(text, "ESP32P4-V14", "p4_v14", eq={"xunp_v14": "16x16_WIFI_BLE_OTA"}, eq_ints={"kstat_tx": 72, "ota_commits": 1})),
+        ("ESP32P4-V15", lambda: must_parse_kv(text, "ESP32P4-V15", "p4_v15", eq={"xunp_v15": "12x12_FULL_22OP_PMP"})),
+    )
+    for label, fn in checks:
+        try:
+            fn()
+        except AssertionError as exc:
+            failures.append(f"{label}: {exc}")
+    return failures
 
 
 def capture_and_verify_serial(port: str, timeout_s: float, pulse_reset: bool) -> str:
@@ -107,15 +125,7 @@ def capture_and_verify_serial(port: str, timeout_s: float, pulse_reset: bool) ->
                 if chunk:
                     collected.extend(chunk)
                     text = collected.decode("utf-8", errors="replace")
-                    if (
-                        "XUOS P4 PASS: xkernel, CLIC preemption & dual-core SMP" in text
-                        and "[ESP32P4-V10] cow_split=OK shm_ring_64=OK cpu1_sqpoll_cqe=4" in text
-                        and "[ESP32P4-V11] xunp_bridge=18x18_CRC16 dual_vmo_0trap=OK" in text
-                        and "[ESP32P4-V12] xunp_mux=24x24_UDP_TCP sdio_daemon=READY" in text
-                        and "[ESP32P4-V13] xunp_full=32x32_TLS_WIFI_TIME kstat_tx=56" in text
-                        and "[ESP32P4-V14] xunp_v14=16x16_WIFI_BLE_OTA kstat_tx=72 ota_commits=1" in text
-                        and "[ESP32P4-V15] xunp_v15=12x12_FULL_22OP_PMP" in text
-                    ):
+                    if not verify_esp32p4_serial_log(text):
                         return text
             except BlockingIOError:
                 pass
@@ -144,23 +154,10 @@ def main() -> int:
 
     log_text = capture_and_verify_serial(port, args.timeout, pulse_reset=args.no_flash)
     print(log_text)
-    if "XUOS P4 PASS: xkernel, CLIC preemption & dual-core SMP" not in log_text:
-        print("[ESP32-P4] FAIL: missing SMP PASS banner", file=sys.stderr)
-        return 1
-    if "[ESP32P4-V10] cow_split=OK shm_ring_64=OK cpu1_sqpoll_cqe=4" not in log_text:
-        print("[ESP32-P4] FAIL: missing [ESP32P4-V10] co-design telemetry banner", file=sys.stderr)
-        return 1
-    if "[ESP32P4-V11] xunp_bridge=18x18_CRC16 dual_vmo_0trap=OK" not in log_text:
-        print("[ESP32-P4] FAIL: missing [ESP32P4-V11] XUNP bridge telemetry banner", file=sys.stderr)
-        return 1
-    if "[ESP32P4-V12] xunp_mux=24x24_UDP_TCP sdio_daemon=READY" not in log_text:
-        print("[ESP32-P4] FAIL: missing [ESP32P4-V12] XUNP mux daemon banner", file=sys.stderr)
-        return 1
-    if "[ESP32P4-V13] xunp_full=32x32_TLS_WIFI_TIME kstat_tx=56" not in log_text:
-        print("[ESP32-P4] FAIL: missing [ESP32P4-V13] XUNP full offload telemetry banner", file=sys.stderr)
-        return 1
-    if "[ESP32P4-V14] xunp_v14=16x16_WIFI_BLE_OTA kstat_tx=72 ota_commits=1" not in log_text:
-        print("[ESP32-P4] FAIL: missing [ESP32P4-V14] XUNP Wi-Fi/BLE/OTA telemetry banner", file=sys.stderr)
+    failures = verify_esp32p4_serial_log(log_text)
+    if failures:
+        for err in failures:
+            print(f"[ESP32-P4] FAIL: {err}", file=sys.stderr)
         return 1
     print(f"[ESP32-P4] HARDWARE VERIFICATION PASSED on {port}!")
     return 0

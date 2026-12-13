@@ -12,6 +12,15 @@ import tempfile
 import threading
 import time
 
+from verify_helpers import (
+    must_match_regex,
+    must_parse_hex,
+    must_parse_int,
+    must_parse_kv,
+    must_pass,
+    parse_kv_tokens,
+)
+
 CPU_FLAGS = "max"
 
 
@@ -201,91 +210,6 @@ class QemuSession:
         if self.proc.poll() is None:
             self.proc.kill()
             self.proc.wait()
-
-
-def must_contain(text: str, needle: str, ctx: str):
-    if needle not in text:
-        raise AssertionError(f"[{ctx}] Expected {needle!r} in output:\n{text}")
-
-
-def must_parse_int(
-    text: str,
-    pattern: str,
-    ctx: str,
-    *,
-    min_val: int | None = None,
-    max_val: int | None = None,
-    eq_val: int | None = None,
-) -> int:
-    m = re.search(pattern, text)
-    if not m:
-        raise AssertionError(f"[{ctx}] Pattern {pattern!r} not found in output:\n{text}")
-    val = int(m.group(1), 10)
-    if eq_val is not None and val != eq_val:
-        raise AssertionError(f"[{ctx}] Expected {pattern!r} == {eq_val}, got {val}:\n{text}")
-    if min_val is not None and val < min_val:
-        raise AssertionError(f"[{ctx}] Expected {pattern!r} >= {min_val}, got {val}:\n{text}")
-    if max_val is not None and val > max_val:
-        raise AssertionError(f"[{ctx}] Expected {pattern!r} <= {max_val}, got {val}:\n{text}")
-    return val
-
-
-def must_parse_hex(
-    text: str,
-    pattern: str,
-    ctx: str,
-    *,
-    min_val: int | None = None,
-    eq_val: int | None = None,
-) -> int:
-    m = re.search(pattern, text)
-    if not m:
-        raise AssertionError(f"[{ctx}] Hex pattern {pattern!r} not found in output:\n{text}")
-    val = int(m.group(1), 16)
-    if eq_val is not None and val != eq_val:
-        raise AssertionError(f"[{ctx}] Expected {pattern!r} == 0x{eq_val:x}, got 0x{val:x}:\n{text}")
-    if min_val is not None and val < min_val:
-        raise AssertionError(f"[{ctx}] Expected {pattern!r} >= 0x{min_val:x}, got 0x{val:x}:\n{text}")
-    return val
-
-
-def must_pass(text: str, tag: str, ctx: str) -> None:
-    must_parse_int(text, rf"\[{re.escape(tag)}\] rc=(\d+)", ctx, eq_val=0)
-
-
-def must_parse_kv(
-    text: str,
-    tag: str,
-    ctx: str,
-    *,
-    eq: dict[str, str] | None = None,
-    min_ints: dict[str, int] | None = None,
-    eq_ints: dict[str, int] | None = None,
-) -> dict[str, str]:
-    matches = re.findall(rf"(?m)^\s*\[{re.escape(tag)}\]\s+(.+)$", text)
-    if not matches:
-        raise AssertionError(f"[{ctx}] Expected [{tag}] line in output:\n{text}")
-    kv: dict[str, str] = {}
-    for body in matches:
-        for k, v in re.findall(r"([A-Za-z0-9_.-]+)=([^\s]+)", body):
-            kv[k] = v
-    if eq:
-        for k, want in eq.items():
-            if kv.get(k) != want:
-                raise AssertionError(f"[{ctx}] [{tag}] expected {k}={want!r}, got {kv.get(k)!r} (kv={kv})")
-    if eq_ints:
-        for k, want in eq_ints.items():
-            raw = kv.get(k, "")
-            m_int = re.match(r"^(-?\d+)", raw)
-            if not m_int or int(m_int.group(1), 10) != want:
-                raise AssertionError(f"[{ctx}] [{tag}] expected {k}=={want}, got {raw!r}")
-    if min_ints:
-        for k, mval in min_ints.items():
-            raw = kv.get(k, "")
-            m_int = re.match(r"^(-?\d+)", raw)
-            if not m_int or int(m_int.group(1), 10) < mval:
-                raise AssertionError(f"[{ctx}] [{tag}] expected {k}>={mval}, got {raw!r}")
-    return kv
 
 
 def main() -> int:

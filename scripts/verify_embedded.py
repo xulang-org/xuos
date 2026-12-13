@@ -3,8 +3,11 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
 import subprocess
 import sys
+
+from verify_helpers import parse_kv_tokens
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,9 +15,32 @@ MACHINES = (
     ("RV32 virt", ["qemu-system-riscv32", "-M", "virt", "-bios", "none"], "rv32"),
     ("Cortex-M4 AN386", ["qemu-system-arm", "-M", "mps2-an386"], "thumb"),
 )
-PASS_XEX = b"XUOS32 XEX PASS"
-PASS_COW = b"shm_ring=8x8 xunp=24x24_FULL_PROTO crc32c=RFC3720_OK json_swar=OK hex_swar=OK b64_swar=OK adler32_utf8=OK xxh_swar=OK chacha20_swar=OK poly1305_swar=OK blake3_swar=OK x25519_ecdh=OK ed25519_sig=OK aes128gcm=OK sha3=OK mlkem=OK mldsa=OK sm3_sm4=OK zuc=OK sm2=OK secp256k1=OK p256=OK p384=OK p521=OK x448=OK ed448=OK ristretto255=OK blake2b=OK xchacha20=OK hkdf_pbkdf2=OK cshake_kmac=OK cmac_siv=OK gcmsiv_kw=OK blake2s_ocb3=OK siphash_eax=OK ascon=OK xts_rmd160=OK xsalsa_sha512t=OK kt128_drbg=OK tuple_ff1=OK kt256_ff3=OK aegis_drbg=OK hashdrbg_kbkdf=OK asconcxof_kdm56c=OK h2c9380_hpkekdf=OK cow=OK swar_scan=OK cap=OK"
-PASS_SCHED = b"XUOS32 SCHEDULER PASS"
+
+REQUIRED_XEX_OK_KEYS = (
+    "json_swar", "hex_swar", "b64_swar", "adler32_utf8", "xxh_swar",
+    "chacha20_swar", "poly1305_swar", "blake3_swar", "x25519_ecdh", "ed25519_sig",
+    "aes128gcm", "sha3", "mlkem", "mldsa", "sm3_sm4", "zuc", "sm2",
+    "secp256k1", "p256", "p384", "p521", "x448", "ed448", "ristretto255",
+    "blake2b", "xchacha20", "hkdf_pbkdf2", "cshake_kmac", "cmac_siv",
+    "gcmsiv_kw", "blake2s_ocb3", "siphash_eax", "ascon", "xts_rmd160",
+    "xsalsa_sha512t", "kt128_drbg", "tuple_ff1", "kt256_ff3", "aegis_drbg",
+    "hashdrbg_kbkdf", "asconcxof_kdm56c", "h2c9380_hpkekdf",
+    "cow", "swar_scan", "cap",
+)
+
+
+def verify_embedded_output(text: str) -> bool:
+    m_xex = re.search(r"(?m)^XUOS32\s+XEX\s+PASS\b([^\r\n]*)$", text)
+    if not m_xex:
+        return False
+    kv = parse_kv_tokens(m_xex.group(1))
+    if kv.get("shm_ring") != "8x8" or kv.get("xunp") != "24x24_FULL_PROTO" or kv.get("crc32c") != "RFC3720_OK":
+        return False
+    if any(kv.get(k) != "OK" for k in REQUIRED_XEX_OK_KEYS):
+        return False
+    if not re.search(r"(?m)^XUOS32\s+SCHEDULER\s+PASS\s*$", text):
+        return False
+    return True
 
 
 def verify(machine):
@@ -25,9 +51,8 @@ def verify(machine):
         completed = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
     except subprocess.TimeoutExpired as error:
         output = error.stdout or b""
-        lines = output.splitlines()
-        ok = any(PASS_XEX in ln and PASS_COW in ln for ln in lines) and (PASS_SCHED in lines)
-        return name, ok, output
+        text = output.decode("utf-8", errors="replace")
+        return name, verify_embedded_output(text), output
     except OSError as error:
         return name, False, str(error).encode()
     return name, False, completed.stdout

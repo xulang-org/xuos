@@ -296,3 +296,14 @@ xuos/
    - `proc/user_loader.xu` 提供 `user_spawn_drvhost_async()`，在独立可抢占 Ring-3 进程句柄表中注入 `OBJ_DRVHOST` 与 `OBJ_CHANNEL` 能力句柄。
 3. **Ring-3 真实硬件 C DriverHost（`/bin/virtio_rng_drv.elf`）与端到端核验（`hwdrvtest`）**：
    - `libxudf` 扩展 `xudf_waitset_bind()` 与 `XUDF_DMA_BUS_DIRECT`；`libxudf/examples/virtio_rng_drvhost.c` 在 CPL=3 下遍历真实 PCI 能力链表、校验 MSI-X BAR1 / 越界 MMIO / BAR 写入均被内核拒绝、映射有界 Modern BAR4 并完整初始化 `virtio-rng-pci` virtqueue，经 `WaitSet` 同步接收 `XuChannel` 请求与真实硬件 MSI-X `0x52` 中断，向 `"hwrng0-r3"` 代理返回 128 B 真实硬件熵；随后验证 Ring-3 写非法页触发 `#PF (vec=14)` 崩溃后的 PCI Bus-Master 自动静默、通道对端 `SIG_PEER_CLOSED` 通知、代理隔离、内核 RNG 回退恢复与 0 泄漏回收（`verify_qemu.py` 零字面量 `must_parse_kv` 纳管）。
+
+## 18. 全架构物理包隔离与跨平台零字面量核验（P9.4）
+
+1. **ARM64 / QEMU32 / ESP32-P4 全架构物理包隔离**：
+   - **ARM64（`arch/arm64/`）**：将原先平铺的 10 个 `@main` 文件按依赖分层拆分为 `@xuos/arch/arm64/hal`（L2）、`@xuos/arch/arm64/drivers`（L5，解除 `#xuos/fs` 逆向依赖改由 `main.xu` 绑定块设备）、`@xuos/arch/arm64/proc`（L8，通过 `proc_arm64_set_diag_hook` 解除 `proc -> shell` 上向依赖）与 `@xuos/arch/arm64/shell`（L11，含 `$!cfg(release)`/`$cfg(release)` 裁剪桩），全架构仅保留 `arch/arm64/main.xu` 唯一 `@main` 入口，`scripts/embed_xex32.py` 支持 `--pkg`/`--tag` 生成 `@xuos/arch/arm64/shell` 的 `$!cfg(release)` XEX 载荷包。
+   - **QEMU32 & Embedded（`arch/qemu32/`、`arch/embedded/`）**：将 `xex_runner.xu`、`xex_exec_rv32.xu`、`xex_exec_thumb.xu` 独立为 `arch/qemu32/xex/`（`@xuos/arch/qemu32/xex`，L8）并注入 `op_ticks` 回调；将 `arch/embedded/selftest.xu`（L2）中对 `#xuos/drivers`、`#xuos/surfaces`、`#xuos/surfaces/embedded_ui` 的上向依赖下移至 `arch/qemu32/main.xu`。
+   - **ESP32-P4（`arch/esp32p4/`）**：拆分 `nvs_sdio_dma_p4.xu` 为 `hal/util_p4.xu`、`bus/sdmmc_nvs_p4.xu`、`wireless/hosted_sdio_p4.xu`，重组为 `hal`（L2）、`bus`/`input`（L3）、`disp`/`storage`/`wireless`/`xunp`（L4）、`usb`（L5）、`bridge`（L9）、`legacy`（L10）、`diag`（L11）物理包及唯一 `@main`（`arch/esp32p4/main.xu`）；保持 `arch/esp32p4/exports.syms` 全部 155 个 `_rom_cb_*` C-ABI 符号 100% 重命名导出。
+   - **分层门禁收口（`scripts/check_layering.py`）**：移除 `arch/` 跳过规则，将 46 个物理包纳入 DAG 无环检查、`LAYERS` 单向依赖检查、每架构仅 1 个 `@main` 检查、跨架构零泄漏与 `release` 裁剪检查，并校验 ARM64 / ESP32-P4 `Makefile` 单入口规则。
+2. **全平台零字面量核验体系（`scripts/audit_verify_literals.py` & `scripts/verify_helpers.py`）**：
+   - 将原 `verify_qemu.py` 的断言工具统一抽离至 `scripts/verify_helpers.py`（`must_match_regex`、`must_parse_int`、`must_parse_hex`、`parse_kv_tokens`、`must_pass`、`must_parse_kv`）。
+   - 将 `scripts/audit_verify_literals.py` 扩展覆盖全部 6 个 `scripts/verify_*.py` 脚本（`verify_qemu.py`、`verify_release.py`、`verify_arm64.py`、`verify_arm64_release.py`、`verify_embedded.py`、`verify_esp32p4.py`），并将 `verify_release.py`、`verify_arm64_release.py`、`verify_embedded.py`、`verify_arm64.py` 与 `verify_esp32p4.py`（新增 `verify_esp32p4_serial_log()`）全部迁移为结构化/正则/数值计算核验，`--max-literal-hits 0` 达成 0 处字面量断言与 322 项结构化核验。

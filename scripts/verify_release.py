@@ -2,11 +2,13 @@
 """End-to-end QEMU verification script for XuOS release build (KERNEL_DIAG=false)."""
 
 import os
+import re
 import shutil
 import sys
 import tempfile
 
-from verify_qemu import QemuSession, must_contain
+from verify_helpers import must_match_regex
+from verify_qemu import QemuSession
 
 
 def main() -> int:
@@ -52,29 +54,33 @@ def main() -> int:
         sess = QemuSession(kernel, disk, nvme_img, sata_img, hostshare_dir, pipe_base, timeout=60.0)
         try:
             boot_out = sess.read_until("xu-os> ")
-            must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready", "release_boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted", "release_boot")
-            if "Cooperative #core/task.switch_context" in boot_out:
+            must_match_regex(boot_out, r"\[BOOT\]\s+VirtIO-Blk\s+PCI\s+driver\s+ready", "release_boot")
+            must_match_regex(boot_out, r"\[BOOT\]\s+XuFS\s+mounted", "release_boot")
+            if re.search(r"Cooperative\s+#core/task\.switch_context", boot_out):
                 raise AssertionError(f"[release_boot] Unexpected cooperative selftest in boot:\n{boot_out}")
             if "[SIM]" in boot_out:
                 raise AssertionError(f"[release_boot] Unexpected '[SIM]' in boot:\n{boot_out}")
 
             out_help = sess.send_cmd("help")
-            must_contain(out_help, "poweroff", "release_help")
-            if "xuv57test" in out_help:
+            help_cmds = set(re.findall(r"(?m)^\s{2}([a-z0-9_]+)\s+-\s+.+$", out_help))
+            if "poweroff" not in help_cmds:
+                raise AssertionError(f"[release_help] Missing 'poweroff' command in {help_cmds}")
+            if "xuv57test" in help_cmds or "xuv57test" in out_help:
                 raise AssertionError(f"[release_help] Diagnostic command 'xuv57test' leaked into help:\n{out_help}")
 
             out_self = sess.send_cmd("selftest")
-            must_contain(out_self, "[DIAG] command unavailable in release build", "release_selftest")
+            must_match_regex(out_self, r"\[DIAG\]\s+command\s+unavailable\s+in\s+release\s+build", "release_selftest")
 
             out_surf = sess.send_cmd("surfinfo")
-            must_contain(out_surf, "[DIAG] command unavailable in release build", "release_surfinfo")
+            must_match_regex(out_surf, r"\[DIAG\]\s+command\s+unavailable\s+in\s+release\s+build", "release_surfinfo")
 
             out_ls = sess.send_cmd("ls")
-            must_contain(out_ls, "/etc/motd", "release_ls")
+            ls_paths = set(re.findall(r"(?m)^\s*\d+\s+\d+\s+\d+\s+0x[0-9A-Fa-f]+\s+(/\S+)", out_ls))
+            if "/etc/motd" not in ls_paths:
+                raise AssertionError(f"[release_ls] Expected '/etc/motd' in parsed listing {sorted(ls_paths)}:\n{out_ls}")
 
             out_cat = sess.send_cmd("cat")
-            must_contain(out_cat, "Welcome to Xu OS", "release_cat")
+            must_match_regex(out_cat, r"Welcome\s+to\s+Xu\s+OS", "release_cat")
 
             rc = sess.send_poweroff()
             if rc != 0:

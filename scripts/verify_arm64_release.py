@@ -3,10 +3,13 @@
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+from verify_helpers import must_match_regex, must_parse_int
 
 
 QEMU_AARCH64 = os.environ.get("QEMU_AARCH64", "qemu-system-aarch64")
@@ -112,19 +115,17 @@ def main() -> int:
             if bad in out:
                 raise AssertionError(f"[arm64_release] Unexpected token {bad!r} in release output:\n{out}")
 
-        for req in (
-            "XUOS-ARM64 BOOT: EL1",
-            "xuos-arm64>",
-            "hosts=0",
-            "/etc/motd",
-            "/dev/vda on /",
-        ):
-            if req not in out:
-                raise AssertionError(f"[arm64_release] Missing {req!r} in release output:\n{out}")
+        must_parse_int(out, r"XUOS-ARM64\s+BOOT:\s+EL(\d+)", "arm64_release_boot", eq_val=1)
+        must_match_regex(out, r"xuos-arm64>", "arm64_release_prompt")
+        must_parse_int(out, r"\[DRV-MGR\][^\r\n]*\bhosts=(\d+)", "arm64_release_hosts", eq_val=0)
+        ls_paths = set(re.findall(r"(?m)^\s*\d+\s+\d+\s+\d+\s+0x[0-9A-Fa-f]+\s+(/\S+)", out))
+        if "/etc/motd" not in ls_paths:
+            raise AssertionError(f"[arm64_release] Missing '/etc/motd' in parsed listing {sorted(ls_paths)}:\n{out}")
+        must_match_regex(out, r"/dev/vda\s+on\s+/", "arm64_release_mount")
 
-        diag_denies = out.count("[DIAG] command unavailable in release build")
+        diag_denies = len(re.findall(r"\[DIAG\]\s+command\s+unavailable\s+in\s+release\s+build", out))
         if diag_denies < 2:
-            raise AssertionError(f"[arm64_release] Expected >= 2 '[DIAG] command unavailable in release build' replies, got {diag_denies}:\n{out}")
+            raise AssertionError(f"[arm64_release] Expected >= 2 '[DIAG]' denial replies, got {diag_denies}:\n{out}")
 
         print("ARM64 RELEASE VERIFICATION PASSED")
         return 0
