@@ -1,6 +1,8 @@
-# XuOS 六层统一硬件驱动层与四端独立界面层架构规范 (`v0.57.0`)
+# XuOS 六层统一硬件驱动层与四端独立界面层架构规范 (`v0.63.0`)
 
 > **驱动管理详细规划**：关于 `DeviceNode` 设备树、`DriverModule` 生命周期、多实例 `ClassOps`、真实 IRQ 分发与 `DriverHost` 能力隔离的完整设计，请参见 [DRIVER_MANAGEMENT_ARCHITECTURE.md](file:///Users/dmy/work/xulang-org/xuos/docs/DRIVER_MANAGEMENT_ARCHITECTURE.md)。
+>
+> **演进与发布剥离说明（P2/P3/P5/P7）**：`drivers/` 现包含 42 个 freestanding `.xu` 模块（含 `drivers/fs/v9p.xu`，`0` 处 `#hal` 逆向依赖）；`surfaces/*` 仅保留在开发/自检及用户态形态协商路径，x86_64/ARM64/ESP32-P4 三平台 Release 内核构建均已通过 `kconfig/diag_off.xu` 与 `shell/diag_stub.xu` 完全剥离 `surfaces/*` 与模拟固件夹具（由 `scripts/check_layering.py` 强制门禁）。
 
 ## 1. 架构设计目标
 
@@ -15,7 +17,7 @@
 xuos/
 ├── arch/{x86_64,arm64,esp32p4,qemu32,embedded}/   # [Layer 0] 架构引导、链接脚本、异常入口与板级启动
 ├── hal/{cpu,mm,fs,net}/                           # [Layer 1] 核心硬件抽象：CPU/SMP、PMM/VMM/Slab、VFS 与网络协议栈
-├── drivers/                                       # [Layer 2] 统一硬件驱动层（41 个 freestanding 零堆模块，0 #hal 导入）
+├── drivers/                                       # [Layer 2] 统一硬件驱动层（42 个 freestanding 零堆模块，0 #hal 导入）
 │   ├── mod.xu                                     #   @xuos/drivers：跨架构零堆注册表、热插拔生命周期与能力绑定
 │   ├── devmgr.xu                                  #   统一设备树（DeviceNode）、驱动生命周期回调（probe/remove/suspend/resume/reset/irq）与真实 IRQ 分发
 │   ├── class_ops.xu                               #   多实例设备类接口（Block/Net/Display/Input/Audio/Rng/Char）与故障隔离守卫
@@ -50,7 +52,8 @@ xuos/
 │   ├── input/                                     #   输入与传感器：input.xu
 │   ├── net/                                       #   网卡与射频协处理：virtio_net.xu（联动 ESP32-C5 SDIO ESSL XUNP）
 │   ├── audio/                                     #   音频编解码：audio.xu
-│   └── entropy/                                   #   硬件熵源与密码加速：rng.xu
+│   ├── entropy/                                   #   硬件熵源与密码加速：rng.xu
+│   └── fs/                                        #   主机共享文件系统：v9p.xu（9P2000.L）
 ├── xkernel/ & proc/                               # [Layer 3] XuCore 能力微内核（Vmo/XuChannel/WaitSet/XuRing）与进程执行
 ├── surfaces/ & bridge/                            # [Layer 4] 多平台独立界面层 & 外部 OS 兼容桥接层
 │   ├── mod.xu                                     #   @xuos/surfaces：形态协商、跨端拖拽仲裁、磁吸画中画视口与无损流转

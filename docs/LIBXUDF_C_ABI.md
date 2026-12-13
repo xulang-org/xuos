@@ -1,6 +1,10 @@
 # `libxudf` C ABI & Cross-OS Driver Compatibility Contract (XUOS v0.57+)
 
 > Authoritative frozen Ring-3 driver ABI shared by Native XuCore DriverHosts (`XuDF`), LinuxKPI (`libxudf_linuxkpi`), Windows WDM/NDIS/StorPort (`libxudf_windrv`), and macOS DriverKit/IOKit (`libxudf_dkit`) user-space hosts.
+>
+> **Implementation Status (`v0.63.0`)**:
+> - **Implemented & QEMU-verified in-kernel**: `XU_SYS_DRV_*` capability syscalls (`0x030000A0..0x030000A5`), `DevMgr` device tree & lifecycle callbacks (`drivers/devmgr.xu`), `DriverHost` supervision & restart backoff (`drivers/drvhost.xu`), and Windows PE32+ `.sys` IAT/MMIO capability bridge (`bridge/windows/win_drvhost.xu`, verified via `windrvtest` in `verify_qemu.py`).
+> - **Planned / External User-Space Targets**: Standalone `libxudf.a` static C archive and external LinuxKPI (`.ko`) / macOS DriverKit (`.dext`) user-space host shims live outside the kernel build and are not yet linked into this repository.
 
 ---
 

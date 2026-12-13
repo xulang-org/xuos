@@ -56,16 +56,26 @@ make qemu
 # Static check & QEMU AArch64 (`virt`, `-smp 2`) end-to-end verification (`arm64-none` + `xuos-arm64` EL0 `.xex`)
 make check-arm64
 make verify-arm64
+
+# Release builds & verification (diagnostic commands, sim_fixture, and kernel-side surfaces stripped)
+make release && make verify-release
+make arm64-release && make verify-arm64-release
+make check-esp32p4
+
+# Architecture layering, single-source version, and verification-literal gates
+python3 scripts/check_layering.py
+python3 scripts/check_versions.py
+python3 scripts/audit_verify_literals.py
 ```
 
 ## 6-Layer Modular Kernel, Driver & Multi-Surface Directory Layout
 
 - `main.xu` & `arch/{x86_64,arm64,esp32p4,qemu32,embedded}/` (**Layer 0: Architecture & Board Boot**): Freestanding boot entry, architecture assembly/linker scripts, AArch64 MMU/PSCI/EL0 `.xex` target, physical ESP32-P4 SMP/XUNP stack, and 32-bit RV32/Cortex-M4 PMP/MPU targets.
-- `hal/{cpu,mm}/` (**Layer 1: Core Hardware Substrate**): CPU/IDT/SMP/XSAVE/PKU (`hal/cpu/`), and PMM/VMM/Buddy/Slab/WKdm (`hal/mm/`).
-- `drivers/{mod.xu,bus,storage,display,input,net,audio,entropy,fs}/` (**Layer 2: Unified Hardware Driver Layer**): Cross-architecture zero-heap bus/class/power registry (`#xuos/drivers`) and domain-categorized hardware drivers (`drivers/bus/{pci,xhci,board_x64}.xu`, `drivers/storage/{blk,nvme,ahci}.xu`, `drivers/display/{fb,vgpu,font}.xu`, `drivers/input/input.xu`, `drivers/net/virtio_net.xu`, `drivers/audio/audio.xu`, `drivers/entropy/rng.xu`, `drivers/fs/v9p.xu`).
-- `xkernel/`, `fs/`, `net/` & `proc/` (**Layer 3: XuCore Capability Microkernel, Core Services & Process Execution**): `OwnedFrame`, `Vmo`, `HandleTable`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `.xex`/`.xapp` (`surfaces = [...]` form-factor policy), XuFS (`fs/xufs.xu`), hardware-decoupled DHCP-DNS/HTTP/Socket protocol stack (`net/`), paired with Ring-3 VMAR/process execution (`proc/`).
-- `surfaces/{mod.xu,embedded_ui,mobile_ui,desktop_ui,server_ui}/` & `bridge/{macos,windows}/` (**Layer 4: Independent Multi-Platform UI Surfaces & OS Bridges**): Hardware-negotiated surface contract (`#xuos/surfaces`) + four zero-coupled platform UI stacks (`embedded_ui` strip-DMA HUD, `mobile_ui` safe-area & edge-gesture card stage, `desktop_ui` multi-window z-order & snap compositor, `server_ui` 0-VRAM daemon supervisor & telemetry console; see `docs/DRIVER_AND_SURFACE_ARCHITECTURE.md`) alongside Darwin/Windows personality bridges.
-- `apps/` & `shell/` (**Layer 5: Native `.xapp` Bundles & Ring-0 Diagnostic Console**): Native applications (`apps/desktop`, `Horizon`, `apps/hosted`, etc.) and 111-command Ring-0 interactive shell + 94-part verification suite (`shell/{shell,user_selftest}.xu`, `drvinfo`, `surfinfo`).
+- `hal/{arch.xu,cpu,mm}/` (**Layer 1: Core Hardware Substrate**): Shared architecture contract (`hal/arch.xu`: `ArchPlatformOps`/`ArchUserOps`), CPU/IDT/LAPIC+IOAPIC/SMP/XSAVE/PKU (`hal/cpu/` incl. `apic.xu`), and dynamic 2 GiB PMM/VMM/Buddy/Slab/WKdm (`hal/mm/`).
+- `drivers/` (**Layer 2: Unified Hardware Driver Layer**): 42 zero-heap freestanding `.xu` modules (28 core `#xuos/drivers` bus/class/power/IOMMU/SR-IOV/CXL/VirtIO modules + 14 hardware drivers across `bus/{pci,xhci,board_x64}.xu`, `storage/{blk,nvme,ahci}.xu`, `display/{fb,vgpu,font}.xu`, `input/input.xu`, `net/virtio_net.xu`, `audio/audio.xu`, `entropy/rng.xu`, and `fs/v9p.xu`).
+- `xkernel/`, `fs/`, `net/` & `proc/` (**Layer 3: XuCore Capability Microkernel, Core Services & Process Execution**): `OwnedFrame`, `Vmo`, `HandleTable`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, backend-neutral `Vnode`/`VnodeOps` (`xkernel/vnode.xu`), decoupled XuFS (`fs/xufs.xu` via `BlkDevOps`), hardware-decoupled DHCP-DNS/HTTP/Socket (`net/`), paired with Ring-3 VMAR/process execution (`proc/{personality,proc_ctx,xucore_vfs,xucore_sys}.xu`).
+- `surfaces/{mod.xu,embedded_ui,mobile_ui,desktop_ui,server_ui}/`, `bridge/{macos,windows}/`, `sys/` & `xdf/` (**Layer 4: Independent Multi-Platform UI Surfaces, Bridges & Shared Userspace ABI**): Hardware-negotiated surface contract (`#xuos/surfaces` + 4 isolated platform UI stacks — dev/self-test only, stripped from kernel release builds), Darwin/Windows personality bridges, and shared userspace packages `#xuos/sys` (`sys/`) & `#xuos/xdf` (`xdf/`).
+- `apps/` & `shell/` (**Layer 5: Native `.xapp` Bundles & Ring-0 Console**): Native applications (`apps/desktop`, `apps/atelier`, `apps/folio`, `apps/forge`, `apps/hallmark`, `apps/prompt`, `apps/scope`, `Horizon`, `apps/hosted`, consuming `#xuos/sys`/`#xuos/xdf` via `require: { xuos: "file:../.." }`) and `11` core release commands (`shell/shell.xu`) + `138` dev diagnostic commands (`shell/diag_cmds.xu`, stripped to `shell/diag_stub.xu` in release) + `122`-check `selftest` + `shell/sim_fixture.xu`.
 
 ## Embedded XuOS & ESP-IDF Integration
 
