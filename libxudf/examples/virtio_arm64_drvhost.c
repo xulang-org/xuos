@@ -246,6 +246,28 @@ static int run_a64_net(int32_t drv_h, volatile uint8_t *m, a64_drv_resp_t *resp)
     return 0;
 }
 
+static int a64_wait_used(volatile uint16_t *uidx, uint16_t old_val) {
+    for (uint32_t sp = 0; sp < 200000U; sp++) {
+        cpu_rmb();
+        if (*uidx != old_val) { return 0; }
+    }
+    int ws = xudf_waitset_create();
+    xu_wait_event_t ev;
+    for (uint32_t t = 0; t < 200U; t++) {
+        for (uint32_t sp = 0; sp < 50000U; sp++) {
+            cpu_rmb();
+            if (*uidx != old_val) {
+                if (ws > 0) { (void)xudf_handle_close(ws); }
+                return 0;
+            }
+        }
+        if (ws > 0) { (void)xudf_waitset_poll(ws, &ev, 1, 2000000ULL); }
+    }
+    if (ws > 0) { (void)xudf_handle_close(ws); }
+    cpu_rmb();
+    return (*uidx != old_val) ? 0 : -1;
+}
+
 static int run_a64_blk(int32_t drv_h, volatile uint8_t *m, a64_drv_resp_t *resp) {
     if (vmmio_begin(m, 2U, 0U) != 0) { return -1; }
     uint64_t dbus = 0ULL;
@@ -273,7 +295,7 @@ static int run_a64_blk(int32_t drv_h, volatile uint8_t *m, a64_drv_resp_t *resp)
     volatile uint16_t *uidx = (volatile uint16_t *)(dva + 0x802U);
     av[2] = 0U; cpu_wmb(); av[1] = 1U; cpu_mb();
     wr32(m, VMMIO_Q_NOTIFY, 0U);
-    for (uint32_t sp = 0; sp < 5000000U; sp++) { cpu_rmb(); if (*uidx != 0U) { break; } }
+    (void)a64_wait_used(uidx, 0U);
 
     uint16_t uval = *uidx;
     uint16_t sig = (uint16_t)dva[0x2400U + 510U] | ((uint16_t)dva[0x2400U + 511U] << 8);
@@ -297,8 +319,7 @@ static int a64_gpu_cmd(volatile uint8_t *m, uint8_t *dma, uint64_t dbus, uint16_
     av[2U + (*av_i % 16U)] = di;
     cpu_wmb(); (*av_i)++; av[1] = *av_i; cpu_mb();
     wr32(m, VMMIO_Q_NOTIFY, 0U);
-    for (uint32_t sp = 0; sp < 5000000U; sp++) { cpu_rmb(); if (*uidx != *lu) { break; } }
-    if (*uidx == *lu) { return -1; }
+    if (a64_wait_used(uidx, *lu) != 0) { return -1; }
     *lu = *uidx;
     return 0;
 }
@@ -425,7 +446,7 @@ static int run_a64_rng(int32_t drv_h, volatile uint8_t *m, a64_drv_resp_t *resp,
     volatile uint16_t *uidx = (volatile uint16_t *)(dva + 0x802U);
     av[2] = 0U; cpu_wmb(); av[1] = 1U; cpu_mb();
     wr32(m, VMMIO_Q_NOTIFY, 0U);
-    for (uint32_t sp = 0; sp < 5000000U; sp++) { cpu_rmb(); if (*uidx != 0U) { break; } }
+    (void)a64_wait_used(uidx, 0U);
 
     uint16_t uval = *uidx;
     uint64_t sample = *(const volatile uint64_t *)(dva + 0x2000U);
