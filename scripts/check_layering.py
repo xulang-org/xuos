@@ -370,7 +370,7 @@ def main() -> int:
     lower_inversions = 0
 
     for path in sorted(glob.glob("**/*.xu", recursive=True)):
-        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "xdf/", "libxudf/")):
+        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "xdf/", "libxudf/", "compositor/", "services/", "shells/")):
             continue
         with open(path, "r", encoding="utf-8") as f:
             txt = f.read()
@@ -411,7 +411,7 @@ def main() -> int:
 
         # Kernel files must never import userland packages
         for imp in imports:
-            if imp in ("xuos/sys", "xuos/xdf"):
+            if imp in ("xuos/sys", "xuos/xdf", "xuos/compositor"):
                 errors.append(f"forbidden #{imp} user-pkg import in kernel {path}")
                 continue
             if not imp.startswith("xuos/"):
@@ -576,6 +576,34 @@ def main() -> int:
         if forbidden_p4 in p4_rel_deps:
             errors.append(f"ESP32-P4 release build unexpectedly includes {forbidden_p4}")
 
+    # 5. Enforce userland compositor, displayd, and cross-shell isolation (0 kernel imports, 0 cross-shell leaks)
+    shell_leaks = 0
+    userland_roots = (
+        ("compositor", "xuos/compositor", None),
+        ("services/displayd", None, None),
+        ("apps/desktop", None, {"shells/mobile", "shells/embedded", "desktop", "mobile", "embedded"}),
+        ("shells/mobile", None, {"apps/desktop", "shells/embedded", "desktop", "mobile", "embedded"}),
+        ("shells/embedded", None, {"apps/desktop", "shells/mobile", "desktop", "mobile", "embedded"}),
+    )
+    for udir, exp_upkg, forbidden_siblings in userland_roots:
+        for upath in sorted(glob.glob(f"{udir}/**/*.xu", recursive=True)):
+            with open(upath, "r", encoding="utf-8") as uf:
+                upkg, _, uimps = parse_file_header(uf.read())
+            if exp_upkg is not None and upkg != exp_upkg:
+                errors.append(f"compositor package mismatch in {upath}: expected @{exp_upkg}, found @{upkg}")
+            for uimp in uimps:
+                if udir == "compositor":
+                    if uimp.startswith("xuos/") and uimp != "xuos/sys":
+                        shell_leaks += 1
+                        errors.append(f"compositor {upath} must only import #xuos/sys, found #{uimp}")
+                else:
+                    if uimp.startswith("xuos/") and uimp not in ("xuos/sys", "xuos/xdf", "xuos/compositor"):
+                        shell_leaks += 1
+                        errors.append(f"userland {upath} imported kernel/forbidden package #{uimp}")
+                    if forbidden_siblings is not None and any(tok in uimp for tok in forbidden_siblings):
+                        shell_leaks += 1
+                        errors.append(f"cross-shell import #{uimp} in {upath}")
+
     if errors:
         print("LAYERING CHECK FAILED:", file=sys.stderr)
         for err in errors:
@@ -585,7 +613,7 @@ def main() -> int:
     print(
         f"LAYERING CHECK OK (main_files={len(main_files)}, packages={len(discovered_pkgs)}, "
         f"cycles={len(cycles)}, lower_inversions={lower_inversions}, cross_arch_leaks={cross_arch_leaks}, "
-        f"surface_leaks={surface_leaks}, cross_arch_forks={cross_arch_forks}, release_stripped=yes)"
+        f"surface_leaks={surface_leaks}, cross_arch_forks={cross_arch_forks}, shell_leaks={shell_leaks}, release_stripped=yes)"
     )
     return 0
 

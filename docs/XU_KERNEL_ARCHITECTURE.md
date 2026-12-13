@@ -317,3 +317,14 @@ xuos/
 2. **多形态 `.xapp` 清单扩展与平台单仓自包含边界（`WITH_HORIZON ?= 0`）**：
    - `xkernel/xapp.xu` 为 `XappManifest` 新增 `bg_policy`（`XAPP_BG_{NONE,AUDIO,LOCATION,UNRESTRICTED}`，未知值 fail-closed）、`min_ram_kib` 与 `mem_budget_kib`，`xucore_parse_xapp_bundle()` 校验硬件物理 RAM 满足 `min_ram_kib`。
    - **单仓/分仓单向依赖边界**：`Makefile`、`scripts/verify_qemu.py`、`scripts/verify_arm64.py`、`shell/user_selftest.xu` 与 `arch/arm64/shell/diag_arm64.xu` 默认以 `WITH_HORIZON=0` 实现平台单仓 100% 自包含构建与测试（缺失外部 `/apps/XuBrowser.xapp` 时输出 `[XUBROWSER] external=absent SKIP` 并校验内置 6/7 个 GUI `.xapp`），传入 `WITH_HORIZON=1` 可按需装配外部 `../horizon` 发行版浏览器。
+
+## 20. 用户态合成器契约（`#xuos/compositor`）、独立 `displayd` 与三端独立用户态壳层（P10.2）
+
+1. **共享用户态合成器包 `#xuos/compositor`（`compositor/`）**：
+   - 将合成协议、几何安全区、脏矩形追踪、旋钮模态焦点环、触摸手势/惯性阻尼物理与跨端连续性快照从内核态 `surfaces/*` 规范上收至纯用户态包 `@xuos/compositor`（`protocol.xu`、`layout.xu`、`displayd_xuos.xu` `$xuos`、`displayd_host.xu` `$!xuos`），可同时在 `xuos-x64`、`xuos-arm64` 与宿主机目标上编译复用，不引入任何内核私有包。
+   - **关键契约**：`SurfaceCommitMsg` 48 字节定长小端编解码与坏魔数拒收；`ContinuitySnapshot` Castagnoli `CRC-32C` 密封与 1-bit 篡改 fail-closed 拒收；`compute_work_area()`（桌面菜单栏/Dock、手机刘海/手势条/软键盘安全区、嵌入式面板安全区）；`SCANOUT_STRIP_DMA` 条带切片与双缓冲 RGB565 SRAM 预算计算（`480×320@32rows = 10 strips, 60 KiB`）。
+2. **独立用户态服务 `services/displayd` 与零交叉三端独立壳层**：
+   - **`services/displayd/`（`/apps/XuDisplayD.xapp`）**：多端共享（`surfaces = ["embedded", "mobile", "desktop"]`）独立合成服务进程，验证 3 层 `CompositorScene` Z 序命中、`SurfaceCommitMsg` 线缆往返、跨端状态快照与局部脏矩形提交（`[DISPLAYD]`）。
+   - **`shells/mobile/`（`/apps/XuMobile.xapp`）**：仅限手机端（`surfaces = ["mobile"]`），实现竖屏 `1080×2322` 安全工作区与 IME 抬起裁剪（`1080×1680`）、底边上滑回主页/顶栏下滑通知手势及 Q8.8 动量衰减、双窗格分屏 + 右下角磁吸画中画、锁屏 OTP 通知脱敏与双帧三缓冲呈现（`[MOBILE-SHELL]`）。
+   - **`shells/embedded/`（`/apps/XuEmbedded.xapp`）**：面向微控制器与面板（`surfaces = ["embedded", "mobile", "desktop"]`），验证 `32` 行条带 DMA 扫描（`60 KiB` SRAM）、旋钮环形焦点环绕与模态报警焦点陷阱（`[EMBEDDED-HMI]`）。
+   - **`apps/desktop/main.xu`**：原生接入 `#xuos/compositor` 输出 `[DESKTOP-COMP]`；**内核与对称隔离**：`proc/user_vfs_mm.xu` 与 `arch/arm64/proc/vfs_arm64.xu` 在无硬件帧缓冲时返回 `"headless\n"` telemetry 模式；`scripts/check_layering.py` 新增用户态跨壳层与防返核门禁（`shell_leaks=0`），`scripts/check_versions.py` 扩展校验全部 10 份 `apps|services|shells/*/xu.xun`；桌面 `uitest` 与 ARM64 实测 `[PROFILE-ISO] desktop_deny_mobile=OK`，手机 `arm64-mobile-release` 实测拒绝 `XuDesktop.xapp` 与外源 ELF 并完整跑通 `XuMobile.xapp` / `XuDisplayD.xapp` / `XuEmbedded.xapp`。

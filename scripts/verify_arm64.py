@@ -44,6 +44,9 @@ XEX_FILES = [
     BUILD_ARM64 / "xufolio_arm64.xex",
     BUILD_ARM64 / "xuatelier_arm64.xex",
     BUILD_ARM64 / "xuhallmark_arm64.xex",
+    BUILD_ARM64 / "xudisplayd_arm64.xex",
+    BUILD_ARM64 / "xumobile_arm64.xex",
+    BUILD_ARM64 / "xuembedded_arm64.xex",
 ]
 
 
@@ -625,9 +628,13 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         must_match_regex(out, r"XUOS-ARM64\s+VIRTIO-NET:\s+PASS", "arm64_net")
         must_match_regex(out, r"XUOS-ARM64\s+XUNATIVE\.XAPP:\s+PASS", "arm64_xunative")
         must_match_regex(out, r"XUOS-ARM64\s+XUHOSTED\.XAPP:\s+PASS", "arm64_xuhosted")
-        want_gui = 8 if os.environ.get("WITH_HORIZON", "0") == "1" else 7
-        if not want_gui == 8:
+        want_gui = 10 if os.environ.get("WITH_HORIZON", "0") == "1" else 9
+        if want_gui != 10:
             must_parse_kv(out, "XUBROWSER", "arm64_xubrowser_skip", eq={"external": "absent"})
+        must_parse_kv(out, "DESKTOP-COMP", "arm64_desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
+        must_parse_kv(out, "DISPLAYD", "arm64_displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
+        must_parse_kv(out, "EMBEDDED-HMI", "arm64_embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})
+        must_parse_kv(out, "PROFILE-ISO", "arm64_profile_iso", eq={"desktop_deny_mobile": "OK"})
         m_gui = must_match_regex(out, r"XUOS-ARM64\s+GUI-XAPPS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_gui_xapps")
         if int(m_gui.group(1)) != want_gui or int(m_gui.group(2)) != want_gui:
             raise AssertionError(f"[arm64_gui_xapps] Expected {want_gui}/{want_gui} GUI apps, got {m_gui.groups()}")

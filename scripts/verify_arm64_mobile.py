@@ -98,7 +98,7 @@ def main() -> int:
         ]
         proc = subprocess.run(
             cmd,
-            input=b"uname\ndrvinfo\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuNative.xapp\npoweroff\n",
+            input=b"uname\ndrvinfo\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuMobile.xapp\nrun /apps/XuDisplayD.xapp\nrun /apps/XuEmbedded.xapp\nrun /apps/XuNative.xapp\npoweroff\n",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=30,
@@ -126,7 +126,44 @@ def main() -> int:
         must_parse_kv(out, "DRV-MGR", "arm64_mobile_drvinfo", min_ints={"tree_nodes": 6, "drivers": 5}, eq_ints={"hosts": 0})
         must_parse_kv(out, "XAPP", "arm64_mobile_deny_desktop", eq={"launch": "denied", "profile": "mobile"})
         must_parse_kv(out, "PROFILE", "arm64_mobile_deny_foreign", eq={"foreign_guest": "denied", "profile": "mobile"})
+        must_parse_kv(
+            out,
+            "MOBILE-SHELL",
+            "arm64_mobile_shell",
+            eq={
+                "ABI": "xuos",
+                "profile": "mobile",
+                "work_area": "1080x2322",
+                "ime_area": "1080x1680",
+                "gesture": "OK",
+                "split": "OK",
+                "pip": "OK",
+                "lock_redact": "OK",
+                "continuity": "OK",
+            },
+            eq_ints={"zcfb": 1},
+            min_ints={"h1": 1, "h2": 1},
+        )
+        must_parse_kv(
+            out,
+            "DISPLAYD",
+            "arm64_mobile_displayd",
+            eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK"},
+            eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1},
+            min_ints={"dirty_px": 1, "h1": 1, "h2": 1},
+        )
+        must_parse_kv(
+            out,
+            "EMBEDDED-HMI",
+            "arm64_mobile_embedded_hmi",
+            eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"},
+            eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1},
+            min_ints={"strips": 20, "h1": 1, "h2": 1},
+        )
         must_parse_int(out, r"run\s+/apps/XuNative\.xapp\s*[\r\n]+exit=(\d+)", "arm64_mobile_native_xapp", eq_val=0)
+        exits = [int(x) for x in re.findall(r"(?m)^exit=(\d+)\r?$", out)]
+        if len(exits) < 6 or exits[-4:] != [0, 0, 0, 0]:
+            raise AssertionError(f"[arm64_mobile] Expected 0 exit codes for MobileShell/DisplayD/EmbeddedHMI/Native, got {exits}:\n{out}")
 
         print("ARM64 MOBILE RELEASE VERIFICATION PASSED")
         return 0

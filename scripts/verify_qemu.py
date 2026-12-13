@@ -235,6 +235,9 @@ def main() -> int:
     xuatelier_xex = os.path.join(build_dir, "xuatelier.xex")
     xuhallmark_xex = os.path.join(build_dir, "xuhallmark.xex")
     xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
+    xudisplayd_xex = os.path.join(build_dir, "xudisplayd.xex")
+    xumobile_xex = os.path.join(build_dir, "xumobile.xex")
+    xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
     xuhosted_manifest = os.path.join(root_dir, "apps", "hosted", "manifest.xun")
     horizon_root = os.environ.get("HORIZON_ROOT", os.path.join(os.path.dirname(root_dir), "horizon"))
@@ -246,6 +249,9 @@ def main() -> int:
     xuatelier_manifest = os.path.join(root_dir, "apps", "atelier", "manifest.xun")
     xuhallmark_manifest = os.path.join(root_dir, "apps", "hallmark", "manifest.xun")
     xudesktop_manifest = os.path.join(root_dir, "apps", "desktop", "manifest.xun")
+    xudisplayd_manifest = os.path.join(root_dir, "services", "displayd", "manifest.xun")
+    xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
+    xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
     macos_app = os.path.join(build_dir, "macos_app")
     windows_app = os.path.join(build_dir, "windows_app.exe")
@@ -277,6 +283,9 @@ def main() -> int:
         xuatelier_xex,
         xuhallmark_xex,
         xudesktop_xex,
+        xudisplayd_xex,
+        xumobile_xex,
+        xuembedded_xex,
         xunative_manifest,
         xuhosted_manifest,
         xuscope_manifest,
@@ -286,6 +295,9 @@ def main() -> int:
         xuatelier_manifest,
         xuhallmark_manifest,
         xudesktop_manifest,
+        xudisplayd_manifest,
+        xumobile_manifest,
+        xuembedded_manifest,
         linux_app,
         macos_app,
         windows_app,
@@ -338,6 +350,12 @@ def main() -> int:
             f"/apps/XuHallmark.xapp/bin/main-x64.xex={xuhallmark_xex}",
             f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
             f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
+            f"/apps/XuDisplayD.xapp/manifest.xun={xudisplayd_manifest}",
+            f"/apps/XuDisplayD.xapp/bin/main-x64.xex={xudisplayd_xex}",
+            f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
+            f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
+            f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
+            f"/apps/XuEmbedded.xapp/bin/main-x64.xex={xuembedded_xex}",
             f"/bin/linux_app={linux_app}",
             f"/bin/macos_app={macos_app}",
             f"/bin/windows_app.exe={windows_app}",
@@ -642,6 +660,10 @@ def main() -> int:
                 if ui_tag in ("XUBROWSER", "XUSCOPE", "XUFOLIO", "XUATELIER", "XUHALLMARK"):
                     expected_ints["nvfs"] = 1
                 must_parse_kv(out_ui, ui_tag, f"uitest:{ui_tag}", eq=expected_eq, eq_ints=expected_ints, min_ints={"h1": 1})
+            must_parse_kv(out_ui, "DESKTOP-COMP", "uitest:desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
+            must_parse_kv(out_ui, "DISPLAYD", "uitest:displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
+            must_parse_kv(out_ui, "EMBEDDED-HMI", "uitest:embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})
+            must_parse_kv(out_ui, "PROFILE-ISO", "uitest:profile_iso", eq={"desktop_deny_mobile": "OK"})
             if not re.search(r"\[UI-WIDGETS\].*Desktop.*OK", out_ui):
                 raise AssertionError(f"[uitest] Missing [UI-WIDGETS] summary:\n{out_ui}")
             must_pass(out_ui, "UI", "uitest")

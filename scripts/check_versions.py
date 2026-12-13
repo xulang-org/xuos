@@ -71,9 +71,13 @@ def main() -> int:
     if not root_xu or not SEMVER_RE.match(root_xu):
         errors.append(f"xu.xun: invalid or missing xu toolchain version: {root_xu!r}")
 
-    app_manifests = sorted((repo_root / "apps").glob("*/xu.xun"))
+    app_manifests = sorted(
+        p
+        for pat in ("apps/*/xu.xun", "services/*/xu.xun", "shells/*/xu.xun")
+        for p in repo_root.glob(pat)
+    )
     if not app_manifests:
-        errors.append("apps/*/xu.xun: no app manifests found")
+        errors.append("apps|services|shells/*/xu.xun: no userland manifests found")
 
     for manifest in app_manifests:
         rel = manifest.relative_to(repo_root)
