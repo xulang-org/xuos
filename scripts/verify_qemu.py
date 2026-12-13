@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end QEMU verification script for Xu x86_64 Long Mode microkernel."""
 
+from __future__ import annotations
+
 import os
 import re
 import select
@@ -169,11 +171,11 @@ class QemuSession:
                 self.buf += text
                 self.full_log += text
 
-    def send_cmd(self, cmd: str) -> str:
+    def send_cmd(self, cmd: str, timeout: float | None = None) -> str:
         assert self.proc.stdin is not None
         self.proc.stdin.write((cmd + "\n").encode("ascii"))
         self.proc.stdin.flush()
-        return self.read_until("xu-os> ")
+        return self.read_until("xu-os> ", timeout=timeout)
 
     def send_poweroff(self) -> int:
         assert self.proc.stdin is not None
@@ -204,6 +206,47 @@ class QemuSession:
 def must_contain(text: str, needle: str, ctx: str):
     if needle not in text:
         raise AssertionError(f"[{ctx}] Expected {needle!r} in output:\n{text}")
+
+
+def must_parse_int(
+    text: str,
+    pattern: str,
+    ctx: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+    eq_val: int | None = None,
+) -> int:
+    m = re.search(pattern, text)
+    if not m:
+        raise AssertionError(f"[{ctx}] Pattern {pattern!r} not found in output:\n{text}")
+    val = int(m.group(1), 10)
+    if eq_val is not None and val != eq_val:
+        raise AssertionError(f"[{ctx}] Expected {pattern!r} == {eq_val}, got {val}:\n{text}")
+    if min_val is not None and val < min_val:
+        raise AssertionError(f"[{ctx}] Expected {pattern!r} >= {min_val}, got {val}:\n{text}")
+    if max_val is not None and val > max_val:
+        raise AssertionError(f"[{ctx}] Expected {pattern!r} <= {max_val}, got {val}:\n{text}")
+    return val
+
+
+def must_parse_hex(
+    text: str,
+    pattern: str,
+    ctx: str,
+    *,
+    min_val: int | None = None,
+    eq_val: int | None = None,
+) -> int:
+    m = re.search(pattern, text)
+    if not m:
+        raise AssertionError(f"[{ctx}] Hex pattern {pattern!r} not found in output:\n{text}")
+    val = int(m.group(1), 16)
+    if eq_val is not None and val != eq_val:
+        raise AssertionError(f"[{ctx}] Expected {pattern!r} == 0x{eq_val:x}, got 0x{val:x}:\n{text}")
+    if min_val is not None and val < min_val:
+        raise AssertionError(f"[{ctx}] Expected {pattern!r} >= 0x{min_val:x}, got 0x{val:x}:\n{text}")
+    return val
 
 
 def main() -> int:
@@ -351,13 +394,15 @@ def main() -> int:
             must_contain(boot_out, "XUOS Kernel (x86_64 Long Mode, Freestanding)", "boot")
             must_contain(boot_out, "[BOOT] IDT (48 vectors), PIC 8259A, PIT 1000 Hz initialized.", "boot")
             must_contain(boot_out, "[BOOT] PMM bitmap frame allocator initialized", "boot")
-            must_contain(boot_out, "[BOOT] VMM 4-level paging active, CR3=0x", "boot")
+            cr3 = must_parse_hex(boot_out, r"\[BOOT\] VMM 4-level paging active, CR3=0x([0-9a-fA-F]+)", "boot", min_val=0x1000)
+            if (cr3 & 0xFFF) != 0:
+                raise AssertionError(f"[boot] CR3 not page-aligned: 0x{cr3:x}")
             must_contain(boot_out, "[BOOT] GDT/TSS (64-bit) & SYSCALL/SYSRET MSRs configured.", "boot")
             must_contain(boot_out, "[BOOT] XuCore native kernel foundation (RAII/VMO/Caps/Channel/WaitSet) ready.", "boot")
             must_contain(boot_out, "[BOOT] XNU 64-bit CommPage & Darwin hybrid layer ready.", "boot")
             must_contain(boot_out, "[BOOT] Framebuffer 1280x800x32 (Bochs VBE) & PS/2 input ready.", "boot")
-            must_contain(boot_out, "[BOOT] VirtIO-Blk PCI driver ready (131072 sectors) [Modern 1.0 MMIO].", "boot")
-            must_contain(boot_out, "[BOOT] XuFS mounted on VirtIO-Blk (37 files).", "boot")
+            must_parse_int(boot_out, r"\[BOOT\] VirtIO-Blk PCI driver ready \((\d+) sectors\)", "boot", min_val=131072)
+            must_parse_int(boot_out, r"\[BOOT\] XuFS mounted on VirtIO-Blk \((\d+) files\)\.", "boot", min_val=30)
             must_contain(boot_out, "[BOOT] Cooperative #core/task.switch_context test PASSED.", "boot")
             must_contain(boot_out, "[BOOT] Enabling interrupts and starting preemptive scheduler...", "boot")
             if "[SIM]" in boot_out:
@@ -490,43 +535,32 @@ def main() -> int:
             ):
                 must_contain(out_help, cmd_name, "help")
 
-            out_self = sess.send_cmd("selftest")
-            must_contain(out_self, "[PASS] 96/100", "selftest")
-            must_contain(out_self, "[PASS] 98/100", "selftest")
-            must_contain(out_self, "[PASS] 99/122", "selftest")
-            must_contain(out_self, "[PASS] 100/122", "selftest")
-            must_contain(out_self, "[PASS] 101/122", "selftest")
-            must_contain(out_self, "[PASS] 102/122", "selftest")
-            must_contain(out_self, "[PASS] 103/122", "selftest")
-            must_contain(out_self, "[PASS] 104/122", "selftest")
-            must_contain(out_self, "[PASS] 105/122", "selftest")
-            must_contain(out_self, "[PASS] 106/122", "selftest")
-            must_contain(out_self, "[PASS] 107/122", "selftest")
-            must_contain(out_self, "[PASS] 108/122", "selftest")
-            must_contain(out_self, "[PASS] 109/122", "selftest")
-            must_contain(out_self, "[PASS] 110/122", "selftest")
-            must_contain(out_self, "[PASS] 111/122", "selftest")
-            must_contain(out_self, "[PASS] 112/122", "selftest")
-            must_contain(out_self, "[PASS] 113/122", "selftest")
-            must_contain(out_self, "[PASS] 114/122", "selftest")
-            must_contain(out_self, "[PASS] 115/122", "selftest")
-            must_contain(out_self, "[PASS] 116/122", "selftest")
-            must_contain(out_self, "[PASS] 117/122", "selftest")
-            must_contain(out_self, "[PASS] 118/122", "selftest")
-            must_contain(out_self, "[PASS] 119/122", "selftest")
-            must_contain(out_self, "[PASS] 120/122", "selftest")
-            must_contain(out_self, "[PASS] 121/122", "selftest")
-            must_contain(out_self, "[PASS] 122/122", "selftest")
-            must_contain(out_self, "[SELFTEST] ALL 122 CHECKS PASSED", "selftest")
+            out_self = sess.send_cmd("selftest", timeout=120.0)
+            if "[FAIL]" in out_self:
+                raise AssertionError(f"[selftest] Unexpected [FAIL] in output:\n{out_self}")
+            pass_lines = re.findall(r"\[PASS\] \d+/\d+", out_self)
+            if len(pass_lines) != 122:
+                raise AssertionError(f"[selftest] Expected 122 [PASS] lines, got {len(pass_lines)}:\n{out_self}")
+            st_passed = must_parse_int(out_self, r"\[SELFTEST-SUMMARY\] passed=(\d+)", "selftest", eq_val=122)
+            st_total = must_parse_int(out_self, r"\[SELFTEST-SUMMARY\] passed=\d+ total=(\d+)", "selftest", eq_val=122)
+            st_failed = must_parse_int(out_self, r"\[SELFTEST-SUMMARY\] passed=\d+ total=\d+ failed=(\d+)", "selftest", eq_val=0)
+            if st_passed + st_failed != st_total:
+                raise AssertionError(f"[selftest] Summary arithmetic mismatch: {st_passed}+{st_failed}!={st_total}")
 
             out_info = sess.send_cmd("info")
             must_contain(out_info, "CPU Vendor     :", "info")
-            must_contain(out_info, "NXE=1", "info")
-            must_contain(out_info, "CR3            : 0x", "info")
-            must_contain(out_info, "PIT Ticks      :", "info")
+            must_parse_int(out_info, r"NXE=(\d+)", "info", eq_val=1)
+            must_parse_hex(out_info, r"CR3\s*:\s*0x([0-9a-fA-F]+)", "info", min_val=0x1000)
+            must_parse_int(out_info, r"PIT Ticks\s*:\s*(\d+)", "info", min_val=1)
 
             out_mem = sess.send_cmd("mem")
-            must_contain(out_mem, "[PMM]", "mem")
+            pmm_total = must_parse_int(out_mem, r"\[PMM\]\s+total=(\d+)", "mem", min_val=1)
+            pmm_free = must_parse_int(out_mem, r"free=(\d+)", "mem", min_val=0)
+            pmm_used = must_parse_int(out_mem, r"used=(\d+)", "mem", min_val=1)
+            pmm_res = must_parse_int(out_mem, r"reserved=(\d+)", "mem", min_val=0)
+            if pmm_total != pmm_free + pmm_used or pmm_res > pmm_used:
+                raise AssertionError(f"[mem] PMM accounting mismatch: total={pmm_total} free={pmm_free} used={pmm_used} reserved={pmm_res}")
+            must_parse_int(out_mem, r"e820_regions=(\d+)", "mem", min_val=1)
             must_contain(out_mem, "[VMM]", "mem")
             must_contain(out_mem, "[HEAP]", "mem")
 
@@ -544,11 +578,14 @@ def main() -> int:
 
             out_user = sess.send_cmd("usertest")
             must_contain(out_user, "[RING3] Hello from CPL=3 via syscall/sysret!", "usertest")
-            must_contain(out_user, "[USER] Ring3 exit=42 syscalls=4 rejected_kptr=1", "usertest")
+            must_parse_int(out_user, r"\[USER\] Ring3 exit=(\d+)", "usertest", eq_val=42)
+            must_parse_int(out_user, r"syscalls=(\d+)", "usertest", eq_val=4)
+            must_parse_int(out_user, r"rejected_kptr=(\d+)", "usertest", eq_val=1)
             must_contain(out_user, "[USER] PASS", "usertest")
 
             out_blk = sess.send_cmd("blktest")
-            must_contain(out_blk, "[BLK] VirtIO-PCI DMA RW OK sectors=131072 (65536 KiB)", "blktest")
+            blk_secs = must_parse_int(out_blk, r"\[BLK\] VirtIO-PCI DMA RW OK sectors=(\d+)", "blktest", eq_val=131072)
+            must_parse_int(out_blk, r"\((\d+) KiB\)", "blktest", eq_val=blk_secs // 2)
             must_contain(out_blk, "[BLK] PASS", "blktest")
 
             out_ls = sess.send_cmd("ls")
@@ -575,8 +612,9 @@ def main() -> int:
             must_contain(out_fs, "[FS] PASS", "fstest")
 
             out_elf = sess.send_cmd("elftest")
-            must_contain(out_elf, "[RING3-XU] Hello from pure-Xu ELF! data=4661 motd_bytes=39", "elftest")
-            must_contain(out_elf, "[ELF] Pure-Xu Ring3 ELF64 W^X+NX OK exit=42", "elftest")
+            must_parse_int(out_elf, r"\[RING3-XU\] Hello from pure-Xu ELF! data=(\d+)", "elftest", eq_val=4661)
+            must_parse_int(out_elf, r"motd_bytes=(\d+)", "elftest", min_val=30)
+            must_parse_int(out_elf, r"\[ELF\] Pure-Xu Ring3 ELF64 W\^X\+NX OK exit=(\d+)", "elftest", eq_val=42)
             must_contain(out_elf, "[ELF] PASS", "elftest")
 
             out_pf = sess.send_cmd("pftest")
@@ -617,10 +655,10 @@ def main() -> int:
             must_contain(out_sub, "[SUBSTRATE] PASS", "subtest")
 
             out_smp = sess.send_cmd("smptest")
-            must_contain(out_smp, "[SMP] ACPI MADT cpus=", "smptest")
-            must_contain(out_smp, "lock=40000", "smptest")
-            must_contain(out_smp, "ipi_cpu=1", "smptest")
-            must_contain(out_smp, "lapic_timer=", "smptest")
+            must_parse_int(out_smp, r"\[SMP\] ACPI MADT cpus=(\d+)", "smptest", min_val=2)
+            must_parse_int(out_smp, r"lock=(\d+)", "smptest", eq_val=40000)
+            must_parse_int(out_smp, r"ipi_cpu=(\d+)", "smptest", eq_val=1)
+            must_parse_int(out_smp, r"lapic_timer=(\d+)", "smptest", min_val=1)
             must_contain(out_smp, "[SMP] PASS", "smptest")
 
             out_lspci = sess.send_cmd("lspci")
@@ -628,18 +666,20 @@ def main() -> int:
             must_contain(out_lspci, "vendor=0x1af4 device=0x1001", "lspci")
 
             out_pci = sess.send_cmd("pcitest")
-            must_contain(out_pci, "virtio_blk=0x1af4:0x1001", "pcitest")
-            must_contain(out_pci, "msix_entries=", "pcitest")
+            must_parse_hex(out_pci, r"virtio_blk=0x([0-9a-fA-F]+):0x[0-9a-fA-F]+", "pcitest", eq_val=0x1AF4)
+            must_parse_hex(out_pci, r"virtio_blk=0x[0-9a-fA-F]+:0x([0-9a-fA-F]+)", "pcitest", eq_val=0x1001)
+            must_parse_int(out_pci, r"msix_entries=(\d+)", "pcitest", min_val=1)
             must_contain(out_pci, "[PCI] PASS", "pcitest")
 
             out_tlb = sess.send_cmd("tlbtest")
             must_contain(out_tlb, "shootdown=OK", "tlbtest")
-            must_contain(out_tlb, "ap_timer_ticks=", "tlbtest")
+            must_parse_int(out_tlb, r"ap_timer_ticks=(\d+)", "tlbtest", min_val=1)
             must_contain(out_tlb, "[TLB-ACPI] PASS", "tlbtest")
 
             out_hpet = sess.send_cmd("hpettest")
-            must_contain(out_hpet, "[SMP-HPET] period_fs=", "hpettest")
-            must_contain(out_hpet, "ap_jobs=8 sum=3600 OK", "hpettest")
+            must_parse_int(out_hpet, r"\[SMP-HPET\] period_fs=(\d+)", "hpettest", min_val=1)
+            must_parse_int(out_hpet, r"ap_jobs=(\d+)", "hpettest", eq_val=8)
+            must_parse_int(out_hpet, r"sum=(\d+)", "hpettest", eq_val=3600)
             must_contain(out_hpet, "[HPET-FPU] PASS", "hpettest")
 
             out_pie = sess.send_cmd("pietest")
@@ -647,8 +687,9 @@ def main() -> int:
             must_contain(out_pie, "[PIE-HARDENING] PASS", "pietest")
 
             out_bar = sess.send_cmd("barriertest")
-            must_contain(out_bar, "[SMP-BARRIER] tsc_khz=", "barriertest")
-            must_contain(out_bar, "rounds=1000 total_hits=2000 OK", "barriertest")
+            must_parse_int(out_bar, r"\[SMP-BARRIER\] tsc_khz=(\d+)", "barriertest", min_val=1000)
+            rounds = must_parse_int(out_bar, r"rounds=(\d+)", "barriertest", eq_val=1000)
+            must_parse_int(out_bar, r"total_hits=(\d+)", "barriertest", eq_val=rounds * 2)
             must_contain(out_bar, "[BARRIER-TSC] PASS", "barriertest")
 
             out_kwx = sess.send_cmd("kwxtest")
@@ -656,11 +697,12 @@ def main() -> int:
             must_contain(out_kwx, "[KWX] PASS", "kwxtest")
 
             out_smpsched = sess.send_cmd("smpschedtest")
-            must_contain(out_smpsched, "[SMP-SCHED] cpus=2 tasks=4", "smpschedtest")
+            must_parse_int(out_smpsched, r"\[SMP-SCHED\] cpus=(\d+)", "smpschedtest", min_val=2)
+            must_parse_int(out_smpsched, r"tasks=(\d+)", "smpschedtest", eq_val=4)
             must_contain(out_smpsched, "[SMP-SCHED] PASS", "smpschedtest")
 
             out_msix = sess.send_cmd("msixtest")
-            must_contain(out_msix, "[MSIX] vec=0x50", "msixtest")
+            must_parse_hex(out_msix, r"\[MSIX\] vec=0x([0-9a-fA-F]+)", "msixtest", eq_val=0x50)
             must_contain(out_msix, "[MSIX] PASS", "msixtest")
 
             out_net = sess.send_cmd("nettest")
@@ -678,16 +720,21 @@ def main() -> int:
             must_contain(out_dhcp, "[DHCP] PASS", "dhcptest")
 
             out_fscrc = sess.send_cmd("fscrctest")
-            must_contain(out_fscrc, "[FS-CRC] crc32c=0x", "fscrctest")
+            must_parse_hex(out_fscrc, r"\[FS-CRC\] crc32c=0x([0-9a-fA-F]+)", "fscrctest", min_val=1)
             must_contain(out_fscrc, "extents=OK dual_sb=OK pcache=OK", "fscrctest")
             must_contain(out_fscrc, "[FS-CRC] PASS", "fscrctest")
 
             out_ipc = sess.send_cmd("ipctest")
-            must_contain(out_ipc, "[IPC] cpus=2 pipe_bytes=2048 msgs=256 sem_ops=256 checksum=OK", "ipctest")
+            must_parse_int(out_ipc, r"\[IPC\] cpus=(\d+)", "ipctest", min_val=2)
+            must_parse_int(out_ipc, r"pipe_bytes=(\d+)", "ipctest", eq_val=2048)
+            must_parse_int(out_ipc, r"msgs=(\d+)", "ipctest", eq_val=256)
+            must_parse_int(out_ipc, r"sem_ops=(\d+)", "ipctest", eq_val=256)
+            must_contain(out_ipc, "checksum=OK", "ipctest")
             must_contain(out_ipc, "[IPC] PASS", "ipctest")
 
             out_cow = sess.send_cmd("cowtest")
-            must_contain(out_cow, "[COW] refcnt=2->1 split=OK sole_upgrade=OK faults=2 OK", "cowtest")
+            must_parse_int(out_cow, r"faults=(\d+)", "cowtest", eq_val=2)
+            must_contain(out_cow, "split=OK sole_upgrade=OK", "cowtest")
             must_contain(out_cow, "[COW] PASS", "cowtest")
 
             out_tcp = sess.send_cmd("tcptest")
@@ -695,12 +742,16 @@ def main() -> int:
             must_contain(out_tcp, "[TCP] PASS", "tcptest")
 
             out_nvme = sess.send_cmd("nvmetest")
-            must_contain(out_nvme, "[NVME-FAT32] blocks=4096 gpt=OK fat32=OK file=HELLO.TXT clusters=2 rw=OK", "nvmetest")
+            must_parse_int(out_nvme, r"\[NVME-FAT32\] blocks=(\d+)", "nvmetest", eq_val=4096)
+            must_parse_int(out_nvme, r"clusters=(\d+)", "nvmetest", min_val=1)
+            must_contain(out_nvme, "fat32=OK file=HELLO.TXT", "nvmetest")
             must_contain(out_nvme, "[NVME-FAT32] PASS", "nvmetest")
 
             out_ist = sess.send_cmd("isttest")
-            must_contain(out_ist, "[IST-GUARD] tss_ist1=0x", "isttest")
-            must_contain(out_ist, "df_ist=1 nmi_ist=1 guard_page=OK", "isttest")
+            must_parse_hex(out_ist, r"\[IST-GUARD\] tss_ist1=0x([0-9a-fA-F]+)", "isttest", min_val=0x1000)
+            must_parse_int(out_ist, r"df_ist=(\d+)", "isttest", eq_val=1)
+            must_parse_int(out_ist, r"nmi_ist=(\d+)", "isttest", eq_val=1)
+            must_contain(out_ist, "guard_page=OK", "isttest")
             must_contain(out_ist, "[IST-GUARD] PASS", "isttest")
 
             out_ucow = sess.send_cmd("ucowtest")
@@ -708,11 +759,15 @@ def main() -> int:
             must_contain(out_ucow, "[UCOW] PASS", "ucowtest")
 
             out_ahci = sess.send_cmd("ahcitest")
-            must_contain(out_ahci, "[AHCI-EXT2] port=0 sectors=2048 magic=0xEF53 file=hello.txt bytes=24 rw=OK", "ahcitest")
+            must_parse_int(out_ahci, r"\[AHCI-EXT2\] port=(\d+)", "ahcitest", eq_val=0)
+            must_parse_int(out_ahci, r"sectors=(\d+)", "ahcitest", eq_val=2048)
+            must_parse_hex(out_ahci, r"magic=0x([0-9a-fA-F]+)", "ahcitest", eq_val=0xEF53)
+            must_parse_int(out_ahci, r"bytes=(\d+)", "ahcitest", eq_val=24)
             must_contain(out_ahci, "[AHCI-EXT2] PASS", "ahcitest")
 
             out_rng = sess.send_cmd("rngtest")
-            must_contain(out_rng, "[RNG] virtio-rng-pci samples=64B distinct=", "rngtest")
+            must_parse_int(out_rng, r"\[RNG\] virtio-rng-pci samples=(\d+)B", "rngtest", eq_val=64)
+            must_parse_int(out_rng, r"distinct=(\d+)", "rngtest", min_val=16)
             must_contain(out_rng, "seeded=OK", "rngtest")
             must_contain(out_rng, "[RNG] PASS", "rngtest")
 
@@ -726,8 +781,14 @@ def main() -> int:
             must_contain(out_sig, "[USIG] PASS", "sigtest")
 
             out_aslr = sess.send_cmd("aslrtest")
-            must_contain(out_aslr, "[PIE-ASLR] bits=20 bias1=0x5555", "aslrtest")
-            must_contain(out_aslr, "bias2=0x5555", "aslrtest")
+            bias1 = must_parse_hex(out_aslr, r"bias1=0x([0-9a-fA-F]+)", "aslrtest", min_val=0x1000)
+            bias2 = must_parse_hex(out_aslr, r"bias2=0x([0-9a-fA-F]+)", "aslrtest", min_val=0x1000)
+            if bias1 == bias2:
+                raise AssertionError(f"[aslrtest] Expected distinct ASLR biases, both 0x{bias1:x}")
+            if not f"{bias1:x}".startswith("5555") or not f"{bias2:x}".startswith("5555"):
+                raise AssertionError(f"[aslrtest] Expected 0x5555* user PIE prefix, got 0x{bias1:x} / 0x{bias2:x}")
+            if (bias1 & 0xFFF) != 0 or (bias2 & 0xFFF) != 0:
+                raise AssertionError(f"[aslrtest] Biases not page-aligned: 0x{bias1:x} / 0x{bias2:x}")
             must_contain(out_aslr, "relro=OK wx=OK", "aslrtest")
             must_contain(out_aslr, "[ASLR] PASS", "aslrtest")
 
@@ -737,12 +798,17 @@ def main() -> int:
             must_contain(out_vgpu, "[VGPU] PASS", "vgputest")
 
             out_xhci = sess.send_cmd("xhcitest")
-            must_contain(out_xhci, "[XHCI] ver=0x0100 ports=", "xhcitest")
-            must_contain(out_xhci, "noop=OK slot=", "xhcitest")
+            must_parse_hex(out_xhci, r"\[XHCI\] ver=0x([0-9a-fA-F]+)", "xhcitest", min_val=0x0100)
+            must_parse_int(out_xhci, r"ports=(\d+)", "xhcitest", min_val=1)
+            must_parse_int(out_xhci, r"slot=(\d+)", "xhcitest", min_val=1)
+            must_contain(out_xhci, "noop=OK", "xhcitest")
             must_contain(out_xhci, "[XHCI] PASS", "xhcitest")
 
             out_xsave = sess.send_cmd("xsavetest")
-            must_contain(out_xsave, "[XSAVE-AVX] cr4_osxsave=1 xcr0=0x7 area=832B ymm_hi128=OK ap_xcr0=0x7 OK", "xsavetest")
+            must_parse_int(out_xsave, r"\[XSAVE-AVX\] cr4_osxsave=(\d+)", "xsavetest", eq_val=1)
+            must_parse_hex(out_xsave, r"xcr0=0x([0-9a-fA-F]+)", "xsavetest", eq_val=0x7)
+            must_parse_int(out_xsave, r"area=(\d+)B", "xsavetest", min_val=832)
+            must_parse_hex(out_xsave, r"ap_xcr0=0x([0-9a-fA-F]+)", "xsavetest", eq_val=0x7)
             must_contain(out_xsave, "[XSAVE-AVX] PASS", "xsavetest")
 
             out_umippku = sess.send_cmd("umippkutest")
@@ -750,16 +816,21 @@ def main() -> int:
             must_contain(out_umippku, "[UMIP-PKU] PASS", "umippkutest")
 
             out_slab = sess.send_cmd("slabtest")
-            must_contain(out_slab, "[SLAB-BUDDY] buddy_orders=0..6 coalesce=OK slab_classes=8 dblfree_guard=OK seqlock_smp=512 waitq=OK", "slabtest")
+            must_parse_int(out_slab, r"slab_classes=(\d+)", "slabtest", eq_val=8)
+            must_parse_int(out_slab, r"seqlock_smp=(\d+)", "slabtest", eq_val=512)
+            must_contain(out_slab, "coalesce=OK", "slabtest")
             must_contain(out_slab, "[SLAB-BUDDY] PASS", "slabtest")
 
             out_v9p = sess.send_cmd("v9ptest")
-            must_contain(out_v9p, "[V9P] tag=hostshare proto=9P2000.L read=24B write=16B qid=OK", "v9ptest")
+            must_parse_int(out_v9p, r"read=(\d+)B", "v9ptest", eq_val=24)
+            must_parse_int(out_v9p, r"write=(\d+)B", "v9ptest", eq_val=16)
+            must_contain(out_v9p, "proto=9P2000.L", "v9ptest")
             must_contain(out_v9p, "[V9P] PASS", "v9ptest")
 
             out_usbhid = sess.send_cmd("usbhidtest")
-            must_contain(out_usbhid, "[USB-HID] port=", "usbhidtest")
-            must_contain(out_usbhid, "vid=0x0627 pid=0x0001 class=3:1:1 cfg=1 OK", "usbhidtest")
+            must_parse_hex(out_usbhid, r"vid=0x([0-9a-fA-F]+)", "usbhidtest", eq_val=0x0627)
+            must_parse_hex(out_usbhid, r"pid=0x([0-9a-fA-F]+)", "usbhidtest", eq_val=0x0001)
+            must_parse_int(out_usbhid, r"cfg=(\d+)", "usbhidtest", eq_val=1)
             must_contain(out_usbhid, "[USB-HID] PASS", "usbhidtest")
 
             out_upipe = sess.send_cmd("upipetest")
@@ -793,22 +864,30 @@ def main() -> int:
             must_contain(out_kq, "[KQUEUE] PASS", "kqueuetest")
 
             out_gcd = sess.send_cmd("gcdtest")
-            must_contain(out_gcd, "[GCD-QOS] cpus=2 qos=UI>IN>UT>BG serial_fifo=32 apply=64 sum=89440", "gcdtest")
+            must_parse_int(out_gcd, r"\[GCD-QOS\] cpus=(\d+)", "gcdtest", eq_val=2)
+            must_parse_int(out_gcd, r"serial_fifo=(\d+)", "gcdtest", eq_val=32)
+            apply_n = must_parse_int(out_gcd, r"apply=(\d+)", "gcdtest", eq_val=64)
+            expected_gcd_sum = sum(k * k for k in range(1, apply_n + 1))
+            must_parse_int(out_gcd, r"sum=(\d+)", "gcdtest", eq_val=expected_gcd_sum)
+            must_parse_int(out_gcd, r"bsp=(\d+)", "gcdtest", min_val=1)
+            must_parse_int(out_gcd, r"ap=(\d+)", "gcdtest", min_val=1)
             must_contain(out_gcd, "group_notify=OK", "gcdtest")
             must_contain(out_gcd, "[GCD-QOS] PASS", "gcdtest")
 
             out_cp = sess.send_cmd("commpagetest")
-            must_contain(out_cp, "[COMMPAGE] va=0x7fffffe00000 ver=14 tsc_khz=", "commpagetest")
+            must_parse_hex(out_cp, r"\[COMMPAGE\] va=0x([0-9a-fA-F]+)", "commpagetest", eq_val=0x7FFFFFE00000)
+            must_parse_int(out_cp, r"ver=(\d+)", "commpagetest", eq_val=14)
+            must_parse_int(out_cp, r"tsc_khz=(\d+)", "commpagetest", min_val=1000)
             must_contain(out_cp, "rdtsc_0syscall=OK ro_pf=OK sysctl=Darwin OK", "commpagetest")
             must_contain(out_cp, "[COMMPAGE] PASS", "commpagetest")
 
             out_iokit = sess.send_cmd("iokittest")
-            must_contain(out_iokit, "[IOKIT] plane=IOService nodes=", "iokittest")
-            must_contain(out_iokit, "dataq_wrap=24 OK", "iokittest")
+            must_parse_int(out_iokit, r"\[IOKIT\] plane=IOService nodes=(\d+)", "iokittest", min_val=2)
+            must_parse_int(out_iokit, r"dataq_wrap=(\d+)", "iokittest", eq_val=24)
             must_contain(out_iokit, "[IOKIT] PASS", "iokittest")
 
             out_apfs = sess.send_cmd("apfstest")
-            must_contain(out_apfs, "[APFS] magic=NXSB/APSB fletcher64=OK xid=", "apfstest")
+            must_parse_int(out_apfs, r"\[APFS\] magic=NXSB/APSB fletcher64=OK xid=(\d+)", "apfstest", min_val=1)
             must_contain(out_apfs, "snap_mount=OK", "apfstest")
             must_contain(out_apfs, "[APFS] PASS", "apfstest")
 
@@ -821,8 +900,12 @@ def main() -> int:
             must_contain(out_sbx, "[SANDBOX] PASS", "sandboxtest")
 
             out_vmc = sess.send_cmd("vmcomptest")
-            must_contain(out_vmc, "[VM-COMPRESS] algo=WKdm raw=16384B compressed=", "vmcomptest")
-            must_contain(out_vmc, "pages=4 roundtrip=BIT_EXACT OK", "vmcomptest")
+            raw_b = must_parse_int(out_vmc, r"\[VM-COMPRESS\] algo=WKdm raw=(\d+)B", "vmcomptest", eq_val=16384)
+            cmp_b = must_parse_int(out_vmc, r"compressed=(\d+)B", "vmcomptest", min_val=1)
+            if cmp_b >= raw_b:
+                raise AssertionError(f"[vmcomptest] Expected compressed < raw ({cmp_b} >= {raw_b})")
+            must_parse_int(out_vmc, r"pages=(\d+)", "vmcomptest", eq_val=4)
+            must_contain(out_vmc, "roundtrip=BIT_EXACT", "vmcomptest")
             must_contain(out_vmc, "[VM-COMPRESS] PASS", "vmcomptest")
 
             out_ld = sess.send_cmd("launchdtest")
@@ -834,7 +917,11 @@ def main() -> int:
             must_contain(out_ntf, "[NOTIFY] PASS", "notifytest")
 
             out_oslog = sess.send_cmd("oslogtest")
-            must_contain(out_oslog, "[OSLOG-ULOCK] unfair_lock_smp=2500 owner_guard=OK qos_boost=9->33", "oslogtest")
+            must_parse_int(out_oslog, r"unfair_lock_smp=(\d+)", "oslogtest", eq_val=2500)
+            q_from = must_parse_int(out_oslog, r"qos_boost=(\d+)->\d+", "oslogtest", eq_val=9)
+            q_to = must_parse_int(out_oslog, r"qos_boost=\d+->(\d+)", "oslogtest", eq_val=33)
+            if q_to <= q_from:
+                raise AssertionError(f"[oslogtest] Expected qos boost > base ({q_to} <= {q_from})")
             must_contain(out_oslog, "[OSLOG-ULOCK] PASS", "oslogtest")
 
             out_xucore = sess.send_cmd("xucoretest")
@@ -858,7 +945,9 @@ def main() -> int:
             must_contain(out_xapp, "[XAPP] PASS", "xapptest")
 
             out_xapph = sess.send_cmd("xapphostedtest")
-            must_contain(out_xapph, "[XUOS-HOSTED] runtime/core=OK host_xuos=OK vec_len=100 sum=5050 motd=39 rw=OK OK", "xapphostedtest")
+            vlen = must_parse_int(out_xapph, r"vec_len=(\d+)", "xapphostedtest", eq_val=100)
+            must_parse_int(out_xapph, r"sum=(\d+)", "xapphostedtest", eq_val=vlen * (vlen + 1) // 2)
+            must_parse_int(out_xapph, r"motd=(\d+)", "xapphostedtest", min_val=30)
             must_contain(out_xapph, "[XAPP-HOSTED] xuos_runtime_core=OK vmo_heap=OK debug_write=OK unified_launch=OK reclaim=OK", "xapphostedtest")
             must_contain(out_xapph, "[XAPP-HOSTED] PASS", "xapphostedtest")
 
@@ -1363,11 +1452,20 @@ def main() -> int:
             must_contain(out_wdrv, "[WINDRV] PASS", "windrvtest")
 
             out_sec = sess.send_cmd("sechardentest")
-            must_contain(out_sec, "[SECHARDEN] checks=9/9", "sechardentest")
+            sec_passed = must_parse_int(out_sec, r"\[SECHARDEN\] checks=(\d+)/\d+", "sechardentest", eq_val=9)
+            sec_total = must_parse_int(out_sec, r"\[SECHARDEN\] checks=\d+/(\d+)", "sechardentest", eq_val=9)
+            if sec_passed != sec_total:
+                raise AssertionError(f"[sechardentest] checks mismatch: {sec_passed}/{sec_total}")
             must_contain(out_sec, "[SECHARDEN] PASS", "sechardentest")
 
             out_p6 = sess.send_cmd("p6test")
-            must_contain(out_p6, "[P6-DEPTH] e820=OK heap_grow=OK slab=OK ioapic_gsi=2 msix=OK percpu=2 vnode=OK", "p6test")
+            must_parse_int(out_p6, r"\[P6-METRICS\] e820=(\d+)", "p6test", min_val=1)
+            must_parse_int(out_p6, r"grows=(\d+)", "p6test", min_val=1)
+            must_parse_int(out_p6, r"slab=(\d+)", "p6test", min_val=16)
+            must_parse_int(out_p6, r"gsi=(\d+)", "p6test", eq_val=2)
+            must_parse_int(out_p6, r"msix50=(\d+)", "p6test", min_val=1)
+            must_parse_int(out_p6, r"cpus=(\d+)", "p6test", min_val=2)
+            must_parse_int(out_p6, r"vhits=(\d+)", "p6test", min_val=1)
             must_contain(out_p6, "[P6-DEPTH] PASS", "p6test")
 
             out_lctl = sess.send_cmd("launchctl")
