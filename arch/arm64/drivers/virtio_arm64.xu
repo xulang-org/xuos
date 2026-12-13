@@ -1286,6 +1286,195 @@ pub fn input_device_count_arm64() int {
     unsafe { << g_a64_vinp_count }
 }
 
+pub fn blk_quiesce_mmio_for_user_host(mmio_base u64) bool {
+    if mmio_base == u64(0) { << false }
+    unsafe {
+        _g := g_a64_blk_lock.acquire()
+        for i in 0:g_a64_blk_count {
+            if g_a64_blks[i].mmio_base == mmio_base && g_a64_blks[i].ready != 0 {
+                vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_RESET))
+                arch.mb()
+                if g_a64_blks[i].desc_pa != u64(0) {
+                    pmm.pmm_free_contiguous(g_a64_blks[i].desc_pa, 11)
+                    g_a64_blks[i].desc_pa = u64(0)
+                }
+                g_a64_blks[i].ready = 0
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn blk_reclaim_mmio_kernel(mmio_base u64) bool {
+    if mmio_base == u64(0) { << false }
+    unsafe {
+        _g := g_a64_blk_lock.acquire()
+        for idx in 0:g_a64_blk_count {
+            if g_a64_blks[idx].mmio_base == mmio_base {
+                if g_a64_blks[idx].ready != 0 { << true }
+                ver := vmmio_begin_init(mmio_base, u32(0))
+                if ver == 0 { << false }
+                dma_pa := pmm.pmm_alloc_contiguous(11)
+                if dma_pa == u64(0) { << false }
+                $avail_pa := u64(0)
+                $used_pa := u64(0)
+                q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), dma_pa, u32(16), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+                if q < u32(4) {
+                    pmm.pmm_free_contiguous(dma_pa, 11)
+                    << false
+                }
+                vmmio_finish_init(mmio_base, ver)
+                cap_lo := u64(vmmio_r32(mmio_base, virtio.VIRTIO_MMIO_CONFIG))
+                cap_hi := u64(vmmio_r32(mmio_base, virtio.VIRTIO_MMIO_CONFIG + 4))
+                g_a64_blks[idx] = Arm64BlkSlot{
+                    ready: 1, ver: ver, mmio_base: mmio_base, q_size: q,
+                    avail_idx: u16(0), last_used: u16(0),
+                    desc_pa: dma_pa, avail_pa: avail_pa, used_pa: used_pa,
+                    req_pa: dma_pa + u64(0x2000), status_pa: dma_pa + u64(0x2100),
+                    data_pa: dma_pa + u64(0x3000),
+                    capacity_sectors: cap_lo | (cap_hi << u64(32))
+                }
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn gpu_quiesce_for_user_host() bool {
+    unsafe {
+        _g := g_a64_gpu.lock.acquire()
+        if g_a64_gpu.ready == 0 || g_a64_gpu.mmio_base == u64(0) {
+            << false
+        }
+        vmmio_w32(g_a64_gpu.mmio_base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_RESET))
+        arch.mb()
+        g_a64_gpu.ready = 0
+        << true
+    }
+}
+
+pub fn gpu_reclaim_kernel() bool {
+    unsafe {
+        if g_a64_gpu.mmio_base == u64(0) || g_a64_gpu.desc_pa == u64(0) {
+            << false
+        }
+        if g_a64_gpu.ready != 0 {
+            << true
+        }
+        mmio_base := g_a64_gpu.mmio_base
+        ver := vmmio_begin_init(mmio_base, u32(0))
+        if ver == 0 { << false }
+        $avail_pa := u64(0)
+        $used_pa := u64(0)
+        q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), g_a64_gpu.desc_pa, u32(16), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+        if q < u32(4) { << false }
+        vmmio_finish_init(mmio_base, ver)
+        g_a64_gpu.ver = ver
+        g_a64_gpu.q_size = q
+        g_a64_gpu.avail_idx = u16(0)
+        g_a64_gpu.last_used = u16(0)
+        g_a64_gpu.avail_pa = avail_pa
+        g_a64_gpu.used_pa = used_pa
+        c2d := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuResourceCreate2d
+        *c2d = virtio.VirtioGpuResourceCreate2d{
+            hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_CREATE_2D), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
+            resource_id: u32(1), format: u32(virtio.VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM),
+            width: u32(hal.FB_WIDTH), height: u32(hal.FB_HEIGHT)
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceCreate2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+        ab := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuAttachBacking
+        *ab = virtio.VirtioGpuAttachBacking{
+            hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
+            resource_id: u32(1), nr_entries: u32(1)
+        }
+        me := usize(g_a64_gpu.cmd_pa + u64(sizeof(virtio.VirtioGpuAttachBacking))) as *raw virtio.VirtioGpuMemEntry
+        *me = virtio.VirtioGpuMemEntry{addr: g_a64_gpu.scanout_pa, length: u32(hal.FB_BYTES), padding: u32(0)}
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuAttachBacking) + sizeof(virtio.VirtioGpuMemEntry)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+        ss := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuSetScanout
+        *ss = virtio.VirtioGpuSetScanout{
+            hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_SET_SCANOUT), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(hal.FB_WIDTH), height: u32(hal.FB_HEIGHT)},
+            scanout_id: u32(0), resource_id: u32(1)
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuSetScanout)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+        g_a64_gpu.ready = 1
+    }
+    _ := fb_present_back_rows(0, hal.FB_HEIGHT)
+    << true
+}
+
+pub fn vinp_quiesce_mmio_for_user_host(mmio_base u64) bool {
+    if mmio_base == u64(0) { << false }
+    unsafe {
+        _g := g_inp_lock.acquire()
+        for i in 0:g_a64_vinp_count {
+            if g_a64_vinp[i].mmio_base == mmio_base && g_a64_vinp[i].active != 0 {
+                vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_RESET))
+                arch.mb()
+                if g_a64_vinp[i].desc_pa != u64(0) {
+                    pmm.pmm_free_contiguous(g_a64_vinp[i].desc_pa, 3)
+                    g_a64_vinp[i].desc_pa = u64(0)
+                }
+                g_a64_vinp[i].active = 0
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn vinp_reclaim_mmio_kernel(mmio_base u64) bool {
+    if mmio_base == u64(0) { << false }
+    unsafe {
+        _g := g_inp_lock.acquire()
+        for idx in 0:g_a64_vinp_count {
+            if g_a64_vinp[idx].mmio_base == mmio_base {
+                if g_a64_vinp[idx].active != 0 { << true }
+                ver := vmmio_begin_init(mmio_base, u32(0))
+                if ver == 0 { << false }
+                dma_pa := pmm.pmm_alloc_contiguous(3)
+                if dma_pa == u64(0) { << false }
+                $avail_pa := u64(0)
+                $used_pa := u64(0)
+                q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), dma_pa, u32(VINP_Q_SIZE), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
+                if q < u32(4) {
+                    pmm.pmm_free_contiguous(dma_pa, 3)
+                    << false
+                }
+                ev_pa := dma_pa + u64(0x2000)
+                mem.memset(usize(ev_pa) as *raw u8, u8(0), 4096)
+                $i := u32(0)
+                while i < q {
+                    d := usize(dma_pa + u64(i) * u64(16)) as *raw virtio.VirtqDesc
+                    *d = virtio.VirtqDesc{addr: ev_pa + u64(i) * u64(8), len: u32(8), flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
+                    volatile_write(usize(avail_pa + u64(4) + u64(i) * u64(2)) as *raw u16, u16(i))
+                    i += u32(1)
+                }
+                arch.wmb()
+                volatile_write(usize(avail_pa + u64(2)) as *raw u16, u16(q))
+                arch.mb()
+                vmmio_finish_init(mmio_base, ver)
+                vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+                g_a64_vinp[idx] = Arm64VinpSlot{
+                    active: 1, ver: ver, mmio_base: mmio_base, q_size: q,
+                    avail_idx: u16(q), last_used: u16(0),
+                    desc_pa: dma_pa, avail_pa: avail_pa, used_pa: used_pa, ev_buf_pa: ev_pa
+                }
+                << true
+            }
+        }
+    }
+    << false
+}
+
 // ===== 4. VirtIO-RNG Hardware Entropy + SplitMix64 Fallback =====
 
 fn rng_init_one(mmio_base u64) bool {
@@ -1326,6 +1515,35 @@ fn rng_init_one(mmio_base u64) bool {
 
 pub fn rng_is_ready() bool {
     unsafe { << g_a64_rng.ready != 0 }
+}
+
+pub fn rng_quiesce_for_user_host() bool {
+    unsafe {
+        _g := g_a64_rng.lock.acquire()
+        if g_a64_rng.ready == 0 || g_a64_rng.mmio_base == u64(0) {
+            << false
+        }
+        vmmio_w32(g_a64_rng.mmio_base, virtio.VIRTIO_MMIO_STATUS, u32(virtio.VIRTIO_STATUS_RESET))
+        arch.mb()
+        if g_a64_rng.desc_pa != u64(0) {
+            pmm.pmm_free_contiguous(g_a64_rng.desc_pa, 3)
+            g_a64_rng.desc_pa = u64(0)
+        }
+        g_a64_rng.ready = 0
+        << true
+    }
+}
+
+pub fn rng_reclaim_kernel() bool {
+    unsafe {
+        if g_a64_rng.mmio_base == u64(0) {
+            << false
+        }
+        if g_a64_rng.ready != 0 {
+            << true
+        }
+        << rng_init_one(g_a64_rng.mmio_base)
+    }
 }
 
 pub fn rng_fill_bytes(dst *raw u8, len int) int {
@@ -1706,7 +1924,14 @@ pub fn arm64_init_hardware_drivers() {
                     nd.dev_class = drivers.DRV_CLASS_INPUT
                     nd.power_dom = pd_mmio
                     nd.caps = drivers.DRV_CAP_LOW_POWER
-                    inp_n := "virtio-mmio-input"
+                    vmmio_w32(base, virtio.VIRTIO_MMIO_CONFIG, u32(0x12))
+                    arch.mb()
+                    abs_cfg := vmmio_r32(base, virtio.VIRTIO_MMIO_CONFIG)
+                    vmmio_w32(base, virtio.VIRTIO_MMIO_CONFIG, u32(0))
+                    $inp_n := "virtio-mmio-input"
+                    if ((abs_cfg >> u32(16)) & u32(0xFF)) > u32(0) {
+                        inp_n = "virtio-mmio-touch"
+                    }
                     drivers.devmgr_set_node_name($&nd, &inp_n)
                     add_ok = true
                 } else if dev_id == u32(virtio.VIRTIO_DEV_NET) {

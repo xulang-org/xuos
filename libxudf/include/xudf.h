@@ -28,6 +28,11 @@ extern "C" {
 #define XUDF_SIG_IRQ          8U
 
 /* Driver Class Constants (matches drivers/mod.xu) */
+#define XUDF_CLASS_STORAGE    2U
+#define XUDF_CLASS_DISPLAY    3U
+#define XUDF_CLASS_INPUT      4U
+#define XUDF_CLASS_NET        5U
+#define XUDF_CLASS_AUDIO      6U
 #define XUDF_CLASS_CRYPTO_RNG 7U
 
 #define XU_SYS_DRV_MAP_MMIO   0x030000A0ULL

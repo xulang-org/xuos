@@ -307,6 +307,7 @@ fn bx64_virtio_net_msix_setup(bus u8, dev u8, func u8, common_cfg u64) bool {
 }
 
 fn bx64_probe_virtio_blk(dev *raw drivers.DeviceNode) int {
+    storage.blk_register_msix_arm_hook(bx64_virtio_blk_msix_arm)
     if storage.blk_capacity_sectors() == u64(0) && !storage.blk_init() {
         << -1
     }
@@ -442,6 +443,7 @@ fn bx64_pci_node_name(d &pci.PciDevice) string {
         if d.device_id == u16(0x1001) || d.device_id == u16(0x1042) { << "virtio-blk-pci" }
         if d.device_id == u16(0x1000) || d.device_id == u16(0x1041) { << "virtio-net-pci" }
         if d.device_id == u16(0x1050) { << "virtio-gpu-pci" }
+        if d.device_id == u16(0x1052) { << "virtio-tablet-pci" }
         if d.device_id == u16(0x1009) || d.device_id == u16(0x1049) { << "virtio-9p-share" }
         if d.device_id == u16(0x1005) || d.device_id == u16(0x1044) { << "virtio-rng-pci" }
     }
@@ -463,6 +465,58 @@ fn bx64_register_host_for(dev_id u16, host_name &string, iso u8, pid u32, chan_h
     $dom := dn.irq_domain
     if dom == drivers.IRQ_DOMAIN_NONE { dom = drivers.IRQ_DOMAIN_PIC_APIC }
     _ := drivers.global_drvhost_register(dev_id, host_name, iso, pid, chan_h, rights, dn.res_base, dn.res_size, dom, dn.irq_line, u16(2))
+}
+
+fn bx64_probe_virtio_modern_bar(d &pci.PciDevice, out_bar_phys *raw u64, out_bar_span *raw u64) bool {
+    status := pci.pci_read16(d.bus, d.dev, d.func, u8(0x06))
+    if (status & u16(0x0010)) == u16(0) { << false }
+    $cap_off := pci.pci_read8(d.bus, d.dev, d.func, u8(0x34)) & u8(0xFC)
+    $min_pa := u64(0)
+    $max_pa := u64(0)
+    $steps := 0
+    while cap_off >= u8(0x40) && steps < 48 {
+        d0 := pci.pci_read32(d.bus, d.dev, d.func, cap_off)
+        cap_id := d0 & u32(0xFF)
+        next_off := u8((d0 >> u32(8)) & u32(0xFC))
+        if cap_id == u32(pci.PCI_CAP_VENDOR) {
+            cfg_type := (d0 >> u32(24)) & u32(0xFF)
+            if cfg_type >= u32(1) && cfg_type <= u32(4) {
+                d1 := pci.pci_read32(d.bus, d.dev, d.func, u8(int(cap_off) + 4))
+                bar_idx := u8(d1 & u32(0xFF))
+                if bar_idx < u8(6) {
+                    reg := u8(0x10 + int(bar_idx) * 4)
+                    lo := pci.pci_read32(d.bus, d.dev, d.func, reg)
+                    if lo != u32(0xFFFFFFFF) && (lo & u32(1)) == u32(0) {
+                        $bar_base := u64(lo & u32(0xFFFFFFF0))
+                        if (lo & u32(6)) == u32(4) && bar_idx < u8(5) {
+                            hi := pci.pci_read32(d.bus, d.dev, d.func, u8(0x10 + (int(bar_idx) + 1) * 4))
+                            bar_base = bar_base | (u64(hi) << u64(32))
+                        }
+                        if bar_base != u64(0) {
+                            off := pci.pci_read32(d.bus, d.dev, d.func, u8(int(cap_off) + 8))
+                            $ln := pci.pci_read32(d.bus, d.dev, d.func, u8(int(cap_off) + 12))
+                            if ln == u32(0) || ln > u32(0x10000) { ln = u32(4096) }
+                            pa := bar_base + u64(off)
+                            end_pa := pa + u64(ln)
+                            if min_pa == u64(0) || pa < min_pa { min_pa = pa }
+                            if end_pa > max_pa { max_pa = end_pa }
+                        }
+                    }
+                }
+            }
+        }
+        if next_off == cap_off { <- }
+        cap_off = next_off
+        steps += 1
+    }
+    if min_pa == u64(0) || max_pa <= min_pa { << false }
+    al_base := min_pa - (min_pa & u64(4095))
+    al_end := ((max_pa + u64(4095)) / u64(4096)) * u64(4096)
+    unsafe {
+        *out_bar_phys = al_base
+        *out_bar_span = al_end - al_base
+    }
+    << true
 }
 
 fn bx64_find_active(name &string, out_dn $&drivers.DeviceNode) bool {
@@ -604,23 +658,50 @@ pub fn board_x64_discover_and_probe(pd_root u8, pd_pcie u8, pd_disp u8, pd_vio u
             nd.res_base = bar0_p
             if bar0_p != u64(0) { nd.res_size = u64(0x4000) }
             nd.power_dom = pd_pcie
-        } else if d.vendor_id == u16(0x1AF4) && (d.device_id == u16(0x1005) || d.device_id == u16(0x1044)) {
-            $rcaps := virtio.VirtioPciModernCaps{
-                pci_dev: u8(0), pad0: u8(0), pad1: u16(0),
-                notify_off_multiplier: u32(0), bar_phys: u64(0), bar_span: u64(0),
-                common_cfg: u64(0), notify_base: u64(0), isr_cfg: u64(0), device_cfg: u64(0)
-            }
+        } else if d.vendor_id == u16(0x1AF4) {
+            $m_base := u64(0)
+            $m_span := u64(0)
             $has_mod := false
             unsafe {
-                has_mod = entropy.rng_probe_pci_modern_caps(&d, ($&rcaps) as *raw virtio.VirtioPciModernCaps)
+                has_mod = bx64_probe_virtio_modern_bar(&d, ($&m_base) as *raw u64, ($&m_span) as *raw u64)
             }
-            if has_mod && rcaps.bar_phys != u64(0) && rcaps.bar_span >= u64(4096) {
+            if d.device_id == u16(0x1005) || d.device_id == u16(0x1044) {
+                $rcaps := virtio.VirtioPciModernCaps{
+                    pci_dev: u8(0), pad0: u8(0), pad1: u16(0),
+                    notify_off_multiplier: u32(0), bar_phys: u64(0), bar_span: u64(0),
+                    common_cfg: u64(0), notify_base: u64(0), isr_cfg: u64(0), device_cfg: u64(0)
+                }
+                $rng_mod := false
+                unsafe {
+                    rng_mod = entropy.rng_probe_pci_modern_caps(&d, ($&rcaps) as *raw virtio.VirtioPciModernCaps)
+                }
+                if rng_mod && rcaps.bar_phys != u64(0) && rcaps.bar_span >= u64(4096) {
+                    nd.is_io_port = false
+                    nd.res_base = rcaps.bar_phys
+                    nd.res_size = rcaps.bar_span
+                    nd.irq_domain = drivers.IRQ_DOMAIN_PCIE_MSIX
+                    nd.irq_line = u16(0x52)
+                    nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_IRQ_MSIX
+                } else if has_mod && m_span >= u64(4096) {
+                    nd.is_io_port = false
+                    nd.res_base = m_base
+                    nd.res_size = m_span
+                } else if (d.bar0 & u32(1)) != u32(0) {
+                    iop := u64(d.bar0 & u32(0xFFFC))
+                    nd.is_io_port = true
+                    nd.res_base = iop
+                    if iop != u64(0) { nd.res_size = u64(0x20) }
+                } else {
+                    mp := pci.pci_bar_addr64(d.bar0, d.bar1)
+                    nd.is_io_port = false
+                    nd.res_base = mp
+                    if mp != u64(0) { nd.res_size = u64(0x1000) }
+                }
+            } else if has_mod && m_span >= u64(4096) {
                 nd.is_io_port = false
-                nd.res_base = rcaps.bar_phys
-                nd.res_size = rcaps.bar_span
-                nd.irq_domain = drivers.IRQ_DOMAIN_PCIE_MSIX
-                nd.irq_line = u16(0x52)
-                nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_IRQ_MSIX
+                nd.res_base = m_base
+                nd.res_size = m_span
+                nd.caps = drivers.DRV_CAP_DMA
             } else if (d.bar0 & u32(1)) != u32(0) {
                 iop := u64(d.bar0 & u32(0xFFFC))
                 nd.is_io_port = true
@@ -694,9 +775,11 @@ pub fn board_x64_discover_and_probe(pd_root u8, pd_pcie u8, pd_disp u8, pd_vio u
     n_vrng_m := "virtio-rng-modern"
     bx64_reg_pci_id(&n_vrng_m, drivers.BUS_VIRTIO, drivers.DRV_CLASS_CRYPTO_RNG, u16(0x1AF4), u16(0x1044), drivers.DRV_CAP_DMA | drivers.DRV_CAP_IRQ_MSIX, u8(0), u8(65), u16(107), (bx64_probe_virtio_rng) as *raw u8)
 
-    // Lazy-bind GPU & xHCI in DeviceTree so vgputest/xhcitest/usbhidtest retain exclusive reset control
+    // Lazy-bind GPU, Tablet & xHCI in DeviceTree so vgputest/multidrvtest/xhcitest/usbhidtest retain exclusive reset control
     n_vgpu := "virtio-gpu-pci"
     bx64_reg_pci_id(&n_vgpu, drivers.BUS_VIRTIO, drivers.DRV_CLASS_DISPLAY, u16(0x1AF4), u16(0x1050), drivers.DRV_CAP_DMA | drivers.DRV_CAP_ZERO_COPY_VMO, drivers.DRV_MOD_FLAG_LAZY_BIND, u8(50), u16(112), 0 as *raw u8)
+    n_vtab := "virtio-tablet-pci"
+    bx64_reg_pci_id(&n_vtab, drivers.BUS_VIRTIO, drivers.DRV_CLASS_INPUT, u16(0x1AF4), u16(0x1052), drivers.DRV_CAP_DMA | drivers.DRV_CAP_LOW_POWER, drivers.DRV_MOD_FLAG_LAZY_BIND, u8(50), u16(114), 0 as *raw u8)
     n_xhci := "pci-xhci-usb3"
     bx64_reg_pci_class(&n_xhci, drivers.DRV_CLASS_BUS, u8(0x0C), u8(0x03), u8(0x30), true, drivers.DRV_CAP_DMA | drivers.DRV_CAP_HOTPLUG, drivers.DRV_MOD_FLAG_LAZY_BIND | drivers.DRV_MOD_FLAG_HOTPLUG, u8(50), u16(113), 0 as *raw u8)
 
