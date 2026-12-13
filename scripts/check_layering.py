@@ -163,6 +163,8 @@ RELEASE_EXCLUDED_DIAG_FILES = {
     "drivers/virtio_spi.xu",
     "drivers/virtio_rtc.xu",
     "drivers/virtio_scmi.xu",
+    "drivers/z_sim_arena_x64.xu",
+    "drivers/z_sim_arena_static.xu",
     "drivers/z_sim_hooks_on.xu",
     "xkernel/selftest.xu",
     "xkernel/z_selftest_subsys.xu",

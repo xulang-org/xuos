@@ -354,3 +354,19 @@ xuos/
 3. **跨三端共享协议 `#xuos/xunp` 与独立守护进程 `services/xunpd/`（`/apps/XuXunpD.xapp`）**：
    - 将 `XUNP_OP_{DRV_DISCOVER..CONTINUITY}`（`0x60..0x65`）对齐至 `xkernel/channel.xu`、`arch/esp32p4/xunp/xunp.xu` 及 `arch/embedded/selftest.xu`（嵌入式自检第 36 项 CRC-16 篡改拒收契约校验）。
    - `xunp/{protocol,frontend,transport_xuos,transport_host}.xu` 提供受控 128B 线缆帧（契合内核 `XuChannel` 128B 上限）、CRC-16/CCITT + Castagnoli CRC-32C 双重校验、嵌入式 `profile_embedded` 32 行条带 DMA 预算上限拦截、以及跨端原始块写权限拒收（`XUNP_ERR_DENIED`）；`scripts/check_layering.py` 强制内核零引用 `#xuos/xunp` 且 `services/xunpd` 与其余守护进程/壳层零交叉（`packages=46, shell_leaks=0`）。
+
+
+## 23. 内核能力服务总线与真实多进程常驻服务集群（P11.1）
+
+1. **跨架构内核能力服务注册表（`xkernel/service.xu`、`XU_SYS_SVC_*` `0x030000C0..C3`）**：
+   - 新增 `#xuos/xkernel` 零堆能力服务总线（`SVC_MAX = 16`、`XuSvcInfo` 24 B C-ABI）：服务进程以 `XU_SYS_SVC_REGISTER`（受 `xuos.sys.service` / `XAPP_CAP_SVC_ADMIN` 能力门控）绑定服务名、允许硬件形态掩码（`XAPP_SURF_*`）与客户端最低权限位（`XAPP_CAP_*`），返回内核服务端 `accept` `XuChannel`（`RIGHT_READ | RIGHT_WAIT`）。
+   - 客户端通过 `XU_SYS_SVC_CONNECT` 发起握手，内核校验目标运行形态兼容性与客户端能力子集（越权拒绝并计入 `cap_deny` 审计日志），创建一对新的 1-to-1 `XuChannel` 会话端点，并将带有可信调用方 `app_id` 的服务端端点作为 `OBJ_CHANNEL` 能力句柄通过服务注册通道原子投递至服务端（遵循严格锁序：绝不持有 `g_svc_lock` 调用通道原语）。
+   - **进程退出自动注销与失活驱逐**：`xkernel/process.xu:proc_exit_internal` 在发出 `SIG_PROC_EXITED` WaitSet 通知前自动清理该 PID 注册的所有服务（`svc_unregister_by_pid`）；`HandleTable.drop()` 同步清扫句柄表残留服务；对端关闭导致的 `KERR_PEER_CLOSED` 自动驱逐失效槽位并返回 `KERR_NOT_FOUND`。
+2. **异步 `.xapp` 多进程拉起与可抢占退出信号**：
+   - 扩展 `proc/user_syscall.xu:proc_sys_spawn` 支持直接解析 `.xapp` 包目录（强制 `surface` 形态掩码、`min_ram_kib` 校验与基于 `xuos.sys.service` 信任包交集赋权），为 `.xex` 异步任务配置 `USER_XEX_STARTINFO_VA` 并在 `sched_user_task_trampoline` 回填真实 `pid` 与 `bootstrap_chan_h`。
+   - `XU_SYS_WAITSET_WAIT` 在阻塞前与唤醒后检查 `proc_is_kill_pending()` 并返回 `KERR_CANCELED`，使 `WaitSet` 事件循环内的守护进程可在 `proc_kill` 下立即触发用户态抢占终止。
+3. **实时 6-PID 多守护进程常驻集群（`XuHerald` + 5 并发服务、`svcbustest`）**：
+   - 将 `services/{powerd,portald,lifecycled,displayd,xunpd}/` 升级为双模 `.xapp`：无 `"SERVE"` 引导消息时保持原有单次自检，收到 `"SERVE"` 时进入 `WaitSet` 事件驱动多客户端循环并分别注册 `org.xulang.*`（含需 `xuos.sys.power` 才能连接的特权端点 `org.xulang.powerd.ctl`）。
+   - `services/herald/` 在 `"CLUSTER"` 模式下并发拉起 5 个独立 PID 的用户态守护进程，验证 `distinct_pids=5`、`org.xulang.powerd.ctl` 越权连接被拒（`-4`）、5/5 跨 PID 线缆帧实发实收（`SysdMsg` / `SurfaceCommitMsg` / `XunpFrame`），随后强制 `proc_kill(powerd, -9)` 实测 `WaitSet SIG_PROC_EXITED` 捕获、服务自动注销、退避重启新 PID（`new_pid != old_pid`）、重启后 RPC 恢复以及 `"STOP"` 优雅停机零泄漏回收。
+4. **静态 `.bss` 裕量回收（`drivers/z_sim_arena_*.xu`）**：
+   - 仿照 `xkernel/z_pool_storage_*.xu` 模式将 `@xuos/drivers` 内 `drv_virtio_st_buf`、驱动自检表及 6 张大容量 VirtIO 仿真表迁移至启动期连续 PMM 物理竞技场（`drivers_bind_sim_arena`），在不改变 ARM64/32-bit 目标行为的前提下为 `build/os.elf` 回收约 32–40 KiB 静态 `.bss` 空间，`_kernel_end` 维持在 `0x003f4000` 以内。

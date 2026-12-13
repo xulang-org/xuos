@@ -470,6 +470,7 @@ def main() -> int:
                 "hwdrvtest",
                 "sysdtest",
                 "multidrvtest",
+                "svcbustest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -1112,6 +1113,44 @@ def main() -> int:
             must_parse_kv(out_sysd, "PORTALD", "sysdtest:portald", eq={"ABI": "xuos", "profile": "desktop", "grant": "session", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
             must_parse_kv(out_sysd, "SYSD", "sysdtest", eq={"daemons": "4/4", "profile": "desktop"}, eq_ints={"leak": 0})
             must_pass(out_sysd, "SYSD", "sysdtest")
+
+            out_svcbus = sess.send_cmd("svcbustest", timeout=45)
+            must_parse_kv(
+                out_svcbus,
+                "HERALD-CLUSTER",
+                "svcbustest:cluster",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "daemons": "5/5",
+                    "acl_deny": "OK",
+                    "rpc_power": "OK",
+                    "rpc_portal": "OK",
+                    "rpc_lifecycle": "OK",
+                    "rpc_display": "OK",
+                    "rpc_xunp": "OK",
+                    "crash_sig": "OK",
+                    "auto_unreg": "OK",
+                    "restart_pid_new": "OK",
+                    "post_restart_rpc": "OK",
+                    "shutdown": "OK",
+                },
+                eq_ints={"distinct_pids": 5},
+            )
+            must_parse_kv(
+                out_svcbus,
+                "SVCBUS",
+                "svcbustest",
+                eq={
+                    "ktest": "OK",
+                    "cluster": "OK",
+                    "daemons": "5/5",
+                    "restart": "OK",
+                },
+                eq_ints={"leak": 0, "rc": 0},
+                min_ints={"syscalls": 20},
+            )
+            must_pass(out_svcbus, "SVCBUS", "svcbustest")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})
