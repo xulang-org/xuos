@@ -200,3 +200,16 @@ xuos/
 3. **Personality 隔离、原生错误归一化与 `proc -> bridge` 清零**：新增 `proc/personality.xu` 注册 macOS/Windows 桥接函数表与诊断钩子，`scripts/check_layering.py` 门禁严格强制 `tracked_p4_proc_bridge=0/0`；`syscall_dispatch` 按进程 Personality 严格隔离分发范围，原生 `XU_SYS_*`（除 `host_xuos_fs.xu` 兼容的 VFS 入口外）统一返回 `KERR_*`。
 4. **每进程动态 `ProcContext` 与真实 PID/PPID**：`proc/proc_ctx.xu` 与 `xkernel/process.xu`（`proc_attach_existing` / `proc_detach_and_reap`）为每个进入 Ring 3 的进程分配独立 8 页内核栈与上下文快照并维护父子 `pid`/`parent_pid` 链，移除 `saved_ufd_table` 等静态备份与固定 `0x010C8000` 子进程内核栈，并向 Linux / macOS / Windows 与 XEX 暴露真实 PID。
 5. **统一 `xkernel/task.xu` 调度器与阻塞式 `WaitSet`**：`proc/sched.xu` 统一对接 `xkernel/task.xu` 的 4 频段优先级调度、无滴答休眠截止期与任务生命周期，`hal/cpu/idt.xu` IRQ0 经 `IdtTrapHooks.xtask_on_tick` 驱动定时唤醒，`XU_SYS_WAITSET_WAIT` 基于 `xtask_block_wait` 与 `ws.notify_count()` 丢唤醒防护实现真实阻塞等待。
+
+---
+
+## 11. 跨架构抽象与启动卫生（P5）
+
+1. **统一架构契约 `hal/arch.xu` 与跨架构 PMM 复用**：引入 `ArchPlatformOps`（平台 ID、页大小、核号、时钟、熵源、电源/重启、串口输出）与 `ArchUserOps`（用户地址空间、安全拷贝、VMAR、MMU 映射/转换/NX 位、帧缓冲/输入/音频/RNG、`xapp`/子应用/telemetry/VFS 挂载与 SQPOLL 钩子），集中定义共享 `FB_*`、`ARCH_ID_*` 与 `ARCH_PTE_*` 常量；`hal/mm/pmm.xu` 通过 `PmmRegionConfig` 与 `pmm_init_region()` 支持动态基址、帧数、保留区与页引用计数组，`arch/arm64/uart_mmu.xu` 删除自建 `g_pmm_refs` 与分叉分配器后直接复用 `hal/mm/pmm.xu`。
+2. **共享 XuCore 核心服务与原生系统调用层（`proc/xucore_vfs.xu` / `proc/xucore_sys.xu`）**：
+   - `proc/xucore_vfs.xu` 统一 x86_64 与 ARM64 的无状态 VFS 核心操作、XuFS/FAT32/ext2/绑定路径解析、`KernelServiceOps` 导出（`xucore_export_blk_io`、`xucore_export_vfs_read_at`、`xucore_export_vfs_write_at`、`xucore_export_net_tcp_io`、`xucore_export_ui_step`）、`xucore_list_xapps` 与 `xucore_dispatch_stateless_vfs_sys`，移除 `arch/arm64/vfs_arm64.xu` 与 `proc/user_vfs_mm.xu` 中的重复实现。
+   - `proc/xucore_sys.xu` 统一共享 `.xapp` 可信路径校验与 manifest 解析（`xapp_bundle_is_trusted` / `xucore_parse_xapp_bundle`）、VMAR/VMO 映射（`xucore_export_map_vmo_page` / `xucore_export_vmar_ctl`）、合并环与会话预热（`xucore_map_coalesced_ring` / `xucore_prewarm_xex_session`）以及共享 `xucore_dispatch_native_sys`；同时在 ARM64 补齐与 P1 一致的不可信 `.xapp` 沙箱权限交集继承与兜底沙箱附着。
+3. **ARM64 / ESP32-P4 启动路径净化与 Release 构建验证**：
+   - ARM64 从硬件探测路径 `arch/arm64/virtio_arm64.xu` 移除伪 `drvhost`（`host-vblk0`/`host-vnet0`/`host-vrng0`/`host-vgpu0`）注册，拆分 `arch/arm64/diag_arm64.xu`（惰性 `arm64_sim_fixture_ensure` 与诊断测试）与 `arch/arm64/diag_stub_arm64.xu`，新增 `make arm64-release`、`make verify-arm64-release` 与 `scripts/verify_arm64_release.py`（验证无自检、无 `[SIM]`、`hosts=0` 并直达交互壳）。
+   - `arch/embedded/hal.xu` 提供 `init_static` 承载 16 页静止帧池；ESP32-P4 拆分 `arch/esp32p4/diag_p4.xu` 与 `arch/esp32p4/diag_stub_p4.xu`，剥离 `#xuos/surfaces*`、模拟驱动宿主/IOMMU/OPP 登记及启动自检出 Release 路径，并新增 `make check-esp32p4` 同时校验调试与发布配置。
+4. **跨架构构建门禁**：`scripts/check_layering.py` 扩展校验 `hal/arch`、`arm64` / `esp32p4` 核内零 `#xuos/surfaces` / `#xuos/embedded` 与零伪设备调用、禁止 PMM/VFS/系统调用分叉符号回流，以及三平台 Release 构建源码白名单合规。
