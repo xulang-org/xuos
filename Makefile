@@ -22,7 +22,7 @@ PYTHON ?= python3
 
 # 6-Layer Modular Architecture (arch / hal / drivers / xkernel+proc / surfaces+bridge / apps+shell)
 KERNEL_ENTRY_SRCS  := main.xu
-KERNEL_KCONFIG_SRCS := kconfig/diag_on.xu kconfig/diag_off.xu
+KERNEL_KCONFIG_SRCS := kconfig/diag_on.xu kconfig/diag_off.xu kconfig/profile_desktop.xu kconfig/profile_mobile.xu kconfig/profile_embedded.xu
 KERNEL_SHARED_HAL_SRCS := hal/arch.xu hal/pmm/pmm.xu
 KERNEL_HAL_X64     := $(wildcard hal/x64/*.xu)
 KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu
@@ -60,10 +60,26 @@ XU_RELEASE_SRCS    := $(KERNEL_RELEASE_SRCS) $(KERNEL_X64_PKG_SRCS) $(KERNEL_SHE
 SYS_PKG_SRCS := $(wildcard sys/*.xu)
 XDF_PKG_SRCS := $(wildcard xdf/*.xu)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
+WITH_HORIZON ?= 0
 HORIZON_ROOT ?= $(abspath ../horizon)
 BROWSER_DIR := $(HORIZON_ROOT)
+ifeq ($(WITH_HORIZON),1)
 BROWSER_SRCS := $(shell find $(BROWSER_DIR) -maxdepth 3 -name '*.xu' ! -path '$(BROWSER_DIR)/tests/*' ! -name '*_test.xu') $(BROWSER_DIR)/xu.xun $(SYS_PKG_SRCS)
 BROWSER_MANIFEST := $(BROWSER_DIR)/manifest.xun
+X64_HORIZON_DEPS := build/xubrowser.xex $(BROWSER_MANIFEST)
+X64_HORIZON_DISK_ARGS := /apps/XuBrowser.xapp/manifest.xun=$(BROWSER_MANIFEST) /apps/XuBrowser.xapp/bin/main-x64.xex=build/xubrowser.xex
+ARM64_HORIZON_XEX := build/arm64/xubrowser_arm64.xex
+ARM64_HORIZON_MANIFEST := $(BROWSER_MANIFEST)
+ARM64_HORIZON_DISK_ARGS := /apps/XuBrowser.xapp/manifest.xun=$(BROWSER_MANIFEST) /apps/XuBrowser.xapp/bin/main-arm64.xex=build/arm64/xubrowser_arm64.xex
+else
+BROWSER_SRCS :=
+BROWSER_MANIFEST :=
+X64_HORIZON_DEPS :=
+X64_HORIZON_DISK_ARGS :=
+ARM64_HORIZON_XEX :=
+ARM64_HORIZON_MANIFEST :=
+ARM64_HORIZON_DISK_ARGS :=
+endif
 SCOPE_SRCS := apps/scope/main.xu apps/scope/i18n.xu apps/scope/xu.xun $(SYS_PKG_SRCS)
 FORGE_SRCS := apps/forge/main.xu apps/forge/i18n.xu apps/forge/xu.xun $(SYS_PKG_SRCS)
 PROMPT_SRCS := apps/prompt/main.xu apps/prompt/i18n.xu apps/prompt/xu.xun $(SYS_PKG_SRCS)
@@ -224,7 +240,7 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -239,8 +255,7 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuNative.xapp/bin/main-x64.xex=build/xucore_native.xex \
 		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
 		/apps/XuHosted.xapp/bin/main-x64.xex=build/xuos_hosted_app.xex \
-		/apps/XuBrowser.xapp/manifest.xun=$(BROWSER_MANIFEST) \
-		/apps/XuBrowser.xapp/bin/main-x64.xex=build/xubrowser.xex \
+		$(X64_HORIZON_DISK_ARGS) \
 		/apps/XuScope.xapp/manifest.xun=apps/scope/manifest.xun \
 		/apps/XuScope.xapp/bin/main-x64.xex=build/xuscope.xex \
 		/apps/XuForge.xapp/manifest.xun=apps/forge/manifest.xun \
@@ -284,9 +299,11 @@ check:
 	$(XU) check --target=xuos-x64 apps/hosted/main.xu
 	$(XU) check apps/desktop
 	$(XU) check --target=xuos-x64 apps/desktop
+ifeq ($(WITH_HORIZON),1)
 	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
 	$(XU) check $(BROWSER_DIR)
 	$(XU) check --target=xuos-x64 $(BROWSER_DIR)
+endif
 	$(XU) check --target=xuos-x64 apps/scope
 	$(XU) check --target=xuos-x64 apps/forge
 	$(XU) check --target=xuos-x64 apps/prompt
@@ -305,7 +322,7 @@ gui-console: build/os.elf build/disk.img build/nvme.img build/sata.img build/hos
 	$(QEMU) -accel tcg,thread=multi -M pc,vmport=on -m 512M -cpu $(CPU_FLAGS) -smp 2 -vga std -global VGA.refresh_rate=120 -display cocoa,show-cursor=off -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
 
 verify: build/os.elf build/disk.img build/nvme.img build/sata.img
-	$(PYTHON) scripts/verify_qemu.py
+	WITH_HORIZON=$(WITH_HORIZON) $(PYTHON) scripts/verify_qemu.py
 
 verify-release: build/os_release.elf build/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_release.py
@@ -325,8 +342,8 @@ ESP32P4_XU_SRCS := arch/esp32p4/main.xu
 ESP32P4_RELEASE_XU_SRCS := arch/esp32p4/main.xu
 ESP32P4_DEPS := $(ESP32P4_PKG_CORE_DEPS) arch/esp32p4/diag/diag_p4.xu
 ESP32P4_RELEASE_DEPS := $(ESP32P4_PKG_CORE_DEPS) arch/esp32p4/diag/diag_stub_p4.xu
-EMBEDDED_CORE_XU_SRCS := $(filter-out arch/embedded/selftest.xu,$(wildcard arch/embedded/*.xu)) $(XKERNEL_CORE_PKG_SRCS) $(DRIVER_CORE_PKG_SRCS)
-EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(XKERNEL_CORE_PKG_SRCS) $(XKERNEL_DIAG_PKG_SRCS) $(DRIVER_CORE_PKG_SRCS) $(DRIVER_SIM_PKG_SRCS) $(SURFACE_PKG_SRCS)
+EMBEDDED_CORE_XU_SRCS := $(filter-out arch/embedded/selftest.xu,$(wildcard arch/embedded/*.xu)) $(KERNEL_KCONFIG_SRCS) $(XKERNEL_CORE_PKG_SRCS) $(DRIVER_CORE_PKG_SRCS)
+EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(KERNEL_KCONFIG_SRCS) $(XKERNEL_CORE_PKG_SRCS) $(XKERNEL_DIAG_PKG_SRCS) $(DRIVER_CORE_PKG_SRCS) $(DRIVER_SIM_PKG_SRCS) $(SURFACE_PKG_SRCS)
 XUMOS_XU_SRCS := $(wildcard $(XUMOS_ROOT)/shell/*.xu) $(wildcard $(XUMOS_ROOT)/xu/*.xu)
 XUOS_LATTICE_XU_SRC := $(XUMOS_ROOT)/components/xuos_lattice/xuos_lattice_gfx.xu
 
@@ -336,8 +353,8 @@ esp32p4-objs: $(ESP32P4_OBJS)
 esp32p4: build/esp32p4/xuos.bin
 
 check-esp32p4:
-	$(XU) check --target=esp32p4 $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
-	$(XU) check --target=esp32p4 --cfg=release $(ESP32P4_RELEASE_XU_SRCS) $(EMBEDDED_CORE_XU_SRCS)
+	$(XU) check --target=esp32p4 --cfg=profile_embedded $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
+	$(XU) check --target=esp32p4 --cfg=release --cfg=profile_embedded $(ESP32P4_RELEASE_XU_SRCS) $(EMBEDDED_CORE_XU_SRCS)
 
 ESP32P4_PORT ?= /dev/cu.usbmodem21201
 
@@ -348,7 +365,7 @@ build/esp32p4:
 	mkdir -p $@
 
 build/esp32p4/kernel_raw.o: $(ESP32P4_XU_SRCS) $(ESP32P4_DEPS) $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/esp32p4
-	$(XU) build --profile=freestanding --target esp32p4 --allow-int64-pairs --emit-obj -o $@ $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
+	$(XU) build --profile=freestanding --target esp32p4 --cfg=profile_embedded --allow-int64-pairs --emit-obj -o $@ $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
 
 build/esp32p4/kernel.o: build/esp32p4/kernel_raw.o arch/esp32p4/exports.syms
 	$(ESP32P4_OBJCOPY) --redefine-syms=arch/esp32p4/exports.syms $< $@
@@ -485,19 +502,21 @@ QEMU32_RV32_SRCS := arch/qemu32/main.xu build/qemu32/gen_xex_rv32.xu $(EMBEDDED_
 QEMU32_THUMB_SRCS := arch/qemu32/main.xu build/qemu32/gen_xex_thumb.xu $(EMBEDDED_XU_SRCS)
 
 build/qemu32/rv32.elf: $(QEMU32_RV32_SRCS) $(QEMU32_XEX_DEPS) $(wildcard $(XU)) | build/qemu32
-	$(XU) build --profile=freestanding --target riscv32imac-none --allow-int64-pairs -o $@ $(QEMU32_RV32_SRCS)
+	$(XU) build --profile=freestanding --target riscv32imac-none --cfg=profile_embedded --allow-int64-pairs -o $@ $(QEMU32_RV32_SRCS)
 
 build/qemu32/thumb.elf: $(QEMU32_THUMB_SRCS) $(QEMU32_XEX_DEPS) $(wildcard $(XU)) | build/qemu32
-	$(XU) build --profile=freestanding --target thumbv7em-none --allow-int64-pairs -o $@ $(QEMU32_THUMB_SRCS)
+	$(XU) build --profile=freestanding --target thumbv7em-none --cfg=profile_embedded --allow-int64-pairs -o $@ $(QEMU32_THUMB_SRCS)
 
 QEMU_AARCH64 ?= qemu-system-aarch64
 ARM64_ACCEL ?= $(shell if [ "$$(uname -s)-$$(uname -m)" = "Darwin-arm64" ]; then echo "-accel hvf -cpu host"; else echo "-accel tcg,thread=multi -cpu max"; fi)
 
-.PHONY: arm64 arm64-release verify-arm64 verify-arm64-release check-arm64 qemu-arm64 gui-arm64
+.PHONY: arm64 arm64-release arm64-mobile-release verify-arm64 verify-arm64-release verify-arm64-mobile check-arm64 qemu-arm64 gui-arm64
 
 arm64: build/arm64/arm64.elf build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img
 
 arm64-release: build/arm64/arm64_release.elf build/arm64/arm64_release.img
+
+arm64-mobile-release: build/arm64/arm64_mobile_release.elf build/arm64/arm64_mobile_release.img
 
 build/arm64:
 	mkdir -p $@
@@ -547,9 +566,9 @@ build/arm64/windows_arm64_app.exe: userprog/guest_cli.xu $(wildcard $(XU)) | bui
 
 ARM64_GUEST_BINS := build/arm64/linux_arm64_app build/arm64/macos_arm64_app build/arm64/windows_arm64_app.exe
 
-ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex build/arm64/xubrowser_arm64.xex build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex
+ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex
 
-build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
 	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
 		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
 		/bin/linux_arm64_app=build/arm64/linux_arm64_app \
@@ -559,8 +578,7 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest
 		/apps/XuNative.xapp/bin/main-arm64.xex=build/arm64/xucore_native_arm64.xex \
 		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
 		/apps/XuHosted.xapp/bin/main-arm64.xex=build/arm64/xuos_hosted_arm64.xex \
-		/apps/XuBrowser.xapp/manifest.xun=$(BROWSER_MANIFEST) \
-		/apps/XuBrowser.xapp/bin/main-arm64.xex=build/arm64/xubrowser_arm64.xex \
+		$(ARM64_HORIZON_DISK_ARGS) \
 		/apps/XuScope.xapp/manifest.xun=apps/scope/manifest.xun \
 		/apps/XuScope.xapp/bin/main-arm64.xex=build/arm64/xuscope_arm64.xex \
 		/apps/XuForge.xapp/manifest.xun=apps/forge/manifest.xun \
@@ -588,6 +606,7 @@ ARM64_RELEASE_DEPS := $(KERNEL_KCONFIG_SRCS) $(ARM64_COMMON_SHARED_SRCS) $(KERNE
 ARM64_SHARED_DEPS := $(ARM64_RELEASE_DEPS) $(SURFACE_PKG_SRCS)
 ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu
 ARM64_PKG_CORE_SRCS := arch/arm64/hal/uart_mmu.xu arch/arm64/hal/smp_arm64.xu arch/arm64/drivers/virtio_arm64.xu arch/arm64/proc/proc_arm64.xu arch/arm64/proc/vfs_arm64.xu arch/arm64/proc/guest_arm64.xu arch/arm64/shell/shell_arm64.xu
+ARM64_PKG_MOBILE_CORE_SRCS := $(filter-out arch/arm64/proc/guest_arm64.xu,$(ARM64_PKG_CORE_SRCS)) arch/arm64/proc/guest_stub_arm64.xu
 ARM64_PKG_DIAG_SRCS := arch/arm64/shell/diag_arm64.xu arch/arm64/shell/xex_arm64.xu
 ARM64_PKG_STUB_SRCS := arch/arm64/shell/diag_stub_arm64.xu
 ARM64_XU_SRCS := arch/arm64/main.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
@@ -605,15 +624,24 @@ build/arm64/arm64_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_PKG_CORE_SRCS) $
 build/arm64/arm64_release.img: build/arm64/arm64_release.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64_release.elf $@
 
+build/arm64/arm64_mobile_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_PKG_MOBILE_CORE_SRCS) $(ARM64_PKG_STUB_SRCS) $(ARM64_RELEASE_DEPS) $(wildcard $(XU)) | build/arm64
+	XU_SYMMAP=build/arm64/arm64_mobile_release.symmap $(XU) build --profile=freestanding --target=arm64-none --cfg=release --cfg=profile_mobile -o $@ $(ARM64_RELEASE_XU_SRCS)
+
+build/arm64/arm64_mobile_release.img: build/arm64/arm64_mobile_release.elf scripts/mkarm64img.py | build/arm64
+	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64_mobile_release.elf $@
+
 check-arm64: build/arm64/gen_xex_arm64.xu
 	$(XU) check --target=arm64-none $(ARM64_XU_SRCS)
 	$(XU) check --target=arm64-none --cfg=release $(ARM64_RELEASE_XU_SRCS)
+	$(XU) check --target=arm64-none --cfg=release --cfg=profile_mobile $(ARM64_RELEASE_XU_SRCS)
 	$(XU) check --target=xuos-arm64 apps/arm64_xex/main.xu
 	$(XU) check --target=xuos-arm64 apps/native/main.xu apps/native/sys_arm64.xu
 	$(XU) check --target=xuos-arm64 apps/hosted/main.xu
 	$(XU) check --target=xuos-arm64 apps/desktop
+ifeq ($(WITH_HORIZON),1)
 	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
 	$(XU) check --target=xuos-arm64 $(BROWSER_DIR)
+endif
 	$(XU) check --target=xuos-arm64 apps/scope
 	$(XU) check --target=xuos-arm64 apps/forge
 	$(XU) check --target=xuos-arm64 apps/prompt
@@ -628,8 +656,11 @@ gui-arm64: build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.
 	$(QEMU_AARCH64) $(ARM64_ACCEL) -M virt -global virtio-mmio.force-legacy=false -m 512M -smp 2 -kernel build/arm64/arm64.img -append ui -drive file=build/arm64/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=hd1 -device virtio-blk-device,drive=hd1 -drive file=build/sata.img,if=none,format=raw,id=hd2 -device virtio-blk-device,drive=hd2 -device virtio-gpu-device,xres=1280,yres=800 -device virtio-keyboard-device -device virtio-tablet-device -device virtio-rng-device -netdev user,id=n0 -device virtio-net-device,netdev=n0 -display cocoa,show-cursor=off -serial stdio -monitor none -no-reboot
 
 verify-arm64: build/arm64/arm64.elf build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img $(ARM64_XEX_BINS)
-	$(PYTHON) scripts/verify_arm64.py
+	WITH_HORIZON=$(WITH_HORIZON) $(PYTHON) scripts/verify_arm64.py
 
 verify-arm64-release: arm64-release build/arm64/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_arm64_release.py
+
+verify-arm64-mobile: arm64-mobile-release build/arm64/disk.img build/nvme.img build/sata.img
+	$(PYTHON) scripts/verify_arm64_mobile.py
 

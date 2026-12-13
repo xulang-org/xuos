@@ -393,11 +393,21 @@ def main() -> int:
         node_key = f"main:{src_arch}" if pkg_decl == "main" else pkg_decl
         pkg_adj.setdefault(node_key, set())
 
-        # Release compile-tag hygiene across all architectures
+        # Release and 2D profile compile-tag hygiene across all architectures
         if path in RELEASE_EXCLUDED_DIAG_FILES and "!cfg(release)" not in tags:
             errors.append(f"{path} must declare $!cfg(release) tag")
         if path in RELEASE_ONLY_STUB_FILES and "cfg(release)" not in tags:
             errors.append(f"{path} must declare $cfg(release) tag")
+        if path == "kconfig/profile_desktop.xu" and ("!cfg(profile_mobile)" not in tags or "!cfg(profile_embedded)" not in tags):
+            errors.append(f"{path} must declare $!cfg(profile_mobile) and $!cfg(profile_embedded)")
+        if path == "kconfig/profile_mobile.xu" and ("cfg(profile_mobile)" not in tags or "!cfg(profile_embedded)" not in tags):
+            errors.append(f"{path} must declare $cfg(profile_mobile) and $!cfg(profile_embedded)")
+        if path == "kconfig/profile_embedded.xu" and ("cfg(profile_embedded)" not in tags or "!cfg(profile_mobile)" not in tags):
+            errors.append(f"{path} must declare $cfg(profile_embedded) and $!cfg(profile_mobile)")
+        if path == "arch/arm64/proc/guest_arm64.xu" and "!cfg(profile_mobile)" not in tags:
+            errors.append(f"{path} must declare $!cfg(profile_mobile) tag")
+        if path == "arch/arm64/proc/guest_stub_arm64.xu" and "cfg(profile_mobile)" not in tags:
+            errors.append(f"{path} must declare $cfg(profile_mobile) tag")
 
         # Kernel files must never import userland packages
         for imp in imports:
@@ -552,6 +562,10 @@ def main() -> int:
     for forbidden_arm in (*rel_diag_forbidden, "arch/arm64/shell/diag_arm64.xu", "arch/arm64/shell/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu"):
         if forbidden_arm in arm64_rel_deps:
             errors.append(f"ARM64 release deps unexpectedly include {forbidden_arm}")
+
+    arm64_mobile_core = set(expand_make_var(mk_vars, "ARM64_PKG_MOBILE_CORE_SRCS").split())
+    if "arch/arm64/proc/guest_arm64.xu" in arm64_mobile_core or "arch/arm64/proc/guest_stub_arm64.xu" not in arm64_mobile_core:
+        errors.append(f"ARM64_PKG_MOBILE_CORE_SRCS must strip guest_arm64.xu and include guest_stub_arm64.xu, got {sorted(arm64_mobile_core)}")
 
     p4_rel_cli = set(expand_make_var(mk_vars, "ESP32P4_RELEASE_XU_SRCS").split())
     if p4_rel_cli != {"arch/esp32p4/main.xu"}:
