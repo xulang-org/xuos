@@ -213,3 +213,19 @@ xuos/
    - ARM64 从硬件探测路径 `arch/arm64/virtio_arm64.xu` 移除伪 `drvhost`（`host-vblk0`/`host-vnet0`/`host-vrng0`/`host-vgpu0`）注册，拆分 `arch/arm64/diag_arm64.xu`（惰性 `arm64_sim_fixture_ensure` 与诊断测试）与 `arch/arm64/diag_stub_arm64.xu`，新增 `make arm64-release`、`make verify-arm64-release` 与 `scripts/verify_arm64_release.py`（验证无自检、无 `[SIM]`、`hosts=0` 并直达交互壳）。
    - `arch/embedded/hal.xu` 提供 `init_static` 承载 16 页静止帧池；ESP32-P4 拆分 `arch/esp32p4/diag_p4.xu` 与 `arch/esp32p4/diag_stub_p4.xu`，剥离 `#xuos/surfaces*`、模拟驱动宿主/IOMMU/OPP 登记及启动自检出 Release 路径，并新增 `make check-esp32p4` 同时校验调试与发布配置。
 4. **跨架构构建门禁**：`scripts/check_layering.py` 扩展校验 `hal/arch`、`arm64` / `esp32p4` 核内零 `#xuos/surfaces` / `#xuos/embedded` 与零伪设备调用、禁止 PMM/VFS/系统调用分叉符号回流，以及三平台 Release 构建源码白名单合规。
+
+---
+
+## 12. 底层深度：中断、SMP、内存与 Vnode 层（P6）
+
+1. **Multiboot1 e820 全内存发现、2 GiB PMM/VMM 与动态 Slab 堆**：
+   - `arch/x86_64/boot.S` 与 `hal/cpu/idt.xu` 解析 Multiboot1 `mb_info->mmap` e820 区域表；`hal/mm/pmm.xu` 提升至 `PMM_MAX_FRAMES = 524288`（2 GiB），并将位图从静态 `.bss` 迁至 PMM 动态预留帧，按 `start_all_used=1` 两阶段释放可用区并保留固件/内核/PCI/ACPI 空洞，`hal/mm/vmm.xu` 在 `pmm_total_frames() > 262144` 时动态分配 `pd1` 将直接映射扩展至 `[1 GiB, 2 GiB)`。
+   - `hal/mm/heap.xu` 接入 `#core/alloc` 8 级固定块 `SlabAllocator`（64 KiB arena，处理 `<= 2048 B` 小对象与 double-free 保护）与多段动态扩堆（`HEAP_MAX_SEGMENTS = 16`，`HEAP_GROW_MIN_PAGES = 64`），`kfree()` 合并前校验物理相邻性，`cmd_mem` 输出 `e820_regions=`、`slab=`、`segs=`、`grows=`。
+2. **APIC / IOAPIC 与真实 MSI-X 设备中断分发**：
+   - 新增 `hal/cpu/apic.xu`：解析 ACPI MADT 注册 BSP LAPIC/IOAPIC 与 Interrupt Source Override（`IRQ 0 -> GSI 2`），屏蔽 8259 PIC 并通过 IOAPIC 重定向表使能 `IRQ 0/1/4/12`，提供 `apic_eoi_if_active()` 与 `0xFF` 伪中断处理；同时在 `drivers/bus/pci.xu`、`drivers/net/virtio_net.xu` 与 `drivers/bus/board_x64.xu` 为 VirtIO-Blk（向量 `0x50`）与 VirtIO-Net RX（向量 `0x51`）启用并路由 MSI-X 队列中断，保留无 MSI-X 时的 PIC 回退。
+3. **Per-CPU 隔离与核心并发锁加固**：
+   - `hal/cpu/smp.xu` 将 `PerCpu` 扩充并 `@align(64)` 对齐，`SMP_MAX_CPUS = 8` 且通过 `g_apic_to_cpu[256]` 映射真实 APIC ID，多核 `smp_tlb_shootdown_peer_range` 与中断统计按当前 CPU 更新；`proc/user_core.xu` 将 `CpuLocal` 对齐扩容至 `@align(64) [SMP_MAX_CPUS]CpuLocal`，通过 `user_init_ap()` 为 AP 核配置独立 `MSR_IA32_KERNEL_GS_BASE`。
+   - `xkernel/handle.xu` 修复 `dup_with_rights()` 持锁窗口内的 TOCTOU 竞态；`xkernel/block_fs.xu` 引入 `g_bcache_lock sync.IrqSpinlock` 与内部 `*_locked` 路径，全面保护块缓存与多块设备注册状态。
+4. **跨架构 `xkernel` Vnode 层与 XuFS `BlkDevOps` 解耦**：
+   - 新增 `xkernel/vnode.xu`：定义后端无关的 `Vnode` / `VnodeOps`（`VNODE_POOL_CAP = 32`、代数句柄 `vid`、引用计数、零引用 LRU 驱逐、RO/RW 挂载强制与绝不持 `g_vnode_lock` 执行磁盘 I/O）及内置 FAT32/EXT2 适配器与跨架构自检 `vnode_selftest()`。
+   - `fs/xufs.xu` 移除静态 `.bss` 位图并改用 `fs_bind_block_dev(ops xkernel.BlkDevOps)` / `fs_mount_dev(ops)`，彻底脱离对 VirtIO-Blk 单例的硬编码依赖；`proc/xucore_vfs.xu` 接入 `VFS_BACKEND_XUFS3` VnodeOps 并经由 `xkernel.vnode_*` 统一驱动全架构 `stat`/`read`/`write`/`unlink`/`mkdir`/`rename`。

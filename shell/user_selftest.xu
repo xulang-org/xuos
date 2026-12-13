@@ -1125,6 +1125,258 @@ pub fn p4_runtime_self_test() bool {
     << ok
 }
 
+pub fn p6_runtime_self_test() bool {
+    $ok_e820 := true
+    $ok_heap := true
+    $ok_slab := true
+    $ok_irq := true
+    $ok_smp := true
+    $ok_vnode := true
+
+    // 1. e820 + PMM 2 GiB metadata verification
+    max_pa := boot_e820_max_pa()
+    if boot_e820_count() <= 0 || boot_e820_usable_bytes() < u64(64 * 1024 * 1024) || max_pa == u64(0) {
+        ok_e820 = false
+    } else if pmm_is_frame_free(max_pa) {
+        ok_e820 = false
+    }
+
+    // 2. 8-class SlabAllocator + multi-segment dynamic heap growth
+    slab_a0 := heap_slab_allocs()
+    slab_f0 := heap_slab_frees()
+    $used_before := u64(0)
+    unsafe { used_before = (*heap_state()).bytes_used }
+    $small_ptrs := [16]u64{}
+    $small_sz := [4]int{32, 64, 256, 1024}
+    $si := 0
+    while si < 16 {
+        sz := small_sz[si & 3]
+        p := kmalloc(sz)
+        if (p as usize) == usize(0) {
+            ok_slab = false
+            small_ptrs[si] = u64(0)
+        } else {
+            small_ptrs[si] = u64(p as usize)
+            unsafe {
+                *p = u8(0x5A + si)
+                *(((p as usize) + usize(sz - 1)) as *raw u8) = u8(0xA5 - si)
+                if *p != u8(0x5A + si) || *(((p as usize) + usize(sz - 1)) as *raw u8) != u8(0xA5 - si) {
+                    ok_slab = false
+                }
+            }
+        }
+        si += 1
+    }
+    $sf := 0
+    while sf < 16 {
+        if small_ptrs[sf] != u64(0) {
+            kfree(usize(small_ptrs[sf]) as *raw u8)
+        }
+        sf += 1
+    }
+    if heap_slab_allocs() < slab_a0 + u64(16) || heap_slab_frees() < slab_f0 + u64(16) {
+        ok_slab = false
+    }
+
+    $big_ptrs := [8]u64{}
+    big_blk_bytes := 196608
+    $bi := 0
+    while bi < 8 {
+        bp := kmalloc(big_blk_bytes)
+        if (bp as usize) == usize(0) {
+            ok_heap = false
+            big_ptrs[bi] = u64(0)
+        } else {
+            big_ptrs[bi] = u64(bp as usize)
+            unsafe {
+                *bp = u8(0x30 + bi)
+                *(((bp as usize) + usize(big_blk_bytes - 1)) as *raw u8) = u8(0xC0 + bi)
+                if *bp != u8(0x30 + bi) || *(((bp as usize) + usize(big_blk_bytes - 1)) as *raw u8) != u8(0xC0 + bi) {
+                    ok_heap = false
+                }
+            }
+        }
+        bi += 1
+    }
+    if heap_grow_count() == u64(0) || heap_segment_count() < 2 {
+        ok_heap = false
+    }
+    $bf := 0
+    while bf < 8 {
+        if big_ptrs[bf] != u64(0) {
+            kfree(usize(big_ptrs[bf]) as *raw u8)
+        }
+        bf += 1
+    }
+    unsafe {
+        if (*heap_state()).bytes_used > used_before {
+            ok_heap = false
+        }
+    }
+
+    // 3. LAPIC/IOAPIC routing + MSI-X 0x50/0x51 interrupt delivery
+    if !apic_ioapic_is_active() || apic_ioapic_version() == u32(0) || apic_irq0_gsi() != u8(2) {
+        ok_irq = false
+    }
+    t0 := trap_ticks()
+    $spin := 0
+    while trap_ticks() <= t0 && spin < 20000000 {
+        spin += 1
+    }
+    if trap_ticks() <= t0 {
+        ok_irq = false
+    }
+    $sec0 := [512]u8{}
+    c50_before := idt_msix50_count()
+    unsafe {
+        if !blk_read_sector(u64(0), ($&sec0[0]) as *raw u8) {
+            ok_irq = false
+        }
+    }
+    if idt_msix50_count() <= c50_before {
+        ok_irq = false
+    }
+    if net_is_ready() {
+        if apic_msix51_count() == u64(0) || net_rx_irq_count() == u64(0) {
+            ok_irq = false
+        }
+    }
+
+    // 4. Per-CPU cache-line-aligned state & AP CpuLocal
+    if !smp_ap_is_online() {
+        _ := smp_ensure_online()
+    }
+    if smp_online_cpu_count() < u32(2) {
+        ok_smp = false
+    } else {
+        p0 := smp_percpu(0)
+        p1 := smp_percpu(1)
+        cl0 := cpu_local_for(0)
+        cl1 := cpu_local_for(1)
+        if (p0 as usize) == usize(0) || (p1 as usize) == usize(0) || (p0 as usize) == (p1 as usize) {
+            ok_smp = false
+        } else if ((p0 as usize) & usize(63)) != usize(0) || ((p1 as usize) & usize(63)) != usize(0) {
+            ok_smp = false
+        } else {
+            unsafe {
+                if (*p0).online != u32(1) || (*p1).online != u32(1) {
+                    ok_smp = false
+                }
+            }
+        }
+        if (cl0 as usize) == usize(0) || (cl1 as usize) == usize(0) || (cl0 as usize) == (cl1 as usize) {
+            ok_smp = false
+        } else if ((cl0 as usize) & usize(63)) != usize(0) || ((cl1 as usize) & usize(63)) != usize(0) {
+            ok_smp = false
+        }
+    }
+
+    // 5. Cross-arch xkernel Vnode layer + decoupled XuFS
+    if !fs_blk_is_bound() {
+        ok_vnode = false
+    } else {
+        xucore_vnode_ensure_init()
+        p_tmp := "/tmp/p6_vnode.txt"
+        p_motd := "/etc/motd"
+        payload := "p6-vnode-ok"
+        $tmp_buf := [32]u8{}
+        $motd_buf := [32]u8{}
+        $pay_buf := [16]u8{}
+        $rd_buf := [32]u8{}
+        for i in 0:p_tmp.len { tmp_buf[i] = u8(p_tmp[i]) }
+        for i in 0:p_motd.len { motd_buf[i] = u8(p_motd[i]) }
+        for i in 0:payload.len { pay_buf[i] = u8(payload[i]) }
+
+        unsafe {
+            tp := ($&tmp_buf[0]) as *raw u8
+            mp := ($&motd_buf[0]) as *raw u8
+            pp := ($&pay_buf[0]) as *raw u8
+            _ := xkernel.vnode_unlink_path(tp, p_tmp.len)
+
+            if xucore_vfs_write_core(tp, p_tmp.len, u64(0), pp, payload.len, true) != payload.len {
+                ok_vnode = false
+            }
+
+            $hits0 := u64(0) $misses0 := u64(0) $refs0 := u32(0)
+            xkernel.vnode_stats(($&hits0) as *raw u64, ($&misses0) as *raw u64, ($&refs0) as *raw u32)
+
+            $vid1 := u32(0)
+            $vid2 := u32(0)
+            if xkernel.vnode_lookup(tp, p_tmp.len, ($&vid1) as *raw u32) != xkernel.KERR_OK {
+                ok_vnode = false
+            }
+            $hits1 := u64(0) $misses1 := u64(0) $refs1 := u32(0)
+            xkernel.vnode_stats(($&hits1) as *raw u64, ($&misses1) as *raw u64, ($&refs1) as *raw u32)
+            if misses1 < misses0 + u64(1) {
+                ok_vnode = false
+            }
+
+            if xkernel.vnode_lookup(tp, p_tmp.len, ($&vid2) as *raw u32) != xkernel.KERR_OK || vid2 != vid1 {
+                ok_vnode = false
+            }
+            $hits2 := u64(0) $misses2 := u64(0) $refs2 := u32(0)
+            xkernel.vnode_stats(($&hits2) as *raw u64, ($&misses2) as *raw u64, ($&refs2) as *raw u32)
+            if hits2 < hits1 + u64(1) {
+                ok_vnode = false
+            }
+
+            rn := xkernel.vnode_read_at(vid1, u64(0), ($&rd_buf[0]) as *raw u8, 32)
+            if rn != payload.len {
+                ok_vnode = false
+            } else {
+                for j in 0:payload.len {
+                    if rd_buf[j] != pay_buf[j] { ok_vnode = false }
+                }
+            }
+
+            $vid_ro := u32(0)
+            if xkernel.vnode_lookup(mp, p_motd.len, ($&vid_ro) as *raw u32) == xkernel.KERR_OK {
+                if xkernel.vnode_read_at(vid_ro, u64(0), ($&rd_buf[0]) as *raw u8, 32) <= 0 {
+                    ok_vnode = false
+                }
+                if xkernel.vnode_write_at(vid_ro, u64(0), pp, payload.len, true) >= 0 {
+                    ok_vnode = false
+                }
+                xkernel.vnode_release(vid_ro)
+            } else {
+                ok_vnode = false
+            }
+
+            xkernel.vnode_release(vid2)
+            xkernel.vnode_release(vid1)
+            if !xkernel.vnode_unlink_path(tp, p_tmp.len) {
+                ok_vnode = false
+            }
+            $vid_gone := u32(0)
+            if xkernel.vnode_lookup(tp, p_tmp.len, ($&vid_gone) as *raw u32) == xkernel.KERR_OK {
+                xkernel.vnode_release(vid_gone)
+                ok_vnode = false
+            }
+
+            $hits_end := u64(0) $misses_end := u64(0) $refs_end := u32(0)
+            xkernel.vnode_stats(($&hits_end) as *raw u64, ($&misses_end) as *raw u64, ($&refs_end) as *raw u32)
+            if refs_end != refs0 {
+                ok_vnode = false
+            }
+        }
+    }
+
+    ok := ok_e820 && ok_heap && ok_slab && ok_irq && ok_smp && ok_vnode
+    if ok {
+        serial_puts("[P6-DEPTH] e820=OK heap_grow=OK slab=OK ioapic_gsi=2 msix=OK percpu=2 vnode=OK\n")
+    } else {
+        serial_puts("[P6-DEPTH] FAIL flags=")
+        if !ok_e820 { serial_puts(" e820") }
+        if !ok_heap { serial_puts(" heap") }
+        if !ok_slab { serial_puts(" slab") }
+        if !ok_irq { serial_puts(" irq") }
+        if !ok_smp { serial_puts(" smp") }
+        if !ok_vnode { serial_puts(" vnode") }
+        serial_puts("\n")
+    }
+    << ok
+}
+
 pub fn user_xucore_native_self_test() bool {
     if !smp_ap_is_online() {
         _ := smp_ensure_online()

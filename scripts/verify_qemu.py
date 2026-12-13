@@ -422,6 +422,7 @@ def main() -> int:
                 "xucoretest",
                 "xupmtest",
                 "xusystest",
+                "p6test",
                 "xextest",
                 "xapptest",
                 "xapphostedtest",
@@ -1364,6 +1365,10 @@ def main() -> int:
             out_sec = sess.send_cmd("sechardentest")
             must_contain(out_sec, "[SECHARDEN] checks=9/9", "sechardentest")
             must_contain(out_sec, "[SECHARDEN] PASS", "sechardentest")
+
+            out_p6 = sess.send_cmd("p6test")
+            must_contain(out_p6, "[P6-DEPTH] e820=OK heap_grow=OK slab=OK ioapic_gsi=2 msix=OK percpu=2 vnode=OK", "p6test")
+            must_contain(out_p6, "[P6-DEPTH] PASS", "p6test")
 
             out_lctl = sess.send_cmd("launchctl")
             must_contain(out_lctl, "org.xulang.lattice", "launchctl")
