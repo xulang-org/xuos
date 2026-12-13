@@ -148,6 +148,12 @@ build/user_xucore_native.o: apps/native/main.xu apps/native/sys_x64.xu | build
 build/xucore_native.elf: build/user_xucore_native.o userprog/linker.ld
 	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/user_xucore_native.o -o build/xucore_native.elf
 
+build/user_proccap.o: userprog/proccap.xu apps/native/sys_x64.xu | build
+	$(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --emit-obj userprog/proccap.xu apps/native/sys_x64.xu -o build/user_proccap.o
+
+build/proccap.elf: build/user_proccap.o userprog/linker.ld
+	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/user_proccap.o -o build/proccap.elf
+
 build/xucore_native.xex: apps/native/main.xu apps/native/sys_x64.xu | build
 	$(XU) build --target=xuos-x64 apps/native/main.xu apps/native/sys_x64.xu -o build/xucore_native.xex
 
@@ -212,7 +218,7 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -220,6 +226,7 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/bin/darwin_xnu.elf=build/darwin_xnu.elf \
 		/bin/drvhost_c.elf=build/drvhost_c.elf \
 		/bin/xucore_native.elf=build/xucore_native.elf \
+		/bin/proccap.elf=build/proccap.elf \
 		/bin/xucore_native.xex=build/xucore_native.xex \
 		/apps/XuNative.xapp/manifest.xun=apps/native/manifest.xun \
 		/apps/XuNative.xapp/bin/main-x64.xex=build/xucore_native.xex \
@@ -265,6 +272,7 @@ check:
 	$(XU) check --target=x64-none userprog/vfs_ipc.xu
 	$(XU) check --target=x64-none userprog/darwin_xnu.xu
 	$(XU) check --target=x64-none apps/native/main.xu apps/native/sys_x64.xu
+	$(XU) check --target=x64-none userprog/proccap.xu apps/native/sys_x64.xu
 	$(XU) check --target=xuos-x64 apps/native/main.xu apps/native/sys_x64.xu
 	$(XU) check --target=xuos-x64 apps/hosted/main.xu
 	$(XU) check apps/desktop

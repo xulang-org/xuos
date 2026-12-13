@@ -298,6 +298,7 @@ def main() -> int:
     darwin_xnu_elf = os.path.join(build_dir, "darwin_xnu.elf")
     drvhost_c_elf = os.path.join(build_dir, "drvhost_c.elf")
     xucore_native_elf = os.path.join(build_dir, "xucore_native.elf")
+    proccap_elf = os.path.join(build_dir, "proccap.elf")
     xucore_native_xex = os.path.join(build_dir, "xucore_native.xex")
     xuos_hosted_xex = os.path.join(build_dir, "xuos_hosted_app.xex")
     xubrowser_xex = os.path.join(build_dir, "xubrowser.xex")
@@ -339,6 +340,7 @@ def main() -> int:
         darwin_xnu_elf,
         drvhost_c_elf,
         xucore_native_elf,
+        proccap_elf,
         xucore_native_xex,
         xuos_hosted_xex,
         xubrowser_xex,
@@ -388,6 +390,7 @@ def main() -> int:
                 f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
                 f"/bin/drvhost_c.elf={drvhost_c_elf}",
                 f"/bin/xucore_native.elf={xucore_native_elf}",
+                f"/bin/proccap.elf={proccap_elf}",
                 f"/bin/xucore_native.xex={xucore_native_xex}",
                 f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
                 f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
@@ -477,6 +480,7 @@ def main() -> int:
                 "kwxtest",
                 "smpschedtest",
                 "smpusertest",
+                "proccaptest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -763,6 +767,17 @@ def main() -> int:
                 min_ints={"bsp_preempts": 1, "ap_preempts": 1, "bsp_syscalls": 20, "ap_syscalls": 20},
             )
             must_pass(out_smpuser, "SMP-USER", "smpusertest")
+
+            out_proccap = sess.send_cmd("proccaptest")
+            must_parse_kv(
+                out_proccap,
+                "PROCCAP",
+                "proccaptest",
+                eq_ints={"parent_exit": 0},
+                min_ints={"syscalls": 20},
+                eq={"obj_proc": "OK", "obj_vnode": "OK", "cap_delegate": "OK", "preempt_kill": "OK", "waitset_mux": "OK", "reclaim": "OK"},
+            )
+            must_pass(out_proccap, "PROCCAP", "proccaptest")
 
             out_msix = sess.send_cmd("msixtest")
             must_parse_hex(out_msix, r"\[MSIX\] vec=0x([0-9a-fA-F]+)", "msixtest", eq_val=0x50)

@@ -270,3 +270,17 @@ xuos/
 2. **XuCore 核心对象池迁出 `.bss` 至启动期 PMM 连续页帧**：
    - 将 `xkernel/channel.xu`（`ChanPairSlot[32]`）、`xkernel/owned.xu`（`VmoSlot[64]`）与 `xkernel/waitset.xu`（`WaitSetSlot[64]`）改造成指针视图，通过 `xkernel/z_pool_storage.xu` 提供 `xucore_pool_storage_bytes()` 与 `xucore_bind_pool_storage()`。
    - x86_64（`main.xu`）与 ARM64（`arch/arm64/proc_arm64.xu`）通过 `z_pool_storage_{x64,arm64}.xu` 在启动期 `xkernel.init()` 前向 PMM 申请连续页帧绑定，释放约 `91 KiB` 内核 `.bss` 空间（`os64.elf` `_kernel_end` 远离 `0x00400000` 上限）；32 位嵌入式目标经 `z_pool_storage_static.xu`（`$!x64` `$!arm64`）保持静态后备不变。
+
+---
+
+## 16. 异步多进程生命周期与能力句柄化（P9.2）
+
+1. **`OBJ_PROC` / `OBJ_VNODE` 代数能力句柄与 `WaitSet` 进程事件复用（`@xuos/xkernel`）**：
+   - `xkernel/handle.xu` 与 `xkernel/process.xu` 将进程与文件节点统一纳入 `HandleTable` 能力模型：`OBJ_PROC = 6`（挂载 `proc_retain_pid` / `proc_release_pid` 引用计数与 `reap_mode=1` 自动回收，直到最后一个句柄关闭才释放 `ProcessSlot`）、`OBJ_VNODE = 7`（挂载 `vnode_retain` / `vnode_release`、`vnode_open` 与 `VNODE_IO_CAP_BYPASS` 能力授权写路径）。
+   - `xkernel/waitset.xu` 新增 `WAIT_SRC_PROC = 4` 与 `SIG_PROC_EXITED = 16`，`proc_exit()` / `proc_mark_exited()` 释放 `g_proc_lock` 后主动推送 `waitset_notify_proc()` 与 `xtask_wake_wait(proc_wait_tag(pid))`，支持同一 `WaitSet` 并发复用 `XuChannel`、`XuRing`、`MSI-X IRQ` 与 `OBJ_PROC` 退出事件。
+   - `xkernel/syscall.xu` 提供跨架构（x86_64 与 ARM64 共享）系统调用：`XU_SYS_VNODE_OPEN/READ/WRITE/STAT`（`0x030000B0..0x030000B3`，打开时校验路径沙箱权限，持衰减只读句柄后读写/统计仅核验句柄权限位并可跨进程经 `XuChannel` 移交）与 `XU_SYS_PROC_SPAWN/WAIT/KILL/INFO`（`0x030000B8..0x030000BB`）。
+2. **对称异步抢占式 Ring-3 多进程调度、阻塞上下文切换与强杀终止（`@xuos/proc`）**：
+   - `proc/sched.xu` 新增 `sched_spawn_user_async`、`sched_reap_user_by_pid` 与 `sched_gc_dead_users`，使父进程与子进程均为独立 `is_user == 1`、`SchedUserState` + 32 KiB 内核栈 + 独立 `HandleTable` 与 `CR3` 的可抢占内核任务。
+   - `sched_on_tick_cpu()` 支持用户态阻塞系统调用（`XU_SYS_WAITSET_WAIT` / `XU_SYS_PROC_WAIT` `XTASK_BLOCKED_WAIT`）的 `swapgs` 感知 `GS_BASE`/`KERNEL_GS_BASE` 保存恢复与核间唤醒，并在 `((*tf).cs & 3) == 3` 时检查 `proc_take_kill()`，通过 `user_prepare_kill_trap()` 经 `user_fault_return_asm` 无竞态终止失控 Ring-3 进程；`sched_user_task_trampoline()` 退出时先行调用 `syscall_session_cleanup()` 释放子进程全部句柄，再执行 `proc_mark_exited()`。
+3. **Ring-3 端到端实测（`/bin/proccap.elf` 与 `proccaptest`）**：
+   - 新增 Ring-3 原生 XuCore 程序 `userprog/proccap.xu`（`/bin/proccap.elf`）：沙箱父进程创建 `/tmp/p92_cap.txt`、衰减 `vf_ro`、异步派生零环境权限 Child 1（随 `ch_c` 句柄原子移交）与 AP 自旋 Child 2，通过 `XuChannel` 将 `vf_ro` 委派给 Child 1（验证其无环境路径权限仍可读写能力允许部分且写操作被拒），单 `WaitSet` 复用 `ch_p` 与两个 `OBJ_PROC`，验证只读 `OBJ_PROC` 拒绝 `KILL` 后强杀 Child 2（退出码 `0x77`）并全量回收零泄漏，`scripts/verify_qemu.py` 以 `must_parse_kv` 门禁纳管（维持 0 字面量命中）。
