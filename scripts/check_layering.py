@@ -76,6 +76,31 @@ X64_ONLY_PKGS = {
 
 RELEASE_EXCLUDED_DIAG_FILES = {
     "kconfig/diag_on.xu",
+    "drivers/dma_fence.xu",
+    "drivers/suspend_dirty.xu",
+    "drivers/qos_telemetry.xu",
+    "drivers/clk_ras.xu",
+    "drivers/pmu_opp.xu",
+    "drivers/pcie_sriov.xu",
+    "drivers/cxl_mem.xu",
+    "drivers/ufshci_mcq.xu",
+    "drivers/nvme_zns.xu",
+    "drivers/virtio_fs.xu",
+    "drivers/virtio_vsock.xu",
+    "drivers/virtio_iommu.xu",
+    "drivers/virtio_crypto.xu",
+    "drivers/virtio_mem.xu",
+    "drivers/virtio_pmem.xu",
+    "drivers/virtio_snd.xu",
+    "drivers/virtio_gpio.xu",
+    "drivers/virtio_i2c.xu",
+    "drivers/virtio_can.xu",
+    "drivers/virtio_spi.xu",
+    "drivers/virtio_rtc.xu",
+    "drivers/virtio_scmi.xu",
+    "drivers/z_sim_hooks_on.xu",
+    "xkernel/selftest.xu",
+    "xkernel/z_selftest_subsys.xu",
     "shell/diag_cmds.xu",
     "shell/user_selftest.xu",
     "shell/sim_fixture.xu",
@@ -83,6 +108,7 @@ RELEASE_EXCLUDED_DIAG_FILES = {
 
 RELEASE_ONLY_STUB_FILES = {
     "kconfig/diag_off.xu",
+    "drivers/z_sim_hooks_off.xu",
     "shell/diag_stub.xu",
 }
 
@@ -423,8 +449,10 @@ def main() -> int:
     if rel_cli != {"main.xu"}:
         errors.append(f"KERNEL_RELEASE_SRCS must be {{'main.xu'}}, got {sorted(rel_cli)}")
 
+    rel_diag_forbidden = sorted(RELEASE_EXCLUDED_DIAG_FILES - {"kconfig/diag_on.xu"})
+
     rel_all = set(expand_make_var(mk_vars, "XU_RELEASE_SRCS").split())
-    for forbidden_file in ("shell/diag_cmds.xu", "shell/user_selftest.xu", "shell/sim_fixture.xu", "surfaces/mod.xu"):
+    for forbidden_file in [*rel_diag_forbidden, "surfaces/mod.xu"]:
         if forbidden_file in rel_all:
             errors.append(f"XU_RELEASE_SRCS unexpectedly includes {forbidden_file}")
 
@@ -432,8 +460,9 @@ def main() -> int:
     for req_shared in ("hal/arch.xu", "hal/pmm/pmm.xu", "xucore/xucore_vfs.xu", "xucore/xucore_sys.xu"):
         if req_shared not in arm64_rel_deps:
             errors.append(f"ARM64_RELEASE_DEPS missing shared {req_shared}")
-    if "surfaces/mod.xu" in arm64_rel_deps:
-        errors.append("ARM64_RELEASE_DEPS unexpectedly includes surfaces/mod.xu")
+    for forbidden_arm_dep in [*rel_diag_forbidden, "surfaces/mod.xu"]:
+        if forbidden_arm_dep in arm64_rel_deps:
+            errors.append(f"ARM64_RELEASE_DEPS unexpectedly includes {forbidden_arm_dep}")
 
     arm64_rel = set(expand_make_var(mk_vars, "ARM64_RELEASE_XU_SRCS").split())
     for forbidden_arm in ("arch/arm64/diag_arm64.xu", "arch/arm64/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu"):
@@ -441,7 +470,7 @@ def main() -> int:
             errors.append(f"ARM64_RELEASE_XU_SRCS unexpectedly includes {forbidden_arm}")
 
     p4_rel = set(expand_make_var(mk_vars, "ESP32P4_RELEASE_XU_SRCS").split()) | set(expand_make_var(mk_vars, "EMBEDDED_CORE_XU_SRCS").split())
-    for forbidden_p4 in ("arch/esp32p4/diag_p4.xu", "arch/embedded/selftest.xu", "surfaces/mod.xu"):
+    for forbidden_p4 in ("arch/esp32p4/diag_p4.xu", "arch/embedded/selftest.xu", *rel_diag_forbidden, "surfaces/mod.xu"):
         if forbidden_p4 in p4_rel:
             errors.append(f"ESP32-P4 release build unexpectedly includes {forbidden_p4}")
 

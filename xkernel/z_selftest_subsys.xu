@@ -1,0 +1,1273 @@
+@xuos/xkernel
+$freestanding
+$!cfg(release)
+
+#core/mem
+#core/sync
+
+// Dev/Diagnostic-Only XuCore Subsystem Self-Tests (excluded under --cfg=release).
+
+/// Architecture-independent self-test of capability-to-PMP/MPU synthesis, W^X enforcement,
+/// monotonic capability attenuation, and zero-leak RAII teardown.
+pub fn xumpu_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+
+    if true {
+        $pid := u32(0)
+        $pname := [8]u8{u8(109), u8(112), u8(117), u8(95), u8(100), u8(111), u8(109), u8(0)}
+        $rc := KERR_OK
+        unsafe {
+            rc = proc_spawn(u32(0), PERSONALITY_XUCORE, ($&pname[0]) as *raw u8, 7, ($&pid) as *raw u32)
+        }
+        if rc != KERR_OK || pid == u32(0) {
+            << false
+        }
+        _guard_proc := owned_process_wrap(pid)
+
+        // 1. Writable 1-page stack/data VMO (RIGHT_ALL -> R|W, XN)
+        $v_rw := vmo_create(1)
+        // 2. Read-only attenuated 1-page config VMO (RIGHT_READ | RIGHT_MAP -> R only, XN!)
+        $v_ro := vmo_create(1)
+        // 3. Unmappable transfer-only VMO (RIGHT_READ | RIGHT_TRANSFER without RIGHT_MAP -> excluded!)
+        $v_nomap := vmo_create(1)
+        if !v_rw.is_valid() || !v_ro.is_valid() || !v_nomap.is_valid() {
+            << false
+        }
+        pa_rw := v_rw.page_pa(0)
+        pa_ro := v_ro.page_pa(0)
+        pa_nomap := v_nomap.page_pa(0)
+
+        h_rw := proc_grant_handle(pid, OBJ_VMO, v_rw.into_raw(), RIGHT_READ | RIGHT_WRITE | RIGHT_MAP)
+        h_ro := proc_grant_handle(pid, OBJ_VMO, v_ro.into_raw(), RIGHT_READ | RIGHT_MAP)
+        h_nm := proc_grant_handle(pid, OBJ_VMO, v_nomap.into_raw(), RIGHT_READ | RIGHT_TRANSFER)
+        if h_rw < 0 || h_ro < 0 || h_nm < 0 {
+            << false
+        }
+
+        // Reject W+X region synthesis (strict hardware W^X!)
+        $bad_reg := MpuRegion{
+            base: u64(0), size: u64(0), perms: u8(0), mode: u8(0), rv32_pmpcfg: u8(0), pad0: u8(0),
+            vmo_id: u32(0), rv32_pmpaddr: u32(0), armv7m_rbar: u32(0), armv7m_rasr: u32(0), pad1: u32(0)
+        }
+        unsafe {
+            if mpu_encode_napot_region(u64(0x20000000), u64(4096), MPU_PERM_R | MPU_PERM_W | MPU_PERM_X, u32(0), ($&bad_reg) as *raw MpuRegion) != KERR_ACCESS_DENIED {
+                << false
+            }
+        }
+
+        code_base := u64(0x08000000)
+        code_size := u64(16384) // 16 KiB aligned XIP code window
+        $tbl := MpuDomainTable{
+            pid: u32(0), count: u32(0), rv32_pmpcfg0: u32(0), rv32_pmpcfg1: u32(0),
+            regions: [8]MpuRegion{}
+        }
+        unsafe {
+            rc = mpu_compile_process(pid, code_base, code_size, ($&tbl) as *raw MpuDomainTable)
+        }
+        if rc != KERR_OK {
+            << false
+        }
+        // Expect exactly 3 regions: [0] code (R|X), [1] v_rw (R|W), [2] v_ro (R) -- v_nomap excluded!
+        if tbl.count != u32(3) {
+            << false
+        }
+        if !mpu_check_access(&tbl, code_base, u64(4096), MPU_PERM_R | MPU_PERM_X) {
+            << false
+        }
+        if mpu_check_access(&tbl, code_base, u64(64), MPU_PERM_W) {
+            << false
+        }
+        if !mpu_check_access(&tbl, pa_rw, u64(4096), MPU_PERM_R | MPU_PERM_W) {
+            << false
+        }
+        if mpu_check_access(&tbl, pa_rw, u64(64), MPU_PERM_X) {
+            << false
+        }
+        if !mpu_check_access(&tbl, pa_ro, u64(4096), MPU_PERM_R) {
+            << false
+        }
+        // Attenuated read-only VMO MUST deny write access!
+        if mpu_check_access(&tbl, pa_ro, u64(16), MPU_PERM_W) {
+            << false
+        }
+        // Unmappable VMO (lacking RIGHT_MAP) MUST be completely absent from PMP/MPU table!
+        if mpu_check_access(&tbl, pa_nomap, u64(16), MPU_PERM_R) {
+            << false
+        }
+    }
+
+    << hal_free_frames() == free_before
+}
+
+pub fn xapp_surface_self_test() bool {
+    good := "id = \"org.xuos.panel\"\nname = \"Panel\"\nentry_x64 = \"bin/main-x64.xex\"\nsurfaces = [\"embedded\", \"mobile\"]\ncaps = [\"xuos.display.fb0\"]\n"
+    bad := "id = \"org.xuos.bad\"\nname = \"Bad\"\nentry_x64 = \"bin/main-x64.xex\"\nsurfaces = [\"watch_unknown\"]\n"
+    $gbuf := [160]u8{}
+    $bbuf := [128]u8{}
+    for i in 0:good.len { gbuf[i] = u8(good[i] & 255) }
+    for j in 0:bad.len { bbuf[j] = u8(bad[j] & 255) }
+    $sm := u32(0)
+    $man := XappManifest{
+        id: [48]u8{}, id_len: 0, name: [32]u8{}, name_len: 0,
+        name_zh_cn: [48]u8{}, name_zh_cn_len: 0, name_ja_jp: [48]u8{}, name_ja_jp_len: 0,
+        locales: [64]u8{}, locales_len: 0, entry_x64: [48]u8{}, entry_x64_len: 0,
+        entry_arm64: [48]u8{}, entry_arm64_len: 0, kind: XAPP_KIND_CLI, cap_mask: u32(0), surface_mask: u32(0)
+    }
+    $ok := false
+    unsafe {
+        ok = xapp_parse_surfaces(($&gbuf[0]) as *raw u8, good.len, ($&sm) as *raw u32) &&
+             sm == (XAPP_SURF_EMBEDDED | XAPP_SURF_MOBILE) &&
+             xapp_parse_manifest(($&gbuf[0]) as *raw u8, good.len, ($&man) as *raw XappManifest) &&
+             man.surface_mask == (XAPP_SURF_EMBEDDED | XAPP_SURF_MOBILE) &&
+             xapp_allows_surface(($&man) as *raw XappManifest, XAPP_SURF_EMBEDDED) &&
+             !xapp_allows_surface(($&man) as *raw XappManifest, XAPP_SURF_DESKTOP) &&
+             !xapp_parse_manifest(($&bbuf[0]) as *raw u8, bad.len, ($&man) as *raw XappManifest)
+    }
+    << ok
+}
+
+// ===== Cross-Arch Vnode Self-Test (isolated backend id 14, works on all targets) =====
+
+static $g_vt_exists u8 = u8(1)
+static $g_vt_val [32]u8
+static $g_vt_len int = 10
+
+fn vt_mock_stat(p *raw u8, plen int, roff int, info *raw VnodeStatInfo) bool {
+    _ := p _ := plen _ := roff
+    unsafe {
+        if g_vt_exists == u8(0) { << false }
+        *info = VnodeStatInfo{size: u64(g_vt_len), mode: u32(0x81A4), pad: u32(0), ino: u64(77)}
+    }
+    << true
+}
+
+fn vt_mock_read(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff
+    unsafe {
+        r := *req
+        if g_vt_exists == u8(0) || int(r.off) >= g_vt_len { << 0 }
+        ioff := int(r.off)
+        $n := g_vt_len - ioff
+        if n > r.len { n = r.len }
+        mem.memcpy(r.buf, (($&g_vt_val[ioff]) as *raw u8), n)
+        << n
+    }
+}
+
+fn vt_mock_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff
+    unsafe {
+        r := *req
+        if int(r.off) != 0 || r.len > 32 { << -1 }
+        mem.memcpy(($&g_vt_val[0]) as *raw u8, r.buf, r.len)
+        g_vt_exists = u8(1)
+        g_vt_len = r.len
+        << r.len
+    }
+}
+
+fn vt_mock_unlink(p *raw u8, plen int, roff int) bool {
+    _ := p _ := plen _ := roff
+    unsafe { g_vt_exists = u8(0) }
+    << true
+}
+
+pub fn vnode_selftest() bool {
+    vnode_ensure_init()
+    mock_backend := u8(14)
+    ops := VnodeOps{
+        active: u8(1),
+        stat: vt_mock_stat,
+        read_at: vt_mock_read,
+        write_at: vt_mock_write,
+        listdir: vnode_nop_listdir,
+        unlink: vt_mock_unlink,
+        mkdir: vnode_nop_mkdir,
+        rename: vnode_nop_rename,
+        sync: vnode_nop_sync
+    }
+    if !vnode_register_backend(mock_backend, ops) {
+        << false
+    }
+
+    unsafe {
+        g_vt_exists = u8(1)
+        s0 := "vnode-seed"
+        for i in 0:s0.len { g_vt_val[i] = u8(s0[i]) }
+        g_vt_len = s0.len
+    }
+
+    s_rw := "/__vn_rw"
+    s_ro := "/__vn_ro"
+    s_rw_f := "/__vn_rw/a"
+    s_ro_f := "/__vn_ro/a"
+    s_wr := "updated"
+    $b_rw := [16]u8{}
+    $b_ro := [16]u8{}
+    $b_rw_f := [16]u8{}
+    $b_ro_f := [16]u8{}
+    $b_wr := [16]u8{}
+    $rd := [32]u8{}
+    for i in 0:s_rw.len { b_rw[i] = u8(s_rw[i]) }
+    for i in 0:s_ro.len { b_ro[i] = u8(s_ro[i]) }
+    for i in 0:s_rw_f.len { b_rw_f[i] = u8(s_rw_f[i]) }
+    for i in 0:s_ro_f.len { b_ro_f[i] = u8(s_ro_f[i]) }
+    for i in 0:s_wr.len { b_wr[i] = u8(s_wr[i]) }
+
+    $ok := true
+    unsafe {
+        if !vfs_mount_register(($&b_rw[0]) as *raw u8, s_rw.len, mock_backend, VFS_MNT_RW, 0 as *raw u8, 0) ||
+           !vfs_mount_register(($&b_ro[0]) as *raw u8, s_ro.len, mock_backend, VFS_MNT_RO, 0 as *raw u8, 0) {
+            << false
+        }
+
+        $hits0 := u64(0) $misses0 := u64(0) $refs0 := u32(0)
+        vnode_stats(($&hits0) as *raw u64, ($&misses0) as *raw u64, ($&refs0) as *raw u32)
+
+        $vid1 := u32(0)
+        $vid2 := u32(0)
+        if vnode_lookup(($&b_rw_f[0]) as *raw u8, s_rw_f.len, ($&vid1) as *raw u32) != KERR_OK { ok = false }
+        if vnode_lookup(($&b_rw_f[0]) as *raw u8, s_rw_f.len, ($&vid2) as *raw u32) != KERR_OK { ok = false }
+
+        $hits1 := u64(0) $misses1 := u64(0) $refs1 := u32(0)
+        vnode_stats(($&hits1) as *raw u64, ($&misses1) as *raw u64, ($&refs1) as *raw u32)
+        if hits1 < hits0 + u64(1) || misses1 < misses0 + u64(1) || refs1 < refs0 + u32(2) { ok = false }
+
+        $sz := u64(0) $md := u32(0) $ino := u64(0)
+        if !vnode_stat(vid1, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(10) || ino != u64(77) { ok = false }
+        rn := vnode_read_at(vid1, u64(0), ($&rd[0]) as *raw u8, 32)
+        if rn != 10 { ok = false }
+        wn := vnode_write_at(vid1, u64(0), ($&b_wr[0]) as *raw u8, s_wr.len, true)
+        if wn != s_wr.len { ok = false }
+
+        // RO mount must deny write
+        $vid_ro := u32(0)
+        if vnode_lookup(($&b_ro_f[0]) as *raw u8, s_ro_f.len, ($&vid_ro) as *raw u32) == KERR_OK {
+            if vnode_write_at(vid_ro, u64(0), ($&b_wr[0]) as *raw u8, s_wr.len, true) >= 0 { ok = false }
+            vnode_release(vid_ro)
+        } else {
+            ok = false
+        }
+
+        vnode_release(vid2)
+        vnode_release(vid1)
+
+        if !vnode_unlink_path(($&b_rw_f[0]) as *raw u8, s_rw_f.len) { ok = false }
+        $vid_gone := u32(0)
+        if vnode_lookup(($&b_rw_f[0]) as *raw u8, s_rw_f.len, ($&vid_gone) as *raw u32) == KERR_OK {
+            vnode_release(vid_gone)
+            ok = false
+        }
+
+        _ := vfs_mount_unregister(($&b_rw[0]) as *raw u8, s_rw.len)
+        _ := vfs_mount_unregister(($&b_ro[0]) as *raw u8, s_ro.len)
+    }
+    << ok
+}
+
+pub fn vfs_router_selftest() bool {
+    $cwd := [32]u8{}
+    $raw := [64]u8{}
+    $out := [128]u8{}
+    $rel_off := 0
+    $mflags := u32(0)
+
+    s_cwd := "/tmp/work/sub"
+    s_trav := "../../../../etc//motd/"
+    s_rel  := "../note/./a.txt"
+    s_expect1 := "/etc/motd"
+    s_expect2 := "/tmp/work/note/a.txt"
+    s_dax := "/mnt/virtiofs/shared.bin"
+
+    unsafe {
+        c_p := ($&cwd[0]) as *raw u8
+        r_p := ($&raw[0]) as *raw u8
+        o_p := ($&out[0]) as *raw u8
+
+        clen := vfs_copy_lit(c_p, &s_cwd)
+        rlen1 := vfs_copy_lit(r_p, &s_trav)
+        n1 := vfs_canonicalize_path(c_p, clen, r_p, rlen1, o_p, 128)
+        if n1 != s_expect1.len { << false }
+        for i in 0:s_expect1.len {
+            if int(out[i]) != (s_expect1[i] & 255) { << false }
+        }
+        b1 := vfs_resolve_mount(o_p, n1, ($&rel_off) as *raw int, ($&mflags) as *raw u32)
+        if b1 != VFS_BACKEND_XUFS3 || (mflags & VFS_MNT_RW) != u32(0) || vfs_check_path_access(o_p, n1, true) {
+            << false
+        }
+
+        rlen2 := vfs_copy_lit(r_p, &s_rel)
+        n2 := vfs_canonicalize_path(c_p, clen, r_p, rlen2, o_p, 128)
+        if n2 != s_expect2.len { << false }
+        for i in 0:s_expect2.len {
+            if int(out[i]) != (s_expect2[i] & 255) { << false }
+        }
+        b2 := vfs_resolve_mount(o_p, n2, ($&rel_off) as *raw int, ($&mflags) as *raw u32)
+        if b2 != VFS_BACKEND_XUFS3 || (mflags & VFS_MNT_TMP_SCOPE) == u32(0) || rel_off != 5 {
+            << false
+        }
+
+        rlen3 := vfs_copy_lit(r_p, &s_dax)
+        n3 := vfs_canonicalize_path(c_p, clen, r_p, rlen3, o_p, 128)
+        b3 := vfs_resolve_mount(o_p, n3, ($&rel_off) as *raw int, ($&mflags) as *raw u32)
+        if b3 != VFS_BACKEND_VIRTIO_FS || (mflags & VFS_MNT_DAX_ZC) == u32(0) || rel_off != 14 {
+            << false
+        }
+
+        // Bind-mount & per-OS container rootfs validation (arch-aware)
+        $bpfx := [24]u8{}
+        $btgt := [16]u8{}
+        $bsrc := [32]u8{}
+        $bout := [64]u8{}
+        $gpfx := [24]u8{}
+        $gtmp := [32]u8{}
+        s_btgt := "/tmp"
+        l_bt := vfs_copy_lit(($&btgt[0]) as *raw u8, &s_btgt)
+        $l_bp := 0
+        $l_bs := 0
+        if vfs_host_arch() == VFS_ARCH_ARM64 {
+            s_bpfx_a := "/windows/arm64/m"
+            s_bsrc_a := "/windows/arm64/m/a.bin"
+            s_warch_a := "/windows/arm64"
+            s_larch_a := "/linux/arm64"
+            s_march_a := "/macos/arm64"
+            s_ltmp_a := "/linux/arm64/tmp/a.txt"
+            s_mtmp_a := "/macos/arm64/tmp/a.txt"
+            l_bp = vfs_copy_lit(($&bpfx[0]) as *raw u8, &s_bpfx_a)
+            l_bs = vfs_copy_lit(($&bsrc[0]) as *raw u8, &s_bsrc_a)
+            l_wa := vfs_copy_lit(($&bout[0]) as *raw u8, &s_warch_a)
+            if !vfs_is_windows_arch_root(($&bout[0]) as *raw u8, l_wa) { << false }
+            l_la := vfs_copy_lit(($&bout[0]) as *raw u8, &s_larch_a)
+            if !vfs_is_guest_arch_root(($&bout[0]) as *raw u8, l_la) { << false }
+            l_ma := vfs_copy_lit(($&bout[0]) as *raw u8, &s_march_a)
+            if !vfs_is_guest_arch_root(($&bout[0]) as *raw u8, l_ma) { << false }
+            l_lta := vfs_copy_lit(($&bout[0]) as *raw u8, &s_ltmp_a)
+            if vfs_resolve_mount(($&bout[0]) as *raw u8, l_lta, ($&rel_off) as *raw int, ($&mflags) as *raw u32) != VFS_BACKEND_XUFS3 || (mflags & VFS_MNT_RW) == u32(0) { << false }
+            l_mta := vfs_copy_lit(($&bout[0]) as *raw u8, &s_mtmp_a)
+            if vfs_resolve_mount(($&bout[0]) as *raw u8, l_mta, ($&rel_off) as *raw int, ($&mflags) as *raw u32) != VFS_BACKEND_XUFS3 || (mflags & VFS_MNT_RW) == u32(0) { << false }
+        } else {
+            s_bpfx_x := "/windows/x64/m"
+            s_bsrc_x := "/windows/x64/m/a.bin"
+            s_warch_x := "/windows/x64"
+            s_larch_x := "/linux/x64"
+            s_march_x := "/macos/x64"
+            s_ltmp_x := "/linux/x64/tmp/a.txt"
+            s_mtmp_x := "/macos/x64/tmp/a.txt"
+            l_bp = vfs_copy_lit(($&bpfx[0]) as *raw u8, &s_bpfx_x)
+            l_bs = vfs_copy_lit(($&bsrc[0]) as *raw u8, &s_bsrc_x)
+            l_wx := vfs_copy_lit(($&bout[0]) as *raw u8, &s_warch_x)
+            if !vfs_is_windows_arch_root(($&bout[0]) as *raw u8, l_wx) { << false }
+            l_lx := vfs_copy_lit(($&bout[0]) as *raw u8, &s_larch_x)
+            if !vfs_is_guest_arch_root(($&bout[0]) as *raw u8, l_lx) { << false }
+            l_mx := vfs_copy_lit(($&bout[0]) as *raw u8, &s_march_x)
+            if !vfs_is_guest_arch_root(($&bout[0]) as *raw u8, l_mx) { << false }
+            l_ltx := vfs_copy_lit(($&bout[0]) as *raw u8, &s_ltmp_x)
+            if vfs_resolve_mount(($&bout[0]) as *raw u8, l_ltx, ($&rel_off) as *raw int, ($&mflags) as *raw u32) != VFS_BACKEND_XUFS3 || (mflags & VFS_MNT_RW) == u32(0) { << false }
+            l_mtx := vfs_copy_lit(($&bout[0]) as *raw u8, &s_mtmp_x)
+            if vfs_resolve_mount(($&bout[0]) as *raw u8, l_mtx, ($&rel_off) as *raw int, ($&mflags) as *raw u32) != VFS_BACKEND_XUFS3 || (mflags & VFS_MNT_RW) == u32(0) { << false }
+        }
+        s_wr := "/windows"
+        l_wr := vfs_copy_lit(($&gtmp[0]) as *raw u8, &s_wr)
+        if !vfs_is_guest_os_root(($&gtmp[0]) as *raw u8, l_wr) { << false }
+        if vfs_guest_rootfs_prefix(u64(1), ($&gpfx[0]) as *raw u8, 24) <= 0 { << false }
+        if vfs_guest_rootfs_prefix(u64(2), ($&gpfx[0]) as *raw u8, 24) <= 0 { << false }
+        if !vfs_mount_register(($&bpfx[0]) as *raw u8, l_bp, VFS_BACKEND_BIND, VFS_MNT_RW, ($&btgt[0]) as *raw u8, l_bt) {
+            << false
+        }
+        if !vfs_has_windows_mounts() { << false }
+        rwl := vfs_rewrite_bind_path(($&bsrc[0]) as *raw u8, l_bs, ($&bout[0]) as *raw u8, 64, ($&mflags) as *raw u32)
+        if rwl != 10 { << false }
+        if !vfs_mount_unregister(($&bpfx[0]) as *raw u8, l_bp) {
+            << false
+        }
+    }
+    if !vnode_selftest() {
+        << false
+    }
+    << block_fs_selftest()
+}
+
+static $g_selftest_ram_pages [8]u64
+
+fn selftest_ramdisk_read_f32(dev_id u32, lba u64, count int, dst *raw u8) int {
+    _ := dev_id
+    if count <= 0 || (dst as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        $s := 0
+        while s < count {
+            cur := lba + u64(s)
+            out_p := ((dst as usize) + usize(s * 512)) as *raw u8
+            if cur < u64(8) {
+                mem.memcpy(out_p, usize(g_selftest_ram_pages[0] + cur * u64(512)) as *raw u8, 512)
+            } else if cur >= u64(32) && cur < u64(40) {
+                mem.memcpy(out_p, usize(g_selftest_ram_pages[1] + (cur - u64(32)) * u64(512)) as *raw u8, 512)
+            } else if cur >= u64(40) && cur < u64(44) {
+                mem.memcpy(out_p, usize(g_selftest_ram_pages[2] + (cur - u64(40)) * u64(512)) as *raw u8, 512)
+            } else {
+                mem.memset(out_p, u8(0), 512)
+            }
+            s += 1
+        }
+    }
+    << 1
+}
+
+fn selftest_ext2_sector_ptr(cur u64) *raw u8 {
+    unsafe {
+        if cur < u64(8) {
+            << usize(g_selftest_ram_pages[3] + cur * u64(512)) as *raw u8
+        }
+        if cur < u64(16) {
+            << usize(g_selftest_ram_pages[4] + (cur - u64(8)) * u64(512)) as *raw u8
+        }
+        if cur < u64(24) {
+            << usize(g_selftest_ram_pages[5] + (cur - u64(16)) * u64(512)) as *raw u8
+        }
+        if cur < u64(32) {
+            << usize(g_selftest_ram_pages[6] + (cur - u64(24)) * u64(512)) as *raw u8
+        }
+        if cur < u64(40) {
+            << usize(g_selftest_ram_pages[7] + (cur - u64(32)) * u64(512)) as *raw u8
+        }
+        if cur < u64(44) {
+            << usize(g_selftest_ram_pages[2] + u64(2048) + (cur - u64(40)) * u64(512)) as *raw u8
+        }
+        if cur < u64(46) {
+            << usize(g_selftest_ram_pages[0] + u64(3072) + (cur - u64(44)) * u64(512)) as *raw u8
+        }
+    }
+    << 0 as *raw u8
+}
+
+fn selftest_ramdisk_read_ext2(dev_id u32, lba u64, count int, dst *raw u8) int {
+    _ := dev_id
+    if count <= 0 || (dst as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        $s := 0
+        while s < count {
+            cur := lba + u64(s)
+            out_p := ((dst as usize) + usize(s * 512)) as *raw u8
+            sp := selftest_ext2_sector_ptr(cur)
+            if (sp as usize) != usize(0) {
+                mem.memcpy(out_p, sp, 512)
+            } else {
+                mem.memset(out_p, u8(0), 512)
+            }
+            s += 1
+        }
+    }
+    << 1
+}
+
+fn selftest_ramdisk_write_f32(dev_id u32, lba u64, count int, src *raw u8) int {
+    _ := dev_id
+    if count <= 0 || (src as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        $s := 0
+        while s < count {
+            cur := lba + u64(s)
+            in_p := ((src as usize) + usize(s * 512)) as *raw u8
+            if cur < u64(8) {
+                mem.memcpy(usize(g_selftest_ram_pages[0] + cur * u64(512)) as *raw u8, in_p, 512)
+            } else if cur >= u64(32) && cur < u64(40) {
+                mem.memcpy(usize(g_selftest_ram_pages[1] + (cur - u64(32)) * u64(512)) as *raw u8, in_p, 512)
+            } else if cur >= u64(40) && cur < u64(44) {
+                mem.memcpy(usize(g_selftest_ram_pages[2] + (cur - u64(40)) * u64(512)) as *raw u8, in_p, 512)
+            } else {
+                << 0
+            }
+            s += 1
+        }
+    }
+    << 1
+}
+
+fn selftest_ramdisk_write_ext2(dev_id u32, lba u64, count int, src *raw u8) int {
+    _ := dev_id
+    if count <= 0 || (src as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        $s := 0
+        while s < count {
+            cur := lba + u64(s)
+            in_p := ((src as usize) + usize(s * 512)) as *raw u8
+            dp := selftest_ext2_sector_ptr(cur)
+            if (dp as usize) == usize(0) {
+                << 0
+            }
+            mem.memcpy(dp, in_p, 512)
+            s += 1
+        }
+    }
+    << 1
+}
+
+fn selftest_ext2_blk_ptr(blk u32) *raw u8 {
+    << selftest_ext2_sector_ptr(u64(blk) * u64(2))
+}
+
+pub fn block_fs_selftest() bool {
+    p0 := hal_alloc_frame()
+    p1 := hal_alloc_frame()
+    p2 := hal_alloc_frame()
+    p3 := hal_alloc_frame()
+    p4 := hal_alloc_frame()
+    p5 := hal_alloc_frame()
+    p6 := hal_alloc_frame()
+    p7 := hal_alloc_frame()
+    if p0 == u64(0) || p1 == u64(0) || p2 == u64(0) || p3 == u64(0) ||
+       p4 == u64(0) || p5 == u64(0) || p6 == u64(0) || p7 == u64(0) {
+        if p0 != u64(0) { hal_free_frame(p0) }
+        if p1 != u64(0) { hal_free_frame(p1) }
+        if p2 != u64(0) { hal_free_frame(p2) }
+        if p3 != u64(0) { hal_free_frame(p3) }
+        if p4 != u64(0) { hal_free_frame(p4) }
+        if p5 != u64(0) { hal_free_frame(p5) }
+        if p6 != u64(0) { hal_free_frame(p6) }
+        if p7 != u64(0) { hal_free_frame(p7) }
+        << false
+    }
+
+    was_bcache_ready := blkfs_cache_is_ready()
+    saved_hits := blkfs_cache_hits()
+    saved_misses := blkfs_cache_misses()
+    saved_wbs := blkfs_cache_writebacks()
+    saved_bg := blkfs_cache_bg_flushes()
+    if !was_bcache_ready {
+        _ := blkfs_bcache_ensure_init()
+    } else {
+        _ := blkfs_cache_sync_all()
+    }
+
+    $ok := true
+    unsafe {
+        mem.memset(usize(p0) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p1) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p2) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p3) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p4) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p5) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p6) as *raw u8, u8(0), 4096)
+        mem.memset(usize(p7) as *raw u8, u8(0), 4096)
+        g_selftest_ram_pages[0] = p0
+        g_selftest_ram_pages[1] = p1
+        g_selftest_ram_pages[2] = p2
+        g_selftest_ram_pages[3] = p3
+        g_selftest_ram_pages[4] = p4
+        g_selftest_ram_pages[5] = p5
+        g_selftest_ram_pages[6] = p6
+        g_selftest_ram_pages[7] = p7
+
+        mbr := usize(p0) as *raw u8
+        *(((mbr as usize) + usize(450)) as *raw u8) = BLKFS_MBR_TYPE_GPT
+        bfs_put_u16_le(mbr, 510, BLKFS_MBR_SIG)
+
+        pe := usize(p0 + u64(1024)) as *raw u8
+        bfs_put_u32_le(pe, 0, u32(0xEBD0A0A2))
+        bfs_put_u16_le(pe, 4, u16(0xB9E5))
+        bfs_put_u16_le(pe, 6, u16(0x4433))
+        *(((pe as usize) + usize(8)) as *raw u8) = u8(0x87)
+        *(((pe as usize) + usize(9)) as *raw u8) = u8(0xC0)
+        *(((pe as usize) + usize(10)) as *raw u8) = u8(0x68)
+        *(((pe as usize) + usize(11)) as *raw u8) = u8(0xB6)
+        *(((pe as usize) + usize(12)) as *raw u8) = u8(0xB7)
+        *(((pe as usize) + usize(13)) as *raw u8) = u8(0x26)
+        *(((pe as usize) + usize(14)) as *raw u8) = u8(0x99)
+        *(((pe as usize) + usize(15)) as *raw u8) = u8(0xC7)
+        bfs_put_u64_le(pe, 32, u64(32))
+        bfs_put_u64_le(pe, 40, u64(43))
+        pe_crc := blkfs_crc32_ieee_update(u32(0), pe, usize(2048))
+
+        gpt_hdr := usize(p0 + u64(512)) as *raw u8
+        s_efi := "EFI PART"
+        bfs_write_lit(gpt_hdr, 0, &s_efi)
+        bfs_put_u32_le(gpt_hdr, 8, BLKFS_GPT_REV_1_0)
+        bfs_put_u32_le(gpt_hdr, 12, BLKFS_GPT_HDR_SIZE)
+        bfs_put_u64_le(gpt_hdr, 72, u64(2))
+        bfs_put_u32_le(gpt_hdr, 80, u32(16))
+        bfs_put_u32_le(gpt_hdr, 84, u32(128))
+        bfs_put_u32_le(gpt_hdr, 88, pe_crc)
+        hdr_crc := blkfs_crc32_ieee_update(u32(0), gpt_hdr, usize(92))
+        bfs_put_u32_le(gpt_hdr, 16, hdr_crc)
+
+        bpb := usize(p1) as *raw u8
+        bfs_put_u16_le(bpb, 11, u16(512))
+        *(((bpb as usize) + usize(13)) as *raw u8) = u8(1)
+        bfs_put_u16_le(bpb, 14, u16(1))
+        *(((bpb as usize) + usize(16)) as *raw u8) = u8(1)
+        bfs_put_u32_le(bpb, 32, u32(12))
+        bfs_put_u32_le(bpb, 36, u32(1))
+        bfs_put_u32_le(bpb, 44, u32(2))
+        bfs_put_u16_le(bpb, 510, BLKFS_MBR_SIG)
+
+        fat1 := usize(p1 + u64(512)) as *raw u8
+        bfs_put_u32_le(fat1, 2 * 4, u32(0x0FFFFFFF))
+        bfs_put_u32_le(fat1, 3 * 4, u32(4))
+        bfs_put_u32_le(fat1, 4 * 4, u32(0x0FFFFFFF))
+        bfs_put_u32_le(fat1, 5 * 4, u32(0x0FFFFFFF))
+        bfs_put_u32_le(fat1, 6 * 4, u32(0x0FFFFFFF))
+
+        rdir := usize(p1 + u64(1024)) as *raw u8
+        s_h83 := "HELLO   TXT"
+        bfs_write_lit(rdir, 0, &s_h83)
+        *(((rdir as usize) + usize(11)) as *raw u8) = u8(0x20)
+        bfs_put_u16_le(rdir, 26, u16(3))
+        bfs_put_u32_le(rdir, 28, u32(530))
+
+        s_d83 := "DOCS       "
+        bfs_write_lit(rdir, 32, &s_d83)
+        *(((rdir as usize) + usize(32 + 11)) as *raw u8) = u8(0x10)
+        bfs_put_u16_le(rdir, 32 + 26, u16(5))
+
+        c3 := usize(p1 + u64(1536)) as *raw u8
+        c4 := usize(p1 + u64(2048)) as *raw u8
+        mem.memset(c3, u8(66), 512)
+        s_f32_hdr := "PORTABLE-FAT32-OK!"
+        bfs_write_lit(c3, 0, &s_f32_hdr)
+        s_f32_tail := "FAT32-C2-TAIL-OK!!"
+        bfs_write_lit(c4, 0, &s_f32_tail)
+
+        ddir := usize(p1 + u64(2560)) as *raw u8
+        s_rm83 := "README  MD "
+        bfs_write_lit(ddir, 0, &s_rm83)
+        *(((ddir as usize) + usize(11)) as *raw u8) = u8(0x20)
+        bfs_put_u16_le(ddir, 26, u16(6))
+        bfs_put_u32_le(ddir, 28, u32(12))
+        c6 := usize(p1 + u64(3072)) as *raw u8
+        s_rm_body := "SUBDIR-FAT32"
+        bfs_write_lit(c6, 0, &s_rm_body)
+
+        // Synthetic 3-Block-Group writable ext2 image (1024 B blocks, Blocks 0..22 = 23 blocks, 24 inodes)
+        // BG0 (Blocks 1..8, Inodes 1..8): SB=1, BGD=2, BBmp=3, IBmp=4, ITable=5, RootDir=6, HelloData=7, Free=8 (1 free blk, 5 free inos)
+        // BG1 (Blocks 9..16, Inodes 9..16): BBmp=9, IBmp=10, ITable=11, Free=12..16 (5 free blks, 8 free inos)
+        // BG2 (Blocks 17..22, Inodes 17..24): BBmp=17, IBmp=18, ITable=19, Free=20..22 (3 free blks, 8 free inos)
+        // Totals: 3 Block Groups, free_blocks = 9 (18 sectors), free_inodes = 21.
+        sb := selftest_ext2_blk_ptr(u32(1))
+        bfs_put_u32_le(sb, 0, u32(24))
+        bfs_put_u32_le(sb, 4, u32(23))
+        bfs_put_u32_le(sb, 12, u32(9))
+        bfs_put_u32_le(sb, 16, u32(21))
+        bfs_put_u32_le(sb, 20, u32(1))
+        bfs_put_u32_le(sb, 24, u32(0))
+        bfs_put_u32_le(sb, 32, u32(8))
+        bfs_put_u32_le(sb, 40, u32(8))
+        bfs_put_u16_le(sb, 56, BLKFS_EXT2_MAGIC)
+        bfs_put_u32_le(sb, 76, u32(1))
+        bfs_put_u32_le(sb, 84, u32(4))
+        bfs_put_u16_le(sb, 88, u32_to_u16(u32(128)))
+        s_vname := "XUOS-EXT2"
+        bfs_write_lit(sb, 120, &s_vname)
+
+        bgd := selftest_ext2_blk_ptr(u32(2))
+        // BG0 descriptor (+0)
+        bfs_put_u32_le(bgd, 0, u32(3))
+        bfs_put_u32_le(bgd, 4, u32(4))
+        bfs_put_u32_le(bgd, 8, u32(5))
+        bfs_put_u16_le(bgd, 12, u16(1))
+        bfs_put_u16_le(bgd, 14, u16(5))
+        bfs_put_u16_le(bgd, 16, u16(1))
+        // BG1 descriptor (+32)
+        bfs_put_u32_le(bgd, 32 + 0, u32(9))
+        bfs_put_u32_le(bgd, 32 + 4, u32(10))
+        bfs_put_u32_le(bgd, 32 + 8, u32(11))
+        bfs_put_u16_le(bgd, 32 + 12, u16(5))
+        bfs_put_u16_le(bgd, 32 + 14, u16(8))
+        bfs_put_u16_le(bgd, 32 + 16, u16(0))
+        // BG2 descriptor (+64)
+        bfs_put_u32_le(bgd, 64 + 0, u32(17))
+        bfs_put_u32_le(bgd, 64 + 4, u32(18))
+        bfs_put_u32_le(bgd, 64 + 8, u32(19))
+        bfs_put_u16_le(bgd, 64 + 12, u16(3))
+        bfs_put_u16_le(bgd, 64 + 14, u16(8))
+        bfs_put_u16_le(bgd, 64 + 16, u16(0))
+
+        *(selftest_ext2_blk_ptr(u32(3))) = u8(0x7F)  // BG0 Blocks 1..7 used, Block 8 free
+        *(selftest_ext2_blk_ptr(u32(4))) = u8(0x07)  // BG0 Inodes 1..3 used, Inodes 4..8 free
+        *(selftest_ext2_blk_ptr(u32(9))) = u8(0x07)  // BG1 Blocks 9..11 used, Blocks 12..16 free
+        *(selftest_ext2_blk_ptr(u32(17))) = u8(0x07) // BG2 Blocks 17..19 used, Blocks 20..22 free
+
+        it0 := selftest_ext2_blk_ptr(u32(5))
+        ino2 := ((it0 as usize) + usize(128)) as *raw u8
+        bfs_put_u16_le(ino2, 0, u16(0x41ED))
+        bfs_put_u32_le(ino2, 4, u32(1024))
+        bfs_put_u16_le(ino2, 26, u16(2))
+        bfs_put_u32_le(ino2, 28, u32(2))
+        bfs_put_u32_le(ino2, 40, u32(6))
+
+        ino3 := ((it0 as usize) + usize(256)) as *raw u8
+        bfs_put_u16_le(ino3, 0, u16(0x81A4))
+        bfs_put_u32_le(ino3, 4, u32(21))
+        bfs_put_u16_le(ino3, 26, u16(1))
+        bfs_put_u32_le(ino3, 28, u32(2))
+        bfs_put_u32_le(ino3, 40, u32(7))
+
+        e2_dir := selftest_ext2_blk_ptr(u32(6))
+        bfs_put_u32_le(e2_dir, 0, u32(2))
+        bfs_put_u16_le(e2_dir, 4, u16(12))
+        *(((e2_dir as usize) + usize(6)) as *raw u8) = u8(1)
+        *(((e2_dir as usize) + usize(7)) as *raw u8) = u8(2)
+        *(((e2_dir as usize) + usize(8)) as *raw u8) = u8(46)
+
+        bfs_put_u32_le(e2_dir, 12, u32(2))
+        bfs_put_u16_le(e2_dir, 16, u16(12))
+        *(((e2_dir as usize) + usize(18)) as *raw u8) = u8(2)
+        *(((e2_dir as usize) + usize(19)) as *raw u8) = u8(2)
+        *(((e2_dir as usize) + usize(20)) as *raw u8) = u8(46)
+        *(((e2_dir as usize) + usize(21)) as *raw u8) = u8(46)
+
+        bfs_put_u32_le(e2_dir, 24, u32(3))
+        bfs_put_u16_le(e2_dir, 28, u16(1000))
+        *(((e2_dir as usize) + usize(30)) as *raw u8) = u8(9)
+        *(((e2_dir as usize) + usize(31)) as *raw u8) = u8(1)
+        s_eh := "hello.txt"
+        bfs_write_lit(e2_dir, 32, &s_eh)
+
+        e2_dat := selftest_ext2_blk_ptr(u32(7))
+        s_ebody := "PORTABLE-EXT2-VFS-OK\n"
+        bfs_write_lit(e2_dat, 0, &s_ebody)
+    }
+
+    ops_f32 := BlkDevOps{
+        dev_id: u32(0),
+        sector_bytes: u32(512),
+        total_sectors: u64(64),
+        read_sectors: selftest_ramdisk_read_f32,
+        write_sectors: selftest_ramdisk_write_f32
+    }
+    ops_ext2 := BlkDevOps{
+        dev_id: u32(1),
+        sector_bytes: u32(512),
+        total_sectors: u64(46),
+        read_sectors: selftest_ramdisk_read_ext2,
+        write_sectors: selftest_ramdisk_write_ext2
+    }
+
+    saved_f32 := vfs_save_fat32_mount()
+    saved_e2 := vfs_save_ext2_mount()
+
+    if !vfs_mount_fat32_on_slot(BLKFS_SLOT_TEST_F32, ops_f32) || !vfs_mount_ext2_on_slot(BLKFS_SLOT_TEST_E2, ops_ext2, u64(0)) {
+        ok = false
+    } else {
+        $pbuf := [96]u8{}
+        $pbuf2 := [96]u8{}
+        $rbuf := [96]u8{}
+        $wbuf := [1440]u8{}
+        $rel_off := 0
+        $rel_off2 := 0
+        $sz := u64(0)
+        $md := u32(0)
+        $ino := u64(0)
+        $ino_after := u64(0)
+        unsafe {
+            pp := ($&pbuf[0]) as *raw u8
+            pp2 := ($&pbuf2[0]) as *raw u8
+            rp := ($&rbuf[0]) as *raw u8
+            wp := ($&wbuf[0]) as *raw u8
+
+            if vfs_fat32_free_sectors() != u64(5) || vfs_ext2_group_count() != u32(3) ||
+               vfs_ext2_free_sectors() != u64(18) || vfs_ext2_total_inodes() != u32(24) ||
+               vfs_ext2_free_inodes() != u32(21) {
+                ok = false
+            }
+
+            p1_s := "/Volumes/NVMe/hello.txt"
+            p1_len := p1_s.len
+            bfs_write_lit(pp, 0, &p1_s)
+            b1 := vfs_resolve_mount(pp, p1_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            rel1 := ((pp as usize) + usize(rel_off)) as *raw u8
+            rlen1 := p1_len - rel_off
+            hits_0 := blkfs_cache_hits()
+            if b1 != VFS_BACKEND_FAT32 || !vfs_mounted_blkfs_stat(b1, rel1, rlen1, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(530) {
+                ok = false
+            } else {
+                n_tail := vfs_mounted_blkfs_read_at(b1, rel1, rlen1, u64(512), rp, 32)
+                n_tail2 := vfs_mounted_blkfs_read_at(b1, rel1, rlen1, u64(512), rp, 32)
+                s_exp_tail := "FAT32-C2-TAIL-OK!!"
+                if n_tail != 18 || n_tail2 != 18 || !bfs_matches_lit(rp, 0, &s_exp_tail) {
+                    ok = false
+                }
+                if blkfs_cache_is_ready() && blkfs_cache_hits() <= hits_0 {
+                    ok = false
+                }
+            }
+
+            p2_s := "/Volumes/NVMe/docs/readme.md"
+            p2_len := p2_s.len
+            bfs_write_lit(pp, 0, &p2_s)
+            b2 := vfs_resolve_mount(pp, p2_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            n_sub := vfs_mounted_blkfs_read_at(b2, ((pp as usize) + usize(rel_off)) as *raw u8, p2_len - rel_off, u64(0), rp, 32)
+            s_exp_sub := "SUBDIR-FAT32"
+            if n_sub != 12 || !bfs_matches_lit(rp, 0, &s_exp_sub) {
+                ok = false
+            }
+
+            // 1. FAT32 VFAT LFN mkdir + 2-cluster write + zero-copy cross-dir VFAT rename + truncate + unlink
+            p_dir := "/Volumes/NVMe/SubDir_VFAT"
+            p_dir_len := p_dir.len
+            bfs_write_lit(pp, 0, &p_dir)
+            bd := vfs_resolve_mount(pp, p_dir_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            reld := ((pp as usize) + usize(rel_off)) as *raw u8
+            rlend := p_dir_len - rel_off
+            if !vfs_check_path_access(pp, p_dir_len, true) ||
+               !vfs_mounted_blkfs_mkdir(bd, reld, rlend) ||
+               vfs_fat32_free_sectors() != u64(4) {
+                ok = false
+            }
+
+            p_wf := "/Volumes/NVMe/SubDir_VFAT/Hello_VFAT_LongName.xu"
+            p_wf_len := p_wf.len
+            bfs_write_lit(pp, 0, &p_wf)
+            bw := vfs_resolve_mount(pp, p_wf_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            relw := ((pp as usize) + usize(rel_off)) as *raw u8
+            rlenw := p_wf_len - rel_off
+            mem.memset(wp, u8(88), 540)
+            s_whdr := "FAT32-RW-HEAD!"
+            s_wtail := "FAT32-RW-TAIL!"
+            bfs_write_lit(wp, 0, &s_whdr)
+            bfs_write_lit(wp, 512, &s_wtail)
+            if vfs_mounted_blkfs_write_at(bw, relw, rlenw, u64(0), wp, 540, true) != 540 ||
+               vfs_fat32_free_sectors() != u64(2) ||
+               !vfs_mounted_blkfs_stat(bw, relw, rlenw, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(540) {
+                ok = false
+            }
+
+            bfs_write_lit(pp, 0, &p_dir)
+            _ := vfs_resolve_mount(pp, p_dir_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            nls := vfs_mounted_blkfs_listdir(bd, ((pp as usize) + usize(rel_off)) as *raw u8, p_dir_len - rel_off, rp, 64)
+            s_exp_lfn := "Hello_VFAT_LongName.xu\n"
+            if nls != s_exp_lfn.len || !bfs_matches_lit(rp, 0, &s_exp_lfn) {
+                ok = false
+            }
+
+            // Atomic zero-copy cross-directory VFAT LFN rename to root `/Volumes/NVMe/Moved_VFAT_Root.xu`
+            p_ren_f32 := "/Volumes/NVMe/Moved_VFAT_Root.xu"
+            p_ren_f32_len := p_ren_f32.len
+            bfs_write_lit(pp, 0, &p_wf)
+            bfs_write_lit(pp2, 0, &p_ren_f32)
+            _ := vfs_resolve_mount(pp, p_wf_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            _ := vfs_resolve_mount(pp2, p_ren_f32_len, ($&rel_off2) as *raw int, 0 as *raw u32)
+            rel_src_f32 := ((pp as usize) + usize(rel_off)) as *raw u8
+            rel_dst_f32 := ((pp2 as usize) + usize(rel_off2)) as *raw u8
+            if !vfs_mounted_blkfs_rename(VFS_BACKEND_FAT32, rel_src_f32, p_wf_len - rel_off, rel_dst_f32, p_ren_f32_len - rel_off2) ||
+               vfs_mounted_blkfs_stat(VFS_BACKEND_FAT32, rel_src_f32, p_wf_len - rel_off, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino_after) as *raw u64) ||
+               !vfs_mounted_blkfs_stat(VFS_BACKEND_FAT32, rel_dst_f32, p_ren_f32_len - rel_off2, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino_after) as *raw u64) ||
+               ino_after != ino || sz != u64(540) || vfs_fat32_free_sectors() != u64(2) {
+                ok = false
+            } else {
+                nw1 := vfs_mounted_blkfs_read_at(VFS_BACKEND_FAT32, rel_dst_f32, p_ren_f32_len - rel_off2, u64(512), rp, 32)
+                if nw1 != 28 || !bfs_matches_lit(rp, 0, &s_wtail) { ok = false }
+            }
+
+            s_short := "SHORT-OK"
+            bfs_write_lit(wp, 0, &s_short)
+            if vfs_mounted_blkfs_write_at(VFS_BACKEND_FAT32, rel_dst_f32, p_ren_f32_len - rel_off2, u64(0), wp, 8, true) != 8 ||
+               vfs_fat32_free_sectors() != u64(3) ||
+               !vfs_mounted_blkfs_stat(VFS_BACKEND_FAT32, rel_dst_f32, p_ren_f32_len - rel_off2, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(8) {
+                ok = false
+            } else {
+                nws := vfs_mounted_blkfs_read_at(VFS_BACKEND_FAT32, rel_dst_f32, p_ren_f32_len - rel_off2, u64(0), rp, 16)
+                if nws != 8 || !bfs_matches_lit(rp, 0, &s_short) { ok = false }
+            }
+
+            if !vfs_mounted_blkfs_unlink(VFS_BACKEND_FAT32, rel_dst_f32, p_ren_f32_len - rel_off2) {
+                ok = false
+            }
+            bfs_write_lit(pp, 0, &p_dir)
+            _ := vfs_resolve_mount(pp, p_dir_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            if !vfs_mounted_blkfs_unlink(bd, ((pp as usize) + usize(rel_off)) as *raw u8, p_dir_len - rel_off) ||
+               vfs_fat32_free_sectors() != u64(5) {
+                ok = false
+            }
+
+            // 2. Verify 3-Block-Group ext2 Orlov mkdir spread (BG1 & BG2) + BG1 co-located 2-block write + zero-copy cross-BG rename + full 3-BG recovery
+            p3_s := "/Volumes/SATA/hello.txt"
+            p3_len := p3_s.len
+            bfs_write_lit(pp, 0, &p3_s)
+            b3 := vfs_resolve_mount(pp, p3_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            rel3 := ((pp as usize) + usize(rel_off)) as *raw u8
+            rlen3 := p3_len - rel_off
+            if b3 != VFS_BACKEND_EXT2 || !vfs_mounted_blkfs_stat(b3, rel3, rlen3, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(21) {
+                ok = false
+            } else {
+                n_e2 := vfs_mounted_blkfs_read_at(b3, rel3, rlen3, u64(0), rp, 32)
+                s_exp_e2 := "PORTABLE-EXT2-VFS-OK\n"
+                if n_e2 != 21 || !bfs_matches_lit(rp, 0, &s_exp_e2) {
+                    ok = false
+                }
+            }
+
+            // Orlov mkdir 1 -> allocated in BG1 (Inode 9 >= 9)
+            pe_dir := "/Volumes/SATA/work"
+            pe_dir_len := pe_dir.len
+            bfs_write_lit(pp, 0, &pe_dir)
+            bed := vfs_resolve_mount(pp, pe_dir_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            if !vfs_check_path_access(pp, pe_dir_len, true) ||
+               !vfs_mounted_blkfs_mkdir(bed, ((pp as usize) + usize(rel_off)) as *raw u8, pe_dir_len - rel_off) ||
+               !vfs_mounted_blkfs_stat(bed, ((pp as usize) + usize(rel_off)) as *raw u8, pe_dir_len - rel_off, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) ||
+               ino != u64(9) || vfs_ext2_free_sectors() != u64(16) || vfs_ext2_free_inodes() != u32(20) {
+                ok = false
+            }
+
+            // Orlov mkdir 2 -> balanced into BG2 (Inode 17 >= 17)
+            pe_dir2 := "/Volumes/SATA/archive"
+            pe_dir2_len := pe_dir2.len
+            bfs_write_lit(pp2, 0, &pe_dir2)
+            _ := vfs_resolve_mount(pp2, pe_dir2_len, ($&rel_off2) as *raw int, 0 as *raw u32)
+            if !vfs_mounted_blkfs_mkdir(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_dir2_len - rel_off2) ||
+               !vfs_mounted_blkfs_stat(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_dir2_len - rel_off2, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) ||
+               ino != u64(17) || vfs_ext2_free_sectors() != u64(14) || vfs_ext2_free_inodes() != u32(19) {
+                ok = false
+            }
+
+            // File inside BG1 `/Volumes/SATA/work` -> co-located in BG1 (Inode 10)
+            pe_wf := "/Volumes/SATA/work/ext2_rw_test.xu"
+            pe_wf_len := pe_wf.len
+            bfs_write_lit(pp, 0, &pe_wf)
+            bew := vfs_resolve_mount(pp, pe_wf_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            relew := ((pp as usize) + usize(rel_off)) as *raw u8
+            rlenew := pe_wf_len - rel_off
+            mem.memset(wp, u8(90), 1400)
+            s_e2h := "EXT2-RW-BLK0-OK!"
+            s_e2t := "EXT2-RW-BLK1-TAIL!"
+            bfs_write_lit(wp, 0, &s_e2h)
+            bfs_write_lit(wp, 1024, &s_e2t)
+            if vfs_mounted_blkfs_write_at(bew, relew, rlenew, u64(0), wp, 1400, true) != 1400 ||
+               vfs_ext2_free_sectors() != u64(10) || vfs_ext2_free_inodes() != u32(18) ||
+               !vfs_mounted_blkfs_stat(bew, relew, rlenew, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) ||
+               ino != u64(10) || sz != u64(1400) {
+                ok = false
+            }
+
+            // Atomic zero-copy cross-block-group rename `/Volumes/SATA/work/ext2_rw_test.xu` -> `/Volumes/SATA/archive/ext2_moved_bg2.xu`
+            pe_ren := "/Volumes/SATA/archive/ext2_moved_bg2.xu"
+            pe_ren_len := pe_ren.len
+            bfs_write_lit(pp2, 0, &pe_ren)
+            _ := vfs_resolve_mount(pp2, pe_ren_len, ($&rel_off2) as *raw int, 0 as *raw u32)
+            rel_dst_e2 := ((pp2 as usize) + usize(rel_off2)) as *raw u8
+            rlen_dst_e2 := pe_ren_len - rel_off2
+            if !vfs_mounted_blkfs_rename(VFS_BACKEND_EXT2, relew, rlenew, rel_dst_e2, rlen_dst_e2) ||
+               vfs_mounted_blkfs_stat(VFS_BACKEND_EXT2, relew, rlenew, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino_after) as *raw u64) ||
+               !vfs_mounted_blkfs_stat(VFS_BACKEND_EXT2, rel_dst_e2, rlen_dst_e2, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino_after) as *raw u64) ||
+               ino_after != ino || sz != u64(1400) || vfs_ext2_free_sectors() != u64(10) || vfs_ext2_free_inodes() != u32(18) {
+                ok = false
+            } else {
+                ne0 := vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, rel_dst_e2, rlen_dst_e2, u64(0), rp, 16)
+                if ne0 != 16 || !bfs_matches_lit(rp, 0, &s_e2h) { ok = false }
+                ne1 := vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, rel_dst_e2, rlen_dst_e2, u64(1024), rp, 32)
+                if ne1 != 32 || !bfs_matches_lit(rp, 0, &s_e2t) { ok = false }
+            }
+
+            s_e2s := "EXT2-TRUNC"
+            bfs_write_lit(wp, 0, &s_e2s)
+            if vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, rel_dst_e2, rlen_dst_e2, u64(0), wp, 10, true) != 10 ||
+               vfs_ext2_free_sectors() != u64(12) ||
+               !vfs_mounted_blkfs_stat(VFS_BACKEND_EXT2, rel_dst_e2, rlen_dst_e2, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(10) {
+                ok = false
+            }
+
+            if !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, rel_dst_e2, rlen_dst_e2) ||
+               vfs_ext2_free_sectors() != u64(14) || vfs_ext2_free_inodes() != u32(19) {
+                ok = false
+            }
+            bfs_write_lit(pp2, 0, &pe_dir2)
+            _ := vfs_resolve_mount(pp2, pe_dir2_len, ($&rel_off2) as *raw int, 0 as *raw u32)
+            if !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_dir2_len - rel_off2) ||
+               vfs_ext2_free_sectors() != u64(16) || vfs_ext2_free_inodes() != u32(20) {
+                ok = false
+            }
+            bfs_write_lit(pp, 0, &pe_dir)
+            _ := vfs_resolve_mount(pp, pe_dir_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            if !vfs_mounted_blkfs_unlink(bed, ((pp as usize) + usize(rel_off)) as *raw u8, pe_dir_len - rel_off) ||
+               vfs_ext2_free_sectors() != u64(18) || vfs_ext2_free_inodes() != u32(21) {
+                ok = false
+            }
+
+            // Multi-level nested BFS directory enumeration (including empty nested directories)
+            pe_n1 := "/Volumes/SATA/nest1"
+            pe_n2 := "/Volumes/SATA/nest1/deep2"
+            bfs_write_lit(pp, 0, &pe_n1)
+            _ := vfs_resolve_mount(pp, pe_n1.len, ($&rel_off) as *raw int, 0 as *raw u32)
+            bfs_write_lit(pp2, 0, &pe_n2)
+            _ := vfs_resolve_mount(pp2, pe_n2.len, ($&rel_off2) as *raw int, 0 as *raw u32)
+            if !vfs_mounted_blkfs_mkdir(VFS_BACKEND_EXT2, ((pp as usize) + usize(rel_off)) as *raw u8, pe_n1.len - rel_off) ||
+               !vfs_mounted_blkfs_mkdir(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_n2.len - rel_off2) {
+                ok = false
+            } else {
+                tsv_len := vfs_append_mounted_files_tsv(wp, 512, 0)
+                if tsv_len <= 0 {
+                    ok = false
+                } else {
+                    s_exp_d1 := "/Volumes/SATA/nest1/\t0\n"
+                    s_exp_d2 := "/Volumes/SATA/nest1/deep2/\t0\n"
+                    $found_d1 := false
+                    $found_d2 := false
+                    $ti := 0
+                    while ti + s_exp_d1.len <= tsv_len {
+                        if bfs_matches_lit(wp, ti, &s_exp_d1) { found_d1 = true }
+                        if ti + s_exp_d2.len <= tsv_len && bfs_matches_lit(wp, ti, &s_exp_d2) { found_d2 = true }
+                        ti += 1
+                    }
+                    if !found_d1 || !found_d2 { ok = false }
+                }
+                if !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, ((pp2 as usize) + usize(rel_off2)) as *raw u8, pe_n2.len - rel_off2) ||
+                   !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, ((pp as usize) + usize(rel_off)) as *raw u8, pe_n1.len - rel_off) ||
+                   vfs_ext2_free_sectors() != u64(18) || vfs_ext2_free_inodes() != u32(21) {
+                    ok = false
+                }
+            }
+
+            // Doubly-Indirect (i_block[13]) + Triply-Indirect (i_block[14]) Multi-BG Tree & Zero-Leak Reclamation
+            pe_big := "/Volumes/SATA/bigtree.bin"
+            pe_big_len := pe_big.len
+            bfs_write_lit(pp, 0, &pe_big)
+            _ := vfs_resolve_mount(pp, pe_big_len, ($&rel_off) as *raw int, 0 as *raw u32)
+            rel_big := ((pp as usize) + usize(rel_off)) as *raw u8
+            rlen_big := pe_big_len - rel_off
+            s_d268 := "DBL-IND-268-OK"
+            s_d525 := "DBL-IND-525-OK"
+            s_t65k := "TPL-IND-65804-OK"
+            off_268 := u64(268) * u64(1024)
+            off_525 := u64(525) * u64(1024)
+            off_65k := u64(65804) * u64(1024)
+            bfs_write_lit(wp, 0, &s_d268)
+            if vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, rel_big, rlen_big, off_268, wp, 14, false) != 14 ||
+               vfs_ext2_free_sectors() != u64(12) {
+                ok = false
+            }
+            bfs_write_lit(wp, 0, &s_d525)
+            if vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, rel_big, rlen_big, off_525, wp, 14, false) != 14 ||
+               vfs_ext2_free_sectors() != u64(8) {
+                ok = false
+            }
+            bfs_write_lit(wp, 0, &s_t65k)
+            if vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, rel_big, rlen_big, off_65k, wp, 16, false) != 16 ||
+               vfs_ext2_free_sectors() != u64(0) ||
+               !vfs_mounted_blkfs_stat(VFS_BACKEND_EXT2, rel_big, rlen_big, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) ||
+               sz != off_65k + u64(16) {
+                ok = false
+            } else {
+                if vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, rel_big, rlen_big, off_268, rp, 14) != 14 || !bfs_matches_lit(rp, 0, &s_d268) { ok = false }
+                if vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, rel_big, rlen_big, off_525, rp, 14) != 14 || !bfs_matches_lit(rp, 0, &s_d525) { ok = false }
+                if vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, rel_big, rlen_big, off_65k, rp, 16) != 16 || !bfs_matches_lit(rp, 0, &s_t65k) { ok = false }
+                if vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, rel_big, rlen_big, u64(100) * u64(1024), rp, 16) != 16 { ok = false }
+                $hz := 0
+                while hz < 16 {
+                    if *(((rp as usize) + usize(hz)) as *raw u8) != u8(0) { ok = false }
+                    hz += 1
+                }
+            }
+            if !vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, rel_big, rlen_big) ||
+               vfs_ext2_free_sectors() != u64(18) || vfs_ext2_free_inodes() != u32(21) {
+                ok = false
+            }
+
+            // Write-Back Dirty Buffering & Coalesced Sync Verification (when >=16 frames available concurrently with RAMDisk)
+            if blkfs_cache_is_ready() {
+                if blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) == u32(0) ||
+                   blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_E2) == u32(0) {
+                    ok = false
+                }
+                wb_pre := blkfs_cache_writebacks()
+                if !blkfs_cache_sync_slot(BLKFS_SLOT_TEST_F32) || !blkfs_cache_sync_slot(BLKFS_SLOT_TEST_E2) ||
+                   blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(0) ||
+                   blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_E2) != u32(0) ||
+                   blkfs_cache_writebacks() <= wb_pre {
+                    ok = false
+                }
+            }
+            blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_E2)
+            pe_h := "/Volumes/SATA/hello.txt"
+            bfs_write_lit(pp, 0, &pe_h)
+            _ := vfs_resolve_mount(pp, pe_h.len, ($&rel_off) as *raw int, 0 as *raw u32)
+            s_eb_chk := "PORTABLE-EXT2-VFS-OK\n"
+            if vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, ((pp as usize) + usize(rel_off)) as *raw u8, pe_h.len - rel_off, u64(0), rp, 21) != 21 ||
+               !bfs_matches_lit(rp, 0, &s_eb_chk) {
+                ok = false
+            }
+        }
+    }
+
+    blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_F32)
+    blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_E2)
+
+    hal_free_frame(p7)
+    hal_free_frame(p6)
+    hal_free_frame(p5)
+    hal_free_frame(p4)
+    hal_free_frame(p3)
+    hal_free_frame(p2)
+    hal_free_frame(p1)
+    hal_free_frame(p0)
+
+    // 4-Way Set-Associative LRU Dirty Victim Eviction & Contiguous LBA Coalescing Verification
+    // Runs after freeing p0..p7 so even the 16-frame embedded pool can allocate all 16 bcache frames.
+    if !blkfs_cache_is_ready() {
+        _ := blkfs_bcache_ensure_init()
+    }
+    if !blkfs_cache_is_ready() {
+        ok = false
+    } else {
+        ops_evict := BlkDevOps{
+            dev_id: u32(2),
+            sector_bytes: u32(512),
+            total_sectors: u64(5000),
+            read_sectors: selftest_wb_evict_read,
+            write_sectors: selftest_wb_evict_write
+        }
+        unsafe {
+            $ti := 0
+            while ti < 8 {
+                g_selftest_evict_tags[ti] = u8(0)
+                ti += 1
+            }
+            g_selftest_evict_calls = u32(0)
+            g_selftest_evict_coalesced = u32(0)
+            blkfs_register_dev(BLKFS_SLOT_TEST_F32, ops_evict)
+            $esec := [512]u8{}
+            esp := ($&esec[0]) as *raw u8
+            $ew := 0
+            while ew < 4 {
+                mem.memset(esp, u8(0xA1 + ew), 512)
+                if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(ew * 1024), esp) { ok = false }
+                ew += 1
+            }
+            // Pure Write-Back deferral: 0 raw disk writes before set capacity (4 ways) is exceeded
+            if g_selftest_evict_calls != u32(0) || g_selftest_evict_tags[0] != u8(0) ||
+               blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(4) {
+                ok = false
+            }
+            // 5th colliding LBA (4096) in the same set must evict & auto-flush oldest dirty victim (LBA 0 -> 0xA1)
+            mem.memset(esp, u8(0xA5), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(4096), esp) { ok = false }
+            if g_selftest_evict_calls != u32(1) || g_selftest_evict_tags[0] != u8(0xA1) {
+                ok = false
+            }
+            // Contiguous dirty LBAs 1 & 2 must coalesce into a single multi-sector DMA write on sync
+            mem.memset(esp, u8(0xB1), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(1), esp) { ok = false }
+            mem.memset(esp, u8(0xB2), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(2), esp) { ok = false }
+            if !blkfs_cache_sync_slot(BLKFS_SLOT_TEST_F32) ||
+               blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(0) ||
+               g_selftest_evict_coalesced == u32(0) ||
+               g_selftest_evict_tags[0] != u8(0xA1) ||
+               g_selftest_evict_tags[1] != u8(0xA2) ||
+               g_selftest_evict_tags[2] != u8(0xA3) ||
+               g_selftest_evict_tags[3] != u8(0xA4) ||
+               g_selftest_evict_tags[4] != u8(0xA5) ||
+               g_selftest_evict_tags[5] != u8(0xB1) ||
+               g_selftest_evict_tags[6] != u8(0xB2) {
+                ok = false
+            }
+
+            // Age-based periodic auto-writeback: fresh lines remain buffered, aged lines coalesce & flush
+            bg0 := blkfs_cache_bg_flushes()
+            g_selftest_evict_tags[5] = u8(0)
+            g_selftest_evict_tags[6] = u8(0)
+            t0_wb := hal_ticks()
+            mem.memset(esp, u8(0xC1), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(1), esp) { ok = false }
+            mem.memset(esp, u8(0xC2), 512)
+            if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(2), esp) { ok = false }
+            t_birth := hal_ticks()
+            age_win := (t_birth - t0_wb) + u64(500)
+            if blkfs_cache_writeback_aged(t_birth, age_win, 8) != 0 ||
+               blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(2) ||
+               g_selftest_evict_tags[5] != u8(0) {
+                ok = false
+            }
+            if blkfs_cache_writeback_aged(t_birth + age_win, age_win, 8) != 2 ||
+               blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(0) ||
+               g_selftest_evict_tags[5] != u8(0xC1) ||
+               g_selftest_evict_tags[6] != u8(0xC2) ||
+               blkfs_cache_bg_flushes() < bg0 + u64(2) {
+                ok = false
+            }
+
+            // High-Watermark dirty throttling (96 dirty lines -> auto-balanced down to <= 64 via coalesced DMA)
+            blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_F32)
+            bg1 := blkfs_cache_bg_flushes()
+            g_selftest_evict_coalesced = u32(0)
+            mem.memset(esp, u8(0xD5), 512)
+            $hw := 0
+            while hw < 96 {
+                if !bfs_write_sec(BLKFS_SLOT_TEST_F32, u64(100 + hw), esp) { ok = false }
+                hw += 1
+            }
+            rem_dirty := blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32)
+            if rem_dirty > BLKFS_BCACHE_WB_LOW_WM ||
+               blkfs_cache_bg_flushes() < bg1 + u64(32) ||
+               g_selftest_evict_coalesced < u32(4) {
+                ok = false
+            }
+            _ := blkfs_cache_sync_slot(BLKFS_SLOT_TEST_F32)
+            if blkfs_cache_slot_dirty_lines(BLKFS_SLOT_TEST_F32) != u32(0) { ok = false }
+        }
+        blkfs_cache_invalidate_slot(BLKFS_SLOT_TEST_F32)
+    }
+
+    if !was_bcache_ready {
+        blkfs_bcache_release(saved_hits, saved_misses, saved_wbs, saved_bg)
+    }
+
+    vfs_restore_fat32_mount(saved_f32)
+    vfs_restore_ext2_mount(saved_e2)
+    << ok
+}
+
+static $g_selftest_evict_tags [8]u8
+static $g_selftest_evict_calls u32
+static $g_selftest_evict_coalesced u32
+
+fn selftest_wb_evict_slot(lba u64) int {
+    if lba == u64(0) { << 0 }
+    if lba == u64(1024) { << 1 }
+    if lba == u64(2048) { << 2 }
+    if lba == u64(3072) { << 3 }
+    if lba == u64(4096) { << 4 }
+    if lba == u64(1) { << 5 }
+    if lba == u64(2) { << 6 }
+    << 7
+}
+
+fn selftest_wb_evict_read(dev_id u32, lba u64, count int, dst *raw u8) int {
+    _ := dev_id
+    if count <= 0 || (dst as usize) == usize(0) { << 0 }
+    unsafe {
+        $s := 0
+        while s < count {
+            idx := selftest_wb_evict_slot(lba + u64(s))
+            mem.memset(((dst as usize) + usize(s * 512)) as *raw u8, g_selftest_evict_tags[idx], 512)
+            s += 1
+        }
+    }
+    << 1
+}
+
+fn selftest_wb_evict_write(dev_id u32, lba u64, count int, src *raw u8) int {
+    _ := dev_id
+    if count <= 0 || (src as usize) == usize(0) { << 0 }
+    unsafe {
+        g_selftest_evict_calls += u32(1)
+        if count >= 2 {
+            g_selftest_evict_coalesced += u32(1)
+        }
+        $s := 0
+        while s < count {
+            idx := selftest_wb_evict_slot(lba + u64(s))
+            g_selftest_evict_tags[idx] = *(((src as usize) + usize(s * 512)) as *raw u8)
+            s += 1
+        }
+    }
+    << 1
+}
