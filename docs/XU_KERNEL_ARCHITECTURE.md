@@ -307,3 +307,13 @@ xuos/
 2. **全平台零字面量核验体系（`scripts/audit_verify_literals.py` & `scripts/verify_helpers.py`）**：
    - 将原 `verify_qemu.py` 的断言工具统一抽离至 `scripts/verify_helpers.py`（`must_match_regex`、`must_parse_int`、`must_parse_hex`、`parse_kv_tokens`、`must_pass`、`must_parse_kv`）。
    - 将 `scripts/audit_verify_literals.py` 扩展覆盖全部 6 个 `scripts/verify_*.py` 脚本（`verify_qemu.py`、`verify_release.py`、`verify_arm64.py`、`verify_arm64_release.py`、`verify_embedded.py`、`verify_esp32p4.py`），并将 `verify_release.py`、`verify_arm64_release.py`、`verify_embedded.py`、`verify_arm64.py` 与 `verify_esp32p4.py`（新增 `verify_esp32p4_serial_log()`）全部迁移为结构化/正则/数值计算核验，`--max-literal-hits 0` 达成 0 处字面量断言与 322 项结构化核验。
+
+## 19. 三端形态 2D 编译 Profile 矩阵与平台单仓解耦（P10.1）
+
+1. **2D 编译期 Profile 矩阵（`Profile × BuildMode`）**：
+   - `@xuos/kconfig` 新增三个互斥编译期 Profile：`kconfig/profile_desktop.xu`（`$!cfg(profile_mobile) $!cfg(profile_embedded)`，默认桌面工作站）、`kconfig/profile_mobile.xu`（`$cfg(profile_mobile) $!cfg(profile_embedded)`，开启 Jetsam 与严格应用容器、关闭外源兼容桥接）与 `kconfig/profile_embedded.xu`（`$cfg(profile_embedded) $!cfg(profile_mobile)`），与 `diag_on.xu` / `diag_off.xu`（`$!cfg(release)` / `$cfg(release)`）正交组合。
+   - **ARM64 Mobile 编译裁剪与运行时拒绝（`arm64-mobile-release`）**：为 `arch/arm64/proc/guest_arm64.xu` 添加 `$!cfg(profile_mobile)`，并以 `$cfg(profile_mobile)` 桩模块 `arch/arm64/proc/guest_stub_arm64.xu` 在手机构建中编译期剥离 Linux/macOS/Windows 异构运行引擎；`Makefile` 新增 `arm64-mobile-release`、`verify-arm64-mobile`（`scripts/verify_arm64_mobile.py`）；`xucore/xucore_sys.xu` 改为通过 `kconfig.OS_PROFILE_ID` 严格校验 `.xapp` `surfaces` 掩码，由 `scripts/check_layering.py` 强制 2D tag 约束。
+   - **ESP32-P4 / QEMU32 嵌入式锁定**：`check-esp32p4`、`build/esp32p4/kernel_raw.o`、`build/qemu32/{rv32,thumb}.elf` 与 `verify_esp32p4.py` 统一传入 `--cfg=profile_embedded`，`arch/qemu32/main.xu` 与 `arch/esp32p4/diag/diag_stub_p4.xu` 校验 `kconfig.OS_PROFILE_ID == xkernel.SURFACE_PROFILE_EMBEDDED`。
+2. **多形态 `.xapp` 清单扩展与平台单仓自包含边界（`WITH_HORIZON ?= 0`）**：
+   - `xkernel/xapp.xu` 为 `XappManifest` 新增 `bg_policy`（`XAPP_BG_{NONE,AUDIO,LOCATION,UNRESTRICTED}`，未知值 fail-closed）、`min_ram_kib` 与 `mem_budget_kib`，`xucore_parse_xapp_bundle()` 校验硬件物理 RAM 满足 `min_ram_kib`。
+   - **单仓/分仓单向依赖边界**：`Makefile`、`scripts/verify_qemu.py`、`scripts/verify_arm64.py`、`shell/user_selftest.xu` 与 `arch/arm64/shell/diag_arm64.xu` 默认以 `WITH_HORIZON=0` 实现平台单仓 100% 自包含构建与测试（缺失外部 `/apps/XuBrowser.xapp` 时输出 `[XUBROWSER] external=absent SKIP` 并校验内置 6/7 个 GUI `.xapp`），传入 `WITH_HORIZON=1` 可按需装配外部 `../horizon` 发行版浏览器。

@@ -47,6 +47,13 @@ XEX_FILES = [
 ]
 
 
+def active_xex_files() -> list[Path]:
+    with_horizon = os.environ.get("WITH_HORIZON", "0") == "1"
+    if with_horizon:
+        return list(XEX_FILES)
+    return [p for p in XEX_FILES if p.name != "xubrowser_arm64.xex"]
+
+
 class PipeEchoWorker:
     """Named-FIFO loopback TCP echo worker for QEMU user-net `guestfwd=tcp:10.0.2.100:8080..8083`."""
 
@@ -618,9 +625,12 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         must_match_regex(out, r"XUOS-ARM64\s+VIRTIO-NET:\s+PASS", "arm64_net")
         must_match_regex(out, r"XUOS-ARM64\s+XUNATIVE\.XAPP:\s+PASS", "arm64_xunative")
         must_match_regex(out, r"XUOS-ARM64\s+XUHOSTED\.XAPP:\s+PASS", "arm64_xuhosted")
+        want_gui = 8 if os.environ.get("WITH_HORIZON", "0") == "1" else 7
+        if not want_gui == 8:
+            must_parse_kv(out, "XUBROWSER", "arm64_xubrowser_skip", eq={"external": "absent"})
         m_gui = must_match_regex(out, r"XUOS-ARM64\s+GUI-XAPPS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_gui_xapps")
-        if int(m_gui.group(1)) != 8 or int(m_gui.group(2)) != 8:
-            raise AssertionError(f"[arm64_gui_xapps] Expected 8/8 GUI apps, got {m_gui.groups()}")
+        if int(m_gui.group(1)) != want_gui or int(m_gui.group(2)) != want_gui:
+            raise AssertionError(f"[arm64_gui_xapps] Expected {want_gui}/{want_gui} GUI apps, got {m_gui.groups()}")
         must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 
         # Verify on-disk persistence written into VirtIO-Blk XuFS during run
@@ -794,7 +804,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
 
 def main() -> int:
     all_ok = True
-    for xex_path in XEX_FILES:
+    for xex_path in active_xex_files():
         ok, info = verify_xex_binary(xex_path)
         print(f"XEX {xex_path.name}: {'PASS' if ok else 'FAIL'} ({info})")
         if not ok:

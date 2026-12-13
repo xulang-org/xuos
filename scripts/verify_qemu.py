@@ -213,6 +213,7 @@ class QemuSession:
 
 
 def main() -> int:
+    with_horizon = os.environ.get("WITH_HORIZON", "0") == "1"
     root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     build_dir = os.path.join(root_dir, "build")
     kernel = os.path.join(build_dir, "os.elf")
@@ -257,7 +258,7 @@ def main() -> int:
     mkdisk = os.path.join(root_dir, "scripts", "mkdisk.py")
     mkfat32 = os.path.join(root_dir, "scripts", "mkfat32.py")
     mkext2 = os.path.join(root_dir, "scripts", "mkext2.py")
-    for p in (
+    req_paths = [
         kernel,
         hello_elf,
         fault_elf,
@@ -269,7 +270,6 @@ def main() -> int:
         proccap_elf,
         xucore_native_xex,
         xuos_hosted_xex,
-        xubrowser_xex,
         xuscope_xex,
         xuforge_xex,
         xuprompt_xex,
@@ -279,7 +279,6 @@ def main() -> int:
         xudesktop_xex,
         xunative_manifest,
         xuhosted_manifest,
-        xubrowser_manifest,
         xuscope_manifest,
         xuforge_manifest,
         xuprompt_manifest,
@@ -296,7 +295,10 @@ def main() -> int:
         mono_ttf,
         cjk_ttf,
         icons_ttf,
-    ):
+    ]
+    if with_horizon:
+        req_paths.extend([xubrowser_xex, xubrowser_manifest])
+    for p in req_paths:
         if not os.path.exists(p):
             print(f"Required build artifact not found: {p}", file=sys.stderr)
             return 1
@@ -305,51 +307,55 @@ def main() -> int:
         disk = os.path.join(tmp_rt, "disk.img")
         nvme_img = os.path.join(tmp_rt, "nvme.img")
         sata_img = os.path.join(tmp_rt, "sata.img")
-        subprocess.check_call(
-            [
-                sys.executable,
-                mkdisk,
-                disk,
-                f"/bin/hello.elf={hello_elf}",
-                f"/bin/fault.elf={fault_elf}",
-                f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
-                f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
-                f"/bin/drvhost_c.elf={drvhost_c_elf}",
-                f"/bin/virtio_rng_drv.elf={virtio_rng_drv_elf}",
-                f"/bin/xucore_native.elf={xucore_native_elf}",
-                f"/bin/proccap.elf={proccap_elf}",
-                f"/bin/xucore_native.xex={xucore_native_xex}",
-                f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
-                f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
-                f"/apps/XuHosted.xapp/manifest.xun={xuhosted_manifest}",
-                f"/apps/XuHosted.xapp/bin/main-x64.xex={xuos_hosted_xex}",
-                f"/apps/XuBrowser.xapp/manifest.xun={xubrowser_manifest}",
-                f"/apps/XuBrowser.xapp/bin/main-x64.xex={xubrowser_xex}",
-                f"/apps/XuScope.xapp/manifest.xun={xuscope_manifest}",
-                f"/apps/XuScope.xapp/bin/main-x64.xex={xuscope_xex}",
-                f"/apps/XuForge.xapp/manifest.xun={xuforge_manifest}",
-                f"/apps/XuForge.xapp/bin/main-x64.xex={xuforge_xex}",
-                f"/apps/XuPrompt.xapp/manifest.xun={xuprompt_manifest}",
-                f"/apps/XuPrompt.xapp/bin/main-x64.xex={xuprompt_xex}",
-                f"/apps/XuFolio.xapp/manifest.xun={xufolio_manifest}",
-                f"/apps/XuFolio.xapp/bin/main-x64.xex={xufolio_xex}",
-                f"/apps/XuAtelier.xapp/manifest.xun={xuatelier_manifest}",
-                f"/apps/XuAtelier.xapp/bin/main-x64.xex={xuatelier_xex}",
-                f"/apps/XuHallmark.xapp/manifest.xun={xuhallmark_manifest}",
-                f"/apps/XuHallmark.xapp/bin/main-x64.xex={xuhallmark_xex}",
-                f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
-                f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
-                f"/bin/linux_app={linux_app}",
-                f"/bin/macos_app={macos_app}",
-                f"/bin/windows_app.exe={windows_app}",
-                f"/bin/desktop_linux={desktop_linux}",
-                f"/bin/desktop_macos={desktop_macos}",
-                f"/etc/font.ttf={font_ttf}",
-                f"/etc/mono.ttf={mono_ttf}",
-                f"/etc/cjk.ttf={cjk_ttf}",
-                f"/etc/icons.ttf={icons_ttf}",
-            ]
-        )
+        disk_args = [
+            sys.executable,
+            mkdisk,
+            disk,
+            f"/bin/hello.elf={hello_elf}",
+            f"/bin/fault.elf={fault_elf}",
+            f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
+            f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
+            f"/bin/drvhost_c.elf={drvhost_c_elf}",
+            f"/bin/virtio_rng_drv.elf={virtio_rng_drv_elf}",
+            f"/bin/xucore_native.elf={xucore_native_elf}",
+            f"/bin/proccap.elf={proccap_elf}",
+            f"/bin/xucore_native.xex={xucore_native_xex}",
+            f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
+            f"/apps/XuNative.xapp/bin/main-x64.xex={xucore_native_xex}",
+            f"/apps/XuHosted.xapp/manifest.xun={xuhosted_manifest}",
+            f"/apps/XuHosted.xapp/bin/main-x64.xex={xuos_hosted_xex}",
+            f"/apps/XuScope.xapp/manifest.xun={xuscope_manifest}",
+            f"/apps/XuScope.xapp/bin/main-x64.xex={xuscope_xex}",
+            f"/apps/XuForge.xapp/manifest.xun={xuforge_manifest}",
+            f"/apps/XuForge.xapp/bin/main-x64.xex={xuforge_xex}",
+            f"/apps/XuPrompt.xapp/manifest.xun={xuprompt_manifest}",
+            f"/apps/XuPrompt.xapp/bin/main-x64.xex={xuprompt_xex}",
+            f"/apps/XuFolio.xapp/manifest.xun={xufolio_manifest}",
+            f"/apps/XuFolio.xapp/bin/main-x64.xex={xufolio_xex}",
+            f"/apps/XuAtelier.xapp/manifest.xun={xuatelier_manifest}",
+            f"/apps/XuAtelier.xapp/bin/main-x64.xex={xuatelier_xex}",
+            f"/apps/XuHallmark.xapp/manifest.xun={xuhallmark_manifest}",
+            f"/apps/XuHallmark.xapp/bin/main-x64.xex={xuhallmark_xex}",
+            f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
+            f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
+            f"/bin/linux_app={linux_app}",
+            f"/bin/macos_app={macos_app}",
+            f"/bin/windows_app.exe={windows_app}",
+            f"/bin/desktop_linux={desktop_linux}",
+            f"/bin/desktop_macos={desktop_macos}",
+            f"/etc/font.ttf={font_ttf}",
+            f"/etc/mono.ttf={mono_ttf}",
+            f"/etc/cjk.ttf={cjk_ttf}",
+            f"/etc/icons.ttf={icons_ttf}",
+        ]
+        if with_horizon:
+            disk_args.extend(
+                [
+                    f"/apps/XuBrowser.xapp/manifest.xun={xubrowser_manifest}",
+                    f"/apps/XuBrowser.xapp/bin/main-x64.xex={xubrowser_xex}",
+                ]
+            )
+        subprocess.check_call(disk_args)
         subprocess.check_call([sys.executable, mkfat32, nvme_img])
         subprocess.check_call([sys.executable, mkext2, sata_img])
 
@@ -625,7 +631,12 @@ def main() -> int:
                 raise AssertionError(f"[uitest] Expected [UI-DESKTOP] ABIs ['xuos', 'linux', 'macos'], got {ui_abis}:\n{out_ui}")
             if not re.search(r"\[UI-DESKTOP\] ABI=xuos xdf_bytes=\d+ h1=\d+ h2=\d+ zcfb=1 ninp=1 nspawn=1 nloc=1 npwr=1 nxlist=1 nnet=1 ntel=1 OK", out_ui):
                 raise AssertionError(f"[uitest] Missing xuos desktop capability vector:\n{out_ui}")
-            for ui_tag in ("XUBROWSER", "XUSCOPE", "XUFORGE", "XUPROMPT", "XUFOLIO", "XUATELIER", "XUHALLMARK"):
+            ui_tags = ["XUSCOPE", "XUFORGE", "XUPROMPT", "XUFOLIO", "XUATELIER", "XUHALLMARK"]
+            if with_horizon:
+                ui_tags.insert(0, "XUBROWSER")
+            else:
+                must_parse_kv(out_ui, "XUBROWSER", "uitest:XUBROWSER", eq={"external": "absent"})
+            for ui_tag in ui_tags:
                 expected_eq = {"ABI": "xuos"}
                 expected_ints = {"zcfb": 1, "ninp": 1, "nloc": 1, "npwr": 1, "nnet": 1, "ntel": 1, "nipc": 1}
                 if ui_tag in ("XUBROWSER", "XUSCOPE", "XUFOLIO", "XUATELIER", "XUHALLMARK"):

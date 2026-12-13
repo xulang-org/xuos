@@ -53,6 +53,7 @@ def compile_xu_esp32p4_objects() -> None:
         "--profile=freestanding",
         "--target",
         "esp32p4",
+        "--cfg=profile_embedded",
         "--allow-int64-pairs",
         "--emit-obj",
         "-o",
