@@ -1474,3 +1474,177 @@ pub fn svc_self_test() bool {
     }
     << ok
 }
+
+pub fn fence_and_display_master_self_test() bool {
+    free0 := hal_free_frames()
+    p0 := proc_active_count()
+    ht0 := handle_table_active_count()
+    ch0 := chan_active_pairs()
+    ws0 := waitset_active_count()
+    f0 := fence_active_count()
+    $saved_disp := XuDisplayInfo{
+        master_pid: u32(0), master_ht: u32(0), width: u32(0), height: u32(0),
+        pitch: u32(0), backend: u32(0), presents: u64(0), dirty_rows: u64(0), scanout_hash: u64(0)
+    }
+    unsafe {
+        _ := display_master_query(($&saved_disp) as *raw XuDisplayInfo)
+    }
+    $ok := saved_disp.master_ht == u32(0) && saved_disp.master_pid == u32(0)
+
+    if true {
+        $ht := handle_table_create()
+        $ws := waitset_create()
+        if !ht.is_valid() || !ws.is_valid() {
+            ok = false
+        } else {
+            ht_ref := ht.as_ref()
+            ws_ref := ws.as_ref()
+
+            // 1. OBJ_FENCE monotonic rights attenuation & WaitSet wakeup
+            $fid := u32(0)
+            unsafe {
+                if fence_create_raw(u32(0), u32(ht_ref.id), u64(10), ($&fid) as *raw u32) != KERR_OK {
+                    ok = false
+                }
+            }
+            h_rw := ht_ref.insert(OBJ_FENCE, fid, RIGHT_ALL)
+            h_ro := ht_ref.dup_with_rights(h_rw, RIGHT_READ | RIGHT_WAIT | RIGHT_TRANSFER)
+            if h_rw <= 0 || h_ro <= 0 {
+                if h_rw <= 0 && fid != u32(0) { fence_release_id(fid) }
+                ok = false
+            } else {
+                $bad_id := u32(0)
+                $ro_id := u32(0)
+                unsafe {
+                    if ht_ref.resolve(h_ro, OBJ_FENCE, RIGHT_WRITE, ($&bad_id) as *raw u32) != KERR_ACCESS_DENIED {
+                        ok = false
+                    }
+                    if ht_ref.resolve(h_ro, OBJ_FENCE, RIGHT_WAIT, ($&ro_id) as *raw u32) != KERR_OK || ro_id != fid {
+                        ok = false
+                    }
+                }
+                if ws_ref.bind_fence(ro_id, SIG_FENCE_SIGNALED, u64(0xF1)) != KERR_OK {
+                    ok = false
+                }
+                $evs := [4]WaitEvent{}
+                unsafe {
+                    if ws_ref.poll(($&evs[0]) as *raw WaitEvent, 4) != 0 {
+                        ok = false
+                    }
+                }
+                if fence_signal_raw(fid, u64(42), i32(0)) != KERR_OK {
+                    ok = false
+                }
+                if fence_signal_raw(fid, u64(43), i32(0)) != KERR_ALREADY_EXISTS {
+                    ok = false
+                }
+                unsafe {
+                    n_ev := ws_ref.poll(($&evs[0]) as *raw WaitEvent, 4)
+                    if n_ev != 1 || evs[0].key != u64(0xF1) || (evs[0].signals & SIG_FENCE_SIGNALED) == u32(0) {
+                        ok = false
+                    }
+                }
+                $fi := XuFenceInfo{
+                    state: FENCE_UNSIGNALED, pad0: u8(0), pad1: u16(0),
+                    error_code: i32(0), seq: u64(0), signaled_tick: u64(0), owner_pid: u32(0), pad2: u32(0)
+                }
+                unsafe {
+                    if fence_query_raw(fid, ($&fi) as *raw XuFenceInfo) != KERR_OK ||
+                       fi.state != FENCE_SIGNALED || fi.seq != u64(42) || fi.error_code != i32(0) {
+                        ok = false
+                    }
+                }
+                _ := ws_ref.unbind_fence(ro_id)
+            }
+
+            // 2. Crash auto-abort on proc_mark_exited
+            $cpid := u32(0)
+            cname := "fnc_cli"
+            $cb := [8]u8{}
+            for i in 0:cname.len { cb[i] = u8(cname[i] & 255) }
+            unsafe {
+                if proc_spawn(u32(0), PERSONALITY_XUCORE, ($&cb[0]) as *raw u8, cname.len, ($&cpid) as *raw u32) != KERR_OK {
+                    ok = false
+                }
+            }
+            if cpid != u32(0) {
+                $cfid := u32(0)
+                unsafe {
+                    if fence_create_raw(cpid, u32(0), u64(99), ($&cfid) as *raw u32) != KERR_OK {
+                        ok = false
+                    }
+                }
+                if cfid != u32(0) {
+                    if ws_ref.bind_fence(cfid, SIG_FENCE_SIGNALED, u64(0xF2)) != KERR_OK {
+                        ok = false
+                    }
+                    if proc_mark_exited(cpid, i64(-9)) != KERR_OK {
+                        ok = false
+                    }
+                    $cevs := [4]WaitEvent{}
+                    unsafe {
+                        cn := ws_ref.poll(($&cevs[0]) as *raw WaitEvent, 4)
+                        if cn != 1 || cevs[0].key != u64(0xF2) || (cevs[0].signals & SIG_FENCE_SIGNALED) == u32(0) {
+                            ok = false
+                        }
+                    }
+                    $cfi := XuFenceInfo{
+                        state: FENCE_UNSIGNALED, pad0: u8(0), pad1: u16(0),
+                        error_code: i32(0), seq: u64(0), signaled_tick: u64(0), owner_pid: u32(0), pad2: u32(0)
+                    }
+                    unsafe {
+                        if fence_query_raw(cfid, ($&cfi) as *raw XuFenceInfo) != KERR_OK ||
+                           cfi.state != FENCE_ABORTED || cfi.error_code != i32(KERR_PEER_CLOSED) {
+                            ok = false
+                        }
+                    }
+                    _ := ws_ref.unbind_fence(cfid)
+                    fence_release_id(cfid)
+                }
+                _ := proc_reap(cpid, 0 as *raw i64)
+            }
+        }
+    }
+
+    // 3. Exclusive Display Master acquire, conflict, telemetry, and release
+    display_master_configure(u32(1280), u32(800), u32(5120), DISP_BACKEND_LFB_VBE)
+    if display_master_acquire(u32(101), u32(7)) != KERR_OK {
+        ok = false
+    }
+    if display_master_acquire(u32(101), u32(7)) != KERR_OK {
+        ok = false
+    }
+    if display_master_acquire(u32(102), u32(8)) != KERR_ALREADY_EXISTS {
+        ok = false
+    }
+    if !display_master_allows_ht(u32(7)) || display_master_allows_ht(u32(8)) {
+        ok = false
+    }
+    display_master_note_present(10, 50, u64(0x1234))
+    $dinfo := XuDisplayInfo{
+        master_pid: u32(0), master_ht: u32(0), width: u32(0), height: u32(0),
+        pitch: u32(0), backend: u32(0), presents: u64(0), dirty_rows: u64(0), scanout_hash: u64(0)
+    }
+    unsafe {
+        if display_master_query(($&dinfo) as *raw XuDisplayInfo) != KERR_OK ||
+           dinfo.master_pid != u32(101) || dinfo.master_ht != u32(7) ||
+           dinfo.presents != u64(1) || dinfo.dirty_rows != u64(40) || dinfo.scanout_hash != u64(0x1234) {
+            ok = false
+        }
+    }
+    if display_master_release(u32(102), u32(8)) != KERR_ACCESS_DENIED {
+        ok = false
+    }
+    display_master_release_by_ht(u32(7))
+    if display_master_ht() != u32(0) || !display_master_allows_ht(u32(8)) {
+        ok = false
+    }
+    display_master_configure(saved_disp.width, saved_disp.height, saved_disp.pitch, saved_disp.backend)
+
+    if hal_free_frames() != free0 || proc_active_count() != p0 ||
+       handle_table_active_count() != ht0 || chan_active_pairs() != ch0 ||
+       waitset_active_count() != ws0 || fence_active_count() != f0 {
+        ok = false
+    }
+    << ok
+}
