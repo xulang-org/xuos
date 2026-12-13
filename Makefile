@@ -59,7 +59,11 @@ XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_X64_PKG_SRCS) $(KERNEL_SHELL_
 XU_RELEASE_SRCS    := $(KERNEL_RELEASE_SRCS) $(KERNEL_X64_PKG_SRCS) $(KERNEL_SHELL_STUB_SRCS) $(KERNEL_SHARED_STACK_SRCS) $(KERNEL_CORE_PKG_SRCS)
 SYS_PKG_SRCS := $(wildcard sys/*.xu)
 XDF_PKG_SRCS := $(wildcard xdf/*.xu)
-DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
+COMPOSITOR_PKG_SRCS := $(wildcard compositor/*.xu)
+DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+DISPLAYD_SRCS := services/displayd/main.xu services/displayd/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+MOBILE_SHELL_SRCS := shells/mobile/main.xu shells/mobile/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+EMBEDDED_HMI_SRCS := shells/embedded/main.xu shells/embedded/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 WITH_HORIZON ?= 0
 HORIZON_ROOT ?= $(abspath ../horizon)
 BROWSER_DIR := $(HORIZON_ROOT)
@@ -222,6 +226,15 @@ build/xuatelier.xex: $(ATELIER_SRCS) | build
 build/xuhallmark.xex: $(HALLMARK_SRCS) | build
 	$(XU) build --target=xuos-x64 apps/hallmark -o build/xuhallmark.xex
 
+build/xudisplayd.xex: $(DISPLAYD_SRCS) | build
+	$(XU) build --target=xuos-x64 services/displayd -o build/xudisplayd.xex
+
+build/xumobile.xex: $(MOBILE_SHELL_SRCS) | build
+	$(XU) build --target=xuos-x64 shells/mobile -o build/xumobile.xex
+
+build/xuembedded.xex: $(EMBEDDED_HMI_SRCS) | build
+	$(XU) build --target=xuos-x64 shells/embedded -o build/xuembedded.xex
+
 build/boot.o: arch/x86_64/boot.S | build
 	$(CROSS_AS) --64 arch/x86_64/boot.S -o build/boot.o
 
@@ -240,7 +253,7 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex build/xudisplayd.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -270,6 +283,12 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuHallmark.xapp/bin/main-x64.xex=build/xuhallmark.xex \
 		/apps/XuDesktop.xapp/manifest.xun=apps/desktop/manifest.xun \
 		/apps/XuDesktop.xapp/bin/main-x64.xex=build/xudesktop.xex \
+		/apps/XuDisplayD.xapp/manifest.xun=services/displayd/manifest.xun \
+		/apps/XuDisplayD.xapp/bin/main-x64.xex=build/xudisplayd.xex \
+		/apps/XuMobile.xapp/manifest.xun=shells/mobile/manifest.xun \
+		/apps/XuMobile.xapp/bin/main-x64.xex=build/xumobile.xex \
+		/apps/XuEmbedded.xapp/manifest.xun=shells/embedded/manifest.xun \
+		/apps/XuEmbedded.xapp/bin/main-x64.xex=build/xuembedded.xex \
 		/bin/linux_app=build/linux_app \
 		/bin/macos_app=build/macos_app \
 		/bin/windows_app.exe=build/windows_app.exe \
@@ -310,6 +329,11 @@ endif
 	$(XU) check --target=xuos-x64 apps/folio
 	$(XU) check --target=xuos-x64 apps/atelier
 	$(XU) check --target=xuos-x64 apps/hallmark
+	$(XU) check --lib compositor/protocol.xu compositor/layout.xu compositor/displayd_host.xu
+	$(XU) check --lib --target=xuos-x64 compositor/protocol.xu compositor/layout.xu compositor/displayd_xuos.xu
+	$(XU) check --target=xuos-x64 services/displayd
+	$(XU) check --target=xuos-x64 shells/mobile
+	$(XU) check --target=xuos-x64 shells/embedded
 	$(XU) check --target=x64-none --cfg=release $(KERNEL_RELEASE_SRCS)
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
@@ -555,6 +579,15 @@ build/arm64/xuatelier_arm64.xex: $(ATELIER_SRCS) $(wildcard $(XU)) | build/arm64
 build/arm64/xuhallmark_arm64.xex: $(HALLMARK_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 apps/hallmark -o $@
 
+build/arm64/xudisplayd_arm64.xex: $(DISPLAYD_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 services/displayd -o $@
+
+build/arm64/xumobile_arm64.xex: $(MOBILE_SHELL_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 shells/mobile -o $@
+
+build/arm64/xuembedded_arm64.xex: $(EMBEDDED_HMI_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 shells/embedded -o $@
+
 build/arm64/linux_arm64_app: userprog/guest_cli.xu $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=linux-arm64 userprog/guest_cli.xu -o $@
 
@@ -566,9 +599,9 @@ build/arm64/windows_arm64_app.exe: userprog/guest_cli.xu $(wildcard $(XU)) | bui
 
 ARM64_GUEST_BINS := build/arm64/linux_arm64_app build/arm64/macos_arm64_app build/arm64/windows_arm64_app.exe
 
-ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex
+ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex build/arm64/xudisplayd_arm64.xex build/arm64/xumobile_arm64.xex build/arm64/xuembedded_arm64.xex
 
-build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
 	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
 		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
 		/bin/linux_arm64_app=build/arm64/linux_arm64_app \
@@ -593,6 +626,12 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest
 		/apps/XuHallmark.xapp/bin/main-arm64.xex=build/arm64/xuhallmark_arm64.xex \
 		/apps/XuDesktop.xapp/manifest.xun=apps/desktop/manifest.xun \
 		/apps/XuDesktop.xapp/bin/main-arm64.xex=build/arm64/xudesktop_arm64.xex \
+		/apps/XuDisplayD.xapp/manifest.xun=services/displayd/manifest.xun \
+		/apps/XuDisplayD.xapp/bin/main-arm64.xex=build/arm64/xudisplayd_arm64.xex \
+		/apps/XuMobile.xapp/manifest.xun=shells/mobile/manifest.xun \
+		/apps/XuMobile.xapp/bin/main-arm64.xex=build/arm64/xumobile_arm64.xex \
+		/apps/XuEmbedded.xapp/manifest.xun=shells/embedded/manifest.xun \
+		/apps/XuEmbedded.xapp/bin/main-arm64.xex=build/arm64/xuembedded_arm64.xex \
 		/etc/font.ttf=assets/font.ttf \
 		/etc/mono.ttf=assets/mono.ttf \
 		/etc/cjk.ttf=assets/cjk.ttf \
@@ -648,6 +687,10 @@ endif
 	$(XU) check --target=xuos-arm64 apps/folio
 	$(XU) check --target=xuos-arm64 apps/atelier
 	$(XU) check --target=xuos-arm64 apps/hallmark
+	$(XU) check --lib --target=xuos-arm64 compositor/protocol.xu compositor/layout.xu compositor/displayd_xuos.xu
+	$(XU) check --target=xuos-arm64 services/displayd
+	$(XU) check --target=xuos-arm64 shells/mobile
+	$(XU) check --target=xuos-arm64 shells/embedded
 
 qemu-arm64: build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img
 	$(QEMU_AARCH64) $(ARM64_ACCEL) -M virt -global virtio-mmio.force-legacy=false -m 512M -smp 2 -kernel build/arm64/arm64.img -append shell -drive file=build/arm64/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=hd1 -device virtio-blk-device,drive=hd1 -drive file=build/sata.img,if=none,format=raw,id=hd2 -device virtio-blk-device,drive=hd2 -device virtio-rng-device -netdev user,id=n0 -device virtio-net-device,netdev=n0 -serial stdio -display none -monitor none -no-reboot
