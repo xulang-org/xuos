@@ -328,3 +328,16 @@ xuos/
    - **`shells/mobile/`（`/apps/XuMobile.xapp`）**：仅限手机端（`surfaces = ["mobile"]`），实现竖屏 `1080×2322` 安全工作区与 IME 抬起裁剪（`1080×1680`）、底边上滑回主页/顶栏下滑通知手势及 Q8.8 动量衰减、双窗格分屏 + 右下角磁吸画中画、锁屏 OTP 通知脱敏与双帧三缓冲呈现（`[MOBILE-SHELL]`）。
    - **`shells/embedded/`（`/apps/XuEmbedded.xapp`）**：面向微控制器与面板（`surfaces = ["embedded", "mobile", "desktop"]`），验证 `32` 行条带 DMA 扫描（`60 KiB` SRAM）、旋钮环形焦点环绕与模态报警焦点陷阱（`[EMBEDDED-HMI]`）。
    - **`apps/desktop/main.xu`**：原生接入 `#xuos/compositor` 输出 `[DESKTOP-COMP]`；**内核与对称隔离**：`proc/user_vfs_mm.xu` 与 `arch/arm64/proc/vfs_arm64.xu` 在无硬件帧缓冲时返回 `"headless\n"` telemetry 模式；`scripts/check_layering.py` 新增用户态跨壳层与防返核门禁（`shell_leaks=0`），`scripts/check_versions.py` 扩展校验全部 10 份 `apps|services|shells/*/xu.xun`；桌面 `uitest` 与 ARM64 实测 `[PROFILE-ISO] desktop_deny_mobile=OK`，手机 `arm64-mobile-release` 实测拒绝 `XuDesktop.xapp` 与外源 ELF 并完整跑通 `XuMobile.xapp` / `XuDisplayD.xapp` / `XuEmbedded.xapp`。
+
+## 21. 三端差异化用户态系统守护进程（`#xuos/sysd`、`herald`、`lifecycled`、`powerd`、`portald`，P10.3）
+
+1. **最小化内核原语与 `#xuos/sys` 能力底座**：
+   - 策略与调度规则不上收外核污染内核主路径：仅在 `proc/user_vfs_mm.xu` 与 `arch/arm64/proc/vfs_arm64.xu` 新增 `kind == 7` 只读画像/内存遥测（`profile`/`free_kib`/`total_kib`/`tasks`/`fb`），在 `xucore/xucore_vfs.xu` 的 `xucore_list_xapps()` 末尾追加 `bg_policy`、`mem_budget_kib`、`surface_mask` 3 列，并在 `arch/arm64/proc/proc_arm64.xu` 补齐 `XU_SYS_VNODE_OPEN` 惰性初始化。
+   - `sys/{abi,xuos}.xu` 公开用户态 `vnode_open`/`vnode_stat`/`vnode_read`/`vnode_write_try`、`handle_dup`/`handle_close` 与 `chan_create`/`chan_send`/`chan_recv`。
+2. **共享纯 Xu 策略与协议包 `#xuos/sysd`（`sysd/`）**：
+   - `sysd/{protocol,policy,runtime_xuos,runtime_host}.xu` 提供 Castagnoli `CRC-32C` 密封的 32 字节 `SysdMsg` 线缆协议、`Herald` DAG 拓扑编排与指数退避重启预算、`LifecycleD` 三端差异化生命周期与 Jetsam 驱逐引擎、`PowerD` Wakelock/热节流 DVFS OPP 策略，以及 `PortalD` 能力衰减仲裁策略；由 `scripts/check_layering.py` 强制禁止内核引用 `#xuos/sysd` 且保持 `services/*` 与 `shells/*` 间零交叉依赖（`shell_leaks=0`）。
+3. **四个独立用户态系统守护进程（`services/{herald,lifecycled,powerd,portald}/`）**：
+   - **`XuHerald.xapp`（`[HERALD]`）**：按运行形态过滤 7 项服务并拓扑排序（桌面/手机启动 `5`、跳过 `2`；嵌入式跨检 `4`/`3`），校验成环拒收、`100/200/400` 退避与预算上限熔断。
+   - **`XuLifecycleD.xapp`（`[LIFECYCLED]`）**：读取实时空闲内存与 `.xapp` 清单，在桌面运行 `advisory` 模式（保留后台、`frozen=0`/`evicted=0`），在手机运行 `freeze_jetsam` 模式（冻结后台并按预算超限优先级逐出回收、绝不误杀 `pinned` 守护进程及 `bg_policy=audio`），并跨检嵌入式 `static_budget`。
+   - **`XuPowerD.xapp`（`[POWERD]`）**：调用 `XU_SYS_POWER_CTRL(0)` 验证电源控制权，实测 Wakelock 持有阻断休眠、释放后桌面进入 `s3`（OPP `3200`/`1800` MHz）、手机进入 `s2idle`（OPP `2400`/`900` MHz），并跨检嵌入式 `wfi_retention`。
+   - **`XuPortalD.xapp`（`[PORTALD]`）**：创建真实 `/tmp/p103_portal.txt` 与内核 `OBJ_VNODE` 读写句柄，按形态裁决授权语义（桌面 `session` / 手机 `once` / 嵌入式 `static`，拒绝未授权及手机后台敏感传感器）；将句柄严格衰减为 `RIGHT_READ | RIGHT_TRANSFER` 并经真实内核 `XuChannel` 原子转移，实测接收端可读、禁写（`-4`）、禁重复制提权与 `/etc/motd` 只读保护且零帧泄漏。

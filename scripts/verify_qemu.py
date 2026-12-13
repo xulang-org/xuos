@@ -236,6 +236,10 @@ def main() -> int:
     xuhallmark_xex = os.path.join(build_dir, "xuhallmark.xex")
     xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
     xudisplayd_xex = os.path.join(build_dir, "xudisplayd.xex")
+    xuherald_xex = os.path.join(build_dir, "xuherald.xex")
+    xulifecycled_xex = os.path.join(build_dir, "xulifecycled.xex")
+    xupowerd_xex = os.path.join(build_dir, "xupowerd.xex")
+    xuportald_xex = os.path.join(build_dir, "xuportald.xex")
     xumobile_xex = os.path.join(build_dir, "xumobile.xex")
     xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
@@ -250,6 +254,10 @@ def main() -> int:
     xuhallmark_manifest = os.path.join(root_dir, "apps", "hallmark", "manifest.xun")
     xudesktop_manifest = os.path.join(root_dir, "apps", "desktop", "manifest.xun")
     xudisplayd_manifest = os.path.join(root_dir, "services", "displayd", "manifest.xun")
+    xuherald_manifest = os.path.join(root_dir, "services", "herald", "manifest.xun")
+    xulifecycled_manifest = os.path.join(root_dir, "services", "lifecycled", "manifest.xun")
+    xupowerd_manifest = os.path.join(root_dir, "services", "powerd", "manifest.xun")
+    xuportald_manifest = os.path.join(root_dir, "services", "portald", "manifest.xun")
     xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
     xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
@@ -284,6 +292,10 @@ def main() -> int:
         xuhallmark_xex,
         xudesktop_xex,
         xudisplayd_xex,
+        xuherald_xex,
+        xulifecycled_xex,
+        xupowerd_xex,
+        xuportald_xex,
         xumobile_xex,
         xuembedded_xex,
         xunative_manifest,
@@ -296,6 +308,10 @@ def main() -> int:
         xuhallmark_manifest,
         xudesktop_manifest,
         xudisplayd_manifest,
+        xuherald_manifest,
+        xulifecycled_manifest,
+        xupowerd_manifest,
+        xuportald_manifest,
         xumobile_manifest,
         xuembedded_manifest,
         linux_app,
@@ -352,6 +368,14 @@ def main() -> int:
             f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
             f"/apps/XuDisplayD.xapp/manifest.xun={xudisplayd_manifest}",
             f"/apps/XuDisplayD.xapp/bin/main-x64.xex={xudisplayd_xex}",
+            f"/apps/XuHerald.xapp/manifest.xun={xuherald_manifest}",
+            f"/apps/XuHerald.xapp/bin/main-x64.xex={xuherald_xex}",
+            f"/apps/XuLifecycleD.xapp/manifest.xun={xulifecycled_manifest}",
+            f"/apps/XuLifecycleD.xapp/bin/main-x64.xex={xulifecycled_xex}",
+            f"/apps/XuPowerD.xapp/manifest.xun={xupowerd_manifest}",
+            f"/apps/XuPowerD.xapp/bin/main-x64.xex={xupowerd_xex}",
+            f"/apps/XuPortalD.xapp/manifest.xun={xuportald_manifest}",
+            f"/apps/XuPortalD.xapp/bin/main-x64.xex={xuportald_xex}",
             f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
             f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
             f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
@@ -433,6 +457,7 @@ def main() -> int:
                 "smpusertest",
                 "proccaptest",
                 "hwdrvtest",
+                "sysdtest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -1067,6 +1092,14 @@ def main() -> int:
 
             out_dtest = sess.send_cmd("drvctl test")
             must_pass(out_dtest, "DRVCTL", "drvctl test")
+
+            out_sysd = sess.send_cmd("sysdtest")
+            must_parse_kv(out_sysd, "HERALD", "sysdtest:herald", eq={"ABI": "xuos", "profile": "desktop", "cycle_reject": "OK", "backoff": "100/200/400", "budget_stop": "OK", "wire": "OK"}, eq_ints={"proto": 1, "started": 5, "skipped": 2})
+            must_parse_kv(out_sysd, "LIFECYCLED", "sysdtest:lifecycled", eq={"ABI": "xuos", "profile": "desktop", "mode": "advisory", "pinned_safe": "OK", "audio_kept": "OK", "emb_static": "OK"}, eq_ints={"frozen": 0, "evicted": 0}, min_ints={"xapps": 10, "free_kib": 1})
+            must_parse_kv(out_sysd, "POWERD", "sysdtest:powerd", eq={"ABI": "xuos", "profile": "desktop", "cap_power": "OK", "wl_block": "OK", "sleep": "s3", "emb_sleep": "wfi_retention"}, eq_ints={"opp_nom": 3200, "opp_therm": 1800})
+            must_parse_kv(out_sysd, "PORTALD", "sysdtest:portald", eq={"ABI": "xuos", "profile": "desktop", "grant": "session", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
+            must_parse_kv(out_sysd, "SYSD", "sysdtest", eq={"daemons": "4/4", "profile": "desktop"}, eq_ints={"leak": 0})
+            must_pass(out_sysd, "SYSD", "sysdtest")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})

@@ -41,6 +41,7 @@ def main() -> int:
         "surfaces_",
         "arm64_sim_fixture_ensure",
         "arm64_run_full_os_selftests",
+        "arm64_run_sysd_suite",
         "xex_arm64_verify_and_exec",
         "embedded_boot_self_test",
         "a64_linux_app_self_test",
@@ -98,10 +99,10 @@ def main() -> int:
         ]
         proc = subprocess.run(
             cmd,
-            input=b"uname\ndrvinfo\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuMobile.xapp\nrun /apps/XuDisplayD.xapp\nrun /apps/XuEmbedded.xapp\nrun /apps/XuNative.xapp\npoweroff\n",
+            input=b"uname\ndrvinfo\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuMobile.xapp\nrun /apps/XuDisplayD.xapp\nrun /apps/XuEmbedded.xapp\nrun /apps/XuNative.xapp\nrun /apps/XuHerald.xapp\nrun /apps/XuLifecycleD.xapp\nrun /apps/XuPowerD.xapp\nrun /apps/XuPortalD.xapp\npoweroff\n",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=30,
+            timeout=45,
         )
         out = proc.stdout.decode("utf-8", errors="replace")
         if proc.returncode != 0:
@@ -161,9 +162,13 @@ def main() -> int:
             min_ints={"strips": 20, "h1": 1, "h2": 1},
         )
         must_parse_int(out, r"run\s+/apps/XuNative\.xapp\s*[\r\n]+exit=(\d+)", "arm64_mobile_native_xapp", eq_val=0)
+        must_parse_kv(out, "HERALD", "arm64_mobile_herald", eq={"ABI": "xuos", "profile": "mobile", "cycle_reject": "OK", "backoff": "100/200/400", "budget_stop": "OK", "wire": "OK"}, eq_ints={"proto": 1, "started": 5, "skipped": 2})
+        must_parse_kv(out, "LIFECYCLED", "arm64_mobile_lifecycled", eq={"ABI": "xuos", "profile": "mobile", "mode": "freeze_jetsam", "pinned_safe": "OK", "audio_kept": "OK", "emb_static": "OK"}, min_ints={"frozen": 1, "evicted": 1, "xapps": 10, "free_kib": 1})
+        must_parse_kv(out, "POWERD", "arm64_mobile_powerd", eq={"ABI": "xuos", "profile": "mobile", "cap_power": "OK", "wl_block": "OK", "sleep": "s2idle", "emb_sleep": "wfi_retention"}, eq_ints={"opp_nom": 2400, "opp_therm": 900})
+        must_parse_kv(out, "PORTALD", "arm64_mobile_portald", eq={"ABI": "xuos", "profile": "mobile", "grant": "once", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
         exits = [int(x) for x in re.findall(r"(?m)^exit=(\d+)\r?$", out)]
-        if len(exits) < 6 or exits[-4:] != [0, 0, 0, 0]:
-            raise AssertionError(f"[arm64_mobile] Expected 0 exit codes for MobileShell/DisplayD/EmbeddedHMI/Native, got {exits}:\n{out}")
+        if len(exits) < 8 or exits[-8:] != [0, 0, 0, 0, 0, 0, 0, 0]:
+            raise AssertionError(f"[arm64_mobile] Expected 0 exit codes for 8 allowed runs, got {exits}:\n{out}")
 
         print("ARM64 MOBILE RELEASE VERIFICATION PASSED")
         return 0

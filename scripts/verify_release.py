@@ -29,6 +29,7 @@ def main() -> int:
     forbidden = (
         "surfaces_",
         "xuv57_self_test",
+        "sysd_self_test",
         "sim_fixture_ensure",
         "harden_umip_pku_self_test",
         "cmd_selftest",

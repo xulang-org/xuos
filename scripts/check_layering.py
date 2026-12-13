@@ -370,7 +370,7 @@ def main() -> int:
     lower_inversions = 0
 
     for path in sorted(glob.glob("**/*.xu", recursive=True)):
-        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "xdf/", "libxudf/", "compositor/", "services/", "shells/")):
+        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "sysd/", "xdf/", "libxudf/", "compositor/", "services/", "shells/")):
             continue
         with open(path, "r", encoding="utf-8") as f:
             txt = f.read()
@@ -576,11 +576,25 @@ def main() -> int:
         if forbidden_p4 in p4_rel_deps:
             errors.append(f"ESP32-P4 release build unexpectedly includes {forbidden_p4}")
 
-    # 5. Enforce userland compositor, displayd, and cross-shell isolation (0 kernel imports, 0 cross-shell leaks)
+    # 5. Enforce userland compositor/sysd, service, and cross-shell isolation (0 kernel imports, 0 cross-shell/service leaks)
     shell_leaks = 0
+    for kpath in sorted(glob.glob("**/*.xu", recursive=True)):
+        if kpath.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "sysd/", "xdf/", "libxudf/", "compositor/", "services/", "shells/")):
+            continue
+        with open(kpath, "r", encoding="utf-8") as kf:
+            _, _, kimps = parse_file_header(kf.read())
+        if "xuos/sysd" in kimps or "xuos/compositor" in kimps:
+            shell_leaks += 1
+            errors.append(f"kernel file {kpath} imported userland package {kimps}")
+
     userland_roots = (
         ("compositor", "xuos/compositor", None),
-        ("services/displayd", None, None),
+        ("sysd", "xuos/sysd", None),
+        ("services/displayd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald"}),
+        ("services/herald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/lifecycled", "services/powerd", "services/portald", "services/displayd"}),
+        ("services/lifecycled", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/powerd", "services/portald", "services/displayd"}),
+        ("services/powerd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/portald", "services/displayd"}),
+        ("services/portald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/displayd"}),
         ("apps/desktop", None, {"shells/mobile", "shells/embedded", "desktop", "mobile", "embedded"}),
         ("shells/mobile", None, {"apps/desktop", "shells/embedded", "desktop", "mobile", "embedded"}),
         ("shells/embedded", None, {"apps/desktop", "shells/mobile", "desktop", "mobile", "embedded"}),
@@ -590,19 +604,19 @@ def main() -> int:
             with open(upath, "r", encoding="utf-8") as uf:
                 upkg, _, uimps = parse_file_header(uf.read())
             if exp_upkg is not None and upkg != exp_upkg:
-                errors.append(f"compositor package mismatch in {upath}: expected @{exp_upkg}, found @{upkg}")
+                errors.append(f"userland package mismatch in {upath}: expected @{exp_upkg}, found @{upkg}")
             for uimp in uimps:
-                if udir == "compositor":
+                if udir in ("compositor", "sysd"):
                     if uimp.startswith("xuos/") and uimp != "xuos/sys":
                         shell_leaks += 1
-                        errors.append(f"compositor {upath} must only import #xuos/sys, found #{uimp}")
+                        errors.append(f"{udir} {upath} must only import #xuos/sys, found #{uimp}")
                 else:
-                    if uimp.startswith("xuos/") and uimp not in ("xuos/sys", "xuos/xdf", "xuos/compositor"):
+                    if uimp.startswith("xuos/") and uimp not in ("xuos/sys", "xuos/xdf", "xuos/compositor", "xuos/sysd"):
                         shell_leaks += 1
                         errors.append(f"userland {upath} imported kernel/forbidden package #{uimp}")
                     if forbidden_siblings is not None and any(tok in uimp for tok in forbidden_siblings):
                         shell_leaks += 1
-                        errors.append(f"cross-shell import #{uimp} in {upath}")
+                        errors.append(f"cross-shell/service import #{uimp} in {upath}")
 
     if errors:
         print("LAYERING CHECK FAILED:", file=sys.stderr)

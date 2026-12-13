@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from verify_helpers import must_match_regex, must_parse_int
+from verify_helpers import must_match_regex, must_parse_int, must_parse_kv
 
 
 QEMU_AARCH64 = os.environ.get("QEMU_AARCH64", "qemu-system-aarch64")
@@ -41,6 +41,7 @@ def main() -> int:
         "surfaces_",
         "arm64_sim_fixture_ensure",
         "arm64_run_full_os_selftests",
+        "arm64_run_sysd_suite",
         "xex_arm64_verify_and_exec",
         "embedded_boot_self_test",
     )
@@ -93,10 +94,10 @@ def main() -> int:
         ]
         proc = subprocess.run(
             cmd,
-            input=b"help\nuname\ndrvinfo\ndrvctl hosts\nsurfinfo\nls\nmount\npoweroff\n",
+            input=b"help\nuname\ndrvinfo\ndrvctl hosts\nsurfinfo\nls\nmount\nrun /apps/XuHerald.xapp\nrun /apps/XuLifecycleD.xapp\nrun /apps/XuPowerD.xapp\nrun /apps/XuPortalD.xapp\npoweroff\n",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=30,
+            timeout=45,
         )
         out = proc.stdout.decode("utf-8", errors="replace")
         if proc.returncode != 0:
@@ -126,6 +127,14 @@ def main() -> int:
         diag_denies = len(re.findall(r"\[DIAG\]\s+command\s+unavailable\s+in\s+release\s+build", out))
         if diag_denies < 2:
             raise AssertionError(f"[arm64_release] Expected >= 2 '[DIAG]' denial replies, got {diag_denies}:\n{out}")
+
+        must_parse_kv(out, "HERALD", "arm64_release_herald", eq={"ABI": "xuos", "profile": "desktop", "cycle_reject": "OK", "backoff": "100/200/400", "budget_stop": "OK", "wire": "OK"}, eq_ints={"proto": 1, "started": 5, "skipped": 2})
+        must_parse_kv(out, "LIFECYCLED", "arm64_release_lifecycled", eq={"ABI": "xuos", "profile": "desktop", "mode": "advisory", "pinned_safe": "OK", "audio_kept": "OK", "emb_static": "OK"}, eq_ints={"frozen": 0, "evicted": 0}, min_ints={"xapps": 10, "free_kib": 1})
+        must_parse_kv(out, "POWERD", "arm64_release_powerd", eq={"ABI": "xuos", "profile": "desktop", "cap_power": "OK", "wl_block": "OK", "sleep": "s3", "emb_sleep": "wfi_retention"}, eq_ints={"opp_nom": 3200, "opp_therm": 1800})
+        must_parse_kv(out, "PORTALD", "arm64_release_portald", eq={"ABI": "xuos", "profile": "desktop", "grant": "session", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
+        exits = [int(x) for x in re.findall(r"(?m)^exit=(\d+)\r?$", out)]
+        if len(exits) < 4 or exits[-4:] != [0, 0, 0, 0]:
+            raise AssertionError(f"[arm64_release] Expected 0 exit codes for 4 system daemons, got {exits}:\n{out}")
 
         print("ARM64 RELEASE VERIFICATION PASSED")
         return 0
