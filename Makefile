@@ -20,7 +20,7 @@ PYTHON ?= python3
 # 6-Layer Modular Architecture (arch / hal / drivers / xkernel+proc / surfaces+bridge / apps+shell)
 KERNEL_ENTRY_SRCS  := main.xu
 KERNEL_HAL_ARCH    := hal/arch.xu
-KERNEL_HAL_CPU     := hal/cpu/serial.xu hal/cpu/idt.xu hal/cpu/smp.xu hal/cpu/xsave.xu hal/cpu/harden.xu hal/cpu/rtc.xu hal/cpu/substrate.xu
+KERNEL_HAL_CPU     := hal/cpu/serial.xu hal/cpu/idt.xu hal/cpu/apic.xu hal/cpu/smp.xu hal/cpu/xsave.xu hal/cpu/harden.xu hal/cpu/rtc.xu hal/cpu/substrate.xu
 KERNEL_HAL_MM      := hal/mm/pmm.xu hal/mm/vmm.xu hal/mm/heap.xu hal/mm/slab.xu hal/mm/vm_compress.xu
 KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu drivers/bus/board_x64.xu
 KERNEL_DRV_STORAGE := drivers/storage/blk.xu drivers/storage/nvme.xu drivers/storage/ahci.xu
