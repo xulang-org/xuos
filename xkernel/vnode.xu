@@ -19,6 +19,8 @@ pub const VNODE_TYPE_PROC = u8(4)
 pub const VNODE_POOL_CAP     = 16
 pub const VNODE_PATH_MAX     = 128
 pub const VNODE_MAX_BACKENDS = 16
+pub const VNODE_IO_TRUNC      = u8(1)
+pub const VNODE_IO_CAP_BYPASS = u8(2)
 
 @repr("C")
 pub struct VnodeStatInfo {
@@ -214,7 +216,7 @@ fn vnode_fat32_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
     if plen <= roff { << -1 }
     unsafe {
         r := *req
-        << vfs_mounted_blkfs_write_at(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len, r.trunc != u8(0))
+        << vfs_mounted_blkfs_write_at(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len, (r.trunc & VNODE_IO_TRUNC) != u8(0))
     }
 }
 
@@ -281,7 +283,7 @@ fn vnode_ext2_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
     if plen <= roff { << -1 }
     unsafe {
         r := *req
-        << vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len, r.trunc != u8(0))
+        << vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len, (r.trunc & VNODE_IO_TRUNC) != u8(0))
     }
 }
 
@@ -628,6 +630,85 @@ pub fn vnode_lookup(path *raw u8, path_len int, out_vid *raw u32) int {
     << KERR_IO_ERROR
 }
 
+pub fn vnode_open(path *raw u8, path_len int, create bool, trunc bool, out_vid *raw u32) int {
+    if (out_vid as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    if !create && !trunc {
+        << vnode_lookup(path, path_len, out_vid)
+    }
+    vnode_ensure_init()
+
+    $bpath := [128]u8{}
+    $blen := 0
+    $backend := VFS_BACKEND_NONE
+    $rel_off := 0
+    $mflags := u32(0)
+    unsafe {
+        bp := ($&bpath[0]) as *raw u8
+        if !vnode_resolve_bind_and_mount(path, path_len, true, bp, ($&blen) as *raw int, ($&backend) as *raw u8, ($&rel_off) as *raw int, ($&mflags) as *raw u32) {
+            << KERR_INVALID_ARG
+        }
+        if (mflags & VFS_MNT_RW) == u32(0) || blen <= rel_off {
+            << KERR_ACCESS_DENIED
+        }
+
+        $ops := empty_vnode_ops()
+        $mhook := 0 as *raw u8
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            ops = unpack_vnode_ops(g_vnode_ops[int(backend)])
+            mhook = g_vnode_mount_hook
+        }
+        if ops.active == u8(0) {
+            << KERR_NOT_SUPPORTED
+        }
+        if mhook != 0 as *raw u8 && (backend == VFS_BACKEND_FAT32 || backend == VFS_BACKEND_EXT2) {
+            mf := mhook as fn(u8)
+            mf(backend)
+        }
+        $st := VnodeStatInfo{size: u64(0), mode: u32(0), pad: u32(0), ino: u64(0)}
+        stat_fn := ops.stat
+        exists := stat_fn(bp, blen, rel_off, ($&st) as *raw VnodeStatInfo)
+        if !exists && !create {
+            << KERR_NOT_FOUND
+        }
+        if exists && (st.mode & u32(0xF000)) == u32(0x4000) {
+            << KERR_ACCESS_DENIED
+        }
+        if !exists || trunc {
+            $dummy := u8(0)
+            $req := VnodeIoReq{off: u64(0), buf: ($&dummy) as *raw u8, len: 0, trunc: VNODE_IO_TRUNC | VNODE_IO_CAP_BYPASS}
+            wf := ops.write_at
+            if wf(bp, blen, rel_off, ($&req) as *raw VnodeIoReq) < 0 {
+                << KERR_IO_ERROR
+            }
+            if true {
+                _vg2 := g_vnode_lock.acquire()
+                _ := _vg2
+                vnode_invalidate_path_locked(backend, bp, blen)
+            }
+        }
+    }
+    << vnode_lookup(path, path_len, out_vid)
+}
+
+pub fn vnode_is_writable(vid u32) bool {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) {
+        << false
+    }
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        if g_vnodes[slot].active == u8(0) || g_vnodes[slot].gen != gen || g_vnodes[slot].refs == u32(0) {
+            << false
+        }
+        << (g_vnodes[slot].mount_flags & VFS_MNT_RW) != u32(0)
+    }
+}
+
 pub fn vnode_retain(vid u32) bool {
     slot := decode_vnode_slot(vid)
     gen := decode_vnode_gen(vid)
@@ -775,7 +856,7 @@ pub fn vnode_read_at(vid u32, off u64, dst *raw u8, max_len int) int {
     }
 }
 
-pub fn vnode_write_at(vid u32, off u64, src *raw u8, len int, trunc bool) int {
+fn vnode_write_at_flags(vid u32, off u64, src *raw u8, len int, tflag u8) int {
     slot := decode_vnode_slot(vid)
     gen := decode_vnode_gen(vid)
     if slot < 0 || gen == u32(0) || len < 0 || (len > 0 && (src as usize) == usize(0)) {
@@ -808,8 +889,6 @@ pub fn vnode_write_at(vid u32, off u64, src *raw u8, len int, trunc bool) int {
         if ops.active == u8(0) {
             << -1
         }
-        $tflag := u8(0)
-        if trunc { tflag = u8(1) }
         $req := VnodeIoReq{off: off, buf: src, len: len, trunc: tflag}
         wf := ops.write_at
         n := wf(($&path_copy[0]) as *raw u8, plen, rel_off, ($&req) as *raw VnodeIoReq)
@@ -819,7 +898,7 @@ pub fn vnode_write_at(vid u32, off u64, src *raw u8, len int, trunc bool) int {
                 _vg2 := g_vnode_lock.acquire()
                 _ := _vg2
                 if g_vnodes[slot].active != u8(0) && g_vnodes[slot].gen == gen {
-                    if trunc || end_sz > g_vnodes[slot].size {
+                    if (tflag & VNODE_IO_TRUNC) != u8(0) || end_sz > g_vnodes[slot].size {
                         g_vnodes[slot].size = end_sz
                     }
                 }
@@ -827,6 +906,18 @@ pub fn vnode_write_at(vid u32, off u64, src *raw u8, len int, trunc bool) int {
         }
         << n
     }
+}
+
+pub fn vnode_write_at(vid u32, off u64, src *raw u8, len int, trunc bool) int {
+    $tflag := u8(0)
+    if trunc { tflag = VNODE_IO_TRUNC }
+    << vnode_write_at_flags(vid, off, src, len, tflag)
+}
+
+pub fn vnode_write_at_cap(vid u32, off u64, src *raw u8, len int, trunc bool) int {
+    $tflag := VNODE_IO_CAP_BYPASS
+    if trunc { tflag = tflag | VNODE_IO_TRUNC }
+    << vnode_write_at_flags(vid, off, src, len, tflag)
 }
 
 pub fn vnode_listdir(vid u32, dst *raw u8, max_len int) int {

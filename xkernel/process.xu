@@ -23,6 +23,27 @@ pub const PROC_ALIVE = u8(1)
 pub const PROC_EXITED = u8(2)
 
 pub const PROC_DEFAULT_MMAP_BASE = 0x0000008010000000u64
+pub const PROC_WAIT_TAG_BASE = u32(0x50520000)
+
+pub fn proc_wait_tag(pid u32) u32 {
+    << PROC_WAIT_TAG_BASE | (pid & u32(0xFFFF))
+}
+
+@repr("C")
+pub struct ProcStatusInfo {
+    pub pid u32
+    pub parent_pid u32
+    pub state u8
+    pub personality u8
+    pub kill_pending u8
+    pub pad0 u8
+    pub live_tasks u32
+    pub exit_code i64
+    pub cap_refs u32
+    pub pad1 u32
+}
+
+static_assert(sizeof(ProcStatusInfo) == 32, "ProcStatusInfo ABI layout mismatch")
 
 @repr("C")
 struct ProcessSlot {
@@ -38,7 +59,13 @@ struct ProcessSlot {
     tls_base u64
     exit_code i64
     live_tasks u32
-    pad1 u32
+    cap_refs u32
+    sched_tid i32
+    sched_xtid u32
+    kill_pending u8
+    reap_mode u8
+    pad2 u16
+    kill_code i64
     name [PROC_NAME_MAX]u8
 }
 
@@ -275,6 +302,8 @@ pub fn proc_exit(pid u32, code i64) int {
         _as_drop := AddressSpace{pml4: pml4_to_free}
         _ := _as_drop.is_valid()
     }
+    _ := waitset_notify_proc(pid, SIG_PROC_EXITED)
+    _ := xtask_wake_wait(proc_wait_tag(pid), true)
     << KERR_OK
 }
 
@@ -429,5 +458,202 @@ pub fn proc_set_mmap_cursor(pid u32, cursor u64) {
         if slot >= 0 && g_procs[slot].state == PROC_ALIVE {
             g_procs[slot].mmap_cursor = cursor
         }
+    }
+}
+
+pub fn proc_retain_pid(pid u32) bool {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state == PROC_UNUSED {
+            << false
+        }
+        g_procs[slot].cap_refs += u32(1)
+        << true
+    }
+}
+
+pub fn proc_release_pid(pid u32) {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state == PROC_UNUSED {
+            <<
+        }
+        if g_procs[slot].cap_refs > u32(0) {
+            g_procs[slot].cap_refs -= u32(1)
+        }
+        if g_procs[slot].reap_mode != u8(0) && g_procs[slot].state == PROC_EXITED && g_procs[slot].cap_refs == u32(0) {
+            mem.memset((($&g_procs[slot]) as *raw ProcessSlot) as *raw u8, u8(0), sizeof(ProcessSlot))
+            if g_proc_active_count > u32(0) {
+                g_proc_active_count -= u32(1)
+            }
+        }
+    }
+}
+
+pub fn proc_enable_cap_managed(pid u32, sched_tid i32, sched_xtid u32, hold_initial_cap_ref bool) bool {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state != PROC_ALIVE {
+            << false
+        }
+        g_procs[slot].reap_mode = u8(1)
+        g_procs[slot].sched_tid = sched_tid
+        g_procs[slot].sched_xtid = sched_xtid
+        if hold_initial_cap_ref {
+            g_procs[slot].cap_refs += u32(1)
+        }
+        << true
+    }
+}
+
+pub fn proc_set_sched_ids(pid u32, sched_tid i32, sched_xtid u32) {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot >= 0 && g_procs[slot].state != PROC_UNUSED {
+            g_procs[slot].sched_tid = sched_tid
+            g_procs[slot].sched_xtid = sched_xtid
+        }
+    }
+}
+
+pub fn proc_sched_tid(pid u32) i32 {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state == PROC_UNUSED {
+            << i32(0)
+        }
+        << g_procs[slot].sched_tid
+    }
+}
+
+pub fn proc_mark_exited(pid u32, code i64) int {
+    unsafe {
+        if true {
+            _g := g_proc_lock.acquire()
+            slot := proc_find_slot_locked(pid)
+            if slot < 0 {
+                << KERR_NOT_FOUND
+            }
+            if g_procs[slot].state == PROC_ALIVE {
+                g_procs[slot].state = PROC_EXITED
+                g_procs[slot].exit_code = code
+                g_procs[slot].kill_pending = u8(0)
+                g_procs[slot].sched_xtid = u32(0)
+                g_procs[slot].handle_table_id = u32(0)
+                g_procs[slot].pml4 = u64(0)
+            }
+            if g_procs[slot].reap_mode != u8(0) && g_procs[slot].state == PROC_EXITED && g_procs[slot].cap_refs == u32(0) {
+                mem.memset((($&g_procs[slot]) as *raw ProcessSlot) as *raw u8, u8(0), sizeof(ProcessSlot))
+                if g_proc_active_count > u32(0) {
+                    g_proc_active_count -= u32(1)
+                }
+            }
+        }
+    }
+    _ := waitset_notify_proc(pid, SIG_PROC_EXITED)
+    _ := xtask_wake_wait(proc_wait_tag(pid), true)
+    << KERR_OK
+}
+
+pub fn proc_query_status(pid u32, out_info *raw ProcStatusInfo) int {
+    if (out_info as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state == PROC_UNUSED {
+            << KERR_NOT_FOUND
+        }
+        *out_info = ProcStatusInfo{
+            pid: g_procs[slot].pid,
+            parent_pid: g_procs[slot].parent_pid,
+            state: g_procs[slot].state,
+            personality: g_procs[slot].personality,
+            kill_pending: g_procs[slot].kill_pending,
+            pad0: u8(0),
+            live_tasks: g_procs[slot].live_tasks,
+            exit_code: g_procs[slot].exit_code,
+            cap_refs: g_procs[slot].cap_refs,
+            pad1: u32(0)
+        }
+        << KERR_OK
+    }
+}
+
+pub fn proc_query_signals(pid u32, out_pending *raw u32) u32 {
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state != PROC_EXITED {
+            if (out_pending as usize) != usize(0) {
+                *out_pending = u32(0)
+            }
+            << u32(0)
+        }
+        if (out_pending as usize) != usize(0) {
+            *out_pending = u32(1)
+        }
+        << SIG_PROC_EXITED
+    }
+}
+
+pub fn proc_request_kill(pid u32, code i64) int {
+    $xtid := u32(0)
+    unsafe {
+        if true {
+            _g := g_proc_lock.acquire()
+            slot := proc_find_slot_locked(pid)
+            if slot < 0 || g_procs[slot].state == PROC_UNUSED {
+                << KERR_NOT_FOUND
+            }
+            if g_procs[slot].state == PROC_EXITED {
+                << KERR_OK
+            }
+            g_procs[slot].kill_pending = u8(1)
+            g_procs[slot].kill_code = code
+            xtid = g_procs[slot].sched_xtid
+        }
+    }
+    if xtid != u32(0) {
+        _ := xtask_unblock(xtid)
+    }
+    << KERR_OK
+}
+
+pub fn proc_is_kill_pending(pid u32) bool {
+    if pid == u32(0) {
+        << false
+    }
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state != PROC_ALIVE {
+            << false
+        }
+        << g_procs[slot].kill_pending != u8(0)
+    }
+}
+
+pub fn proc_take_kill(pid u32, out_code *raw u64) bool {
+    if pid == u32(0) {
+        << false
+    }
+    unsafe {
+        _g := g_proc_lock.acquire()
+        slot := proc_find_slot_locked(pid)
+        if slot < 0 || g_procs[slot].state != PROC_ALIVE || g_procs[slot].kill_pending == u8(0) {
+            << false
+        }
+        g_procs[slot].kill_pending = u8(0)
+        if (out_code as usize) != usize(0) {
+            *out_code = u64(g_procs[slot].kill_code)
+        }
+        << true
     }
 }
