@@ -10,6 +10,8 @@ $freestanding
 
 pub const MAX_IOMMU_DOMAINS = 8
 pub const MAX_IOMMU_MAPPINGS = 16
+pub const MAX_DRVHOST_IOMMU_DOMAINS = 8
+pub const MAX_DRVHOST_IOMMU_MAPPINGS = 32
 pub const MAX_MSIX_GROUPS = 8
 
 pub const IOMMU_BACKEND_NONE = u8(0)
@@ -566,4 +568,304 @@ pub fn iommu_msix_self_test(reg &DriverRegistry, id_blk int, id_dsi int, id_tch 
         << false
     }
     << iommu_unmap_vmo($&im, dom_dsi, u64(0x40000000)) && im.mapping_count == 1
+}
+
+// ===== Ring-3 DriverHost Enforced Software IOMMU Isolation Table =====
+
+pub struct DrvHostIommuTable {
+    pub domain_count int
+    pub mapping_count int
+    pub total_faults u32
+    pub domains [8]IommuDomain
+    pub mappings [32]IommuMapping
+}
+
+static $g_drvhost_iommu DrvHostIommuTable
+static $g_drvhost_iommu_inited bool = false
+
+fn dh_iommu_table_init(tbl $&DrvHostIommuTable) {
+    tbl.domain_count = 0
+    tbl.mapping_count = 0
+    tbl.total_faults = u32(0)
+    for i in 0:MAX_DRVHOST_IOMMU_DOMAINS {
+        tbl.domains[i] = IommuDomain{
+            domain_id: u8(i + 1),
+            active: false,
+            backend: IOMMU_BACKEND_PCIE_VTD_AMDVI,
+            pasid_bits: u8(16),
+            drv_id: u16(0),
+            mapping_count: u16(0),
+            iova_aperture_base: u64(0),
+            iova_aperture_end: u64(0),
+            translated_ops: u32(0),
+            fault_count: u32(0)
+        }
+    }
+    for j in 0:MAX_DRVHOST_IOMMU_MAPPINGS {
+        tbl.mappings[j] = IommuMapping{
+            active: false,
+            domain_id: u8(0),
+            perms: IOMMU_PERM_NONE,
+            pad0: u8(0),
+            vmo_h: u32(0),
+            iova_base: u64(0),
+            phys_base: u64(0),
+            byte_len: u64(0)
+        }
+    }
+}
+
+fn ensure_drvhost_iommu() {
+    unsafe {
+        if !g_drvhost_iommu_inited {
+            dh_iommu_table_init($&g_drvhost_iommu)
+            g_drvhost_iommu_inited = true
+        }
+    }
+}
+
+pub fn global_drvhost_iommu_reset() {
+    unsafe {
+        dh_iommu_table_init($&g_drvhost_iommu)
+        g_drvhost_iommu_inited = true
+    }
+}
+
+pub fn global_drvhost_iommu_create_domain(host_id u16, iova_base u64, iova_size u64) u8 {
+    ensure_drvhost_iommu()
+    if host_id == u16(0) || iova_size < u64(4096) || (iova_base & u64(0xFFF)) != u64(0) || (iova_size & u64(0xFFF)) != u64(0) {
+        << u8(0)
+    }
+    iova_end := iova_base + iova_size
+    if iova_end <= iova_base {
+        << u8(0)
+    }
+    unsafe {
+        for i in 0:MAX_DRVHOST_IOMMU_DOMAINS {
+            if g_drvhost_iommu.domains[i].active && g_drvhost_iommu.domains[i].drv_id == host_id {
+                << u8(0)
+            }
+        }
+        for slot in 0:MAX_DRVHOST_IOMMU_DOMAINS {
+            if !g_drvhost_iommu.domains[slot].active {
+                g_drvhost_iommu.domains[slot] = IommuDomain{
+                    domain_id: u8(slot + 1),
+                    active: true,
+                    backend: IOMMU_BACKEND_PCIE_VTD_AMDVI,
+                    pasid_bits: u8(16),
+                    drv_id: host_id,
+                    mapping_count: u16(0),
+                    iova_aperture_base: iova_base,
+                    iova_aperture_end: iova_end,
+                    translated_ops: u32(0),
+                    fault_count: u32(0)
+                }
+                g_drvhost_iommu.domain_count += 1
+                << u8(slot + 1)
+            }
+        }
+    }
+    << u8(0)
+}
+
+pub fn global_drvhost_iommu_map(domain_id u8, tag u32, iova_base u64, phys_base u64, byte_len u64, perms u8) bool {
+    ensure_drvhost_iommu()
+    if domain_id < u8(1) || int(domain_id) > MAX_DRVHOST_IOMMU_DOMAINS || tag == u32(0) || byte_len < u64(4096) {
+        << false
+    }
+    if (perms & IOMMU_PERM_RW) == u8(0) || (perms & u8(0xFC)) != u8(0) {
+        << false
+    }
+    if (iova_base & u64(0xFFF)) != u64(0) || (phys_base & u64(0xFFF)) != u64(0) || (byte_len & u64(0xFFF)) != u64(0) {
+        << false
+    }
+    iova_end := iova_base + byte_len
+    if iova_end <= iova_base {
+        << false
+    }
+    dom_idx := int(domain_id) - 1
+    unsafe {
+        if !g_drvhost_iommu.domains[dom_idx].active {
+            << false
+        }
+        if iova_base < g_drvhost_iommu.domains[dom_idx].iova_aperture_base ||
+           iova_end > g_drvhost_iommu.domains[dom_idx].iova_aperture_end {
+            << false
+        }
+        for i in 0:MAX_DRVHOST_IOMMU_MAPPINGS {
+            if g_drvhost_iommu.mappings[i].active && g_drvhost_iommu.mappings[i].domain_id == domain_id {
+                m_base := g_drvhost_iommu.mappings[i].iova_base
+                m_end := m_base + g_drvhost_iommu.mappings[i].byte_len
+                if !(iova_end <= m_base || iova_base >= m_end) {
+                    << false
+                }
+            }
+        }
+        for slot in 0:MAX_DRVHOST_IOMMU_MAPPINGS {
+            if !g_drvhost_iommu.mappings[slot].active {
+                g_drvhost_iommu.mappings[slot] = IommuMapping{
+                    active: true,
+                    domain_id: domain_id,
+                    perms: perms,
+                    pad0: u8(0),
+                    vmo_h: tag,
+                    iova_base: iova_base,
+                    phys_base: phys_base,
+                    byte_len: byte_len
+                }
+                g_drvhost_iommu.domains[dom_idx].mapping_count += u16(1)
+                g_drvhost_iommu.mapping_count += 1
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn global_drvhost_iommu_unmap(domain_id u8, iova_base u64) bool {
+    ensure_drvhost_iommu()
+    if domain_id < u8(1) || int(domain_id) > MAX_DRVHOST_IOMMU_DOMAINS {
+        << false
+    }
+    dom_idx := int(domain_id) - 1
+    unsafe {
+        if !g_drvhost_iommu.domains[dom_idx].active {
+            << false
+        }
+        for i in 0:MAX_DRVHOST_IOMMU_MAPPINGS {
+            if g_drvhost_iommu.mappings[i].active &&
+               g_drvhost_iommu.mappings[i].domain_id == domain_id &&
+               g_drvhost_iommu.mappings[i].iova_base == iova_base {
+                g_drvhost_iommu.mappings[i].active = false
+                g_drvhost_iommu.mappings[i].perms = IOMMU_PERM_NONE
+                g_drvhost_iommu.mappings[i].vmo_h = u32(0)
+                if g_drvhost_iommu.domains[dom_idx].mapping_count > u16(0) {
+                    g_drvhost_iommu.domains[dom_idx].mapping_count -= u16(1)
+                }
+                if g_drvhost_iommu.mapping_count > 0 {
+                    g_drvhost_iommu.mapping_count -= 1
+                }
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn global_drvhost_iommu_translate(domain_id u8, iova u64, access_len u64, req_perms u8, out_phys $&u64, out_fault $&u8) bool {
+    ensure_drvhost_iommu()
+    *out_phys = u64(0)
+    unsafe {
+        if domain_id < u8(1) || int(domain_id) > MAX_DRVHOST_IOMMU_DOMAINS || access_len == u64(0) || (req_perms & IOMMU_PERM_RW) == u8(0) {
+            *out_fault = IOMMU_FAULT_INVALID_DOMAIN
+            g_drvhost_iommu.total_faults += u32(1)
+            << false
+        }
+        dom_idx := int(domain_id) - 1
+        if !g_drvhost_iommu.domains[dom_idx].active {
+            *out_fault = IOMMU_FAULT_INVALID_DOMAIN
+            g_drvhost_iommu.total_faults += u32(1)
+            << false
+        }
+        iova_end := iova + access_len
+        if iova_end < iova {
+            *out_fault = IOMMU_FAULT_UNMAPPED_IOVA
+            g_drvhost_iommu.domains[dom_idx].fault_count += u32(1)
+            g_drvhost_iommu.total_faults += u32(1)
+            << false
+        }
+        for i in 0:MAX_DRVHOST_IOMMU_MAPPINGS {
+            if g_drvhost_iommu.mappings[i].active && g_drvhost_iommu.mappings[i].domain_id == domain_id {
+                m_base := g_drvhost_iommu.mappings[i].iova_base
+                m_end := m_base + g_drvhost_iommu.mappings[i].byte_len
+                if iova >= m_base && iova_end <= m_end {
+                    if (g_drvhost_iommu.mappings[i].perms & req_perms) != req_perms {
+                        *out_fault = IOMMU_FAULT_PERM_DENIED
+                        g_drvhost_iommu.domains[dom_idx].fault_count += u32(1)
+                        g_drvhost_iommu.total_faults += u32(1)
+                        << false
+                    }
+                    *out_phys = g_drvhost_iommu.mappings[i].phys_base + (iova - m_base)
+                    *out_fault = IOMMU_FAULT_NONE
+                    g_drvhost_iommu.domains[dom_idx].translated_ops += u32(1)
+                    << true
+                }
+            }
+        }
+        *out_fault = IOMMU_FAULT_UNMAPPED_IOVA
+        g_drvhost_iommu.domains[dom_idx].fault_count += u32(1)
+        g_drvhost_iommu.total_faults += u32(1)
+    }
+    << false
+}
+
+pub fn global_drvhost_iommu_destroy_domain(domain_id u8) int {
+    ensure_drvhost_iommu()
+    if domain_id < u8(1) || int(domain_id) > MAX_DRVHOST_IOMMU_DOMAINS {
+        << 0
+    }
+    dom_idx := int(domain_id) - 1
+    $cleaned := 0
+    unsafe {
+        if !g_drvhost_iommu.domains[dom_idx].active {
+            << 0
+        }
+        for j in 0:MAX_DRVHOST_IOMMU_MAPPINGS {
+            if g_drvhost_iommu.mappings[j].active && g_drvhost_iommu.mappings[j].domain_id == domain_id {
+                g_drvhost_iommu.mappings[j].active = false
+                g_drvhost_iommu.mappings[j].perms = IOMMU_PERM_NONE
+                g_drvhost_iommu.mappings[j].vmo_h = u32(0)
+                if g_drvhost_iommu.mapping_count > 0 {
+                    g_drvhost_iommu.mapping_count -= 1
+                }
+                cleaned += 1
+            }
+        }
+        g_drvhost_iommu.domains[dom_idx].active = false
+        g_drvhost_iommu.domains[dom_idx].mapping_count = u16(0)
+        g_drvhost_iommu.domains[dom_idx].drv_id = u16(0)
+        if g_drvhost_iommu.domain_count > 0 {
+            g_drvhost_iommu.domain_count -= 1
+        }
+        cleaned += 1
+    }
+    << cleaned
+}
+
+pub fn global_drvhost_iommu_fault_count() u32 {
+    ensure_drvhost_iommu()
+    unsafe { << g_drvhost_iommu.total_faults }
+}
+
+pub fn global_drvhost_iommu_mapping_count(domain_id u8) int {
+    ensure_drvhost_iommu()
+    if domain_id < u8(1) || int(domain_id) > MAX_DRVHOST_IOMMU_DOMAINS {
+        << 0
+    }
+    unsafe {
+        if !g_drvhost_iommu.domains[int(domain_id) - 1].active {
+            << 0
+        }
+        << int(g_drvhost_iommu.domains[int(domain_id) - 1].mapping_count)
+    }
+}
+
+pub fn global_drvhost_iommu_aperture(domain_id u8, out_base *raw u64, out_end *raw u64) bool {
+    ensure_drvhost_iommu()
+    if domain_id < u8(1) || int(domain_id) > MAX_DRVHOST_IOMMU_DOMAINS {
+        << false
+    }
+    dom_idx := int(domain_id) - 1
+    unsafe {
+        if !g_drvhost_iommu.domains[dom_idx].active {
+            << false
+        }
+        if (out_base as usize) != usize(0) {
+            *out_base = g_drvhost_iommu.domains[dom_idx].iova_aperture_base
+        }
+        if (out_end as usize) != usize(0) {
+            *out_end = g_drvhost_iommu.domains[dom_idx].iova_aperture_end
+        }
+    }
+    << true
 }
