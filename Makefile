@@ -12,8 +12,11 @@ XU := xu
 endif
 endif
 CROSS_AS ?= x86_64-elf-as
+CROSS_CC ?= x86_64-elf-gcc
+CROSS_AR ?= x86_64-elf-ar
 CROSS_LD ?= x86_64-elf-ld
 CROSS_OBJCOPY ?= x86_64-elf-objcopy
+LIBXUDF_CFLAGS := -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -mno-sse -mno-mmx -fPIE -fvisibility=hidden -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra -Werror -Ilibxudf/include
 QEMU ?= qemu-system-x86_64
 PYTHON ?= python3
 
@@ -61,9 +64,11 @@ ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(
 HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS)
 CPU_FLAGS := max
 
-.PHONY: all qemu gui gui-console verify clean check debug release verify-release
+.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf
 
-all: build/os.elf build/disk.img build/nvme.img build/sata.img
+all: build/os.elf build/disk.img build/nvme.img build/sata.img build/libxudf.a
+
+libxudf: build/libxudf.a build/drvhost_c.elf
 
 release: build/os_release.elf
 
@@ -115,6 +120,19 @@ build/user_darwin_xnu.o: userprog/darwin_xnu.xu | build
 
 build/darwin_xnu.elf: build/user_darwin_xnu.o userprog/linker.ld
 	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/user_darwin_xnu.o -o build/darwin_xnu.elf
+
+build/libxudf_x64.o: libxudf/src/xudf_x64.c libxudf/include/xudf.h | build
+	$(CROSS_CC) $(LIBXUDF_CFLAGS) -c $< -o $@
+
+build/libxudf.a: build/libxudf_x64.o
+	rm -f $@
+	$(CROSS_AR) rcs $@ $^
+
+build/drvhost_c.o: libxudf/examples/drvhost_c.c libxudf/include/xudf.h | build
+	$(CROSS_CC) $(LIBXUDF_CFLAGS) -c $< -o $@
+
+build/drvhost_c.elf: build/drvhost_c.o build/libxudf.a userprog/linker.ld
+	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/drvhost_c.o build/libxudf.a -o $@
 
 build/user_xucore_native.o: apps/native/main.xu apps/native/sys_x64.xu | build
 	$(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --emit-obj apps/native/main.xu apps/native/sys_x64.xu -o build/user_xucore_native.o
@@ -186,12 +204,13 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/xucore_native.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
 		/bin/vfs_ipc.elf=build/vfs_ipc.elf \
 		/bin/darwin_xnu.elf=build/darwin_xnu.elf \
+		/bin/drvhost_c.elf=build/drvhost_c.elf \
 		/bin/xucore_native.elf=build/xucore_native.elf \
 		/bin/xucore_native.xex=build/xucore_native.xex \
 		/apps/XuNative.xapp/manifest.xun=apps/native/manifest.xun \

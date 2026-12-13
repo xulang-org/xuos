@@ -296,6 +296,7 @@ def main() -> int:
     fault_elf = os.path.join(build_dir, "fault.elf")
     vfs_ipc_elf = os.path.join(build_dir, "vfs_ipc.elf")
     darwin_xnu_elf = os.path.join(build_dir, "darwin_xnu.elf")
+    drvhost_c_elf = os.path.join(build_dir, "drvhost_c.elf")
     xucore_native_elf = os.path.join(build_dir, "xucore_native.elf")
     xucore_native_xex = os.path.join(build_dir, "xucore_native.xex")
     xuos_hosted_xex = os.path.join(build_dir, "xuos_hosted_app.xex")
@@ -336,6 +337,7 @@ def main() -> int:
         fault_elf,
         vfs_ipc_elf,
         darwin_xnu_elf,
+        drvhost_c_elf,
         xucore_native_elf,
         xucore_native_xex,
         xuos_hosted_xex,
@@ -384,6 +386,7 @@ def main() -> int:
                 f"/bin/fault.elf={fault_elf}",
                 f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
                 f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
+                f"/bin/drvhost_c.elf={drvhost_c_elf}",
                 f"/bin/xucore_native.elf={xucore_native_elf}",
                 f"/bin/xucore_native.xex={xucore_native_xex}",
                 f"/apps/XuNative.xapp/manifest.xun={xunative_manifest}",
@@ -1078,7 +1081,8 @@ def main() -> int:
             must_pass(out_dtest, "DRVCTL", "drvctl test")
 
             out_dhost = sess.send_cmd("drvhosttest")
-            must_parse_kv(out_dhost, "DRVHOST", "drvhosttest", eq={"mmio_uc": "OK", "oob_deny": "OK", "dma_contig": "OK", "pci_cfg": "OK", "irq_ws": "OK", "proxy_quarantine": "OK"}, eq_ints={"leak": 0})
+            must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})
+            must_parse_kv(out_dhost, "DRVHOST", "drvhosttest", eq={"mmio_uc": "OK", "oob_deny": "OK", "dma_contig": "OK", "pci_cfg": "OK", "irq_ws": "OK", "proxy_quarantine": "OK", "cap_handle": "OK", "iommu_iso": "OK", "bounce_dma": "OK", "ring3_c_host": "OK"}, eq_ints={"leak": 0})
             must_pass(out_dhost, "DRVHOST", "drvhosttest")
 
             out_surf = sess.send_cmd("surfinfo")
