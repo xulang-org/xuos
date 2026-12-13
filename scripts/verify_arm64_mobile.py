@@ -152,7 +152,7 @@ def main() -> int:
             out,
             "DISPLAYD",
             "arm64_mobile_displayd",
-            eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK"},
+            eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK"},
             eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1},
             min_ints={"dirty_px": 1, "h1": 1, "h2": 1},
         )

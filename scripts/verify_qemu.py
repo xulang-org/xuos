@@ -471,6 +471,7 @@ def main() -> int:
                 "sysdtest",
                 "multidrvtest",
                 "svcbustest",
+                "comptest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -699,7 +700,7 @@ def main() -> int:
                     expected_ints["nvfs"] = 1
                 must_parse_kv(out_ui, ui_tag, f"uitest:{ui_tag}", eq=expected_eq, eq_ints=expected_ints, min_ints={"h1": 1})
             must_parse_kv(out_ui, "DESKTOP-COMP", "uitest:desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
-            must_parse_kv(out_ui, "DISPLAYD", "uitest:displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
+            must_parse_kv(out_ui, "DISPLAYD", "uitest:displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
             must_parse_kv(out_ui, "EMBEDDED-HMI", "uitest:embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})
             must_parse_kv(out_ui, "PROFILE-ISO", "uitest:profile_iso", eq={"desktop_deny_mobile": "OK"})
             if not re.search(r"\[UI-WIDGETS\].*Desktop.*OK", out_ui):
@@ -1151,6 +1152,41 @@ def main() -> int:
                 min_ints={"syscalls": 20},
             )
             must_pass(out_svcbus, "SVCBUS", "svcbustest")
+
+            out_comp = sess.send_cmd("comptest")
+            must_parse_kv(
+                out_comp,
+                "COMP-LIVE",
+                "comptest:live",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "clients": "2/2",
+                    "master": "OK",
+                    "direct_fb_deny": "OK",
+                    "vmo_ro": "OK",
+                    "fence_ro_deny": "OK",
+                    "crash_abort": "OK",
+                    "master_release": "OK",
+                },
+                eq_ints={"distinct_pids": 3},
+                min_ints={"presents": 4},
+            )
+            must_parse_kv(
+                out_comp,
+                "COMPTEST",
+                "comptest",
+                eq={
+                    "ktest": "OK",
+                    "live": "OK",
+                    "hw_fb": "OK",
+                    "z_order": "OK",
+                    "master_free": "OK",
+                },
+                eq_ints={"leak": 0, "rc": 0},
+                min_ints={"presents": 4},
+            )
+            must_pass(out_comp, "COMPTEST", "comptest")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})

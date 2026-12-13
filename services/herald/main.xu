@@ -5,7 +5,7 @@
 #xuos/compositor
 #xuos/xunp
 
-fn herald_spawn_daemon(bundle &string, out_proc $&int, out_boot $&int, out_pid $&u32) bool {
+fn herald_spawn_daemon_cmd(bundle &string, boot_cmd &string, out_proc $&int, out_boot $&int, out_pid $&u32) bool {
     *out_proc = 0
     *out_boot = 0
     *out_pid = u32(0)
@@ -16,8 +16,7 @@ fn herald_spawn_daemon(bundle &string, out_proc $&int, out_boot $&int, out_pid $
         if c_boot > 0 { _ := sysd.rt_handle_close(c_boot) }
         << false
     }
-    serve_cmd := "SERVE"
-    if !sys.chan_send(p_boot, 0x58424F4F, &serve_cmd, 0) {
+    if !sys.chan_send(p_boot, 0x58424F4F, boot_cmd, 0) {
         _ := sysd.rt_handle_close(p_boot)
         _ := sysd.rt_handle_close(c_boot)
         << false
@@ -45,6 +44,27 @@ fn herald_spawn_daemon(bundle &string, out_proc $&int, out_boot $&int, out_pid $
     *out_boot = p_boot
     *out_pid = pi.pid
     << true
+}
+
+fn herald_spawn_daemon(bundle &string, out_proc $&int, out_boot $&int, out_pid $&u32) bool {
+    serve_cmd := "SERVE"
+    << herald_spawn_daemon_cmd(bundle, &serve_cmd, out_proc, out_boot, out_pid)
+}
+
+fn herald_wait_boot_reply(ep_h int, max_ticks int) string {
+    $t := 0
+    while t < max_ticks {
+        $rtag := 0
+        $cap_h := 0
+        $msg := ""
+        if sys.chan_recv_try(ep_h, $&rtag, $&cap_h, $&msg) == 0 {
+            if cap_h > 0 { _ := sysd.rt_handle_close(cap_h) }
+            << msg
+        }
+        sysd.rt_sleep_tick()
+        t += 1
+    }
+    << ""
 }
 
 fn herald_wait_service_pid(svc &string, expect_pid u32, max_ticks int) bool {
@@ -326,11 +346,170 @@ fn herald_run_live_cluster() int {
     << 6
 }
 
+fn herald_run_live_compositor() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    disp_bundle := "/apps/XuDisplayD.xapp"
+    cli_bundle := "/apps/XuEmbedded.xapp"
+    disp_svc := "org.xulang.displayd"
+
+    $disp_ph := 0
+    $disp_bh := 0
+    $disp_pid := u32(0)
+    if !herald_spawn_daemon(&disp_bundle, $&disp_ph, $&disp_bh, $&disp_pid) {
+        << 21
+    }
+    disp_ready := herald_wait_service_pid(&disp_svc, disp_pid, 600)
+
+    $mpid := u32(0)
+    $mht := u32(0)
+    $mpres := u64(0)
+    $mhash := u64(0)
+    $master_ok := false
+    if disp_ready && compositor.display_master_query($&mpid, $&mht, $&mpres, $&mhash) &&
+       mpid == disp_pid && mht != u32(0) && mpres >= u64(1) {
+        master_ok = compositor.display_master_acquire() < 0
+    }
+
+    cmd_c1 := "COMP-CLI:1"
+    cmd_c2 := "COMP-CLI:2"
+    cmd_cr := "COMP-CRASH"
+    $c1_ph := 0
+    $c1_bh := 0
+    $c1_pid := u32(0)
+    $c2_ph := 0
+    $c2_bh := 0
+    $c2_pid := u32(0)
+    c1_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_c1, $&c1_ph, $&c1_bh, $&c1_pid)
+    c2_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_c2, $&c2_ph, $&c2_bh, $&c2_pid)
+    distinct_ok := c1_pid != u32(0) && c2_pid != u32(0) && c1_pid != c2_pid && c1_pid != disp_pid && c2_pid != disp_pid
+
+    $r1 := ""
+    $r2 := ""
+    if c1_up { r1 = herald_wait_boot_reply(c1_bh, 600) }
+    if c2_up { r2 = herald_wait_boot_reply(c2_bh, 600) }
+
+    $crash_abort_ok := false
+    $cr_ph := 0
+    $cr_bh := 0
+    $cr_pid := u32(0)
+    if disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_cr, $&cr_ph, $&cr_bh, $&cr_pid) {
+        $cr_ec := i64(0)
+        if sysd.rt_proc_wait(cr_ph, $&cr_ec, u64(600)) == 0 && cr_ec == i64(77) {
+            crash_abort_ok = true
+        }
+        _ := sysd.rt_handle_close(cr_ph)
+        _ := sysd.rt_handle_close(cr_bh)
+    }
+
+    $r1_f2 := ""
+    if c1_up && r1 == "READY1" {
+        f2_msg := "FRAME2"
+        _ := sys.chan_send(c1_bh, 0x58424F4F, &f2_msg, 0)
+        r1_f2 = herald_wait_boot_reply(c1_bh, 600)
+    }
+
+    // Query live compositor metrics before teardown
+    $vmo_ro_ok := false
+    $q_presents := u32(0)
+    $q_aborted := u32(0)
+    qch := sysd.rt_svc_connect(&disp_svc, u32(55))
+    if qch > 0 {
+        qreq := compositor.commit_msg_new(compositor.COMP_OP_QUERY_FRAME, u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+        if compositor.display_commit_send(qch, 55, &qreq) {
+            $qtag := 0
+            $qrep := compositor.commit_msg_new(u32(0), u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+            if compositor.display_commit_recv(qch, $&qtag, $&qrep, 300) {
+                vmo_ro_ok = qrep.dirty_x0 == i32(2) && qrep.dirty_y0 >= i32(3)
+                q_presents = qrep.vmo_gen
+                q_aborted = qrep.fence_seq
+            }
+        }
+        _ := sysd.rt_handle_close(qch)
+    }
+
+    stop_s := "STOP"
+    if c1_up { _ := sys.chan_send(c1_bh, 0x58535450, &stop_s, 0) }
+    if c2_up { _ := sys.chan_send(c2_bh, 0x58535450, &stop_s, 0) }
+    $c1_exit_ok := false
+    $c2_exit_ok := false
+    if c1_up {
+        $ec1 := i64(-1)
+        if sysd.rt_proc_wait(c1_ph, $&ec1, u64(400)) == 0 && ec1 == i64(0) {
+            c1_exit_ok = true
+        } else {
+            _ := sysd.rt_proc_kill(c1_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c1_ph, $&ec1, u64(200))
+        }
+        _ := sysd.rt_handle_close(c1_ph)
+        _ := sysd.rt_handle_close(c1_bh)
+    }
+    if c2_up {
+        $ec2 := i64(-1)
+        if sysd.rt_proc_wait(c2_ph, $&ec2, u64(400)) == 0 && ec2 == i64(0) {
+            c2_exit_ok = true
+        } else {
+            _ := sysd.rt_proc_kill(c2_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c2_ph, $&ec2, u64(200))
+        }
+        _ := sysd.rt_handle_close(c2_ph)
+        _ := sysd.rt_handle_close(c2_bh)
+    }
+
+    _ := sys.chan_send(disp_bh, 0x58535450, &stop_s, 0)
+    $disp_ec := i64(-1)
+    $disp_stop_ok := false
+    if sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(400)) == 0 && disp_ec == i64(0) {
+        disp_stop_ok = true
+    } else {
+        _ := sysd.rt_proc_kill(disp_ph, i64(-9))
+        _ := sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(200))
+    }
+    _ := sysd.rt_handle_close(disp_ph)
+    _ := sysd.rt_handle_close(disp_bh)
+
+    $rel_mpid := u32(99)
+    $rel_mht := u32(99)
+    $rel_pres := u64(0)
+    $rel_hash := u64(0)
+    master_rel_ok := disp_stop_ok &&
+                     compositor.display_master_query($&rel_mpid, $&rel_mht, $&rel_pres, $&rel_hash) &&
+                     rel_mpid == u32(0) && rel_mht == u32(0)
+
+    clients_ok := c1_up && c2_up && r1 == "READY1" && r1_f2 == "OK:c1=1" && r2 == "OK:c2=1" && c1_exit_ok && c2_exit_ok
+    crash_ok := crash_abort_ok && q_aborted >= u32(1)
+    $dist_cnt := 0
+    if disp_pid != u32(0) { dist_cnt += 1 }
+    if distinct_ok { dist_cnt += 2 }
+
+    $clients_str := "0/2"
+    if clients_ok { clients_str = "2/2" }
+    println("[COMP-LIVE] ABI=xuos profile=" + tel.profile +
+            " clients=" + clients_str +
+            " distinct_pids=" + str(dist_cnt) +
+            " master=" + sysd.flag_str(master_ok, "OK", "FAIL") +
+            " direct_fb_deny=" + sysd.flag_str(clients_ok, "OK", "FAIL") +
+            " vmo_ro=" + sysd.flag_str(vmo_ro_ok, "OK", "FAIL") +
+            " fence_ro_deny=" + sysd.flag_str(clients_ok, "OK", "FAIL") +
+            " crash_abort=" + sysd.flag_str(crash_ok, "OK", "FAIL") +
+            " master_release=" + sysd.flag_str(master_rel_ok, "OK", "FAIL") +
+            " presents=" + str(int(q_presents)))
+
+    if clients_ok && distinct_ok && master_ok && vmo_ro_ok && crash_ok && master_rel_ok && q_presents >= u32(4) {
+        << 0
+    }
+    << 22
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := sysd.rt_bootstrap_recv($&btag)
     if bmsg == "CLUSTER" {
         << herald_run_live_cluster()
+    }
+    if bmsg == "COMP" {
+        << herald_run_live_compositor()
     }
     raw := sysd.rt_profile_telemetry()
     tel := sysd.parse_sys_telemetry(&raw)

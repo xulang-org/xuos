@@ -370,3 +370,21 @@ xuos/
    - `services/herald/` 在 `"CLUSTER"` 模式下并发拉起 5 个独立 PID 的用户态守护进程，验证 `distinct_pids=5`、`org.xulang.powerd.ctl` 越权连接被拒（`-4`）、5/5 跨 PID 线缆帧实发实收（`SysdMsg` / `SurfaceCommitMsg` / `XunpFrame`），随后强制 `proc_kill(powerd, -9)` 实测 `WaitSet SIG_PROC_EXITED` 捕获、服务自动注销、退避重启新 PID（`new_pid != old_pid`）、重启后 RPC 恢复以及 `"STOP"` 优雅停机零泄漏回收。
 4. **静态 `.bss` 裕量回收（`drivers/z_sim_arena_*.xu`）**：
    - 仿照 `xkernel/z_pool_storage_*.xu` 模式将 `@xuos/drivers` 内 `drv_virtio_st_buf`、驱动自检表及 6 张大容量 VirtIO 仿真表迁移至启动期连续 PMM 物理竞技场（`drivers_bind_sim_arena`），在不改变 ARM64/32-bit 目标行为的前提下为 `build/os.elf` 回收约 32–40 KiB 静态 `.bss` 空间，`_kernel_end` 维持在 `0x003f4000` 以内。
+
+
+## 24. P11.2 硬件 Scanout Compositor 闭环：`OBJ_FENCE` + Display Master + RO VMO 零拷贝合成
+
+P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程硬件 Scanout 合成闭环，并在内核层建立显式 Fence 同步与独占显示主控仲裁机制：
+
+1. **内核同步对象 `OBJ_FENCE` (`xkernel/fence.xu`, `FENCE_MAX=32`)**：
+   - 新增系统调用 `XU_SYS_FENCE_CREATE (0x030000C4)`、`XU_SYS_FENCE_SIGNAL (0x030000C5)` 与 `XU_SYS_FENCE_QUERY (0x030000C6)`。
+   - **单调权限衰减**：创建者持有 `RIGHT_READ | RIGHT_WRITE | RIGHT_WAIT | RIGHT_TRANSFER`；通过 `chan_send` 传递给 `displayd` 的 acquire fence 与返还给客户端的 release fence 均衰减为只读等待句柄（无 `RIGHT_WRITE`，调用 `fence_signal` 返回 `KERR_ACCESS_DENIED`）。
+   - **WaitSet 集成**：`xkernel/waitset.xu` 新增 `WAIT_SRC_FENCE` 与信号 `SIG_FENCE_SIGNALED (32)`；Fence 被 signal 或 abort 时直接向绑定 WaitSet 推送边沿事件。
+   - **崩溃自动 Abort**：进程退出 (`proc_exit_internal`) 或 `HandleTable.drop()` 调用 `fence_abort_by_pid` / `fence_abort_by_ht`，将未触发的 fence 标记为 `FENCE_ABORTED`（`error_code = KERR_PEER_CLOSED`）并唤醒等待者，杜绝合成器死锁。
+2. **独占 Display Master (`xkernel/display.xu`, `XU_SYS_DISP_CTL 0x030000C7`)**：
+   - 提供 `DISP_CTL_ACQUIRE / RELEASE / QUERY`（`XuDisplayInfo` 48B 含 `master_pid`、`master_ht`、`presents`、`dirty_rows`、`scanout_hash`），并在 x64 (`DISP_BACKEND_LFB_VBE`) 与 ARM64 (`DISP_BACKEND_VIRTIO_GPU_MMIO`) 启动时初始化模式元数据。
+   - **硬件旁路拒绝**：当 `master_ht != 0` 且调用方并非当前主控句柄表时，`xucore_sys.xu` 中 `XU_SYS_FB_MAP / FB_VMO_CREATE / FB_PRESENT / FB_CURSOR` 以及 `xuring.xu` 中 `XURING_UI_PRESENT` 一律拒绝并返回 `KERR_ACCESS_DENIED`。`HandleTable.drop()` 或进程退出自动释放主控权。
+3. **多 PID 硬件合成与 `comptest` 验证**：
+   - `services/displayd/main.xu`（`"SERVE"` 模式）持有 Display Master，注册 `org.xulang.displayd`，通过 `WaitSet` 多路复用最多 8 个客户端连接，强制对客户端提交的 `OBJ_VMO` 执行“禁止 RW 映射 + 只读 RO zero-copy 映射”，按 `z` 序执行 `fb_blit_vmo_rect` 并 `display_commit_direct` 刷新物理后备帧缓冲，再签发只读 `release_fence`。
+   - `shells/embedded/main.xu` 运行 `COMP-CLI:1`（Cobalt -> Emerald，`Z=1`）、`COMP-CLI:2`（Crimson，`Z=5`，与 Client 1 重叠）以及刻意持未触发 fence 退出的 `COMP-CRASH`（验证崩溃自动 abort 与表面回收）。
+   - 内核诊断命令 `comptest`（`comp_self_test()` + `XuHerald.xapp "COMP"`）验证三平台内核心自检（含 ARM64 `<< 31` 与 Embedded `<< 38`）、直接读取 `display.fb_back_addr()` 验证真实硬件像素 Z-order 叠加（重叠区精确为 `0xFFE11D48`，未 commit 的崩溃客户端像素未写入）及零 PMM / 内核对象泄漏。

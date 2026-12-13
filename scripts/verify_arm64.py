@@ -633,7 +633,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         if want_gui != 10:
             must_parse_kv(out, "XUBROWSER", "arm64_xubrowser_skip", eq={"external": "absent"})
         must_parse_kv(out, "DESKTOP-COMP", "arm64_desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
-        must_parse_kv(out, "DISPLAYD", "arm64_displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
+        must_parse_kv(out, "DISPLAYD", "arm64_displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
         must_parse_kv(out, "EMBEDDED-HMI", "arm64_embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})
         must_parse_kv(out, "PROFILE-ISO", "arm64_profile_iso", eq={"desktop_deny_mobile": "OK"})
         m_gui = must_match_regex(out, r"XUOS-ARM64\s+GUI-XAPPS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_gui_xapps")
