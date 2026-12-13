@@ -170,6 +170,34 @@ fn drv_free_dma_slot_idx(idx int, unmap_user bool) {
     }
 }
 
+fn drvhost_quiesce_pci_bus_master(host_id u16) {
+    if host_id == u16(0) {
+        <<
+    }
+    $ent := drivers.empty_host_entry()
+    if !drivers.global_drvhost_get_by_id(host_id, $&ent) {
+        <<
+    }
+    if (ent.grant.rights & drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) == u32(0) {
+        <<
+    }
+    $dn := drivers.empty_device_node()
+    if !drivers.global_devmgr_get_device_by_id(ent.dev_id, $&dn) {
+        <<
+    }
+    if (dn.bus != drivers.BUS_PCI_PCIE && dn.bus != drivers.BUS_VIRTIO) || dn.bus_addr == u32(0) {
+        <<
+    }
+    bus := u8((dn.bus_addr >> u32(16)) & u32(0xFF))
+    dev := u8((dn.bus_addr >> u32(8)) & u32(0x1F))
+    func := u8(dn.bus_addr & u32(7))
+    cmd := pci.pci_read16(bus, dev, func, u8(0x04))
+    if (cmd & u16(0x0004)) != u16(0) {
+        pci.pci_write16(bus, dev, func, u8(0x04), cmd & u16(0xFFFB))
+        arch.mb()
+    }
+}
+
 pub fn drvhost_cleanup_pml4_dma(pml4 u64) {
     if pml4 == u64(0) {
         <<
@@ -178,6 +206,7 @@ pub fn drvhost_cleanup_pml4_dma(pml4 u64) {
     while i < MAX_DRV_DMA_BUFS {
         unsafe {
             if g_drv_dma_bufs[i].active != u8(0) && g_drv_dma_bufs[i].pml4 == pml4 {
+                drvhost_quiesce_pci_bus_master(g_drv_dma_bufs[i].host_id)
                 drv_free_dma_slot_idx(i, false)
             }
         }
@@ -189,6 +218,7 @@ pub fn drvhost_revoke_and_cleanup(host_id u16) bool {
     if host_id == u16(0) {
         << false
     }
+    drvhost_quiesce_pci_bus_master(host_id)
     $i := 0
     while i < MAX_DRV_DMA_BUFS {
         unsafe {
@@ -304,12 +334,17 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
     if len == u64(0) || len > u64(1048576) {
         << kerr_u64(xkernel.KERR_INVALID_ARG)
     }
+    if (flags & 0xFFFFFFFFFFFFFFECu64) != u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    perm_bits := flags & u64(0x03)
+    bus_direct := (flags & xkernel.DRV_DMA_FLAG_BUS_DIRECT) != u64(0)
     $perms := drivers.IOMMU_PERM_RW
-    if flags == xkernel.DRV_DMA_FLAG_RW {
+    if perm_bits == xkernel.DRV_DMA_FLAG_RW {
         perms = drivers.IOMMU_PERM_RW
-    } else if flags == xkernel.DRV_DMA_FLAG_RO {
+    } else if perm_bits == xkernel.DRV_DMA_FLAG_RO {
         perms = drivers.IOMMU_PERM_READ
-    } else if flags == xkernel.DRV_DMA_FLAG_WO {
+    } else if perm_bits == xkernel.DRV_DMA_FLAG_WO {
         perms = drivers.IOMMU_PERM_WRITE
     } else {
         << kerr_u64(xkernel.KERR_INVALID_ARG)
@@ -322,6 +357,9 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
         }
     }
     if !drivers.global_drvhost_validate_dma(hid, len) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    if bus_direct && !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) {
         << kerr_u64(xkernel.KERR_ACCESS_DENIED)
     }
     dom := drivers.global_drvhost_iommu_domain(hid)
@@ -375,16 +413,35 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
         drv_zero_phys_pages(dma_pa, pages)
 
         dom_idx := int(dom) - 1
-        $cur := g_drv_dma_iova_cursor[dom_idx]
-        if cur + aligned > ap_span {
-            cur = u64(0)
-        }
-        $iova := ap_base + cur
-        $mapped_iommu := drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
-        if !mapped_iommu && cur != u64(0) {
-            cur = u64(0)
-            iova = ap_base
+        $iova := u64(0)
+        $mapped_iommu := false
+        if bus_direct {
+            if dma_pa < ap_base || dma_pa + aligned <= dma_pa || dma_pa + aligned > ap_end {
+                $rj := 0
+                while rj < pages {
+                    pmm.pmm_free_frame(dma_pa + u64(rj * 4096))
+                    rj += 1
+                }
+                drivers.global_drvhost_dma_release(hid, aligned)
+                << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            iova = dma_pa
             mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
+        } else {
+            $cur := g_drv_dma_iova_cursor[dom_idx]
+            if cur + aligned > ap_span {
+                cur = u64(0)
+            }
+            iova = ap_base + cur
+            mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
+            if !mapped_iommu && cur != u64(0) {
+                cur = u64(0)
+                iova = ap_base
+                mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
+            }
+            if mapped_iommu {
+                g_drv_dma_iova_cursor[dom_idx] = cur + aligned + u64(4096)
+            }
         }
         if !mapped_iommu {
             $rj := 0
@@ -395,7 +452,6 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
             drivers.global_drvhost_dma_release(hid, aligned)
             << kerr_u64(xkernel.KERR_NO_SPACE)
         }
-        g_drv_dma_iova_cursor[dom_idx] = cur + aligned + u64(4096)
 
         va_base := sys_mmap_anon(aligned)
         if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {
@@ -913,13 +969,14 @@ pub fn drvhost_cap_self_test() bool {
                                 dma_contig_ok = true
                             }
 
-                            // Cross-domain denial & RO device-write fault denial
+                            // Cross-domain denial, RO device-write fault denial & unauthorized BUS_DIRECT denial
                             $cross_pa := u64(0)
                             $cross_flt := drivers.IOMMU_FAULT_NONE
                             cross_denied := !drivers.global_drvhost_iommu_translate(dom_b, got_iova, u64(4096), drivers.IOMMU_PERM_READ, $&cross_pa, $&cross_flt) &&
                                             cross_flt == drivers.IOMMU_FAULT_UNMAPPED_IOVA
                             ro_write_denied := drv_sys_dma_sync(u64(host_h), got_iova, dva + u64(512), u64(64), xkernel.DRV_DMA_SYNC_FROM_DEVICE) == kerr_u64(xkernel.KERR_ACCESS_DENIED)
-                            if cross_denied && ro_write_denied &&
+                            bus_direct_denied := drv_sys_alloc_dma(u64(host_h), u64(4096), u64(0), xkernel.DRV_DMA_FLAG_RW | xkernel.DRV_DMA_FLAG_BUS_DIRECT) == kerr_u64(xkernel.KERR_ACCESS_DENIED)
+                            if cross_denied && ro_write_denied && bus_direct_denied &&
                                drivers.global_drvhost_iommu_mapping_count(dom_a) == 2 {
                                 _ := drv_sys_free_dma(u64(host_h), pa_out_rc, u64(4096))
                                 if drivers.global_drvhost_iommu_mapping_count(dom_a) == 1 {
