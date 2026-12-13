@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Embed a compiled 32-bit/64-bit .xex binary as a packed little-endian u32 array for freestanding Xu kernels."""
 
+import argparse
 from pathlib import Path
 import struct
 import sys
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print("usage: embed_xex32.py <input.xex> <output.xu> <attr:$riscv32|$thumb|$arm64>", file=sys.stderr)
-        return 1
-    in_path = Path(sys.argv[1])
-    out_path = Path(sys.argv[2])
-    attr = sys.argv[3]
+    ap = argparse.ArgumentParser(
+        description="Embed a compiled 32-bit/64-bit .xex binary as a packed little-endian u32 array for freestanding Xu kernels."
+    )
+    ap.add_argument("input_xex", help="Input .xex file path")
+    ap.add_argument("output_xu", help="Output .xu file path")
+    ap.add_argument("attr", help="Target attribute ($riscv32, $thumb, or $arm64)")
+    ap.add_argument("--pkg", default="@main", help="Package header line (default: @main)")
+    ap.add_argument("--tag", action="append", default=[], help="Extra compile-tag line after $freestanding")
+    args = ap.parse_args()
+
+    in_path = Path(args.input_xex)
+    out_path = Path(args.output_xu)
+    pkg_hdr = args.pkg if args.pkg.startswith("@") else f"@{args.pkg}"
 
     data = in_path.read_bytes()
     n = len(data)
@@ -22,9 +30,10 @@ def main() -> int:
     words = struct.unpack(f"<{w}I", padded)
 
     lines = [
-        "@main",
-        attr,
+        pkg_hdr,
+        args.attr,
         "$freestanding",
+        *args.tag,
         "",
         f"// Auto-generated from {in_path.name} ({n} bytes, {w} u32 words).",
         f"const EMBEDDED_XEX_LEN = {n}",

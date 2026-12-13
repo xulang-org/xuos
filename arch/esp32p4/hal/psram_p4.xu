@@ -1,0 +1,308 @@
+@xuos/arch/esp32p4/hal
+$freestanding
+
+// Pure-Xu Bare-Metal ESP32-P4 Hex-SPI PSRAM Driver, 2-Stage DQS Tuner & MMU Allocator.
+
+const AP_HEX_SYNC_READ  = u32(0x0000)
+const AP_HEX_SYNC_WRITE = u32(0x8080)
+const AP_HEX_REG_READ   = u32(0x4040)
+const AP_HEX_REG_WRITE  = u32(0xC0C0)
+
+const PSRAM_RD_DUMMY     = u32(26)
+const PSRAM_RD_REG_DUMMY = u32(12)
+const PSRAM_WR_DUMMY     = u32(12)
+const PSRAM_RD_LATENCY   = u32(4)
+const PSRAM_WR_LATENCY   = u32(1)
+const PSRAM_REF_DATA     = u32(0x5A6B7C8D)
+const PSRAM_VADDR_BASE   = usize(0x48000000)
+
+pub static $g_psram_size_mb int = 0
+pub static $g_psram_vendor_id u32 = u32(0)
+pub static $g_psram_dqs_phase int = 0
+pub static $g_psram_dqs_dl int = 0
+pub static $g_psram_data_dl int = 0
+static $g_psram_bump usize = usize(0)
+static $g_psram_limit usize = usize(0)
+
+fn psram_spi_tx(cmd u32, dummy_bits u32, is_write bool, addr u32, buf *raw u32, bits u32) {
+    $flags := (cmd & u32(0xFFFF)) | ((dummy_bits & u32(0xFF)) << u32(16))
+    if is_write {
+        flags = flags | u32(0x01000000)
+    }
+    _ := xuos_p4_psram_spi_tx(flags, addr, buf as usize, bits)
+}
+
+fn fill_dqs_pattern(out *raw u32) {
+    unsafe {
+        *(out + 0)  = u32(0x7f786655)
+        *(out + 1)  = u32(0xa5ff005a)
+        *(out + 2)  = u32(0x3f3c33aa)
+        *(out + 3)  = u32(0xa5ff5a00)
+        *(out + 4)  = u32(0x1f1e9955)
+        *(out + 5)  = u32(0xa5005aff)
+        *(out + 6)  = u32(0x0f0fccaa)
+        *(out + 7)  = u32(0xa55a00ff)
+        *(out + 8)  = u32(0x07876655)
+        *(out + 9)  = u32(0xffa55a00)
+        *(out + 10) = u32(0x03c333aa)
+        *(out + 11) = u32(0xff00a55a)
+        *(out + 12) = u32(0x01e19955)
+        *(out + 13) = u32(0xff005aa5)
+        *(out + 14) = u32(0x00f0ccaa)
+        *(out + 15) = u32(0xff5a00a5)
+        *(out + 16) = u32(0x80786655)
+        *(out + 17) = u32(0x00a5ff5a)
+        *(out + 18) = u32(0xc03c33aa)
+        *(out + 19) = u32(0x00a55aff)
+        *(out + 20) = u32(0xe01e9355)
+        *(out + 21) = u32(0x00ff5aa5)
+        *(out + 22) = u32(0xf00fccaa)
+        *(out + 23) = u32(0x005affa5)
+        *(out + 24) = u32(0xf8876655)
+        *(out + 25) = u32(0x5aa5ff00)
+        *(out + 26) = u32(0xfcc333aa)
+        *(out + 27) = u32(0x5affa500)
+        *(out + 28) = u32(0xfee19955)
+        *(out + 29) = u32(0x5a00a5ff)
+        *(out + 30) = u32(0x11f0ccaa)
+        *(out + 31) = u32(0x5a00ffa5)
+    }
+}
+
+fn dqs_read_check(ref_words *raw u32) bool {
+    $rx := [16]u32{}
+    $rp := usize(0) as *raw u32
+    unsafe { rp = ($&rx[0]) as *raw u32 }
+    psram_spi_tx(AP_HEX_SYNC_READ, PSRAM_RD_DUMMY, false, u32(0x80), rp, u32(512))
+    $i := 0
+    while i < 16 {
+        unsafe {
+            if *(rp + i) != *(ref_words + i) { << false }
+        }
+        i += 1
+    }
+    psram_spi_tx(AP_HEX_SYNC_READ, PSRAM_RD_DUMMY, false, u32(0xC0), rp, u32(512))
+    $j := 0
+    while j < 16 {
+        unsafe {
+            if *(rp + j) != *(ref_words + 16 + j) { << false }
+        }
+        j += 1
+    }
+    << true
+}
+
+fn psram_run_dqs_tuning() {
+    _ := xuos_p4_psram_set_var_dummy(3, 0)
+
+    $pat := [32]u32{}
+    $pp := usize(0) as *raw u32
+    unsafe { pp = ($&pat[0]) as *raw u32 }
+    fill_dqs_pattern(pp)
+
+    /* Write 128-byte reference pattern at 0x80 in two 64B MSPI FIFO transfers */
+    psram_spi_tx(AP_HEX_SYNC_WRITE, PSRAM_WR_DUMMY, true, u32(0x80), pp, u32(512))
+    unsafe {
+        psram_spi_tx(AP_HEX_SYNC_WRITE, PSRAM_WR_DUMMY, true, u32(0xC0), pp + 16, u32(512))
+    }
+
+    /* Stage 1: Sweep DQS phase 0..3 */
+    $best_phase_len := 0
+    $best_phase_end := 0
+    $cur_len := 0
+    $ph := 0
+    while ph < 4 {
+        _ := xuos_p4_psram_set_dqs(ph, 0, 0)
+        if dqs_read_check(pp) {
+            cur_len += 1
+            if cur_len > best_phase_len {
+                best_phase_len = cur_len
+                best_phase_end = ph
+            }
+        } else {
+            cur_len = 0
+        }
+        ph += 1
+    }
+    $best_phase := 0
+    if best_phase_len > 0 {
+        best_phase = best_phase_end - best_phase_len + 1
+    }
+
+    /* Stage 2: Sweep 31 delayline pairs (0,15)..(0,0)..(15,0) */
+    $best_dl_len := 0
+    $best_dl_end := 15
+    $dl_cur := 0
+    $idx := 0
+    while idx < 31 {
+        $dqs_dl := 0
+        $dat_dl := 0
+        if idx <= 15 {
+            dat_dl = 15 - idx
+        } else {
+            dqs_dl = idx - 15
+        }
+        _ := xuos_p4_psram_set_dqs(best_phase, dqs_dl, dat_dl)
+        $all_ok := true
+        $rep := 0
+        while rep < 16 {
+            if !dqs_read_check(pp) {
+                all_ok = false
+                <-
+            }
+            rep += 1
+        }
+        if all_ok {
+            dl_cur += 1
+            if dl_cur > best_dl_len {
+                best_dl_len = dl_cur
+                best_dl_end = idx
+            }
+        } else {
+            dl_cur = 0
+        }
+        idx += 1
+    }
+    $best_dl_idx := 0
+    if best_dl_len > 1 {
+        best_dl_idx = best_dl_end - (best_dl_len / 2)
+    }
+    $final_dqs_dl := 0
+    $final_dat_dl := 0
+    if best_dl_idx <= 15 {
+        final_dat_dl = 15 - best_dl_idx
+    } else {
+        final_dqs_dl = best_dl_idx - 15
+    }
+
+    _ := xuos_p4_psram_set_dqs(best_phase, final_dqs_dl, final_dat_dl)
+    unsafe {
+        g_psram_dqs_phase = best_phase
+        g_psram_dqs_dl = final_dqs_dl
+        g_psram_data_dl = final_dat_dl
+    }
+}
+
+pub fn psram_p4_init() int {
+    /* 1. Power PSRAM domain via LDO channel 2 = 1800 mV */
+    _ := xuos_p4_ldo_set_mv(2, 1800)
+
+    /* 2. Bring up MPLL=400MHz & MSPI2/3 at 200MHz (bus_div=2) */
+    $cal := xuos_p4_psram_hw_prep(400, 2)
+    if cal == 0 { << -4 }
+
+    /* 3. Program Mode Registers MR0, MR4, MR8 on AP Hex-PSRAM */
+    $w := [2]u32{}
+    $wp := usize(0) as *raw u32
+    unsafe { wp = ($&w[0]) as *raw u32 }
+
+    psram_spi_tx(AP_HEX_REG_READ, PSRAM_RD_REG_DUMMY, false, u32(0x0), wp, u32(16))
+    $mr01 := u32(0)
+    unsafe { mr01 = w[0] }
+    $mr0 := (mr01 & u32(0xC0)) | u32(1 << 5) | (PSRAM_RD_LATENCY << u32(2))
+    $mr01_new := (mr01 & u32(0xFF00)) | mr0
+    unsafe { w[0] = mr01_new }
+    psram_spi_tx(AP_HEX_REG_WRITE, u32(0), true, u32(0x0), wp, u32(16))
+
+    psram_spi_tx(AP_HEX_REG_READ, PSRAM_RD_REG_DUMMY, false, u32(0x4), wp, u32(16))
+    $mr45 := u32(0)
+    unsafe { mr45 = w[0] }
+    $mr4 := (mr45 & u32(0x1F)) | (PSRAM_WR_LATENCY << u32(5))
+    $mr45_new := (mr45 & u32(0xFF00)) | mr4
+    unsafe { w[0] = mr45_new }
+    psram_spi_tx(AP_HEX_REG_WRITE, u32(0), true, u32(0x4), wp, u32(16))
+
+    psram_spi_tx(AP_HEX_REG_READ, PSRAM_RD_REG_DUMMY, false, u32(0x8), wp, u32(8))
+    $mr8 := u32(0)
+    unsafe { mr8 = w[0] & u32(0xFF) }
+    $mr8_new := (mr8 & u32(0xB0)) | u32(0x4B) /* X16=1, RBX=1, BT=0, BL=3 (2048B) */
+    unsafe { w[0] = mr8_new }
+    psram_spi_tx(AP_HEX_REG_WRITE, u32(0), true, u32(0x8), wp, u32(16))
+
+    /* 4. Check PSRAM alive via 32-bit sync write/readback at 0x0 */
+    unsafe { w[0] = PSRAM_REF_DATA }
+    psram_spi_tx(AP_HEX_SYNC_WRITE, PSRAM_WR_DUMMY, true, u32(0x0), wp, u32(32))
+    unsafe { w[0] = u32(0) }
+    psram_spi_tx(AP_HEX_SYNC_READ, PSRAM_RD_DUMMY, false, u32(0x0), wp, u32(32))
+    $got := u32(0)
+    unsafe { got = w[0] }
+    if got != PSRAM_REF_DATA { << -1 }
+
+    /* 5. Read vendor & density from MR1 / MR2 */
+    psram_spi_tx(AP_HEX_REG_READ, PSRAM_RD_REG_DUMMY, false, u32(0x0), wp, u32(16))
+    $mr1 := u32(0)
+    unsafe { mr1 = (w[0] >> u32(8)) & u32(0xFF) }
+    psram_spi_tx(AP_HEX_REG_READ, PSRAM_RD_REG_DUMMY, false, u32(0x2), wp, u32(16))
+    $mr2 := u32(0)
+    unsafe { mr2 = w[0] & u32(0xFF) }
+
+    dens := mr2 & u32(0x7)
+    $mb := 0
+    if dens == u32(1) { mb = 4 }
+    else if dens == u32(3) { mb = 8 }
+    else if dens == u32(5) { mb = 16 }
+    else if dens == u32(7) { mb = 32 }
+    else if dens == u32(6) { mb = 64 }
+    if mb == 0 { << -2 }
+
+    unsafe {
+        g_psram_vendor_id = mr1 & u32(0x1F)
+        g_psram_size_mb = mb
+    }
+
+    /* 6. Run 2-stage DQS phase & delayline tuning */
+    psram_run_dqs_tuning()
+
+    /* 7. Enable Hex-DDR AXI XIP + MMU linear mapping at 0x48000000 */
+    _ := xuos_p4_psram_enable_xip_hex(int(PSRAM_RD_DUMMY), int(PSRAM_WR_DUMMY), mb)
+
+    /* 8. Verify full mapped PSRAM over XIP + L1/L2 cache */
+    $offsets := [4]usize{usize(0x100), usize(0x400000), usize(0x1000000), usize(mb - 1) << usize(20)}
+    $k := 0
+    while k < 4 {
+        addr := PSRAM_VADDR_BASE + offsets[k]
+        tag := u32(0x58550000) ^ u32(offsets[k])
+        unsafe {
+            volatile_write(addr as *raw u32, tag)
+            volatile_write((addr + usize(4)) as *raw u32, tag ^ u32(0xA5A55A5A))
+        }
+        _ := xuos_p4_cache_wb_inv(addr, u32(64))
+        $r0 := u32(0)
+        $r1 := u32(0)
+        unsafe {
+            r0 = volatile_read(addr as *raw u32)
+            r1 = volatile_read((addr + usize(4)) as *raw u32)
+        }
+        if r0 != tag || r1 != (tag ^ u32(0xA5A55A5A)) { << -3 }
+        k += 1
+    }
+
+    unsafe {
+        g_psram_bump = PSRAM_VADDR_BASE + usize(0x1000)
+        g_psram_limit = PSRAM_VADDR_BASE + (usize(mb) << usize(20))
+    }
+    << 0
+}
+
+pub fn psram_alloc_aligned(size usize, align usize) usize {
+    $a := u32(align)
+    if a < u32(64) { a = u32(64) }
+    unsafe {
+        if g_psram_bump == usize(0) { << usize(0) }
+        mask := a - u32(1)
+        inv := mask ^ u32(0xFFFFFFFF)
+        base := usize((u32(g_psram_bump) + mask) & inv)
+        next := base + size
+        if next > g_psram_limit { << usize(0) }
+        g_psram_bump = next
+        << base
+    }
+}
+
+pub fn psram_bump_ptr() usize {
+    unsafe { << g_psram_bump }
+}
+
+pub fn psram_limit_ptr() usize {
+    unsafe { << g_psram_limit }
+}

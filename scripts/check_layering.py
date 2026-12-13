@@ -14,28 +14,45 @@ LAYERS = {
     "xuos/hal/pmm": 1,
     "xuos/xkernel": 1,
     "xuos/drivers": 1,
+    "xuos/embedded": 2,
     "xuos/hal/x64": 2,
+    "xuos/arch/arm64/hal": 2,
+    "xuos/arch/esp32p4/hal": 2,
     "xuos/drivers/net": 3,
     "xuos/drivers/bus": 3,
     "xuos/drivers/storage": 3,
     "xuos/drivers/input": 3,
     "xuos/drivers/entropy": 3,
     "xuos/drivers/fs": 3,
+    "xuos/arch/esp32p4/bus": 3,
+    "xuos/arch/esp32p4/input": 3,
     "xuos/drivers/display": 4,
     "xuos/drivers/audio": 4,
+    "xuos/arch/esp32p4/disp": 4,
+    "xuos/arch/esp32p4/storage": 4,
+    "xuos/arch/esp32p4/wireless": 4,
+    "xuos/arch/esp32p4/xunp": 4,
     "xuos/drivers/board_x64": 5,
+    "xuos/arch/arm64/drivers": 5,
+    "xuos/arch/esp32p4/usb": 5,
     "xuos/fs": 6,
     "xuos/net": 6,
     "xuos/xucore": 7,
     "xuos/proc": 8,
+    "xuos/arch/arm64/proc": 8,
+    "xuos/arch/qemu32/xex": 8,
     "xuos/bridge/macos": 9,
     "xuos/bridge/windows": 9,
+    "xuos/arch/esp32p4/bridge": 9,
     "xuos/surfaces": 10,
     "xuos/surfaces/embedded_ui": 10,
     "xuos/surfaces/mobile_ui": 10,
     "xuos/surfaces/desktop_ui": 10,
     "xuos/surfaces/server_ui": 10,
+    "xuos/arch/esp32p4/legacy": 10,
     "xuos/shell": 11,
+    "xuos/arch/arm64/shell": 11,
+    "xuos/arch/esp32p4/diag": 11,
     "main": 12,
 }
 
@@ -56,6 +73,7 @@ SHARED_CROSS_ARCH_PKGS = {
     "xuos/fs",
     "xuos/net",
     "xuos/xucore",
+    "xuos/embedded",
 }
 
 X64_ONLY_PKGS = {
@@ -73,6 +91,53 @@ X64_ONLY_PKGS = {
     "xuos/bridge/windows",
     "xuos/shell",
 }
+
+ARM64_ONLY_PKGS = {
+    "xuos/arch/arm64/hal",
+    "xuos/arch/arm64/drivers",
+    "xuos/arch/arm64/proc",
+    "xuos/arch/arm64/shell",
+}
+
+QEMU32_ONLY_PKGS = {
+    "xuos/arch/qemu32/xex",
+}
+
+ESP32P4_ONLY_PKGS = {
+    "xuos/arch/esp32p4/hal",
+    "xuos/arch/esp32p4/bus",
+    "xuos/arch/esp32p4/input",
+    "xuos/arch/esp32p4/disp",
+    "xuos/arch/esp32p4/storage",
+    "xuos/arch/esp32p4/wireless",
+    "xuos/arch/esp32p4/xunp",
+    "xuos/arch/esp32p4/usb",
+    "xuos/arch/esp32p4/bridge",
+    "xuos/arch/esp32p4/legacy",
+    "xuos/arch/esp32p4/diag",
+}
+
+ALL_ARCH_SPECIFIC_PKGS = X64_ONLY_PKGS | ARM64_ONLY_PKGS | QEMU32_ONLY_PKGS | ESP32P4_ONLY_PKGS
+
+def arch_group_of(pkg: str, path: str) -> str:
+    if pkg == "main":
+        if path == "main.xu":
+            return "x64"
+        if path == "arch/arm64/main.xu":
+            return "arm64"
+        if path == "arch/qemu32/main.xu":
+            return "qemu32"
+        if path == "arch/esp32p4/main.xu":
+            return "esp32p4"
+    if pkg in X64_ONLY_PKGS:
+        return "x64"
+    if pkg in ARM64_ONLY_PKGS:
+        return "arm64"
+    if pkg in QEMU32_ONLY_PKGS:
+        return "qemu32"
+    if pkg in ESP32P4_ONLY_PKGS:
+        return "esp32p4"
+    return "shared"
 
 RELEASE_EXCLUDED_DIAG_FILES = {
     "kconfig/diag_on.xu",
@@ -104,20 +169,27 @@ RELEASE_EXCLUDED_DIAG_FILES = {
     "shell/diag_cmds.xu",
     "shell/user_selftest.xu",
     "shell/sim_fixture.xu",
+    "arch/arm64/shell/diag_arm64.xu",
+    "arch/arm64/shell/xex_arm64.xu",
+    "arch/esp32p4/diag/diag_p4.xu",
 }
 
 RELEASE_ONLY_STUB_FILES = {
     "kconfig/diag_off.xu",
     "drivers/z_sim_hooks_off.xu",
     "shell/diag_stub.xu",
+    "arch/arm64/shell/diag_stub_arm64.xu",
+    "arch/esp32p4/diag/diag_stub_p4.xu",
 }
 
 
 def expected_pkg_of(path: str) -> str | None:
-    if path == "main.xu":
+    if path in ("main.xu", "arch/arm64/main.xu", "arch/qemu32/main.xu", "arch/esp32p4/main.xu"):
         return "main"
     if path == "hal/arch.xu":
         return "xuos/hal"
+    if path.startswith("arch/embedded/") and path.count("/") == 2:
+        return "xuos/embedded"
     if path.startswith("drivers/") and path.count("/") == 1:
         return "xuos/drivers"
     if path == "surfaces/mod.xu":
@@ -148,6 +220,22 @@ def expected_pkg_of(path: str) -> str | None:
         "surfaces/mobile_ui/",
         "surfaces/desktop_ui/",
         "surfaces/server_ui/",
+        "arch/arm64/hal/",
+        "arch/arm64/drivers/",
+        "arch/arm64/proc/",
+        "arch/arm64/shell/",
+        "arch/qemu32/xex/",
+        "arch/esp32p4/hal/",
+        "arch/esp32p4/bus/",
+        "arch/esp32p4/input/",
+        "arch/esp32p4/disp/",
+        "arch/esp32p4/storage/",
+        "arch/esp32p4/wireless/",
+        "arch/esp32p4/xunp/",
+        "arch/esp32p4/usb/",
+        "arch/esp32p4/bridge/",
+        "arch/esp32p4/legacy/",
+        "arch/esp32p4/diag/",
     ):
         if path.startswith(prefix):
             return "xuos/" + prefix.rstrip("/")
@@ -282,7 +370,7 @@ def main() -> int:
     lower_inversions = 0
 
     for path in sorted(glob.glob("**/*.xu", recursive=True)):
-        if path.startswith(("build/", "arch/", "apps/", "userprog/", "idf/", "sys/", "xdf/", "libxudf/")):
+        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "xdf/", "libxudf/")):
             continue
         with open(path, "r", encoding="utf-8") as f:
             txt = f.read()
@@ -301,9 +389,11 @@ def main() -> int:
             continue
 
         discovered_pkgs.add(pkg_decl)
-        pkg_adj.setdefault(pkg_decl, set())
+        src_arch = arch_group_of(pkg_decl, path)
+        node_key = f"main:{src_arch}" if pkg_decl == "main" else pkg_decl
+        pkg_adj.setdefault(node_key, set())
 
-        # Release compile-tag hygiene on kconfig and shell
+        # Release compile-tag hygiene across all architectures
         if path in RELEASE_EXCLUDED_DIAG_FILES and "!cfg(release)" not in tags:
             errors.append(f"{path} must declare $!cfg(release) tag")
         if path in RELEASE_ONLY_STUB_FILES and "cfg(release)" not in tags:
@@ -317,12 +407,13 @@ def main() -> int:
             if not imp.startswith("xuos/"):
                 continue
 
-            # Surface import restriction: only surfaces/* or $!cfg(release) shell files may import xuos/surfaces*
+            # Surface import restriction: only surfaces/* or $!cfg(release) diag/shell files may import xuos/surfaces*
             if imp == "xuos/surfaces" or imp.startswith("xuos/surfaces/"):
                 allowed_surface_consumer = (
                     pkg_decl == "xuos/surfaces"
                     or pkg_decl.startswith("xuos/surfaces/")
-                    or (pkg_decl == "xuos/shell" and "!cfg(release)" in tags)
+                    or (pkg_decl in ("xuos/shell", "xuos/arch/arm64/shell", "xuos/arch/esp32p4/diag") and "!cfg(release)" in tags)
+                    or (pkg_decl == "main" and src_arch == "qemu32")
                 )
                 if not allowed_surface_consumer:
                     surface_leaks += 1
@@ -335,13 +426,28 @@ def main() -> int:
             if imp == pkg_decl:
                 continue
 
-            pkg_adj[pkg_decl].add(imp)
+            pkg_adj[node_key].add(imp)
             pkg_adj.setdefault(imp, set())
 
-            # Cross-arch shared packages must never depend on x64-only packages
-            if pkg_decl in SHARED_CROSS_ARCH_PKGS and imp in X64_ONLY_PKGS:
+            dst_arch = arch_group_of(imp, "")
+
+            # Cross-arch isolation:
+            # 1) Shared packages must never depend on any arch-specific package
+            if src_arch == "shared" and imp in ALL_ARCH_SPECIFIC_PKGS:
                 cross_arch_leaks += 1
-                errors.append(f"cross-arch leak: shared @{pkg_decl} imports x64-only #{imp} in {path}")
+                errors.append(f"cross-arch leak: shared @{pkg_decl} imports {dst_arch}-only #{imp} in {path}")
+            # 2) Arch-specific packages / entrypoints must never import another arch's packages
+            elif src_arch != "shared" and dst_arch != "shared" and src_arch != dst_arch:
+                cross_arch_leaks += 1
+                errors.append(f"cross-arch leak: {src_arch} @{pkg_decl} imports {dst_arch} #{imp} in {path}")
+            # 3) xuos/embedded is strictly forbidden in x64 and in non-diag ARM64 core/release paths
+            if imp == "xuos/embedded":
+                if src_arch == "x64":
+                    cross_arch_leaks += 1
+                    errors.append(f"cross-arch leak: x64 {path} imports #xuos/embedded")
+                elif src_arch == "arm64" and "!cfg(release)" not in tags:
+                    surface_leaks += 1
+                    errors.append(f"forbidden #xuos/embedded import in non-diag ARM64 {path}")
 
             # Strict topological layering
             src_layer = LAYERS[pkg_decl]
@@ -357,36 +463,15 @@ def main() -> int:
                     f"unapproved same-layer edge @{pkg_decl}(L{src_layer}) -> #{imp} in {path}"
                 )
 
-    if main_files != ["main.xu"]:
-        errors.append(f"expected sole x64 @main file ['main.xu'], found {main_files}")
+    expected_mains = ["arch/arm64/main.xu", "arch/esp32p4/main.xu", "arch/qemu32/main.xu", "main.xu"]
+    if sorted(main_files) != expected_mains:
+        errors.append(f"expected sole per-arch @main files {expected_mains}, found {sorted(main_files)}")
 
     cycles = tarjan_cycles(pkg_adj)
     for comp in cycles:
         errors.append(f"package import cycle detected: {' <-> '.join(comp)}")
 
-    # 3. Check arch/arm64 & arch/esp32p4 core/release-stub files for surface/embedded/sim/fork leaks (P5)
-    for arm_core_file in (
-        "arch/arm64/main.xu",
-        "arch/arm64/shell_arm64.xu",
-        "arch/arm64/proc_arm64.xu",
-        "arch/arm64/virtio_arm64.xu",
-        "arch/arm64/vfs_arm64.xu",
-        "arch/arm64/diag_stub_arm64.xu",
-    ):
-        if os.path.exists(arm_core_file):
-            with open(arm_core_file, "r", encoding="utf-8") as f:
-                txt = f.read()
-            if re.search(r"^\s*#xuos/(?:surfaces|embedded|sys|xdf)\b", txt, re.M):
-                surface_leaks += 1
-                errors.append(f"forbidden #xuos/(surfaces|embedded|sys|xdf) import in {arm_core_file}")
-
-    for p4_core_file in ("arch/esp32p4/main.xu", "arch/esp32p4/diag_stub_p4.xu"):
-        if os.path.exists(p4_core_file):
-            with open(p4_core_file, "r", encoding="utf-8") as f:
-                if re.search(r"^\s*#xuos/(?:surfaces|sys|xdf)\b", f.read(), re.M):
-                    surface_leaks += 1
-                    errors.append(f"forbidden #xuos/(surfaces|sys|xdf) import in {p4_core_file}")
-
+    # 3. Check arch/arm64 & arch/esp32p4 core/release-stub files for P5 fork/sim regressions
     for dup_app_file in (
         "apps/desktop/xdf_sw.xu",
         "apps/atelier/xdf_sw.xu",
@@ -402,8 +487,8 @@ def main() -> int:
 
     cross_arch_forks = 0
     forked_defs = {
-        "arch/arm64/uart_mmu.xu": ("pmm_alloc_frame", "pmm_free_frame", "pmm_ref_inc", "g_pmm_refs"),
-        "arch/arm64/vfs_arm64.xu": (
+        "arch/arm64/hal/uart_mmu.xu": ("pmm_alloc_frame", "pmm_free_frame", "pmm_ref_inc", "g_pmm_refs"),
+        "arch/arm64/proc/vfs_arm64.xu": (
             "a64_export_blk_io",
             "a64_export_vfs_read_at",
             "a64_export_vfs_write_at",
@@ -411,7 +496,7 @@ def main() -> int:
             "a64_export_ui_step",
             "a64_list_xapps",
         ),
-        "arch/arm64/proc_arm64.xu": (
+        "arch/arm64/proc/proc_arm64.xu": (
             "a64_export_map_vmo_page",
             "a64_export_vmar_ctl",
             "a64_map_coalesced_ring",
@@ -428,10 +513,10 @@ def main() -> int:
                     cross_arch_forks += 1
                     errors.append(f"forked arch symbol {sym} returned in {fpath}")
 
-    if os.path.exists("arch/arm64/virtio_arm64.xu"):
-        with open("arch/arm64/virtio_arm64.xu", "r", encoding="utf-8") as f:
+    if os.path.exists("arch/arm64/drivers/virtio_arm64.xu"):
+        with open("arch/arm64/drivers/virtio_arm64.xu", "r", encoding="utf-8") as f:
             if "global_drvhost_register" in strip_comments_and_strings(f.read()):
-                errors.append("simulated global_drvhost_register call remains in arch/arm64/virtio_arm64.xu")
+                errors.append("simulated global_drvhost_register call remains in arch/arm64/drivers/virtio_arm64.xu")
 
     if os.path.exists("arch/esp32p4/main.xu"):
         with open("arch/esp32p4/main.xu", "r", encoding="utf-8") as f:
@@ -456,22 +541,25 @@ def main() -> int:
         if forbidden_file in rel_all:
             errors.append(f"XU_RELEASE_SRCS unexpectedly includes {forbidden_file}")
 
-    arm64_rel_deps = set(expand_make_var(mk_vars, "ARM64_RELEASE_DEPS").split())
+    arm64_rel_cli = set(expand_make_var(mk_vars, "ARM64_RELEASE_XU_SRCS").split())
+    if arm64_rel_cli != {"arch/arm64/main.xu"}:
+        errors.append(f"ARM64_RELEASE_XU_SRCS must be {{'arch/arm64/main.xu'}}, got {sorted(arm64_rel_cli)}")
+
+    arm64_rel_deps = set(expand_make_var(mk_vars, "ARM64_RELEASE_DEPS").split()) | set(expand_make_var(mk_vars, "ARM64_PKG_CORE_SRCS").split()) | set(expand_make_var(mk_vars, "ARM64_PKG_STUB_SRCS").split())
     for req_shared in ("hal/arch.xu", "hal/pmm/pmm.xu", "xucore/xucore_vfs.xu", "xucore/xucore_sys.xu"):
         if req_shared not in arm64_rel_deps:
             errors.append(f"ARM64_RELEASE_DEPS missing shared {req_shared}")
-    for forbidden_arm_dep in [*rel_diag_forbidden, "surfaces/mod.xu"]:
-        if forbidden_arm_dep in arm64_rel_deps:
-            errors.append(f"ARM64_RELEASE_DEPS unexpectedly includes {forbidden_arm_dep}")
+    for forbidden_arm in (*rel_diag_forbidden, "arch/arm64/shell/diag_arm64.xu", "arch/arm64/shell/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu"):
+        if forbidden_arm in arm64_rel_deps:
+            errors.append(f"ARM64 release deps unexpectedly include {forbidden_arm}")
 
-    arm64_rel = set(expand_make_var(mk_vars, "ARM64_RELEASE_XU_SRCS").split())
-    for forbidden_arm in ("arch/arm64/diag_arm64.xu", "arch/arm64/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu"):
-        if forbidden_arm in arm64_rel:
-            errors.append(f"ARM64_RELEASE_XU_SRCS unexpectedly includes {forbidden_arm}")
+    p4_rel_cli = set(expand_make_var(mk_vars, "ESP32P4_RELEASE_XU_SRCS").split())
+    if p4_rel_cli != {"arch/esp32p4/main.xu"}:
+        errors.append(f"ESP32P4_RELEASE_XU_SRCS must be {{'arch/esp32p4/main.xu'}}, got {sorted(p4_rel_cli)}")
 
-    p4_rel = set(expand_make_var(mk_vars, "ESP32P4_RELEASE_XU_SRCS").split()) | set(expand_make_var(mk_vars, "EMBEDDED_CORE_XU_SRCS").split())
-    for forbidden_p4 in ("arch/esp32p4/diag_p4.xu", "arch/embedded/selftest.xu", *rel_diag_forbidden, "surfaces/mod.xu"):
-        if forbidden_p4 in p4_rel:
+    p4_rel_deps = set(expand_make_var(mk_vars, "ESP32P4_RELEASE_DEPS").split()) | set(expand_make_var(mk_vars, "EMBEDDED_CORE_XU_SRCS").split())
+    for forbidden_p4 in (*rel_diag_forbidden, "arch/esp32p4/diag/diag_p4.xu", "arch/embedded/selftest.xu", "surfaces/mod.xu"):
+        if forbidden_p4 in p4_rel_deps:
             errors.append(f"ESP32-P4 release build unexpectedly includes {forbidden_p4}")
 
     if errors:

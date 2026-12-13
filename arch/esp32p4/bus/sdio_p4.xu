@@ -1,0 +1,554 @@
+@xuos/arch/esp32p4/bus
+$freestanding
+
+
+p4hal #xuos/arch/esp32p4/hal
+
+// Pure-Xu Bare-Metal ESP32-P4 SDMMC (Slot 1) + Espressif ESSL SDIO Driver.
+// Talks directly to ESP32-P4 DW-MMC MMIO registers (0x50083000) in CPU FIFO
+// mode, without ESP-IDF or FreeRTOS.
+
+const SDMMC_BASE = usize(0x50083000)
+
+const SD_REG_CTRL    = usize(0x000)
+const SD_REG_CLKDIV  = usize(0x008)
+const SD_REG_CLKSRC  = usize(0x00C)
+const SD_REG_CLKENA  = usize(0x010)
+const SD_REG_TMOUT   = usize(0x014)
+const SD_REG_CTYPE   = usize(0x018)
+const SD_REG_BLKSIZ  = usize(0x01C)
+const SD_REG_BYTCNT  = usize(0x020)
+const SD_REG_INTMASK = usize(0x024)
+const SD_REG_CMDARG  = usize(0x028)
+const SD_REG_CMD     = usize(0x02C)
+const SD_REG_RESP0   = usize(0x030)
+const SD_REG_RINTSTS = usize(0x044)
+const SD_REG_STATUS  = usize(0x048)
+const SD_REG_FIFOTH  = usize(0x04C)
+const SD_REG_BUFFIFO = usize(0x200)
+
+const CMD_START         = u32(0x80000000)
+const CMD_USE_HOLD      = u32(0x20000000)
+const CMD_UPDATE_CLK    = u32(0x00200000)
+const CMD_SLOT1         = u32(0x00010000)
+const CMD_SEND_INIT     = u32(0x00008000)
+const CMD_WAIT_PRVDATA  = u32(0x00002000)
+const CMD_RW_WRITE      = u32(0x00000400)
+const CMD_DATA_EXP      = u32(0x00000200)
+const CMD_CHECK_CRC     = u32(0x00000100)
+const CMD_RESP_EXP      = u32(0x00000040)
+
+const INT_RESP_ERR      = u32(0x0002)
+const INT_CD            = u32(0x0004)
+const INT_DTO           = u32(0x0008)
+const INT_RCRC          = u32(0x0040)
+const INT_DCRC          = u32(0x0080)
+const INT_RTO           = u32(0x0100)
+const INT_DRTO          = u32(0x0200)
+const INT_HTO           = u32(0x0400)
+const INT_FRUN          = u32(0x0800)
+const INT_HLE           = u32(0x1000)
+const INT_SBE           = u32(0x2000)
+const INT_EBE           = u32(0x8000)
+
+const CMD_ERR_MASK      = u32(0x1142)
+const DATA_ERR_MASK     = u32(0xAE80)
+
+const ESSL_CMD53_END_ADDR   = u32(0x1F800)
+const ESSL_TOKEN_RDATA_ADDR = u32(0x044)
+const ESSL_INT_RAW_ADDR     = u32(0x050)
+const ESSL_PKT_LEN_ADDR     = u32(0x060)
+const ESSL_CONF_W7_ADDR     = u32(0x08C)
+const ESSL_INT_CLR_ADDR     = u32(0x0D4)
+const ESSL_FUNC1_INT_ENA    = u32(0x0DC)
+const ESSL_TX_BUF_MAX       = u32(0x1000)
+const ESSL_TX_BUF_MASK      = u32(0x0FFF)
+const ESSL_RX_BYTE_MAX      = u32(0x100000)
+const ESSL_RX_BYTE_MASK     = u32(0x0FFFFF)
+
+pub static $g_sdio_ready bool = false
+pub static $g_sdio_ocr u32 = u32(0)
+pub static $g_sdio_rca u32 = u32(0)
+pub static $g_sdio_bus_width u32 = u32(1)
+pub static $g_sdio_clk_mhz u32 = u32(20)
+static $g_essl_tx_sent u32 = u32(0)
+static $g_essl_tx_latest u32 = u32(0)
+static $g_essl_rx_got u32 = u32(0)
+static $g_essl_rx_latest u32 = u32(0)
+
+fn sd_r(off usize) u32 {
+    unsafe { << volatile_read((SDMMC_BASE + off) as *raw u32) }
+}
+
+fn sd_w(off usize, val u32) {
+    unsafe { volatile_write((SDMMC_BASE + off) as *raw u32, val) }
+}
+
+fn p4_delay_us(us int) {
+    _ := p4hal.xuos_p4_delay_us(us)
+}
+
+fn sdio_wait_cmd_taken() bool {
+    $t := 0
+    while (sd_r(SD_REG_CMD) & CMD_START) != u32(0) {
+        t += 1
+        if t > 500000 { << false }
+    }
+    << true
+}
+
+fn sdio_reset_fifo() bool {
+    sd_w(SD_REG_CTRL, sd_r(SD_REG_CTRL) | u32(0x2))
+    $t := 0
+    while (sd_r(SD_REG_CTRL) & u32(0x2)) != u32(0) {
+        t += 1
+        if t > 100000 { << false }
+    }
+    << true
+}
+
+fn sdio_update_clk() bool {
+    sd_w(SD_REG_RINTSTS, u32(0xFFFFFFFF))
+    if !sdio_wait_cmd_taken() { << false }
+    sd_w(SD_REG_CMDARG, u32(0))
+    sd_w(SD_REG_CMD, CMD_START | CMD_USE_HOLD | CMD_UPDATE_CLK | CMD_WAIT_PRVDATA | CMD_SLOT1)
+    if !sdio_wait_cmd_taken() { << false }
+    << true
+}
+
+fn sdio_set_card_clk(host_div int, card_div u32) bool {
+    sd_w(SD_REG_CLKENA, u32(0))
+    if !sdio_update_clk() { << false }
+    _ := p4hal.xuos_p4_sdio_clk_init(host_div)
+    sd_w(SD_REG_CLKSRC, u32(0x4))
+    sd_w(SD_REG_CLKDIV, (card_div & u32(0xFF)) << u32(8))
+    sd_w(SD_REG_CLKENA, u32(0x2))
+    << sdio_update_clk()
+}
+
+fn sdio_cmd(idx u32, arg u32, resp_exp bool, check_crc bool, send_init bool, out_resp *raw u32) int {
+    if !sdio_wait_cmd_taken() { << -1 }
+    sd_w(SD_REG_RINTSTS, u32(0xFFFFFFFF))
+    sd_w(SD_REG_CMDARG, arg)
+
+    $cmd := CMD_START | CMD_USE_HOLD | CMD_SLOT1 | (idx & u32(0x3F))
+    if send_init { cmd = cmd | CMD_SEND_INIT }
+    else { cmd = cmd | CMD_WAIT_PRVDATA }
+    if resp_exp { cmd = cmd | CMD_RESP_EXP }
+    if check_crc { cmd = cmd | CMD_CHECK_CRC }
+    sd_w(SD_REG_CMD, cmd)
+
+    if !sdio_wait_cmd_taken() { << -2 }
+
+    $t := 0
+    while true {
+        st := sd_r(SD_REG_RINTSTS)
+        if (st & INT_CD) != u32(0) {
+            err := st & CMD_ERR_MASK
+            if err != u32(0) {
+                sd_w(SD_REG_RINTSTS, st)
+                << -3
+            }
+            if out_resp != (usize(0) as *raw u32) {
+                unsafe { *out_resp = sd_r(SD_REG_RESP0) }
+            }
+            sd_w(SD_REG_RINTSTS, st)
+            << 0
+        }
+        if (st & CMD_ERR_MASK) != u32(0) {
+            sd_w(SD_REG_RINTSTS, st)
+            << -4
+        }
+        t += 1
+        if t > 500000 { << -5 }
+    }
+    << -6
+}
+
+pub fn sdio_cmd52_read(func u32, addr u32, out_val *raw u8) int {
+    arg := ((func & u32(7)) << u32(28)) | ((addr & u32(0x1FFFF)) << u32(9))
+    $resp := u32(0)
+    $rc := 0
+    unsafe {
+        rc = sdio_cmd(u32(52), arg, true, true, false, ($&resp) as *raw u32)
+        if rc == 0 {
+            *out_val = u8(resp & u32(0xFF))
+        }
+    }
+    << rc
+}
+
+pub fn sdio_cmd52_write(func u32, addr u32, val u8, out_val *raw u8) int {
+    arg := u32(0x88000000) | ((func & u32(7)) << u32(28)) | ((addr & u32(0x1FFFF)) << u32(9)) | u32(val)
+    $resp := u32(0)
+    $rc := 0
+    unsafe {
+        rc = sdio_cmd(u32(52), arg, true, true, false, ($&resp) as *raw u32)
+        if rc == 0 && out_val != (usize(0) as *raw u8) {
+            *out_val = u8(resp & u32(0xFF))
+        }
+    }
+    << rc
+}
+
+fn rd_u32_le(buf *raw u8, off int) u32 {
+    unsafe {
+        b0 := u32(*(buf + off))
+        b1 := u32(*(buf + off + 1))
+        b2 := u32(*(buf + off + 2))
+        b3 := u32(*(buf + off + 3))
+        << b0 | (b1 << u32(8)) | (b2 << u32(16)) | (b3 << u32(24))
+    }
+}
+
+fn wr_u32_le(buf *raw u8, off int, v u32, max_bytes int) {
+    unsafe {
+        if off < max_bytes { *(buf + off) = u8(v & u32(0xFF)) }
+        if off + 1 < max_bytes { *(buf + off + 1) = u8((v >> u32(8)) & u32(0xFF)) }
+        if off + 2 < max_bytes { *(buf + off + 2) = u8((v >> u32(16)) & u32(0xFF)) }
+        if off + 3 < max_bytes { *(buf + off + 3) = u8((v >> u32(24)) & u32(0xFF)) }
+    }
+}
+
+pub fn sdio_cmd53_rw(is_write bool, func u32, addr u32, block_mode bool, incr bool, buf *raw u8, byte_len int) int {
+    $flags := int(func & u32(7))
+    if is_write { flags = flags | (1 << 24) }
+    if block_mode { flags = flags | (1 << 16) }
+    if incr { flags = flags | (1 << 8) }
+    << int(wifi_p4_sdio_cmd53_dma(i32(flags), addr, buf as usize, i32(byte_len)))
+}
+
+pub fn sdio_essl_read_u32(addr u32, out_val *raw u32) int {
+    $b := [4]u8{}
+    $rc := 0
+    unsafe {
+        rc = sdio_cmd53_rw(false, u32(1), addr & u32(0x3FF), false, true, ($&b[0]) as *raw u8, 4)
+        if rc == 0 {
+            *out_val = rd_u32_le(($&b[0]) as *raw u8, 0)
+        }
+    }
+    << rc
+}
+
+pub fn sdio_essl_write_u32(addr u32, val u32) int {
+    $b := [4]u8{}
+    unsafe {
+        b[0] = u8(val & u32(0xFF))
+        b[1] = u8((val >> u32(8)) & u32(0xFF))
+        b[2] = u8((val >> u32(16)) & u32(0xFF))
+        b[3] = u8((val >> u32(24)) & u32(0xFF))
+        << sdio_cmd53_rw(true, u32(1), addr & u32(0x3FF), false, true, ($&b[0]) as *raw u8, 4)
+    }
+}
+
+pub fn sdio_essl_rx_avail() u32 {
+    $raw_len := u32(0)
+    unsafe {
+        if sdio_essl_read_u32(ESSL_PKT_LEN_ADDR, ($&raw_len) as *raw u32) != 0 {
+            << u32(0)
+        }
+        g_essl_rx_latest = raw_len & ESSL_RX_BYTE_MASK
+        << (g_essl_rx_latest + ESSL_RX_BYTE_MAX - g_essl_rx_got) & ESSL_RX_BYTE_MASK
+    }
+}
+
+pub fn sdio_essl_tx_tokens() u32 {
+    $tok := u32(0)
+    unsafe {
+        if sdio_essl_read_u32(ESSL_TOKEN_RDATA_ADDR, ($&tok) as *raw u32) != 0 {
+            << u32(0)
+        }
+        g_essl_tx_latest = (tok >> u32(16)) & ESSL_TX_BUF_MASK
+        << (g_essl_tx_latest + ESSL_TX_BUF_MAX - g_essl_tx_sent) & ESSL_TX_BUF_MASK
+    }
+}
+
+pub fn sdio_essl_rx_got_val() u32 {
+    unsafe { << g_essl_rx_got }
+}
+
+pub fn sdio_essl_recv_pkt(buf *raw u8, cap int, out_len *raw int) int {
+    avail := int(sdio_essl_rx_avail())
+    if avail <= 0 {
+        unsafe { *out_len = 0 }
+        << 1
+    }
+    $want := avail
+    if want > cap { want = cap }
+    $pos := 0
+    $rem := want
+    while rem > 0 {
+        blk_n := rem / 512
+        if blk_n > 0 {
+            $bstep := blk_n * 512
+            if bstep > 2048 { bstep = 2048 }
+            $rc := 0
+            unsafe { rc = sdio_cmd53_rw(false, u32(1), ESSL_CMD53_END_ADDR - u32(rem), true, true, buf + pos, bstep) }
+            if rc != 0 { << rc }
+            pos += bstep
+            rem -= bstep
+            unsafe { g_essl_rx_got = (g_essl_rx_got + u32(bstep)) & ESSL_RX_BYTE_MASK }
+        } else {
+            aligned := rem & -4
+            $step := rem
+            if aligned > 0 { step = aligned }
+            $rc := 0
+            unsafe { rc = sdio_cmd53_rw(false, u32(1), ESSL_CMD53_END_ADDR - u32(rem), false, true, buf + pos, step) }
+            if rc != 0 { << rc }
+            pos += step
+            rem -= step
+            unsafe { g_essl_rx_got = (g_essl_rx_got + u32(step)) & ESSL_RX_BYTE_MASK }
+        }
+    }
+    unsafe { *out_len = want }
+    << 0
+}
+
+pub fn sdio_essl_send_pkt(buf *raw u8, len int) int {
+    if len <= 0 || len > 1600 { << -1 }
+    if sdio_essl_tx_tokens() == u32(0) { << -2 }
+    $pos := 0
+    $rem := len
+    while rem > 0 {
+        blk_n := rem / 512
+        if blk_n > 0 {
+            $bstep := blk_n * 512
+            if bstep > 2048 { bstep = 2048 }
+            $rc := 0
+            unsafe { rc = sdio_cmd53_rw(true, u32(1), ESSL_CMD53_END_ADDR - u32(rem), true, true, buf + pos, bstep) }
+            if rc != 0 { << rc }
+            pos += bstep
+            rem -= bstep
+        } else {
+            aligned := rem & -4
+            $step := rem
+            if aligned > 0 { step = aligned }
+            $rc := 0
+            unsafe { rc = sdio_cmd53_rw(true, u32(1), ESSL_CMD53_END_ADDR - u32(rem), false, true, buf + pos, step) }
+            if rc != 0 { << rc }
+            pos += step
+            rem -= step
+        }
+    }
+    unsafe { g_essl_tx_sent += u32(1) }
+    << 0
+}
+
+pub fn sdio_c5_init() int {
+    unsafe {
+        g_sdio_ready = false
+        g_sdio_ocr = u32(0)
+        g_sdio_rca = u32(0)
+        g_sdio_bus_width = u32(1)
+        g_sdio_clk_mhz = u32(20)
+        g_essl_tx_sent = u32(0)
+        g_essl_tx_latest = u32(0)
+        g_essl_rx_got = u32(0)
+        g_essl_rx_latest = u32(0)
+    }
+
+    _ := p4hal.xuos_p4_sdio_pins_init()
+    _ := p4hal.xuos_p4_sdio_clk_init(-10)
+
+    sd_w(SD_REG_CTRL, u32(0x7))
+    $t := 0
+    while (sd_r(SD_REG_CTRL) & u32(0x7)) != u32(0) {
+        t += 1
+        if t > 100000 { << -101 }
+    }
+    sd_w(SD_REG_INTMASK, u32(0))
+    sd_w(SD_REG_RINTSTS, u32(0xFFFFFFFF))
+    sd_w(SD_REG_TMOUT, u32(0xFFFFFF40))
+    sd_w(SD_REG_CTYPE, u32(0))
+    sd_w(SD_REG_FIFOTH, u32(0x00070008))
+
+    if !sdio_set_card_clk(10, u32(20)) { << -102 }
+
+    /* Reset onboard ESP32-C5 into SD mode with BOOT high, then clock 80 init cycles */
+    _ := p4hal.xuos_p4_c5_reset(20)
+    _ := sdio_cmd(u32(0), u32(0), false, false, true, usize(0) as *raw u32)
+    p4_delay_us(5000)
+
+    /* CMD5(0): probe SDIO OCR from ESP32-C5 */
+    $ocr := u32(0)
+    $ok5 := false
+    $attempt := 0
+    unsafe {
+        while attempt < 50 {
+            if sdio_cmd(u32(5), u32(0), true, false, false, ($&ocr) as *raw u32) == 0 && (ocr & u32(0x00FFFFFF)) != u32(0) {
+                ok5 = true
+                <-
+            }
+            p4_delay_us(20000)
+            attempt += 1
+        }
+    }
+    if !ok5 { << -103 }
+
+    $vdd_mask := ocr & u32(0x00FF8000)
+    if vdd_mask == u32(0) { vdd_mask = u32(0x00FF8000) }
+    $ready_ocr := u32(0)
+    $ok_rdy := false
+    $rtry := 0
+    unsafe {
+        while rtry < 50 {
+            if sdio_cmd(u32(5), vdd_mask, true, false, false, ($&ready_ocr) as *raw u32) == 0 && (ready_ocr & u32(0x80000000)) != u32(0) {
+                ok_rdy = true
+                <-
+            }
+            p4_delay_us(10000)
+            rtry += 1
+        }
+    }
+    if !ok_rdy { << -104 }
+    unsafe { g_sdio_ocr = ready_ocr }
+
+    /* CMD3: get RCA, then CMD7: select card */
+    $r6 := u32(0)
+    unsafe {
+        if sdio_cmd(u32(3), u32(0), true, true, false, ($&r6) as *raw u32) != 0 { << -105 }
+    }
+    rca := r6 >> u32(16)
+    if rca == u32(0) { << -106 }
+    unsafe { g_sdio_rca = rca }
+
+    if sdio_cmd(u32(7), rca << u32(16), true, true, false, usize(0) as *raw u32) != 0 { << -107 }
+
+    /* CCCR setup on FN0: enable Function 1, wait IORx bit 1, enable interrupts, set 512B blocks */
+    $b := u8(0)
+    unsafe {
+        if sdio_cmd52_read(u32(0), u32(0x02), ($&b) as *raw u8) != 0 { << -108 }
+        b = b | u8(0x02)
+        if sdio_cmd52_write(u32(0), u32(0x02), b, ($&b) as *raw u8) != 0 { << -109 }
+
+        $ior := u8(0)
+        $w := 0
+        while w < 50 {
+            if sdio_cmd52_read(u32(0), u32(0x03), ($&ior) as *raw u8) == 0 && (ior & u8(0x02)) != u8(0) { <- }
+            p4_delay_us(10000)
+            w += 1
+        }
+        if (ior & u8(0x02)) == u8(0) { << -110 }
+
+        if sdio_cmd52_read(u32(0), u32(0x04), ($&b) as *raw u8) != 0 { << -111 }
+        b = b | u8(0x03)
+        if sdio_cmd52_write(u32(0), u32(0x04), b, usize(0) as *raw u8) != 0 { << -112 }
+
+        if sdio_cmd52_read(u32(0), u32(0x07), ($&b) as *raw u8) != 0 { << -113 }
+        b = b | u8(0x20) /* ECSI */
+        if sdio_cmd52_write(u32(0), u32(0x07), b, usize(0) as *raw u8) != 0 { << -114 }
+
+        if sdio_cmd52_write(u32(0), u32(0x10), u8(0x00), usize(0) as *raw u8) != 0 { << -115 }
+        if sdio_cmd52_write(u32(0), u32(0x11), u8(0x02), usize(0) as *raw u8) != 0 { << -116 }
+        if sdio_cmd52_write(u32(0), u32(0x110), u8(0x00), usize(0) as *raw u8) != 0 { << -117 }
+        if sdio_cmd52_write(u32(0), u32(0x111), u8(0x02), usize(0) as *raw u8) != 0 { << -118 }
+    }
+
+    /* Negotiate CCCR High-Speed (0x13) for 40 MHz SDIO (div=4), fallback to 20 MHz (div=8) */
+    $hs := u8(0)
+    $clk_div := 8
+    $hs_mhz := u32(20)
+    unsafe {
+        if sdio_cmd52_write(u32(0), u32(0x13), u8(0x02), ($&hs) as *raw u8) == 0 && (hs & u8(0x03)) == u8(0x03) {
+            clk_div = 4
+            hs_mhz = u32(40)
+        }
+    }
+    if !sdio_set_card_clk(clk_div, u32(0)) { << -119 }
+    if clk_div == 4 {
+        $hs_ok := true
+        $pi := 0
+        unsafe {
+            while pi < 4 {
+                $prb := u8(0)
+                if sdio_cmd52_read(u32(0), u32(0x13), ($&prb) as *raw u8) != 0 || (prb & u8(0x03)) != u8(0x03) {
+                    hs_ok = false
+                    <-
+                }
+                pi += 1
+            }
+        }
+        if !hs_ok {
+            if !sdio_set_card_clk(8, u32(0)) { << -119 }
+            hs_mhz = u32(20)
+        }
+    }
+    unsafe { g_sdio_clk_mhz = hs_mhz }
+
+    /* Enable slave host interrupts & clear pending ESSL interrupts; open data path bit 0 */
+    _ := sdio_essl_write_u32(ESSL_FUNC1_INT_ENA, u32(0x008000FF))
+    _ := sdio_essl_write_u32(ESSL_INT_CLR_ADDR, u32(0xFFFFFFFF))
+    _ := sdio_cmd52_write(u32(1), ESSL_CONF_W7_ADDR, u8(0x01), usize(0) as *raw u8)
+
+    /* Upgrade Slot 1 to 4-bit SDIO with live CMD53 DAT0..DAT3 verification and clean 1-bit fallback */
+    $cap := u8(0)
+    $bw_orig := u8(0)
+    unsafe {
+        if sdio_cmd52_read(u32(0), u32(0x08), ($&cap) as *raw u8) == 0 &&
+           ((cap & u8(0x40)) == u8(0) || (cap & u8(0x80)) != u8(0)) &&
+           sdio_cmd52_read(u32(0), u32(0x07), ($&bw_orig) as *raw u8) == 0 {
+            bw4 := (bw_orig & u8(0xFC)) | u8(0x22)
+            if sdio_cmd52_write(u32(0), u32(0x07), bw4, usize(0) as *raw u8) == 0 {
+                _ := p4hal.xuos_p4_sdio_set_d3_4bit(1)
+                sd_w(SD_REG_CTYPE, sd_r(SD_REG_CTYPE) | u32(0x2))
+
+                $ok4 := true
+                $p4 := 0
+                while p4 < 4 {
+                    $tok := u32(0)
+                    $pl := u32(0)
+                    if sdio_essl_read_u32(ESSL_TOKEN_RDATA_ADDR, ($&tok) as *raw u32) != 0 ||
+                       tok == u32(0xFFFFFFFF) ||
+                       ((tok >> u32(16)) & ESSL_TX_BUF_MASK) == u32(0) ||
+                       sdio_essl_read_u32(ESSL_PKT_LEN_ADDR, ($&pl) as *raw u32) != 0 ||
+                       pl == u32(0xFFFFFFFF) {
+                        ok4 = false
+                        <-
+                    }
+                    p4 += 1
+                }
+
+                if ok4 {
+                    g_sdio_bus_width = u32(4)
+                } else {
+                    if hs_mhz == u32(40) && sdio_set_card_clk(8, u32(0)) {
+                        $ok20 := true
+                        $q4 := 0
+                        while q4 < 4 {
+                            $tok := u32(0)
+                            $pl := u32(0)
+                            if sdio_essl_read_u32(ESSL_TOKEN_RDATA_ADDR, ($&tok) as *raw u32) != 0 ||
+                               tok == u32(0xFFFFFFFF) ||
+                               ((tok >> u32(16)) & ESSL_TX_BUF_MASK) == u32(0) ||
+                               sdio_essl_read_u32(ESSL_PKT_LEN_ADDR, ($&pl) as *raw u32) != 0 ||
+                               pl == u32(0xFFFFFFFF) {
+                                ok20 = false
+                                <-
+                            }
+                            q4 += 1
+                        }
+                        if ok20 {
+                            g_sdio_bus_width = u32(4)
+                            g_sdio_clk_mhz = u32(20)
+                        } else {
+                            sd_w(SD_REG_CTYPE, sd_r(SD_REG_CTYPE) & (u32(0x2) ^ u32(0xFFFFFFFF)))
+                            _ := p4hal.xuos_p4_sdio_set_d3_4bit(0)
+                            _ := sdio_cmd52_write(u32(0), u32(0x07), (bw_orig & u8(0xFC)) | u8(0x20), usize(0) as *raw u8)
+                            _ := sdio_set_card_clk(4, u32(0))
+                            g_sdio_clk_mhz = u32(40)
+                            g_sdio_bus_width = u32(1)
+                        }
+                    } else {
+                        sd_w(SD_REG_CTYPE, sd_r(SD_REG_CTYPE) & (u32(0x2) ^ u32(0xFFFFFFFF)))
+                        _ := p4hal.xuos_p4_sdio_set_d3_4bit(0)
+                        _ := sdio_cmd52_write(u32(0), u32(0x07), (bw_orig & u8(0xFC)) | u8(0x20), usize(0) as *raw u8)
+                        g_sdio_bus_width = u32(1)
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe { g_sdio_ready = true }
+    << 0
+}

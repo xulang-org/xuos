@@ -320,9 +320,11 @@ ESP32P4_OBJCOPY ?= riscv32-esp-elf-objcopy
 ESP32P4_FLAGS := -march=rv32imafc_zicsr_zifencei -mabi=ilp32f
 ESP32P4_PIE_FLAGS := -march=rv32imafcb_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv -mabi=ilp32f
 XUMOS_ROOT ?= $(abspath ../xumos)
-ESP32P4_COMMON_XU_SRCS := $(filter-out arch/esp32p4/shell_p4.xu arch/esp32p4/fb_p4.xu arch/esp32p4/diag_p4.xu arch/esp32p4/diag_stub_p4.xu,$(wildcard arch/esp32p4/*.xu))
-ESP32P4_XU_SRCS := $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_p4.xu
-ESP32P4_RELEASE_XU_SRCS := $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_stub_p4.xu
+ESP32P4_PKG_CORE_DEPS := $(wildcard arch/esp32p4/hal/*.xu arch/esp32p4/bus/*.xu arch/esp32p4/input/*.xu arch/esp32p4/disp/*.xu arch/esp32p4/storage/*.xu arch/esp32p4/wireless/*.xu arch/esp32p4/xunp/*.xu arch/esp32p4/usb/*.xu arch/esp32p4/bridge/*.xu)
+ESP32P4_XU_SRCS := arch/esp32p4/main.xu
+ESP32P4_RELEASE_XU_SRCS := arch/esp32p4/main.xu
+ESP32P4_DEPS := $(ESP32P4_PKG_CORE_DEPS) arch/esp32p4/diag/diag_p4.xu
+ESP32P4_RELEASE_DEPS := $(ESP32P4_PKG_CORE_DEPS) arch/esp32p4/diag/diag_stub_p4.xu
 EMBEDDED_CORE_XU_SRCS := $(filter-out arch/embedded/selftest.xu,$(wildcard arch/embedded/*.xu)) $(XKERNEL_CORE_PKG_SRCS) $(DRIVER_CORE_PKG_SRCS)
 EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(XKERNEL_CORE_PKG_SRCS) $(XKERNEL_DIAG_PKG_SRCS) $(DRIVER_CORE_PKG_SRCS) $(DRIVER_SIM_PKG_SRCS) $(SURFACE_PKG_SRCS)
 XUMOS_XU_SRCS := $(wildcard $(XUMOS_ROOT)/shell/*.xu) $(wildcard $(XUMOS_ROOT)/xu/*.xu)
@@ -345,8 +347,8 @@ esp32p4-flash: build/esp32p4/xuos.bin
 build/esp32p4:
 	mkdir -p $@
 
-build/esp32p4/kernel_raw.o: $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/esp32p4
-	$(XU) build --profile=freestanding --target esp32p4 --allow-int64-pairs --emit-obj -o $@ $(filter %.xu,$^)
+build/esp32p4/kernel_raw.o: $(ESP32P4_XU_SRCS) $(ESP32P4_DEPS) $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/esp32p4
+	$(XU) build --profile=freestanding --target esp32p4 --allow-int64-pairs --emit-obj -o $@ $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
 
 build/esp32p4/kernel.o: build/esp32p4/kernel_raw.o arch/esp32p4/exports.syms
 	$(ESP32P4_OBJCOPY) --redefine-syms=arch/esp32p4/exports.syms $< $@
@@ -473,18 +475,20 @@ build/qemu32/app_arm32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) | build/
 	$(XU) build --target=xuos-arm32 --allow-int64-pairs apps/embedded_xex/main.xu -o $@
 
 build/qemu32/gen_xex_rv32.xu: build/qemu32/app_rv32.xex scripts/embed_xex32.py | build/qemu32
-	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_rv32.xex $@ '$$riscv32'
+	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_rv32.xex $@ '$$riscv32' --pkg '@xuos/arch/qemu32/xex'
 
 build/qemu32/gen_xex_thumb.xu: build/qemu32/app_arm32.xex scripts/embed_xex32.py | build/qemu32
-	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_arm32.xex $@ '$$thumb'
+	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_arm32.xex $@ '$$thumb' --pkg '@xuos/arch/qemu32/xex'
 
-QEMU32_XEX_SRCS := arch/qemu32/xex_runner.xu arch/qemu32/xex_exec_rv32.xu arch/qemu32/xex_exec_thumb.xu
+QEMU32_XEX_DEPS := arch/qemu32/xex/xex_runner.xu arch/qemu32/xex/xex_exec_rv32.xu arch/qemu32/xex/xex_exec_thumb.xu
+QEMU32_RV32_SRCS := arch/qemu32/main.xu build/qemu32/gen_xex_rv32.xu $(EMBEDDED_XU_SRCS)
+QEMU32_THUMB_SRCS := arch/qemu32/main.xu build/qemu32/gen_xex_thumb.xu $(EMBEDDED_XU_SRCS)
 
-build/qemu32/rv32.elf: arch/qemu32/main.xu $(QEMU32_XEX_SRCS) build/qemu32/gen_xex_rv32.xu $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/qemu32
-	$(XU) build --profile=freestanding --target riscv32imac-none --allow-int64-pairs -o $@ $(filter %.xu,$^)
+build/qemu32/rv32.elf: $(QEMU32_RV32_SRCS) $(QEMU32_XEX_DEPS) $(wildcard $(XU)) | build/qemu32
+	$(XU) build --profile=freestanding --target riscv32imac-none --allow-int64-pairs -o $@ $(QEMU32_RV32_SRCS)
 
-build/qemu32/thumb.elf: arch/qemu32/main.xu $(QEMU32_XEX_SRCS) build/qemu32/gen_xex_thumb.xu $(EMBEDDED_XU_SRCS) $(wildcard $(XU)) | build/qemu32
-	$(XU) build --profile=freestanding --target thumbv7em-none --allow-int64-pairs -o $@ $(filter %.xu,$^)
+build/qemu32/thumb.elf: $(QEMU32_THUMB_SRCS) $(QEMU32_XEX_DEPS) $(wildcard $(XU)) | build/qemu32
+	$(XU) build --profile=freestanding --target thumbv7em-none --allow-int64-pairs -o $@ $(QEMU32_THUMB_SRCS)
 
 QEMU_AARCH64 ?= qemu-system-aarch64
 ARM64_ACCEL ?= $(shell if [ "$$(uname -s)-$$(uname -m)" = "Darwin-arm64" ]; then echo "-accel hvf -cpu host"; else echo "-accel tcg,thread=multi -cpu max"; fi)
@@ -577,23 +581,25 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest
 		/etc/icons.ttf=assets/icons.ttf
 
 build/arm64/gen_xex_arm64.xu: build/arm64/app_arm64.xex scripts/embed_xex32.py | build/arm64
-	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64'
+	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64' --pkg '@xuos/arch/arm64/shell' --tag '$$!cfg(release)'
 
 ARM64_COMMON_SHARED_SRCS := $(KERNEL_SHARED_HAL_SRCS) $(KERNEL_DRV_NET) $(KERNEL_FS_SRCS) $(KERNEL_NET_SRCS) $(KERNEL_XUCORE_SRCS)
 ARM64_RELEASE_DEPS := $(KERNEL_KCONFIG_SRCS) $(ARM64_COMMON_SHARED_SRCS) $(KERNEL_CORE_PKG_SRCS)
 ARM64_SHARED_DEPS := $(ARM64_RELEASE_DEPS) $(SURFACE_PKG_SRCS)
 ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu
-ARM64_CORE_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/guest_arm64.xu arch/arm64/shell_arm64.xu
-ARM64_XU_SRCS := $(ARM64_CORE_XU_SRCS) arch/arm64/diag_arm64.xu arch/arm64/xex_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
-ARM64_RELEASE_XU_SRCS := $(ARM64_CORE_XU_SRCS) arch/arm64/diag_stub_arm64.xu
+ARM64_PKG_CORE_SRCS := arch/arm64/hal/uart_mmu.xu arch/arm64/hal/smp_arm64.xu arch/arm64/drivers/virtio_arm64.xu arch/arm64/proc/proc_arm64.xu arch/arm64/proc/vfs_arm64.xu arch/arm64/proc/guest_arm64.xu arch/arm64/shell/shell_arm64.xu
+ARM64_PKG_DIAG_SRCS := arch/arm64/shell/diag_arm64.xu arch/arm64/shell/xex_arm64.xu
+ARM64_PKG_STUB_SRCS := arch/arm64/shell/diag_stub_arm64.xu
+ARM64_XU_SRCS := arch/arm64/main.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
+ARM64_RELEASE_XU_SRCS := arch/arm64/main.xu
 
-build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(ARM64_SHARED_DEPS) $(wildcard $(XU)) | build/arm64
+build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(ARM64_PKG_CORE_SRCS) $(ARM64_PKG_DIAG_SRCS) $(ARM64_SHARED_DEPS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --profile=freestanding --target=arm64-none -o $@ $(ARM64_XU_SRCS)
 
 build/arm64/arm64.img: build/arm64/arm64.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64.elf $@
 
-build/arm64/arm64_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_RELEASE_DEPS) $(wildcard $(XU)) | build/arm64
+build/arm64/arm64_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_PKG_CORE_SRCS) $(ARM64_PKG_STUB_SRCS) $(ARM64_RELEASE_DEPS) $(wildcard $(XU)) | build/arm64
 	XU_SYMMAP=build/arm64/arm64_release.symmap $(XU) build --profile=freestanding --target=arm64-none --cfg=release -o $@ $(ARM64_RELEASE_XU_SRCS)
 
 build/arm64/arm64_release.img: build/arm64/arm64_release.elf scripts/mkarm64img.py | build/arm64
