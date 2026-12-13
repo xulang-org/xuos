@@ -341,3 +341,16 @@ xuos/
    - **`XuLifecycleD.xapp`（`[LIFECYCLED]`）**：读取实时空闲内存与 `.xapp` 清单，在桌面运行 `advisory` 模式（保留后台、`frozen=0`/`evicted=0`），在手机运行 `freeze_jetsam` 模式（冻结后台并按预算超限优先级逐出回收、绝不误杀 `pinned` 守护进程及 `bg_policy=audio`），并跨检嵌入式 `static_budget`。
    - **`XuPowerD.xapp`（`[POWERD]`）**：调用 `XU_SYS_POWER_CTRL(0)` 验证电源控制权，实测 Wakelock 持有阻断休眠、释放后桌面进入 `s3`（OPP `3200`/`1800` MHz）、手机进入 `s2idle`（OPP `2400`/`900` MHz），并跨检嵌入式 `wfi_retention`。
    - **`XuPortalD.xapp`（`[PORTALD]`）**：创建真实 `/tmp/p103_portal.txt` 与内核 `OBJ_VNODE` 读写句柄，按形态裁决授权语义（桌面 `session` / 手机 `once` / 嵌入式 `static`，拒绝未授权及手机后台敏感传感器）；将句柄严格衰减为 `RIGHT_READ | RIGHT_TRANSFER` 并经真实内核 `XuChannel` 原子转移，实测接收端可读、禁写（`-4`）、禁重复制提权与 `/etc/motd` 只读保护且零帧泄漏。
+
+## 22. 全驱动 Ring-3/EL0 宿主化与 XUNP 跨端协同（`#xuos/xunp`、`XuXunpD.xapp`，P10.4）
+
+1. **多类真实驱动内核退避与收回（Quiesce / Reclaim Protocol）**：
+   - `drivers/net/virtio_net.xu`（PCI Modern/Legacy + ARM64 MMIO）、`drivers/storage/blk.xu`、`drivers/storage/nvme.xu`、`arch/arm64/drivers/virtio_arm64.xu`（`blk_quiesce_mmio_for_user_host`、`gpu_quiesce_for_user_host`、`vinp_quiesce_mmio_for_user_host`、`rng_quiesce_for_user_host`）以及 `drivers/board_x64/board_x64.xu`（现代 PCI BAR 解析与 `0x1AF4:0x1052` `virtio-tablet-pci` 懒绑定发现）均实现无漏帧、无状态残留的 `quiesce_for_user_host()` / `reclaim_kernel()` 交接对；对于挂载 `XuFS` 根盘的 `virtio-blk-pci`，采用 ELF 加载完成后的 `ARMED`/`GO` 频道握手在安全点刷新脏页并静默队列，确保零文件系统损坏。
+   - **验证通道（`multidrvtest` + `/bin/virtio_drvhost.elf`）**：x86_64 实测在 CPL=3 下顺序接管 `virtio-net-pci`（真实 SLIRP ARP）、`virtio-blk-pci`（`ARMED`/`GO` + sector-0 `"XUFS"`）、`nvme-pcie`（Identify `"xuos0"` + sector-0 `0xAA55`）、`virtio-gpu-pci`（2D 扫描输出）与 `virtio-tablet-pci`（`EV_ABS` 量程探测），并完整交还内核接管，`[MULTIDRV] hosts=5/5 cpl=3 ... reclaim=OK leak=0 PASS`。
+2. **ARM64 EL0 `libxudf` 完整对等与 SMMUv3 隔离（`arch/arm64/proc/drvhost_arm64.xu`）**：
+   - 新增 `a64_drv_sys_*` 系统调用分发（`0x030000A0..0x030000AA`）、`a64_exec_drvhost_elf`（原生 EL0 `ET_EXEC` ELF64 加载器）与 `a64_drvhost_run_device` / `drvhost <dev_name>` Shell 命令。
+   - `arch/arm64/hal/uart_mmu.xu` 引入 `PTE_SW_MMIO_BORROWED`（bit 56）与 `Device-nGnRE`（`MAIR AttrIndx=1` + `UXN`）页表编码及安全释放保护，支持 QEMU `virt` 平台 `0x200` 子页对齐 VirtIO-MMIO 槽位的零越界映射；`drivers/iommu_msix.xu` 与 `drivers/drvhost.xu` 为 `IRQ_DOMAIN_ARM_GICV3` 自动绑定 `IOMMU_BACKEND_ARM_SMMU_V3` 域。
+   - 在 QEMU `aarch64`（Desktop、Desktop Release 与 Mobile Release）实测 5 类真实 `virtio-mmio-*` 设备（`rng`/`blk1`/`net`/`gpu2d`/`touch`），并在 `virtio-mmio-rng` 触发真实 EL0 Data Abort（`ec=0x24`）验证强制 MMIO reset（`STATUS=0`）、代理隔离、SMMUv3 域销毁与零帧泄漏内核收回（`[A64-DRVHOST] ... el=0 iommu=smmuv3 ... crash_quiesce=OK reclaim=OK leak=0 PASS`）。
+3. **跨三端共享协议 `#xuos/xunp` 与独立守护进程 `services/xunpd/`（`/apps/XuXunpD.xapp`）**：
+   - 将 `XUNP_OP_{DRV_DISCOVER..CONTINUITY}`（`0x60..0x65`）对齐至 `xkernel/channel.xu`、`arch/esp32p4/xunp/xunp.xu` 及 `arch/embedded/selftest.xu`（嵌入式自检第 36 项 CRC-16 篡改拒收契约校验）。
+   - `xunp/{protocol,frontend,transport_xuos,transport_host}.xu` 提供受控 128B 线缆帧（契合内核 `XuChannel` 128B 上限）、CRC-16/CCITT + Castagnoli CRC-32C 双重校验、嵌入式 `profile_embedded` 32 行条带 DMA 预算上限拦截、以及跨端原始块写权限拒收（`XUNP_ERR_DENIED`）；`scripts/check_layering.py` 强制内核零引用 `#xuos/xunp` 且 `services/xunpd` 与其余守护进程/壳层零交叉（`packages=46, shell_leaks=0`）。

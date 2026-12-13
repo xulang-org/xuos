@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from verify_helpers import must_match_regex, must_parse_int, must_parse_kv
+from verify_helpers import must_match_regex, must_parse_int, must_parse_kv, parse_kv_tokens
 
 
 QEMU_AARCH64 = os.environ.get("QEMU_AARCH64", "qemu-system-aarch64")
@@ -42,6 +42,7 @@ def main() -> int:
         "arm64_sim_fixture_ensure",
         "arm64_run_full_os_selftests",
         "arm64_run_sysd_suite",
+        "arm64_run_p104_suite",
         "xex_arm64_verify_and_exec",
         "embedded_boot_self_test",
         "a64_linux_app_self_test",
@@ -96,10 +97,12 @@ def main() -> int:
             "virtio-blk-device,drive=hd2",
             "-device",
             "virtio-rng-device",
+            "-device",
+            "virtio-tablet-device",
         ]
         proc = subprocess.run(
             cmd,
-            input=b"uname\ndrvinfo\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuMobile.xapp\nrun /apps/XuDisplayD.xapp\nrun /apps/XuEmbedded.xapp\nrun /apps/XuNative.xapp\nrun /apps/XuHerald.xapp\nrun /apps/XuLifecycleD.xapp\nrun /apps/XuPowerD.xapp\nrun /apps/XuPortalD.xapp\npoweroff\n",
+            input=b"uname\ndrvinfo\ndrvhost virtio-mmio-rng\ndrvhost virtio-mmio-blk1\ndrvhost virtio-mmio-touch\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuMobile.xapp\nrun /apps/XuDisplayD.xapp\nrun /apps/XuEmbedded.xapp\nrun /apps/XuNative.xapp\nrun /apps/XuHerald.xapp\nrun /apps/XuLifecycleD.xapp\nrun /apps/XuPowerD.xapp\nrun /apps/XuPortalD.xapp\nrun /apps/XuXunpD.xapp\npoweroff\n",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=45,
@@ -166,9 +169,38 @@ def main() -> int:
         must_parse_kv(out, "LIFECYCLED", "arm64_mobile_lifecycled", eq={"ABI": "xuos", "profile": "mobile", "mode": "freeze_jetsam", "pinned_safe": "OK", "audio_kept": "OK", "emb_static": "OK"}, min_ints={"frozen": 1, "evicted": 1, "xapps": 10, "free_kib": 1})
         must_parse_kv(out, "POWERD", "arm64_mobile_powerd", eq={"ABI": "xuos", "profile": "mobile", "cap_power": "OK", "wl_block": "OK", "sleep": "s2idle", "emb_sleep": "wfi_retention"}, eq_ints={"opp_nom": 2400, "opp_therm": 900})
         must_parse_kv(out, "PORTALD", "arm64_mobile_portald", eq={"ABI": "xuos", "profile": "mobile", "grant": "once", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
+        dh_rows = {}
+        for mh in re.finditer(r"(?m)^\[A64-DRVHOST\]\s+([^\r\n]+)\r?$", out):
+            kv = parse_kv_tokens(mh.group(1))
+            if "dev" in kv:
+                dh_rows[kv["dev"]] = kv
+        for rdev in ("virtio-mmio-rng", "virtio-mmio-blk1", "virtio-mmio-touch"):
+            row = dh_rows.get(rdev)
+            if not row or row.get("el") != "0" or row.get("iommu") != "smmuv3" or row.get("proxy") != "OK" or row.get("reclaim") != "OK" or row.get("leak") != "0":
+                raise AssertionError(f"[arm64_mobile_drvhost] Invalid row for {rdev!r}: {row}\n{out}")
+            if rdev == "virtio-mmio-touch" and int(row.get("abs_max", "0"), 10) < 1:
+                raise AssertionError(f"[arm64_mobile_drvhost] Expected abs_max>=1 for touch: {row}")
+        must_parse_kv(
+            out,
+            "XUNPD",
+            "arm64_mobile_xunpd",
+            eq={
+                "ABI": "xuos",
+                "profile": "mobile",
+                "wire_crc16": "OK",
+                "tamper_reject": "OK",
+                "deny_raw_blk": "OK",
+                "net_offload": "OK",
+                "input_fwd": "OK",
+                "strip_dma": "OK",
+                "strip_cap_reject": "OK",
+                "continuity": "OK",
+            },
+            eq_ints={"proto": 1, "attached": 3},
+        )
         exits = [int(x) for x in re.findall(r"(?m)^exit=(\d+)\r?$", out)]
-        if len(exits) < 8 or exits[-8:] != [0, 0, 0, 0, 0, 0, 0, 0]:
-            raise AssertionError(f"[arm64_mobile] Expected 0 exit codes for 8 allowed runs, got {exits}:\n{out}")
+        if len(exits) < 9 or exits[-9:] != [0, 0, 0, 0, 0, 0, 0, 0, 0]:
+            raise AssertionError(f"[arm64_mobile] Expected 0 exit codes for 9 allowed runs, got {exits}:\n{out}")
 
         print("ARM64 MOBILE RELEASE VERIFICATION PASSED")
         return 0

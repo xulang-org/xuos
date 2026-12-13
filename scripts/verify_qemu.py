@@ -124,6 +124,8 @@ class QemuSession:
                 "-device",
                 "virtio-gpu-pci",
                 "-device",
+                "virtio-tablet-pci",
+                "-device",
                 "qemu-xhci,id=xhci",
                 "-device",
                 "usb-kbd,bus=xhci.0",
@@ -223,6 +225,7 @@ def main() -> int:
     darwin_xnu_elf = os.path.join(build_dir, "darwin_xnu.elf")
     drvhost_c_elf = os.path.join(build_dir, "drvhost_c.elf")
     virtio_rng_drv_elf = os.path.join(build_dir, "virtio_rng_drv.elf")
+    virtio_drvhost_elf = os.path.join(build_dir, "virtio_drvhost.elf")
     xucore_native_elf = os.path.join(build_dir, "xucore_native.elf")
     proccap_elf = os.path.join(build_dir, "proccap.elf")
     xucore_native_xex = os.path.join(build_dir, "xucore_native.xex")
@@ -240,6 +243,7 @@ def main() -> int:
     xulifecycled_xex = os.path.join(build_dir, "xulifecycled.xex")
     xupowerd_xex = os.path.join(build_dir, "xupowerd.xex")
     xuportald_xex = os.path.join(build_dir, "xuportald.xex")
+    xuxunpd_xex = os.path.join(build_dir, "xuxunpd.xex")
     xumobile_xex = os.path.join(build_dir, "xumobile.xex")
     xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
@@ -258,6 +262,7 @@ def main() -> int:
     xulifecycled_manifest = os.path.join(root_dir, "services", "lifecycled", "manifest.xun")
     xupowerd_manifest = os.path.join(root_dir, "services", "powerd", "manifest.xun")
     xuportald_manifest = os.path.join(root_dir, "services", "portald", "manifest.xun")
+    xuxunpd_manifest = os.path.join(root_dir, "services", "xunpd", "manifest.xun")
     xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
     xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
@@ -280,6 +285,7 @@ def main() -> int:
         darwin_xnu_elf,
         drvhost_c_elf,
         virtio_rng_drv_elf,
+        virtio_drvhost_elf,
         xucore_native_elf,
         proccap_elf,
         xucore_native_xex,
@@ -296,6 +302,7 @@ def main() -> int:
         xulifecycled_xex,
         xupowerd_xex,
         xuportald_xex,
+        xuxunpd_xex,
         xumobile_xex,
         xuembedded_xex,
         xunative_manifest,
@@ -312,6 +319,7 @@ def main() -> int:
         xulifecycled_manifest,
         xupowerd_manifest,
         xuportald_manifest,
+        xuxunpd_manifest,
         xumobile_manifest,
         xuembedded_manifest,
         linux_app,
@@ -345,6 +353,7 @@ def main() -> int:
             f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
             f"/bin/drvhost_c.elf={drvhost_c_elf}",
             f"/bin/virtio_rng_drv.elf={virtio_rng_drv_elf}",
+            f"/bin/virtio_drvhost.elf={virtio_drvhost_elf}",
             f"/bin/xucore_native.elf={xucore_native_elf}",
             f"/bin/proccap.elf={proccap_elf}",
             f"/bin/xucore_native.xex={xucore_native_xex}",
@@ -376,6 +385,8 @@ def main() -> int:
             f"/apps/XuPowerD.xapp/bin/main-x64.xex={xupowerd_xex}",
             f"/apps/XuPortalD.xapp/manifest.xun={xuportald_manifest}",
             f"/apps/XuPortalD.xapp/bin/main-x64.xex={xuportald_xex}",
+            f"/apps/XuXunpD.xapp/manifest.xun={xuxunpd_manifest}",
+            f"/apps/XuXunpD.xapp/bin/main-x64.xex={xuxunpd_xex}",
             f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
             f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
             f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
@@ -458,6 +469,7 @@ def main() -> int:
                 "proccaptest",
                 "hwdrvtest",
                 "sysdtest",
+                "multidrvtest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -1124,6 +1136,43 @@ def main() -> int:
                 min_ints={"msix52": 4, "distinct": 24},
             )
             must_pass(out_hwdrv, "HWDRV", "hwdrvtest")
+
+            out_mdrv = sess.send_cmd("multidrvtest")
+            must_parse_kv(
+                out_mdrv,
+                "XUNPD",
+                "multidrvtest:xunpd",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "wire_crc16": "OK",
+                    "tamper_reject": "OK",
+                    "deny_raw_blk": "OK",
+                    "net_offload": "OK",
+                    "input_fwd": "OK",
+                    "strip_dma": "OK",
+                    "strip_cap_reject": "OK",
+                    "continuity": "OK",
+                },
+                eq_ints={"proto": 1, "attached": 3},
+            )
+            must_parse_kv(
+                out_mdrv,
+                "MULTIDRV",
+                "multidrvtest",
+                eq={
+                    "hosts": "5/5",
+                    "net": "OK",
+                    "blk": "OK",
+                    "nvme": "OK",
+                    "gpu": "OK",
+                    "touch": "OK",
+                    "xunp": "OK",
+                    "reclaim": "OK",
+                },
+                eq_ints={"cpl": 3, "leak": 0},
+            )
+            must_pass(out_mdrv, "MULTIDRV", "multidrvtest")
 
             out_surf = sess.send_cmd("surfinfo")
             must_parse_kv(out_surf, "SURF", "surfinfo", eq={"profile": "desktop", "layout": "multi-pane"}, min_ints={"vram_kib": 4096})

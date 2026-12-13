@@ -44,6 +44,19 @@ const HWDRV_IPC_TAG_RESP = u32(0x524E4753)
 const HWDRV_OP_GET_ENTROPY = u32(1)
 const HWDRV_OP_CRASH_TEST = u32(2)
 const HWDRV_OP_SHUTDOWN = u32(3)
+const MDRV_TAG_ARMED = u32(0x4D445241)
+const MDRV_TAG_GO = u32(0x4D44474F)
+const MDRV_TAG_RESP = u32(0x4D445250)
+
+@repr("C")
+struct MultiDrvResp {
+    magic u32
+    cpl u32
+    mode u32
+    status i32
+    val0 u64
+    val1 u64
+}
 
 @repr("C")
 struct HwRngIpcReady {
@@ -9251,4 +9264,228 @@ pub fn sysd_self_test() bool {
         x64.serial_puts(" FAIL\n")
     }
     << ok
+}
+
+fn multidrv_run_one(dev_name &string, mode u64, out_resp $&MultiDrvResp, out_reclaim_ok $&bool) bool {
+    *out_reclaim_ok = false
+    $dn := drivers.empty_device_node()
+    did := drivers.global_devmgr_find_by_name(dev_name)
+    if did == u16(0) || !drivers.global_devmgr_get_device_by_id(did, $&dn) ||
+       dn.state == drivers.DEV_STATE_REMOVED || dn.is_io_port ||
+       dn.res_base == u64(0) || dn.res_size < u64(4096) {
+        << false
+    }
+    if mode == u64(1) {
+        if !vnet.net_quiesce_for_user_host() { << false }
+    } else if mode == u64(5) {
+        if !storage.nvme_quiesce_for_user_host() { << false }
+    }
+
+    hname := "mdrv-r3"
+    rights := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_DMA_MAP |
+              drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT | drivers.DRV_CAP_RIGHT_IPC_SERVE |
+              drivers.DRV_CAP_RIGHT_PCI_CFG
+    hid := drivers.global_drvhost_register(
+        dn.id, &hname, drivers.DRV_ISOLATION_USER_HOST,
+        u32(110 + int(mode)), u32(0x900 + int(mode)), rights,
+        dn.res_base, dn.res_size, dn.irq_domain, u16(0), u16(0)
+    )
+    $ep_srv := u32(0)
+    $ep_cli := u32(0)
+    $ch_ok := false
+    unsafe {
+        ch_ok = xkernel.chan_create_pair_raw(($&ep_srv) as *raw u32, ($&ep_cli) as *raw u32) == xkernel.KERR_OK
+    }
+
+    $run_ok := false
+    $reaped := false
+    $ec := u64(99)
+    $fv := u64(99)
+    if hid != u16(0) && ch_ok {
+        exe_s := "/bin/virtio_drvhost.elf"
+        aid_s := "hwdrv.multi"
+        $exe_b := [32]u8{}
+        $aid_b := [16]u8{}
+        for i in 0:exe_s.len { exe_b[i] = u8(exe_s[i] & 255) }
+        for j in 0:aid_s.len { aid_b[j] = u8(aid_s[j] & 255) }
+        $pid := u32(0)
+        $tid := -1
+        unsafe {
+            tid = kproc.user_spawn_drvhost_async(
+                ($&exe_b[0]) as *raw u8, exe_s.len,
+                hid, xkernel.RIGHT_ALL,
+                ep_srv, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT,
+                mode, ($&aid_b[0]) as *raw u8, aid_s.len,
+                ($&pid) as *raw u32
+            )
+        }
+        xkernel.chan_release_ep(ep_srv)
+        if tid > 0 && pid != u32(0) {
+            $sync_ok := true
+            if mode == u64(2) {
+                $armed := u32(0)
+                unsafe {
+                    al := hwdrv_chan_recv_wait(ep_cli, MDRV_TAG_ARMED, ($&armed) as *raw u8, 4, u64(2500))
+                    if al != 4 {
+                        sync_ok = false
+                    } else {
+                        _ := xkernel.vfs_sync_all()
+                        if !storage.blk_quiesce_for_user_host() { sync_ok = false }
+                        $go_v := u32(1)
+                        if sync_ok && xkernel.chan_send_raw(ep_cli, MDRV_TAG_GO, ($&go_v) as *raw u8, 4, u32(0)) != xkernel.KERR_OK {
+                            sync_ok = false
+                        }
+                    }
+                }
+            }
+            $rlen := 0
+            $tout := u64(2500)
+            if mode == u64(1) { tout = u64(3500) }
+            if sync_ok {
+                unsafe {
+                    rlen = hwdrv_chan_recv_wait(ep_cli, MDRV_TAG_RESP, out_resp as *raw u8, sizeof(MultiDrvResp), tout)
+                }
+            }
+            $prx := drivers.UserClassProxy{
+                chan_h: u32(0), host_id: u16(0), dev_id: u16(0), dev_class: u8(0),
+                instance_id: u8(0), active: false, quarantined: false, name_len: u8(0),
+                pad0: u8(0), pad1: u16(0), name: [24]u8{}
+            }
+            pidx := hwdrv_find_active_proxy_by_host(hid, $&prx)
+            proxy_ok := pidx >= 0 && prx.active && !prx.quarantined
+            $sys_n := u64(0)
+            unsafe {
+                reaped = kproc.user_wait_pid_reap(pid, u64(2500), ($&ec) as *raw u64, ($&sys_n) as *raw u64, ($&fv) as *raw u64)
+            }
+            if sync_ok && rlen == sizeof(MultiDrvResp) && out_resp.magic == MDRV_TAG_RESP &&
+               out_resp.cpl == u32(3) && out_resp.mode == u32(mode) && out_resp.status == i32(0) &&
+               proxy_ok && reaped && ec == u64(0) && fv == u64(0) {
+                run_ok = true
+            }
+        }
+        xkernel.chan_release_ep(ep_cli)
+        _ := kproc.drvhost_revoke_and_cleanup(hid)
+        _ := drivers.global_drvhost_unregister(hid)
+    } else {
+        if ch_ok {
+            xkernel.chan_release_ep(ep_srv)
+            xkernel.chan_release_ep(ep_cli)
+        }
+        if hid != u16(0) { _ := drivers.global_drvhost_unregister(hid) }
+    }
+
+    $rec_ok := true
+    if mode == u64(1) {
+        rec_ok = vnet.net_reclaim_kernel() && vnet.net_is_ready()
+    } else if mode == u64(2) {
+        $motd_ok := false
+        if storage.blk_reclaim_kernel() {
+            mpath := "/etc/motd"
+            $mb := [16]u8{}
+            for mi in 0:mpath.len { mb[mi] = u8(mpath[mi] & 255) }
+            unsafe { motd_ok = fs.fs_file_size(($&mb[0]) as *raw u8, mpath.len) > 0 }
+        }
+        rec_ok = motd_ok
+    } else if mode == u64(5) {
+        rec_ok = storage.nvme_reclaim_kernel() && storage.nvme_capacity_sectors() > u64(0)
+    }
+    *out_reclaim_ok = rec_ok
+
+    $dev_ok := false
+    if mode == u64(1) { dev_ok = out_resp.val0 != u64(0) && out_resp.val1 != u64(0) }
+    else if mode == u64(2) { dev_ok = out_resp.val0 > u64(0) && out_resp.val1 == u64(0x53465558) }
+    else if mode == u64(3) { dev_ok = out_resp.val0 >= u64(640) && out_resp.val1 >= u64(480) }
+    else if mode == u64(4) { dev_ok = out_resp.val0 > u64(0) && out_resp.val1 > u64(0) }
+    else if mode == u64(5) { dev_ok = out_resp.val0 != u64(0) && out_resp.val1 == u64(0xAA55) }
+    << run_ok && rec_ok && dev_ok
+}
+
+fn md_status_str(ok bool) string {
+    if ok { << "OK" }
+    << "FAIL"
+}
+
+pub fn multidrv_self_test() bool {
+    _ := kproc.sched_gc_dead_users()
+    free_before := pmm.pmm_free_frames()
+    p0 := xkernel.proc_active_count()
+    ht0 := xkernel.handle_table_active_count()
+    ch0 := xkernel.chan_active_pairs()
+    ws0 := xkernel.waitset_active_count()
+
+    n_net := "virtio-net-pci"
+    n_blk := "virtio-blk-pci"
+    n_nvme := "nvme-pcie"
+    n_gpu := "virtio-gpu-pci"
+    n_tch := "virtio-tablet-pci"
+    b_xunp := "/apps/XuXunpD.xapp"
+
+    $r := MultiDrvResp{magic: u32(0), cpl: u32(0), mode: u32(0), status: i32(-1), val0: u64(0), val1: u64(0)}
+    $rec := false
+    $rec_all := true
+    $hosts := 0
+
+    net_ok := multidrv_run_one(&n_net, u64(1), $&r, $&rec)
+    if !rec { rec_all = false }
+    if net_ok { hosts += 1 }
+    cpl_net := r.cpl
+
+    r = MultiDrvResp{magic: u32(0), cpl: u32(0), mode: u32(0), status: i32(-1), val0: u64(0), val1: u64(0)}
+    blk_ok := multidrv_run_one(&n_blk, u64(2), $&r, $&rec)
+    if !rec { rec_all = false }
+    if blk_ok { hosts += 1 }
+
+    r = MultiDrvResp{magic: u32(0), cpl: u32(0), mode: u32(0), status: i32(-1), val0: u64(0), val1: u64(0)}
+    nvme_ok := multidrv_run_one(&n_nvme, u64(5), $&r, $&rec)
+    if !rec { rec_all = false }
+    if nvme_ok { hosts += 1 }
+
+    r = MultiDrvResp{magic: u32(0), cpl: u32(0), mode: u32(0), status: i32(-1), val0: u64(0), val1: u64(0)}
+    gpu_ok := multidrv_run_one(&n_gpu, u64(3), $&r, $&rec)
+    if !rec { rec_all = false }
+    if gpu_ok { hosts += 1 }
+
+    r = MultiDrvResp{magic: u32(0), cpl: u32(0), mode: u32(0), status: i32(-1), val0: u64(0), val1: u64(0)}
+    touch_ok := multidrv_run_one(&n_tch, u64(4), $&r, $&rec)
+    if !rec { rec_all = false }
+    if touch_ok { hosts += 1 }
+
+    $xunp_leak := 0
+    xunp_ok := sysd_verify_one(&b_xunp, $&xunp_leak)
+
+    _ := kproc.sched_gc_dead_users()
+    leak := int(free_before) - int(pmm.pmm_free_frames())
+    objs_ok := xkernel.proc_active_count() == p0 &&
+               xkernel.handle_table_active_count() == ht0 &&
+               xkernel.chan_active_pairs() == ch0 &&
+               xkernel.waitset_active_count() == ws0
+    all_ok := hosts == 5 && xunp_ok && rec_all && xunp_leak == 0 && leak == 0 && objs_ok && cpl_net == u32(3)
+
+    x64.serial_puts("[MULTIDRV] hosts=")
+    x64.serial_put_dec(hosts)
+    x64.serial_puts("/5 cpl=")
+    x64.serial_put_dec(int(cpl_net))
+    x64.serial_puts(" net=")
+    x64.serial_puts(md_status_str(net_ok))
+    x64.serial_puts(" blk=")
+    x64.serial_puts(md_status_str(blk_ok))
+    x64.serial_puts(" nvme=")
+    x64.serial_puts(md_status_str(nvme_ok))
+    x64.serial_puts(" gpu=")
+    x64.serial_puts(md_status_str(gpu_ok))
+    x64.serial_puts(" touch=")
+    x64.serial_puts(md_status_str(touch_ok))
+    x64.serial_puts(" xunp=")
+    x64.serial_puts(md_status_str(xunp_ok))
+    x64.serial_puts(" reclaim=")
+    x64.serial_puts(md_status_str(rec_all && objs_ok))
+    x64.serial_puts(" leak=")
+    x64.serial_put_dec(leak)
+    x64.serial_puts("\n")
+    if all_ok {
+        x64.serial_puts("[MULTIDRV] rc=0 PASS\n")
+    } else {
+        x64.serial_puts("[MULTIDRV] rc=1 FAIL\n")
+    }
+    << all_ok
 }

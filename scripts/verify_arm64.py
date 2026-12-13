@@ -45,6 +45,7 @@ XEX_FILES = [
     BUILD_ARM64 / "xuatelier_arm64.xex",
     BUILD_ARM64 / "xuhallmark_arm64.xex",
     BUILD_ARM64 / "xudisplayd_arm64.xex",
+    BUILD_ARM64 / "xuxunpd_arm64.xex",
     BUILD_ARM64 / "xumobile_arm64.xex",
     BUILD_ARM64 / "xuembedded_arm64.xex",
 ]
@@ -645,6 +646,45 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         m_sysd = must_match_regex(out, r"XUOS-ARM64\s+SYSD\s+\((\d+)/(\d+)\):\s+PASS", "arm64_sysd")
         if (int(m_sysd.group(1)), int(m_sysd.group(2))) != (4, 4):
             raise AssertionError(f"[arm64_sysd] Expected 4/4 system daemons, got {m_sysd.groups()}")
+
+        drvhost_rows = {}
+        for mh in re.finditer(r"(?m)^\[A64-DRVHOST\]\s+([^\r\n]+)\r?$", out):
+            kv = parse_kv_tokens(mh.group(1))
+            if "dev" in kv:
+                drvhost_rows[kv["dev"]] = kv
+        for rdev in ("virtio-mmio-rng", "virtio-mmio-blk1", "virtio-mmio-net", "virtio-mmio-gpu2d", "virtio-mmio-touch"):
+            row = drvhost_rows.get(rdev)
+            if not row:
+                raise AssertionError(f"[arm64_drvhost] Missing [A64-DRVHOST] line for {rdev!r}:\n{out}")
+            if row.get("el") != "0" or row.get("iommu") != "smmuv3" or row.get("proxy") != "OK" or row.get("reclaim") != "OK" or row.get("leak") != "0":
+                raise AssertionError(f"[arm64_drvhost] Invalid metrics for {rdev!r}: {row}")
+            if rdev == "virtio-mmio-rng" and row.get("crash_quiesce") != "OK":
+                raise AssertionError(f"[arm64_drvhost] Expected crash_quiesce=OK for rng: {row}")
+            if rdev == "virtio-mmio-touch":
+                abs_max = int(row.get("abs_max", "0"), 10)
+                if abs_max < 1:
+                    raise AssertionError(f"[arm64_drvhost] Expected abs_max>=1 for touch: {row}")
+        must_parse_kv(
+            out,
+            "XUNPD",
+            "arm64_xunpd",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "wire_crc16": "OK",
+                "tamper_reject": "OK",
+                "deny_raw_blk": "OK",
+                "net_offload": "OK",
+                "input_fwd": "OK",
+                "strip_dma": "OK",
+                "strip_cap_reject": "OK",
+                "continuity": "OK",
+            },
+            eq_ints={"proto": 1, "attached": 3},
+        )
+        m_dh = must_match_regex(out, r"XUOS-ARM64\s+DRVHOST\+XUNP\s+\((\d+)/(\d+)\):\s+PASS", "arm64_drvhost_xunp")
+        if (int(m_dh.group(1)), int(m_dh.group(2))) != (5, 5):
+            raise AssertionError(f"[arm64_drvhost_xunp] Expected 5/5 DriverHosts, got {m_dh.groups()}")
         must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 
         # Verify on-disk persistence written into VirtIO-Blk XuFS during run

@@ -145,3 +145,15 @@ void    xudf_exit(uint64_t code);
 | `IOPCIDevice::ConfigurationRead32` | `xudf_pci_cfg_read32` | Same `XU_SYS_DRV_PCI_CFG` enforcement |
 | `IOInterruptDispatchSource` | `xudf_irq_bind` + `xudf_waitset_poll` + `xudf_irq_ack` | Matches XNU `kqueue` / XuCore `WaitSet` |
 | `IOUserClient` / `IODataQueue` | `xudf_proxy_register` + `iokit.xu` `IOService` plane | Unifies `ioreg` & `drvctl` state transitions |
+
+## 5. Multi-Class Ring-3 / EL0 DriverHosts, ARM64 Parity & XUNP (`P10.4`)
+
+1. **Class Proxy Constants (`XUDF_CLASS_*`)**:
+   - `libxudf/include/xudf.h` exports `XUDF_CLASS_STORAGE=2`, `XUDF_CLASS_DISPLAY=3`, `XUDF_CLASS_INPUT=4`, `XUDF_CLASS_NET=5`, `XUDF_CLASS_AUDIO=6`, `XUDF_CLASS_CRYPTO_RNG=7` matching `#xuos/drivers` `DRV_CLASS_*` (`xudf_proxy_register()`).
+2. **AArch64 EL0 `libxudf` Implementation (`libxudf/src/xudf_arm64.c` -> `build/arm64/libxudf_arm64.a`)**:
+   - Uses `aarch64-linux-gnu-gcc` (`-ffreestanding -nostdlib`) with AArch64 `svc #0` syscall ABI (`x8` syscall number, `x0..x4` args, return in `x0`).
+   - Backed in EL1 by `arch/arm64/proc/drvhost_arm64.xu` (`XU_SYS_DRV_MAP_MMIO..XU_SYS_DRV_IRQ_BIND`), supporting QEMU `virt` `0x200`-aligned VirtIO-MMIO sub-page BARs mapped into private EL0 pages as `MAIR AttrIndx=1` (`Device-nGnRE` + `UXN` + `PTE_SW_MMIO_BORROWED`) and `IOMMU_BACKEND_ARM_SMMU_V3` (`global_drvhost_iommu_create_domain_ex`) bounce-buffer & bus-direct DMA isolation.
+   - `a64_os_trap_handler` contains EL0 Data Aborts (`ec=0x24`), quiesces VirtIO-MMIO (`STATUS=0`), quarantines the proxy, closes channel peer, destroys the SMMUv3 domain, unmaps borrowed MMIO/DMA without double-freeing MMIO frames, and cleanly reclaims kernel drivers (`leak=0`).
+3. **Reference Multi-Class DriverHost Binaries**:
+   - **x86_64 (`libxudf/examples/virtio_multi_drvhost.c` -> `/bin/virtio_drvhost.elf`)**: Exercises `virtio-net-pci` (SLIRP ARP `10.0.2.15 -> 10.0.2.2`), `virtio-blk-pci` (`MDRV_TAG_ARMED`/`MDRV_TAG_GO` XuFS sync handshake + sector-0 `"XUFS"` verify), `nvme-pcie` (Admin Identify `"xuos0"` + I/O read MBR `0xAA55`), `virtio-gpu-pci` (2D resource + scanout flush), and `virtio-tablet-pci` (`EV_ABS` config probe) at CPL=3.
+   - **AArch64 (`libxudf/examples/virtio_arm64_drvhost.c` -> `/bin/virtio_drvhost_arm64.elf`)**: Exercises `virtio-mmio-net`, `virtio-mmio-blk1`, `virtio-mmio-gpu2d`, `virtio-mmio-touch`, and `virtio-mmio-rng` (plus deliberate EL0 crash containment) at EL0 with SMMUv3 bounce checks (`OOB` / `RO` fault trapping + capability attenuation).
