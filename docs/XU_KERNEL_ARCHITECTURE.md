@@ -284,3 +284,15 @@ xuos/
    - `sched_on_tick_cpu()` 支持用户态阻塞系统调用（`XU_SYS_WAITSET_WAIT` / `XU_SYS_PROC_WAIT` `XTASK_BLOCKED_WAIT`）的 `swapgs` 感知 `GS_BASE`/`KERNEL_GS_BASE` 保存恢复与核间唤醒，并在 `((*tf).cs & 3) == 3` 时检查 `proc_take_kill()`，通过 `user_prepare_kill_trap()` 经 `user_fault_return_asm` 无竞态终止失控 Ring-3 进程；`sched_user_task_trampoline()` 退出时先行调用 `syscall_session_cleanup()` 释放子进程全部句柄，再执行 `proc_mark_exited()`。
 3. **Ring-3 端到端实测（`/bin/proccap.elf` 与 `proccaptest`）**：
    - 新增 Ring-3 原生 XuCore 程序 `userprog/proccap.xu`（`/bin/proccap.elf`）：沙箱父进程创建 `/tmp/p92_cap.txt`、衰减 `vf_ro`、异步派生零环境权限 Child 1（随 `ch_c` 句柄原子移交）与 AP 自旋 Child 2，通过 `XuChannel` 将 `vf_ro` 委派给 Child 1（验证其无环境路径权限仍可读写能力允许部分且写操作被拒），单 `WaitSet` 复用 `ch_p` 与两个 `OBJ_PROC`，验证只读 `OBJ_PROC` 拒绝 `KILL` 后强杀 Child 2（退出码 `0x77`）并全量回收零泄漏，`scripts/verify_qemu.py` 以 `must_parse_kv` 门禁纳管（维持 0 字面量命中）。
+
+---
+
+## 17. 真实硬件 Ring-3 `libxudf` DriverHost 接管与崩溃回退（P9.3）
+
+1. **硬件 MSI-X `0x52` 路由与真实 PCI 设备接管闭环**：
+   - `hal/x64/apic.xu` 注册 IDT 向量 `0x52`（`apic_msix52_isr` -> `xkernel.waitset_notify_irq(0x52)`），`drivers/bus/pci.xu` 新增 `pci_disable_msix()` 与 `pci_is_bus_master_enabled()`，`drivers/board_x64/board_x64.xu` 为 `virtio-rng-pci` 登记 VirtIO 1.0 Modern MMIO BAR4 资源窗及 MSI-X 向量 `0x52`，`drivers/entropy/rng.xu` 提供内核侧安全让渡 `rng_quiesce_for_user_host()` 与崩溃回退接管 `rng_reclaim_kernel()`。
+2. **能力授权物理总线 DMA 隔离与故障硬件静默**：
+   - `drivers/drvhost.xu` 新增 `DRV_CAP_RIGHT_DMA_BUS_DIRECT` 权利位与身份映射 `[1 MiB, 2 GiB)` 总线主控 `IommuDomain` 孔径；`xkernel/syscall.xu` 与 `proc/user_syscall.xu` 支持 `DRV_DMA_FLAG_BUS_DIRECT`（未授权句柄严格返回 `KERR_ACCESS_DENIED`），并在进程退出/崩溃或 `drvhost_revoke_and_cleanup()` 时先行清除 PCI Command Bus-Master 位（`PCI_CMD &= ~0x04`）静默硬件 DMA 后再回收物理页帧。
+   - `proc/user_loader.xu` 提供 `user_spawn_drvhost_async()`，在独立可抢占 Ring-3 进程句柄表中注入 `OBJ_DRVHOST` 与 `OBJ_CHANNEL` 能力句柄。
+3. **Ring-3 真实硬件 C DriverHost（`/bin/virtio_rng_drv.elf`）与端到端核验（`hwdrvtest`）**：
+   - `libxudf` 扩展 `xudf_waitset_bind()` 与 `XUDF_DMA_BUS_DIRECT`；`libxudf/examples/virtio_rng_drvhost.c` 在 CPL=3 下遍历真实 PCI 能力链表、校验 MSI-X BAR1 / 越界 MMIO / BAR 写入均被内核拒绝、映射有界 Modern BAR4 并完整初始化 `virtio-rng-pci` virtqueue，经 `WaitSet` 同步接收 `XuChannel` 请求与真实硬件 MSI-X `0x52` 中断，向 `"hwrng0-r3"` 代理返回 128 B 真实硬件熵；随后验证 Ring-3 写非法页触发 `#PF (vec=14)` 崩溃后的 PCI Bus-Master 自动静默、通道对端 `SIG_PEER_CLOSED` 通知、代理隔离、内核 RNG 回退恢复与 0 泄漏回收（`verify_qemu.py` 零字面量 `must_parse_kv` 纳管）。

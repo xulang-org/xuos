@@ -175,6 +175,18 @@ int32_t xudf_waitset_create(void) {
     return (int32_t)(int64_t)rc;
 }
 
+int32_t xudf_waitset_bind(int32_t waitset_h, int32_t target_h, uint32_t interest, uint64_t key) {
+    uint64_t rc = xu_syscall5(
+        XU_SYS_WAITSET_BIND,
+        (uint64_t)(int64_t)waitset_h,
+        (uint64_t)(int64_t)target_h,
+        (uint64_t)interest,
+        key,
+        0
+    );
+    return (int32_t)(int64_t)rc;
+}
+
 int32_t xudf_waitset_poll(int32_t waitset_h, xu_wait_event_t *events, int32_t max_events, uint64_t timeout_ns) {
     if (timeout_ns == 0) {
         uint64_t rc = xu_syscall5(

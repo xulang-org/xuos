@@ -18,7 +18,9 @@ $!cfg(release)
 #xuos/hal
 #xuos/hal/pmm
 #xuos/drivers/board_x64
+#xuos/drivers/bus
 #xuos/drivers/display
+#xuos/drivers/entropy
 #xuos/drivers/storage
 #xuos/hal/x64
 kproc #xuos/proc
@@ -34,6 +36,39 @@ const HARDEN_DATA_VA = 0x0000008000001000u64
 const HARDEN_STACK_VA = 0x0000008000002000u64
 const HARDEN_PKU_VA = 0x0000008000003000u64
 const HARDEN_FS_TARGET_VA = 0x0000008000001800u64
+const HWDRV_IPC_MAGIC_READY = u32(0x524E4733)
+const HWDRV_IPC_TAG_READY = u32(0x524E4752)
+const HWDRV_IPC_TAG_REQ = u32(0x524E4751)
+const HWDRV_IPC_TAG_RESP = u32(0x524E4753)
+const HWDRV_OP_GET_ENTROPY = u32(1)
+const HWDRV_OP_CRASH_TEST = u32(2)
+const HWDRV_OP_SHUTDOWN = u32(3)
+
+@repr("C")
+struct HwRngIpcReady {
+    magic u32
+    cpl u32
+    pci_bdf u32
+    irq_vec u16
+    q_size u16
+    bar_phys u64
+    dma_bus u64
+}
+
+@repr("C")
+struct HwRngIpcReq {
+    op u32
+    req_len u32
+    seq u64
+}
+
+@repr("C")
+struct HwRngIpcResp {
+    status i32
+    got_len u32
+    irq_seq u64
+    data [64]u8
+}
 
 extern "C" {
     let harden_pku_code_start u8
@@ -8735,6 +8770,381 @@ pub fn proccap_self_test() bool {
         x64.serial_puts("[PROCCAP] PASS\n")
     } else {
         x64.serial_puts("[PROCCAP] FAIL\n")
+    }
+    << all_ok
+}
+
+fn hwdrv_chan_recv_wait(ep_cli u32, expected_tag u32, out_buf *raw u8, cap int, timeout_ticks u64) int {
+    deadline := x64.trap_ticks() + timeout_ticks
+    $rtag := u32(0)
+    $rlen := 0
+    $unused_vmo := u32(0)
+    while x64.trap_ticks() < deadline {
+        $rc := 0
+        unsafe {
+            rc = xkernel.chan_recv_raw(ep_cli, ($&rtag) as *raw u32, out_buf, cap, ($&rlen) as *raw int, ($&unused_vmo) as *raw u32)
+        }
+        if rc == xkernel.KERR_OK {
+            if rtag == expected_tag {
+                << rlen
+            }
+            << -1
+        }
+        if rc != xkernel.KERR_WOULD_BLOCK {
+            << rc
+        }
+        kproc.sched_sleep(2)
+    }
+    << xkernel.KERR_WOULD_BLOCK
+}
+
+fn hwdrv_find_active_proxy_by_host(hid u16, out_prx $&drivers.UserClassProxy) int {
+    for i in 0:drivers.MAX_USER_CLASS_PROXIES {
+        if drivers.global_drvhost_proxy_get(i, out_prx) {
+            if out_prx.host_id == hid {
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+pub fn hwdrv_self_test() bool {
+    _ := kproc.sched_gc_dead_users()
+    free_before := pmm.pmm_free_frames()
+    p0 := xkernel.proc_active_count()
+    ht0 := xkernel.handle_table_active_count()
+    ch0 := xkernel.chan_active_pairs()
+    ws0 := xkernel.waitset_active_count()
+
+    $pci_cap_ok := false
+    $mmio_bar_ok := false
+    $dma_bus_ok := false
+    $proxy_ok := false
+    $crash_quiesce_ok := false
+    $kernel_reclaim_ok := false
+    $cpl_got := u32(0)
+    $msix52_delta := u64(0)
+    $bytes_got := 0
+    $distinct := 0
+
+    $dn := drivers.empty_device_node()
+    $rng_name := "virtio-rng-pci"
+    did := drivers.global_devmgr_find_by_name(&rng_name)
+    have_dev := did != u16(0) &&
+                drivers.global_devmgr_get_device_by_id(did, $&dn) &&
+                dn.state == drivers.DEV_STATE_ACTIVE &&
+                !dn.is_io_port &&
+                dn.res_base != u64(0) &&
+                dn.res_size >= u64(4096) &&
+                dn.irq_line == u16(0x52) &&
+                x64.apic_ioapic_is_active()
+
+    if have_dev {
+        pb := u8((dn.bus_addr >> u32(16)) & u32(0xFF))
+        pd := u8((dn.bus_addr >> u32(8)) & u32(0x1F))
+        pf := u8(dn.bus_addr & u32(7))
+
+        quiesced := entropy.rng_quiesce_for_user_host()
+        msix_armed := bus.pci_enable_msix_entry(pb, pd, pf, u16(0), u8(0x52), x64.apic_bsp_id(), 0 as *raw u64, 0 as *raw u8)
+        msix_before := x64.apic_msix52_count()
+
+        exe_s := "/bin/virtio_rng_drv.elf"
+        aid_s := "hwdrv.virtio_rng"
+        $exe_b := [32]u8{}
+        $aid_b := [32]u8{}
+        for i in 0:exe_s.len { exe_b[i] = u8(exe_s[i] & 255) }
+        for j in 0:aid_s.len { aid_b[j] = u8(aid_s[j] & 255) }
+
+        rights := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_IRQ_WAIT |
+                  drivers.DRV_CAP_RIGHT_DMA_MAP | drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT |
+                  drivers.DRV_CAP_RIGHT_IPC_SERVE | drivers.DRV_CAP_RIGHT_PCI_CFG
+
+        // Phase 1: Takeover real QEMU virtio-rng-pci & serve 3 entropy requests (128B) over MSI-X 0x52
+        $p1_ok := false
+        $s1 := [32]u8{}
+        $s2 := [32]u8{}
+        $seen := [32]u8{}
+        $last_irq_seq := u64(0)
+
+        h1_name := "host-vrng-r3"
+        hid1 := drivers.global_drvhost_register(
+            dn.id, &h1_name, drivers.DRV_ISOLATION_USER_HOST,
+            u32(91), u32(0x801), rights,
+            dn.res_base, dn.res_size,
+            drivers.IRQ_DOMAIN_PCIE_MSIX, u16(0x52), u16(0)
+        )
+        $ep_srv1 := u32(0)
+        $ep_cli1 := u32(0)
+        $ch1_ok := false
+        unsafe {
+            ch1_ok = xkernel.chan_create_pair_raw(($&ep_srv1) as *raw u32, ($&ep_cli1) as *raw u32) == xkernel.KERR_OK
+        }
+        if quiesced && msix_armed && hid1 != u16(0) && ch1_ok {
+            $pid1 := u32(0)
+            $tid1 := -1
+            unsafe {
+                tid1 = kproc.user_spawn_drvhost_async(
+                    ($&exe_b[0]) as *raw u8, exe_s.len,
+                    hid1, xkernel.RIGHT_ALL,
+                    ep_srv1, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT,
+                    u64(0), ($&aid_b[0]) as *raw u8, aid_s.len,
+                    ($&pid1) as *raw u32
+                )
+            }
+            xkernel.chan_release_ep(ep_srv1)
+            if tid1 > 0 && pid1 != u32(0) {
+                $rdy := HwRngIpcReady{
+                    magic: u32(0), cpl: u32(0), pci_bdf: u32(0),
+                    irq_vec: u16(0), q_size: u16(0), bar_phys: u64(0), dma_bus: u64(0)
+                }
+                $rdy_len := 0
+                unsafe {
+                    rdy_len = hwdrv_chan_recv_wait(ep_cli1, HWDRV_IPC_TAG_READY, ($&rdy) as *raw u8, sizeof(HwRngIpcReady), u64(2500))
+                }
+                if rdy_len == sizeof(HwRngIpcReady) && rdy.magic == HWDRV_IPC_MAGIC_READY &&
+                   rdy.cpl == u32(3) && rdy.pci_bdf == dn.bus_addr &&
+                   rdy.irq_vec == u16(0x52) && rdy.bar_phys == dn.res_base && rdy.dma_bus != u64(0) {
+                    cpl_got = rdy.cpl
+                    pci_cap_ok = true
+                    mmio_bar_ok = true
+                    dma_bus_ok = true
+
+                    $prx := drivers.UserClassProxy{
+                        chan_h: u32(0), host_id: u16(0), dev_id: u16(0), dev_class: u8(0),
+                        instance_id: u8(0), active: false, quarantined: false, name_len: u8(0),
+                        pad0: u8(0), pad1: u16(0), name: [24]u8{}
+                    }
+                    pidx := hwdrv_find_active_proxy_by_host(hid1, $&prx)
+                    if pidx >= 0 && prx.active && !prx.quarantined && prx.dev_class == drivers.DRV_CLASS_CRYPTO_RNG {
+                        proxy_ok = true
+                    }
+
+                    $req_sizes := [3]u32{u32(32), u32(32), u32(64)}
+                    $all_reqs_ok := true
+                    for ri in 0:3 {
+                        want := req_sizes[ri]
+                        $req := HwRngIpcReq{op: HWDRV_OP_GET_ENTROPY, req_len: want, seq: u64(ri + 1)}
+                        $resp := HwRngIpcResp{status: i32(-1), got_len: u32(0), irq_seq: u64(0), data: [64]u8{}}
+                        $src := 0
+                        $rlen := 0
+                        unsafe {
+                            src = xkernel.chan_send_raw(ep_cli1, HWDRV_IPC_TAG_REQ, ($&req) as *raw u8, sizeof(HwRngIpcReq), u32(0))
+                            if src == xkernel.KERR_OK {
+                                rlen = hwdrv_chan_recv_wait(ep_cli1, HWDRV_IPC_TAG_RESP, ($&resp) as *raw u8, sizeof(HwRngIpcResp), u64(1500))
+                            }
+                        }
+                        if src != xkernel.KERR_OK || rlen != sizeof(HwRngIpcResp) ||
+                           resp.status != i32(0) || resp.got_len != want || resp.irq_seq <= last_irq_seq {
+                            all_reqs_ok = false
+                            <-
+                        }
+                        last_irq_seq = resp.irq_seq
+                        bytes_got += int(resp.got_len)
+                        $nz := false
+                        for bi in 0:int(resp.got_len) {
+                            bv := resp.data[bi]
+                            if bv != u8(0) { nz = true }
+                            if ri == 0 { s1[bi] = bv }
+                            if ri == 1 { s2[bi] = bv }
+                            idx_b := int(bv) >> 3
+                            mask_b := u8(1) << u8(int(bv) & 7)
+                            if (seen[idx_b] & mask_b) == u8(0) {
+                                seen[idx_b] = seen[idx_b] | mask_b
+                                distinct += 1
+                            }
+                        }
+                        if !nz {
+                            all_reqs_ok = false
+                            <-
+                        }
+                    }
+
+                    $diff := false
+                    for ci in 0:32 {
+                        if s1[ci] != s2[ci] { diff = true }
+                    }
+                    if all_reqs_ok && diff && bytes_got == 128 && distinct >= 24 &&
+                       x64.apic_msix52_count() >= msix_before + u64(3) {
+                        p1_ok = true
+                    }
+                }
+
+                $sd_req := HwRngIpcReq{op: HWDRV_OP_SHUTDOWN, req_len: u32(0), seq: u64(99)}
+                unsafe {
+                    _ := xkernel.chan_send_raw(ep_cli1, HWDRV_IPC_TAG_REQ, ($&sd_req) as *raw u8, sizeof(HwRngIpcReq), u32(0))
+                }
+                $ec1 := 0xFFFFFFFFFFFFFFFFu64
+                $sys1 := u64(0)
+                $fv1 := u64(0)
+                $reaped1 := false
+                unsafe {
+                    reaped1 = kproc.user_wait_pid_reap(pid1, u64(1500), ($&ec1) as *raw u64, ($&sys1) as *raw u64, ($&fv1) as *raw u64)
+                }
+                if !reaped1 || ec1 != u64(0) || fv1 != u64(0) {
+                    p1_ok = false
+                }
+            }
+            xkernel.chan_release_ep(ep_cli1)
+            _ := drivers.global_drvhost_unregister(hid1)
+        } else {
+            if ch1_ok {
+                xkernel.chan_release_ep(ep_srv1)
+                xkernel.chan_release_ep(ep_cli1)
+            }
+            if hid1 != u16(0) {
+                _ := drivers.global_drvhost_unregister(hid1)
+            }
+        }
+
+        // Phase 2: Ring-3 DriverHost #PF crash containment, PCI bus-master quiesce & kernel reclaim
+        $p2_ok := false
+        h2_name := "host-vrng-crash"
+        hid2 := drivers.global_drvhost_register(
+            dn.id, &h2_name, drivers.DRV_ISOLATION_USER_HOST,
+            u32(92), u32(0x802), rights,
+            dn.res_base, dn.res_size,
+            drivers.IRQ_DOMAIN_PCIE_MSIX, u16(0x52), u16(0)
+        )
+        $ep_srv2 := u32(0)
+        $ep_cli2 := u32(0)
+        $ch2_ok := false
+        unsafe {
+            ch2_ok = xkernel.chan_create_pair_raw(($&ep_srv2) as *raw u32, ($&ep_cli2) as *raw u32) == xkernel.KERR_OK
+        }
+        if p1_ok && hid2 != u16(0) && ch2_ok {
+            $pid2 := u32(0)
+            $tid2 := -1
+            unsafe {
+                tid2 = kproc.user_spawn_drvhost_async(
+                    ($&exe_b[0]) as *raw u8, exe_s.len,
+                    hid2, xkernel.RIGHT_ALL,
+                    ep_srv2, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT,
+                    u64(0), ($&aid_b[0]) as *raw u8, aid_s.len,
+                    ($&pid2) as *raw u32
+                )
+            }
+            xkernel.chan_release_ep(ep_srv2)
+            if tid2 > 0 && pid2 != u32(0) {
+                $rdy2 := HwRngIpcReady{
+                    magic: u32(0), cpl: u32(0), pci_bdf: u32(0),
+                    irq_vec: u16(0), q_size: u16(0), bar_phys: u64(0), dma_bus: u64(0)
+                }
+                $rdy2_len := 0
+                unsafe {
+                    rdy2_len = hwdrv_chan_recv_wait(ep_cli2, HWDRV_IPC_TAG_READY, ($&rdy2) as *raw u8, sizeof(HwRngIpcReady), u64(2500))
+                }
+                $req4 := HwRngIpcReq{op: HWDRV_OP_GET_ENTROPY, req_len: u32(16), seq: u64(4)}
+                $resp4 := HwRngIpcResp{status: i32(-1), got_len: u32(0), irq_seq: u64(0), data: [64]u8{}}
+                $r4_len := 0
+                $s4_ok := false
+                unsafe {
+                    if rdy2_len == sizeof(HwRngIpcReady) && rdy2.magic == HWDRV_IPC_MAGIC_READY &&
+                       xkernel.chan_send_raw(ep_cli2, HWDRV_IPC_TAG_REQ, ($&req4) as *raw u8, sizeof(HwRngIpcReq), u32(0)) == xkernel.KERR_OK {
+                        r4_len = hwdrv_chan_recv_wait(ep_cli2, HWDRV_IPC_TAG_RESP, ($&resp4) as *raw u8, sizeof(HwRngIpcResp), u64(1500))
+                        s4_ok = r4_len == sizeof(HwRngIpcResp) && resp4.status == i32(0) && resp4.got_len == u32(16) && resp4.irq_seq > last_irq_seq
+                    }
+                }
+                $cr_req := HwRngIpcReq{op: HWDRV_OP_CRASH_TEST, req_len: u32(0), seq: u64(5)}
+                unsafe {
+                    _ := xkernel.chan_send_raw(ep_cli2, HWDRV_IPC_TAG_REQ, ($&cr_req) as *raw u8, sizeof(HwRngIpcReq), u32(0))
+                }
+                $ec2 := u64(0)
+                $sys2 := u64(0)
+                $fv2 := u64(0)
+                $reaped2 := false
+                unsafe {
+                    reaped2 = kproc.user_wait_pid_reap(pid2, u64(1500), ($&ec2) as *raw u64, ($&sys2) as *raw u64, ($&fv2) as *raw u64)
+                }
+                bm_disabled := !bus.pci_is_bus_master_enabled(pb, pd, pf)
+                $cpend := u32(0)
+                $csigs := u32(0)
+                unsafe {
+                    csigs = xkernel.chan_query_signals(ep_cli2, ($&cpend) as *raw u32)
+                }
+                peer_closed := (csigs & xkernel.SIG_PEER_CLOSED) != u32(0)
+                reported := drivers.global_drvhost_report_crash(hid2, drivers.HOST_FAULT_CRASH)
+                $q_prx := drivers.UserClassProxy{
+                    chan_h: u32(0), host_id: u16(0), dev_id: u16(0), dev_class: u8(0),
+                    instance_id: u8(0), active: false, quarantined: false, name_len: u8(0),
+                    pad0: u8(0), pad1: u16(0), name: [24]u8{}
+                }
+                qp_idx := hwdrv_find_active_proxy_by_host(hid2, $&q_prx)
+                quar_ok := reported && qp_idx >= 0 && !q_prx.active && q_prx.quarantined &&
+                           drivers.global_drvhost_iommu_domain(hid2) == u8(0)
+                if s4_ok && reaped2 && fv2 == u64(14) && bm_disabled && peer_closed && quar_ok {
+                    crash_quiesce_ok = true
+                    p2_ok = true
+                }
+            }
+            xkernel.chan_release_ep(ep_cli2)
+            _ := kproc.drvhost_revoke_and_cleanup(hid2)
+            _ := drivers.global_drvhost_unregister(hid2)
+        } else {
+            if ch2_ok {
+                xkernel.chan_release_ep(ep_srv2)
+                xkernel.chan_release_ep(ep_cli2)
+            }
+            if hid2 != u16(0) {
+                _ := drivers.global_drvhost_unregister(hid2)
+            }
+        }
+
+        _ := bus.pci_disable_msix(pb, pd, pf)
+        reclaim_rng_ok := entropy.rng_reclaim_kernel()
+        dev_rec_ok := drivers.global_devmgr_recover_device(dn.id)
+        $kbuf := [32]u8{}
+        $kread := false
+        $knz := false
+        unsafe {
+            kread = drivers.global_class_rng_read(0, ($&kbuf[0]) as *raw u8, 32)
+        }
+        for ki in 0:32 {
+            if kbuf[ki] != u8(0) { knz = true }
+        }
+        kernel_reclaim_ok = reclaim_rng_ok && dev_rec_ok && kread && knz
+        msix52_delta = x64.apic_msix52_count() - msix_before
+    }
+
+    _ := kproc.sched_gc_dead_users()
+    p1 := xkernel.proc_active_count()
+    ht1 := xkernel.handle_table_active_count()
+    ch1 := xkernel.chan_active_pairs()
+    ws1 := xkernel.waitset_active_count()
+    leak := int(free_before) - int(pmm.pmm_free_frames())
+    reclaim_all_ok := leak == 0 && p1 == p0 && ht1 == ht0 && ch1 == ch0 && ws1 == ws0
+    all_ok := pci_cap_ok && mmio_bar_ok && dma_bus_ok && proxy_ok &&
+              crash_quiesce_ok && kernel_reclaim_ok &&
+              msix52_delta >= u64(4) && bytes_got == 128 && distinct >= 24 &&
+              cpl_got == u32(3) && reclaim_all_ok
+
+    x64.serial_puts("[HWDRV] dev=virtio-rng-pci cpl=")
+    x64.serial_put_dec(int(cpl_got))
+    x64.serial_puts(" msix52=")
+    x64.serial_put_dec(int(msix52_delta))
+    x64.serial_puts(" bytes=")
+    x64.serial_put_dec(bytes_got)
+    x64.serial_puts(" distinct=")
+    x64.serial_put_dec(distinct)
+    x64.serial_puts(" pci_cap=")
+    if pci_cap_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" mmio_bar=")
+    if mmio_bar_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" dma_bus=")
+    if dma_bus_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" proxy=")
+    if proxy_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" crash_quiesce=")
+    if crash_quiesce_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" kernel_reclaim=")
+    if kernel_reclaim_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" leak=")
+    x64.serial_put_dec(leak)
+    x64.serial_puts("\n")
+    if all_ok {
+        x64.serial_puts("[HWDRV] rc=0 PASS\n")
+    } else {
+        x64.serial_puts("[HWDRV] rc=1 FAIL\n")
     }
     << all_ok
 }

@@ -297,6 +297,7 @@ def main() -> int:
     vfs_ipc_elf = os.path.join(build_dir, "vfs_ipc.elf")
     darwin_xnu_elf = os.path.join(build_dir, "darwin_xnu.elf")
     drvhost_c_elf = os.path.join(build_dir, "drvhost_c.elf")
+    virtio_rng_drv_elf = os.path.join(build_dir, "virtio_rng_drv.elf")
     xucore_native_elf = os.path.join(build_dir, "xucore_native.elf")
     proccap_elf = os.path.join(build_dir, "proccap.elf")
     xucore_native_xex = os.path.join(build_dir, "xucore_native.xex")
@@ -339,6 +340,7 @@ def main() -> int:
         vfs_ipc_elf,
         darwin_xnu_elf,
         drvhost_c_elf,
+        virtio_rng_drv_elf,
         xucore_native_elf,
         proccap_elf,
         xucore_native_xex,
@@ -389,6 +391,7 @@ def main() -> int:
                 f"/bin/vfs_ipc.elf={vfs_ipc_elf}",
                 f"/bin/darwin_xnu.elf={darwin_xnu_elf}",
                 f"/bin/drvhost_c.elf={drvhost_c_elf}",
+                f"/bin/virtio_rng_drv.elf={virtio_rng_drv_elf}",
                 f"/bin/xucore_native.elf={xucore_native_elf}",
                 f"/bin/proccap.elf={proccap_elf}",
                 f"/bin/xucore_native.xex={xucore_native_xex}",
@@ -481,6 +484,7 @@ def main() -> int:
                 "smpschedtest",
                 "smpusertest",
                 "proccaptest",
+                "hwdrvtest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -594,7 +598,7 @@ def main() -> int:
                 if cmd_name not in help_cmds:
                     raise AssertionError(f"[help] Missing command {cmd_name!r} in help table:\n{out_help}")
 
-            out_self = sess.send_cmd("selftest", timeout=120.0)
+            out_self = sess.send_cmd("selftest", timeout=240.0)
             if "[FAIL]" in out_self:
                 raise AssertionError(f"[selftest] Unexpected [FAIL] in output:\n{out_self}")
             pass_lines = re.findall(r"\[PASS\] \d+/\d+", out_self)
@@ -1111,6 +1115,25 @@ def main() -> int:
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})
             must_parse_kv(out_dhost, "DRVHOST", "drvhosttest", eq={"mmio_uc": "OK", "oob_deny": "OK", "dma_contig": "OK", "pci_cfg": "OK", "irq_ws": "OK", "proxy_quarantine": "OK", "cap_handle": "OK", "iommu_iso": "OK", "bounce_dma": "OK", "ring3_c_host": "OK"}, eq_ints={"leak": 0})
             must_pass(out_dhost, "DRVHOST", "drvhosttest")
+
+            out_hwdrv = sess.send_cmd("hwdrvtest")
+            must_parse_kv(
+                out_hwdrv,
+                "HWDRV",
+                "hwdrvtest",
+                eq={
+                    "dev": "virtio-rng-pci",
+                    "pci_cap": "OK",
+                    "mmio_bar": "OK",
+                    "dma_bus": "OK",
+                    "proxy": "OK",
+                    "crash_quiesce": "OK",
+                    "kernel_reclaim": "OK",
+                },
+                eq_ints={"cpl": 3, "bytes": 128, "leak": 0},
+                min_ints={"msix52": 4, "distinct": 24},
+            )
+            must_pass(out_hwdrv, "HWDRV", "hwdrvtest")
 
             out_surf = sess.send_cmd("surfinfo")
             must_parse_kv(out_surf, "SURF", "surfinfo", eq={"profile": "desktop", "layout": "multi-pane"}, min_ints={"vram_kib": 4096})

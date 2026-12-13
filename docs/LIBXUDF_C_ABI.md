@@ -2,9 +2,9 @@
 
 > Authoritative frozen Ring-3 driver ABI shared by Native XuCore DriverHosts (`XuDF`), LinuxKPI (`libxudf_linuxkpi`), Windows WDM/NDIS/StorPort (`libxudf_windrv`), and macOS DriverKit/IOKit (`libxudf_dkit`) user-space hosts.
 >
-> **Implementation Status (P8.2)**:
-> - **Implemented & QEMU-verified in-kernel**: `OBJ_DRVHOST` generational capability handles (`xkernel/handle.xu`), software-enforced per-host `DrvHostIommuTable` IOVA apertures & DMA byte-budget accounting (`drivers/iommu_msix.xu`, `drivers/drvhost.xu`), `XU_SYS_DRV_*` capability syscalls (`0x030000A0..0x030000AA`, rejecting raw `host_id`), bounce-buffer DMA sync with `mfence` (`proc/user_syscall.xu`), and Windows PE32+ `.sys` IAT/MMIO capability bridge (`bridge/windows/win_drvhost.xu`, verified via `windrvtest`).
-> - **Implemented & QEMU-verified Ring-3 C DriverHost**: Standalone freestanding C static archive [`build/libxudf.a`](../libxudf/src/xudf_x64.c) ([`libxudf/include/xudf.h`](../libxudf/include/xudf.h)) and Ring-3 ELF64 host [`/bin/drvhost_c.elf`](../libxudf/examples/drvhost_c.c) running live in CPL=3 inside a zero-ambient-cap sandboxed session (`drvhosttest` / `verify_qemu.py`). External LinuxKPI (`.ko`) / macOS DriverKit (`.dext`) user-space shims remain out-of-tree targets consuming this same ABI.
+> **Implementation Status (P8.2 / P9.3)**:
+> - **Implemented & QEMU-verified in-kernel**: `OBJ_DRVHOST` generational capability handles (`xkernel/handle.xu`), software-enforced per-host `DrvHostIommuTable` IOVA apertures & DMA byte-budget accounting (`drivers/iommu_msix.xu`, `drivers/drvhost.xu`), `XU_SYS_DRV_*` capability syscalls (`0x030000A0..0x030000AA`, rejecting raw `host_id`), capability-gated `DRV_CAP_RIGHT_DMA_BUS_DIRECT` identity-mapped PCI bus-master DMA with mandatory PCI Command Bus-Master quiesce on fault/exit/revocation (`proc/user_syscall.xu`), bounce-buffer DMA sync with `mfence`, and Windows PE32+ `.sys` IAT/MMIO capability bridge (`bridge/windows/win_drvhost.xu`, verified via `windrvtest`).
+> - **Implemented & QEMU-verified Ring-3 `libxudf` DriverHosts**: Standalone freestanding C static archive [`build/libxudf.a`](../libxudf/src/xudf_x64.c) ([`libxudf/include/xudf.h`](../libxudf/include/xudf.h)), Ring-3 ELF64 capability verifier [`/bin/drvhost_c.elf`](../libxudf/examples/drvhost_c.c) (`drvhosttest`), and **real PCI VirtIO-RNG hardware Ring-3 DriverHost [`/bin/virtio_rng_drv.elf`](../libxudf/examples/virtio_rng_drvhost.c)** (`hwdrvtest`), which walks real PCI capabilities, maps bounded Modern MMIO BAR4 (while denied MSI-X BAR1 / OOB MMIO / BAR writes), executes real PCI Bus-Master DMA virtqueue descriptors over `WaitSet` + real MSI-X vector `0x52`, serves `UserClassProxy` `"hwrng0-r3"`, and verifies Ring-3 `#PF` crash containment -> PCI Bus-Master quiesce -> kernel fallback reclaim. External LinuxKPI (`.ko`) / macOS DriverKit (`.dext`) user-space shims remain out-of-tree targets consuming this same ABI.
 
 ---
 
@@ -36,7 +36,7 @@
 | Syscall Constant | Number | Arguments `(a0, a1, a2, a3, a4)` | Capability Required |
 |---|---|---|---|
 | `XU_SYS_DRV_MAP_MMIO` | `0x030000A0` | `(drv_h, phys_addr, len, flags, 0)` | `OBJ_DRVHOST(RIGHT_MAP)` + `DRV_CAP_RIGHT_MMIO_RW` + `[mmio_base, mmio_base + mmio_size)` |
-| `XU_SYS_DRV_ALLOC_DMA` | `0x030000A1` | `(drv_h, len, out_iova_uptr, flags, 0)` | `OBJ_DRVHOST(RIGHT_MAP \| RIGHT_WRITE)` + `DRV_CAP_RIGHT_DMA_MAP` + `IommuDomain` aperture (`0 < len <= 1 MiB`) |
+| `XU_SYS_DRV_ALLOC_DMA` | `0x030000A1` | `(drv_h, len, out_iova_uptr, flags, 0)` | `OBJ_DRVHOST(RIGHT_MAP \| RIGHT_WRITE)` + `DRV_CAP_RIGHT_DMA_MAP` (+ `DRV_CAP_RIGHT_DMA_BUS_DIRECT` if `XUDF_DMA_BUS_DIRECT`) + `IommuDomain` aperture (`0 < len <= 1 MiB`) |
 | `XU_SYS_DRV_PCI_CFG` | `0x030000A2` | `(drv_h, bdf, reg_off, is_write, val)` | `OBJ_DRVHOST(RIGHT_READ [\| RIGHT_WRITE])` + `DRV_CAP_RIGHT_PCI_CFG` + exact `DeviceNode.bus_addr == bdf` |
 | `XU_SYS_DRV_IRQ_ACK` | `0x030000A3` | `(drv_h, irq_vec, 0, 0, 0)` | `OBJ_DRVHOST(RIGHT_WAIT)` + `DRV_CAP_RIGHT_IRQ_WAIT` + `grant.irq_vec == irq_vec` |
 | `XU_SYS_DRV_HEARTBEAT` | `0x030000A4` | `(drv_h, 0, 0, 0, 0)` | `OBJ_DRVHOST(RIGHT_WRITE)` + active `DriverHost` (`HOST_RUNNING`) |
@@ -86,6 +86,7 @@ int32_t xudf_pci_cfg_write32(int32_t drv_h, uint32_t bdf, uint16_t off, uint32_t
 int32_t xudf_irq_bind(int32_t drv_h, int32_t waitset_h, uint16_t vec, uint64_t key);
 int32_t xudf_irq_ack(int32_t drv_h, uint16_t vec, uint64_t *out_seq);
 int32_t xudf_waitset_create(void);
+int32_t xudf_waitset_bind(int32_t waitset_h, int32_t target_h, uint32_t interest, uint64_t key);
 int32_t xudf_waitset_poll(int32_t waitset_h, xu_wait_event_t *events, int32_t max_events, uint64_t timeout_ns);
 int32_t xudf_heartbeat(int32_t drv_h);
 int32_t xudf_proxy_register(int32_t drv_h, uint8_t dev_class, int32_t chan_h, const char *name);

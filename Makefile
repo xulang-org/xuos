@@ -76,7 +76,7 @@ CPU_FLAGS := max
 
 all: build/os.elf build/disk.img build/nvme.img build/sata.img build/libxudf.a
 
-libxudf: build/libxudf.a build/drvhost_c.elf
+libxudf: build/libxudf.a build/drvhost_c.elf build/virtio_rng_drv.elf
 
 release: build/os_release.elf
 
@@ -141,6 +141,12 @@ build/drvhost_c.o: libxudf/examples/drvhost_c.c libxudf/include/xudf.h | build
 
 build/drvhost_c.elf: build/drvhost_c.o build/libxudf.a userprog/linker.ld
 	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/drvhost_c.o build/libxudf.a -o $@
+
+build/virtio_rng_drv.o: libxudf/examples/virtio_rng_drvhost.c libxudf/include/xudf.h | build
+	$(CROSS_CC) $(LIBXUDF_CFLAGS) -c $< -o $@
+
+build/virtio_rng_drv.elf: build/virtio_rng_drv.o build/libxudf.a userprog/linker.ld
+	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/virtio_rng_drv.o build/libxudf.a -o $@
 
 build/user_xucore_native.o: apps/native/main.xu apps/native/sys_x64.xu | build
 	$(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --emit-obj apps/native/main.xu apps/native/sys_x64.xu -o build/user_xucore_native.o
@@ -218,13 +224,14 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex build/xubrowser.xex build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex apps/native/manifest.xun apps/hosted/manifest.xun $(BROWSER_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
 		/bin/vfs_ipc.elf=build/vfs_ipc.elf \
 		/bin/darwin_xnu.elf=build/darwin_xnu.elf \
 		/bin/drvhost_c.elf=build/drvhost_c.elf \
+		/bin/virtio_rng_drv.elf=build/virtio_rng_drv.elf \
 		/bin/xucore_native.elf=build/xucore_native.elf \
 		/bin/proccap.elf=build/proccap.elf \
 		/bin/xucore_native.xex=build/xucore_native.xex \
