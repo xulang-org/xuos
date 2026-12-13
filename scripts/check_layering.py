@@ -103,10 +103,12 @@ def main() -> int:
 
     proc_bridge_seen = set()
     for path, src_bucket, txt in main_files:
-        # No #xuos/surfaces imports outside shell/diag_cmds.xu
+        # No #xuos/surfaces, #xuos/sys, or #xuos/xdf imports outside permitted boundaries
         if src_bucket in ("main", "kconfig", "hal/arch", "hal/cpu", "hal/mm", "drivers", "fs", "net", "proc", "bridge") or path in ("shell/shell.xu", "shell/diag_stub.xu"):
             if re.search(r"^\s*#xuos/surfaces\b", txt, re.M):
                 errors.append(f"forbidden #xuos/surfaces import in {path}")
+        if re.search(r"^\s*#xuos/(?:sys|xdf)\b", txt, re.M):
+            errors.append(f"forbidden #xuos/sys or #xuos/xdf user-pkg import in kernel {path}")
 
         code = strip_comments_and_strings(txt)
         for sym in sorted(set(re.findall(r"(?<!\.)\b([A-Za-z_][A-Za-z0-9_]*)\b", code))):
@@ -135,14 +137,27 @@ def main() -> int:
         if os.path.exists(arm_core_file):
             with open(arm_core_file, "r", encoding="utf-8") as f:
                 txt = f.read()
-            if re.search(r"^\s*#xuos/(?:surfaces|embedded)\b", txt, re.M):
-                errors.append(f"forbidden #xuos/surfaces or #xuos/embedded import in {arm_core_file}")
+            if re.search(r"^\s*#xuos/(?:surfaces|embedded|sys|xdf)\b", txt, re.M):
+                errors.append(f"forbidden #xuos/(surfaces|embedded|sys|xdf) import in {arm_core_file}")
 
     for p4_core_file in ("arch/esp32p4/main.xu", "arch/esp32p4/diag_stub_p4.xu"):
         if os.path.exists(p4_core_file):
             with open(p4_core_file, "r", encoding="utf-8") as f:
-                if re.search(r"^\s*#xuos/surfaces\b", f.read(), re.M):
-                    errors.append(f"forbidden #xuos/surfaces import in {p4_core_file}")
+                if re.search(r"^\s*#xuos/(?:surfaces|sys|xdf)\b", f.read(), re.M):
+                    errors.append(f"forbidden #xuos/(surfaces|sys|xdf) import in {p4_core_file}")
+
+    for dup_app_file in (
+        "apps/desktop/xdf_sw.xu",
+        "apps/atelier/xdf_sw.xu",
+        "apps/atelier/fb_xuos.xu",
+        "apps/folio/fb_xuos.xu",
+        "apps/forge/fb_xuos.xu",
+        "apps/hallmark/fb_xuos.xu",
+        "apps/prompt/fb_xuos.xu",
+        "apps/scope/fb_xuos.xu",
+    ):
+        if os.path.exists(dup_app_file):
+            errors.append(f"duplicated user wrapper returned: {dup_app_file}")
 
     forked_defs = {
         "arch/arm64/uart_mmu.xu": ("pmm_alloc_frame", "pmm_free_frame", "pmm_ref_inc", "g_pmm_refs"),

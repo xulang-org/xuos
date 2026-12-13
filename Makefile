@@ -46,17 +46,19 @@ KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) kconfig/diag_on.xu $(KERNEL_HAL_ARCH)
 KERNEL_RELEASE_SRCS := $(KERNEL_ENTRY_SRCS) kconfig/diag_off.xu $(KERNEL_HAL_ARCH) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_FS_SRCS) $(KERNEL_NET_SRCS) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_CORE_SRCS) $(KERNEL_SHELL_STUB_SRCS)
 XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_PKG_SRCS)
 XU_RELEASE_SRCS    := $(KERNEL_RELEASE_SRCS) $(KERNEL_CORE_PKG_SRCS)
-DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/xdf_sw.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun
+SYS_PKG_SRCS := $(wildcard sys/*.xu)
+XDF_PKG_SRCS := $(wildcard xdf/*.xu)
+DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
 HORIZON_ROOT ?= $(abspath ../horizon)
 BROWSER_DIR := $(HORIZON_ROOT)
 BROWSER_SRCS := $(shell find $(BROWSER_DIR) -maxdepth 3 -name '*.xu' ! -path '$(BROWSER_DIR)/tests/*' ! -name '*_test.xu') $(BROWSER_DIR)/xu.xun
 BROWSER_MANIFEST := $(BROWSER_DIR)/manifest.xun
-SCOPE_SRCS := apps/scope/main.xu apps/scope/fb_xuos.xu apps/scope/i18n.xu apps/scope/xu.xun
-FORGE_SRCS := apps/forge/main.xu apps/forge/fb_xuos.xu apps/forge/i18n.xu apps/forge/xu.xun
-PROMPT_SRCS := apps/prompt/main.xu apps/prompt/fb_xuos.xu apps/prompt/i18n.xu apps/prompt/xu.xun
-FOLIO_SRCS := apps/folio/main.xu apps/folio/fb_xuos.xu apps/folio/i18n.xu apps/folio/xu.xun
-ATELIER_SRCS := apps/atelier/main.xu apps/atelier/xdf_sw.xu apps/atelier/fb_xuos.xu apps/atelier/i18n.xu apps/atelier/xu.xun
-HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/fb_xuos.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun
+SCOPE_SRCS := apps/scope/main.xu apps/scope/i18n.xu apps/scope/xu.xun $(SYS_PKG_SRCS)
+FORGE_SRCS := apps/forge/main.xu apps/forge/i18n.xu apps/forge/xu.xun $(SYS_PKG_SRCS)
+PROMPT_SRCS := apps/prompt/main.xu apps/prompt/i18n.xu apps/prompt/xu.xun $(SYS_PKG_SRCS)
+FOLIO_SRCS := apps/folio/main.xu apps/folio/i18n.xu apps/folio/xu.xun $(SYS_PKG_SRCS)
+ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
+HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS)
 CPU_FLAGS := max
 
 .PHONY: all qemu gui gui-console verify clean check debug release verify-release
