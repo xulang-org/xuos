@@ -21,6 +21,7 @@ static $g_vmar_remap_moved_ptes u64 = u64(0)
 static $g_vfs_fast_reads u64 = u64(0)
 static $g_vfs_fast_writes u64 = u64(0)
 static $g_vmar_lock sync.Spinlock
+static $g_ufd_files_lock sync.IrqSpinlock
 
 fn vfs_is_virtual_or_v9p_path(path *raw u8, plen int) bool {
     if path == (0 as *raw u8) || plen < 4 {
@@ -277,8 +278,9 @@ fn sys_open_vdev(path_ptr u64, flags u64) u64 {
         }
     }
     unsafe {
-        vfd_eof[fd] = u8(0)
-        vfd_off[fd] = 0
+        ps := user_proc_state() as $&UserProcState
+        ps.vfd_eof[fd] = u8(0)
+        ps.vfd_off[fd] = 0
     }
     << u64(fd)
 }
@@ -289,9 +291,10 @@ fn ufd_is_vfd_reserved(fd int) bool {
 
 fn ufd_alloc_fd() int {
     unsafe {
+        ps := user_proc_state()
         $fd := 3
         while fd < UFD_CAP {
-            if !ufd_is_vfd_reserved(fd) && ufd_table[fd].kind == u8(UFD_NONE) {
+            if !ufd_is_vfd_reserved(fd) && (*ps).ufd_table[fd].kind == u8(UFD_NONE) {
                 << fd
             }
             fd += 1
@@ -305,9 +308,11 @@ fn ufd_close_one(fdi int) {
         <<
     }
     unsafe {
-        kind := int(ufd_table[fdi].kind)
-        slot := int(ufd_table[fdi].slot)
+        ps := user_proc_state() as $&UserProcState
+        kind := int(ps.ufd_table[fdi].kind)
+        slot := int(ps.ufd_table[fdi].slot)
         if kind == UFD_PIPE_R && slot >= 0 && slot < USER_MAX_PIPES {
+            _fg := g_ufd_files_lock.acquire()
             up := user_pipe_at(slot)
             if (*up).readers > u16(0) {
                 (*up).readers -= u16(1)
@@ -316,6 +321,7 @@ fn ufd_close_one(fdi int) {
                 (*up).used = u8(0)
             }
         } else if kind == UFD_PIPE_W && slot >= 0 && slot < USER_MAX_PIPES {
+            _fg := g_ufd_files_lock.acquire()
             up := user_pipe_at(slot)
             if (*up).writers > u16(0) {
                 (*up).writers -= u16(1)
@@ -324,6 +330,7 @@ fn ufd_close_one(fdi int) {
                 (*up).used = u8(0)
             }
         } else if kind == UFD_XUFS && slot >= 0 && slot < USER_MAX_FILES {
+            _fg := g_ufd_files_lock.acquire()
             if user_xfiles[slot].refs > u16(0) {
                 user_xfiles[slot].refs -= u16(1)
             }
@@ -335,7 +342,7 @@ fn ufd_close_one(fdi int) {
         } else if kind == UFD_V9P || kind == UFD_DIR {
             vfs_ufd_close(kind, slot)
         }
-        ufd_table[fdi] = UfdEntry{kind: u8(UFD_NONE), slot: u8(0), pad: u16(0), flags: u32(0), off: 0}
+        ps.ufd_table[fdi] = UfdEntry{kind: u8(UFD_NONE), slot: u8(0), pad: u16(0), flags: u32(0), off: 0}
     }
 }
 
@@ -350,6 +357,15 @@ fn ufd_close_all() {
     xkernel.syscall_session_cleanup()
 }
 
+pub fn ufd_close_proc_fds() {
+    $fd := 3
+    while fd < UFD_CAP {
+        ufd_close_one(fd)
+        fd += 1
+    }
+    xkernel.syscall_session_cleanup()
+}
+
 pub fn user_fd_readable_bytes(fdi int, out_eof *raw bool) int {
     unsafe {
         if (out_eof as usize) != usize(0) {
@@ -358,8 +374,9 @@ pub fn user_fd_readable_bytes(fdi int, out_eof *raw bool) int {
         if fdi < 3 || fdi >= UFD_CAP {
             << 0
         }
-        kind := int(ufd_table[fdi].kind)
-        slot := int(ufd_table[fdi].slot)
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
         if kind == UFD_PIPE_R && slot >= 0 && slot < USER_MAX_PIPES {
             up := user_pipe_at(slot)
             cnt := int((*up).count)
@@ -370,14 +387,14 @@ pub fn user_fd_readable_bytes(fdi int, out_eof *raw bool) int {
         }
         if kind == UFD_XUFS && slot >= 0 && slot < USER_MAX_FILES && user_xfiles[slot].used != u8(0) {
             fsize := vfs_ro_file_size((&user_xfiles[slot].path[0]) as *raw u8, int(user_xfiles[slot].path_len))
-            if fsize > ufd_table[fdi].off {
-                << fsize - ufd_table[fdi].off
+            if fsize > (*ps).ufd_table[fdi].off {
+                << fsize - (*ps).ufd_table[fdi].off
             }
         }
         if kind == UFD_V9P {
             vsz := ufd_v9p_file_size(slot)
-            if vsz > ufd_table[fdi].off {
-                << vsz - ufd_table[fdi].off
+            if vsz > (*ps).ufd_table[fdi].off {
+                << vsz - (*ps).ufd_table[fdi].off
             }
         }
     }
@@ -392,12 +409,13 @@ pub fn user_fd_writable_bytes(fdi int) int {
         if fdi < 3 || fdi >= UFD_CAP {
             << 0
         }
-        kind := int(ufd_table[fdi].kind)
-        slot := int(ufd_table[fdi].slot)
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
         if kind == UFD_PIPE_W && slot >= 0 && slot < USER_MAX_PIPES && (*user_pipe_at(slot)).readers > u16(0) {
             << USER_PIPE_BUF_BYTES - int((*user_pipe_at(slot)).count)
         }
-        if (kind == UFD_XUFS || kind == UFD_V9P) && (ufd_table[fdi].flags & u32(3)) != u32(0) {
+        if (kind == UFD_XUFS || kind == UFD_V9P) && ((*ps).ufd_table[fdi].flags & u32(3)) != u32(0) {
             << 4096
         }
     }
@@ -505,32 +523,38 @@ pub fn sys_open_ro_vfs_path(kp *raw u8, klen int, flags u64) u64 {
         }
     }
     unsafe {
-        $xslot := -1
-        $xi := 0
-        while xi < USER_MAX_FILES {
-            if user_xfiles[xi].used == u8(0) {
-                xslot = xi
-                <-
-            }
-            xi += 1
-        }
-        if xslot < 0 {
-            << 0xFFFFFFFFFFFFFFE8u64
-        }
+        ps := user_proc_state() as $&UserProcState
         ufd := ufd_alloc_fd()
         if ufd < 0 {
             << 0xFFFFFFFFFFFFFFE8u64
         }
-        user_xfiles[xslot].used = u8(1)
-        user_xfiles[xslot].path_len = u8(klen)
-        user_xfiles[xslot].refs = u16(1)
-        mem.memset((&user_xfiles[xslot].path[0]) as *raw u8, u8(0), 104)
-        mem.memcpy((&user_xfiles[xslot].path[0]) as *raw u8, kp, klen)
+        $xslot := -1
+        if true {
+            _fg := g_ufd_files_lock.acquire()
+            $xi := 0
+            while xi < USER_MAX_FILES {
+                if user_xfiles[xi].used == u8(0) {
+                    xslot = xi
+                    <-
+                }
+                xi += 1
+            }
+            if xslot >= 0 {
+                user_xfiles[xslot].used = u8(1)
+                user_xfiles[xslot].path_len = u8(klen)
+                user_xfiles[xslot].refs = u16(1)
+                mem.memset((&user_xfiles[xslot].path[0]) as *raw u8, u8(0), 104)
+                mem.memcpy((&user_xfiles[xslot].path[0]) as *raw u8, kp, klen)
+            }
+        }
+        if xslot < 0 {
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
         $init_off := 0
         if (flags & LNX_O_APPEND) != u64(0) {
             init_off = fsize
         }
-        ufd_table[ufd] = UfdEntry{
+        ps.ufd_table[ufd] = UfdEntry{
             kind: u8(UFD_XUFS),
             slot: u8(xslot),
             pad: u16(0),
@@ -567,32 +591,38 @@ pub fn sys_openat_xufs_kpath(kp *raw u8, klen int, flags u64) u64 {
             fsize = 0
         }
 
-        $xslot := -1
-        $xi := 0
-        while xi < USER_MAX_FILES {
-            if user_xfiles[xi].used == u8(0) {
-                xslot = xi
-                <-
-            }
-            xi += 1
-        }
-        if xslot < 0 {
-            << 0xFFFFFFFFFFFFFFE8u64 // -EMFILE
-        }
+        ps := user_proc_state() as $&UserProcState
         ufd := ufd_alloc_fd()
         if ufd < 0 {
             << 0xFFFFFFFFFFFFFFE8u64 // -EMFILE
         }
-        user_xfiles[xslot].used = u8(1)
-        user_xfiles[xslot].path_len = u8(klen)
-        user_xfiles[xslot].refs = u16(1)
-        mem.memset((&user_xfiles[xslot].path[0]) as *raw u8, u8(0), 104)
-        mem.memcpy((&user_xfiles[xslot].path[0]) as *raw u8, kp, klen)
+        $xslot := -1
+        if true {
+            _fg := g_ufd_files_lock.acquire()
+            $xi := 0
+            while xi < USER_MAX_FILES {
+                if user_xfiles[xi].used == u8(0) {
+                    xslot = xi
+                    <-
+                }
+                xi += 1
+            }
+            if xslot >= 0 {
+                user_xfiles[xslot].used = u8(1)
+                user_xfiles[xslot].path_len = u8(klen)
+                user_xfiles[xslot].refs = u16(1)
+                mem.memset((&user_xfiles[xslot].path[0]) as *raw u8, u8(0), 104)
+                mem.memcpy((&user_xfiles[xslot].path[0]) as *raw u8, kp, klen)
+            }
+        }
+        if xslot < 0 {
+            << 0xFFFFFFFFFFFFFFE8u64 // -EMFILE
+        }
         $init_off := 0
         if (flags & LNX_O_APPEND) != u64(0) {
             init_off = fsize
         }
-        ufd_table[ufd] = UfdEntry{
+        ps.ufd_table[ufd] = UfdEntry{
             kind: u8(UFD_XUFS),
             slot: u8(xslot),
             pad: u16(0),
@@ -622,7 +652,8 @@ fn sys_openat_path(path_ptr u64, flags u64) u64 {
 fn sys_close_fd(fd u64) u64 {
     fdi := int(fd)
     unsafe {
-        if fdi >= 3 && fdi < UFD_CAP && ufd_table[fdi].kind != u8(UFD_NONE) {
+        ps := user_proc_state() as $&UserProcState
+        if fdi >= 3 && fdi < UFD_CAP && ps.ufd_table[fdi].kind != u8(UFD_NONE) {
             ufd_close_one(fdi)
             << u64(0)
         }
@@ -633,8 +664,8 @@ fn sys_close_fd(fd u64) u64 {
             net_tcp_stream_close()
         }
         if fdi >= 10 && fdi < UFD_CAP {
-            vfd_eof[fdi] = u8(0)
-            vfd_off[fdi] = 0
+            ps.vfd_eof[fdi] = u8(0)
+            ps.vfd_off[fdi] = 0
             << u64(0)
         }
     }
@@ -650,37 +681,45 @@ fn sys_pipe2(fds_ptr u64, flags u64) u64 {
         << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
     }
     unsafe {
-        $pslot := -1
-        $pi := 0
-        while pi < USER_MAX_PIPES {
-            if (*user_pipe_at(pi)).used == u8(0) {
-                pslot = pi
-                <-
-            }
-            pi += 1
-        }
-        if pslot < 0 {
-            << 0xFFFFFFFFFFFFFFE8u64 // -EMFILE
-        }
+        ps := user_proc_state() as $&UserProcState
         rfd := ufd_alloc_fd()
         if rfd < 0 {
             << 0xFFFFFFFFFFFFFFE8u64
         }
-        ufd_table[rfd] = UfdEntry{kind: u8(UFD_PIPE_R), slot: u8(pslot), pad: u16(0), flags: u32(0), off: 0}
+        ps.ufd_table[rfd].kind = u8(UFD_PIPE_R)
         wfd := ufd_alloc_fd()
         if wfd < 0 {
-            ufd_table[rfd].kind = u8(UFD_NONE)
+            ps.ufd_table[rfd].kind = u8(UFD_NONE)
             << 0xFFFFFFFFFFFFFFE8u64
         }
-        ufd_table[wfd] = UfdEntry{kind: u8(UFD_PIPE_W), slot: u8(pslot), pad: u16(0), flags: u32(1), off: 0}
-        up := user_pipe_at(pslot)
-        (*up).used = u8(1)
-        (*up).readers = u16(1)
-        (*up).writers = u16(1)
-        (*up).head = u16(0)
-        (*up).tail = u16(0)
-        (*up).count = u16(0)
-        mem.memset(user_pipe_buf_ptr(pslot), u8(0), USER_PIPE_BUF_BYTES)
+        $pslot := -1
+        if true {
+            _fg := g_ufd_files_lock.acquire()
+            $pi := 0
+            while pi < USER_MAX_PIPES {
+                if (*user_pipe_at(pi)).used == u8(0) {
+                    pslot = pi
+                    <-
+                }
+                pi += 1
+            }
+            if pslot >= 0 {
+                up := user_pipe_at(pslot)
+                (*up).used = u8(1)
+                (*up).readers = u16(1)
+                (*up).writers = u16(1)
+                (*up).head = u16(0)
+                (*up).tail = u16(0)
+                (*up).count = u16(0)
+                mem.memset(user_pipe_buf_ptr(pslot), u8(0), USER_PIPE_BUF_BYTES)
+            }
+        }
+        if pslot < 0 {
+            ps.ufd_table[rfd].kind = u8(UFD_NONE)
+            << 0xFFFFFFFFFFFFFFE8u64 // -EMFILE
+        }
+        ps.ufd_table[rfd] = UfdEntry{kind: u8(UFD_PIPE_R), slot: u8(pslot), pad: u16(0), flags: u32(0), off: 0}
+        ps.ufd_table[wfd] = UfdEntry{kind: u8(UFD_PIPE_W), slot: u8(pslot), pad: u16(0), flags: u32(1), off: 0}
 
         $out_fds := [2]u32{}
         out_fds[0] = u32(rfd)
@@ -699,10 +738,13 @@ fn ufd_add_ref(ent &UfdEntry) {
     slot := int(ent.slot)
     unsafe {
         if kind == UFD_PIPE_R && slot >= 0 && slot < USER_MAX_PIPES {
+            _fg := g_ufd_files_lock.acquire()
             (*user_pipe_at(slot)).readers += u16(1)
         } else if kind == UFD_PIPE_W && slot >= 0 && slot < USER_MAX_PIPES {
+            _fg := g_ufd_files_lock.acquire()
             (*user_pipe_at(slot)).writers += u16(1)
         } else if kind == UFD_XUFS && slot >= 0 && slot < USER_MAX_FILES {
+            _fg := g_ufd_files_lock.acquire()
             user_xfiles[slot].refs += u16(1)
         } else if kind == UFD_V9P || kind == UFD_DIR {
             vfs_ufd_add_ref(kind, slot)
@@ -716,16 +758,17 @@ fn sys_dup(oldfd u64) u64 {
         << 0xFFFFFFFFFFFFFFF7u64
     }
     unsafe {
-        if ufd_table[oldi].kind == u8(UFD_NONE) {
+        ps := user_proc_state() as $&UserProcState
+        if ps.ufd_table[oldi].kind == u8(UFD_NONE) {
             << 0xFFFFFFFFFFFFFFF7u64
         }
         newi := ufd_alloc_fd()
         if newi < 0 {
             << 0xFFFFFFFFFFFFFFE8u64
         }
-        ent := ufd_table[oldi]
+        ent := ps.ufd_table[oldi]
         ufd_add_ref(&ent)
-        ufd_table[newi] = ent
+        ps.ufd_table[newi] = ent
         << u64(newi)
     }
 }
@@ -737,18 +780,19 @@ fn sys_dup2(oldfd u64, newfd u64) u64 {
         << 0xFFFFFFFFFFFFFFF7u64
     }
     unsafe {
-        if ufd_table[oldi].kind == u8(UFD_NONE) {
+        ps := user_proc_state() as $&UserProcState
+        if ps.ufd_table[oldi].kind == u8(UFD_NONE) {
             << 0xFFFFFFFFFFFFFFF7u64
         }
         if oldi == newi {
             << u64(newi)
         }
-        if ufd_table[newi].kind != u8(UFD_NONE) {
+        if ps.ufd_table[newi].kind != u8(UFD_NONE) {
             ufd_close_one(newi)
         }
-        ent := ufd_table[oldi]
+        ent := ps.ufd_table[oldi]
         ufd_add_ref(&ent)
-        ufd_table[newi] = ent
+        ps.ufd_table[newi] = ent
         << u64(newi)
     }
 }
@@ -872,8 +916,9 @@ fn sys_lseek_fd(fd u64, offset u64, whence u64) u64 {
         << 0xFFFFFFFFFFFFFFE3u64 // -ESPIPE
     }
     unsafe {
-        kind := int(ufd_table[fdi].kind)
-        slot := int(ufd_table[fdi].slot)
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
         $fsize := -1
         if kind == UFD_XUFS {
             fsize = vfs_ro_file_size((&user_xfiles[slot].path[0]) as *raw u8, int(user_xfiles[slot].path_len))
@@ -890,7 +935,7 @@ fn sys_lseek_fd(fd u64, offset u64, whence u64) u64 {
         if whence == u64(0) {
             new_off = off_s
         } else if whence == u64(1) {
-            new_off = i64(ufd_table[fdi].off) + off_s
+            new_off = i64((*ps).ufd_table[fdi].off) + off_s
         } else if whence == u64(2) {
             new_off = i64(fsize) + off_s
         } else {
@@ -899,7 +944,7 @@ fn sys_lseek_fd(fd u64, offset u64, whence u64) u64 {
         if new_off < i64(0) || new_off > i64(0x7FFFFFFF) {
             << 0xFFFFFFFFFFFFFFEAu64
         }
-        ufd_table[fdi].off = int(new_off)
+        (*ps).ufd_table[fdi].off = int(new_off)
         << u64(new_off)
     }
 }
@@ -916,11 +961,12 @@ fn sys_pread64(fd u64, buf u64, len u64, pos u64) u64 {
         << 0xFFFFFFFFFFFFFFF2u64
     }
     unsafe {
-        if ufd_table[fdi].kind == u8(UFD_XUFS) {
-            << ufd_xufs_read_at(int(ufd_table[fdi].slot), int(pos), buf, len)
+        ps := user_proc_state()
+        if (*ps).ufd_table[fdi].kind == u8(UFD_XUFS) {
+            << ufd_xufs_read_at(int((*ps).ufd_table[fdi].slot), int(pos), buf, len)
         }
-        if ufd_table[fdi].kind == u8(UFD_V9P) {
-            << ufd_v9p_read_at(int(ufd_table[fdi].slot), int(pos), buf, len)
+        if (*ps).ufd_table[fdi].kind == u8(UFD_V9P) {
+            << ufd_v9p_read_at(int((*ps).ufd_table[fdi].slot), int(pos), buf, len)
         }
         << 0xFFFFFFFFFFFFFFE3u64
     }
@@ -963,17 +1009,18 @@ fn sys_pwrite64(fd u64, buf u64, len u64, pos u64) u64 {
         << 0xFFFFFFFFFFFFFFF2u64
     }
     unsafe {
-        if (ufd_table[fdi].flags & u32(3)) == u32(0) {
+        ps := user_proc_state()
+        if ((*ps).ufd_table[fdi].flags & u32(3)) == u32(0) {
             << 0xFFFFFFFFFFFFFFF7u64
         }
-        if ufd_table[fdi].kind == u8(UFD_XUFS) {
+        if (*ps).ufd_table[fdi].kind == u8(UFD_XUFS) {
             if pos > u64(262144) || len > u64(262144) {
                 << 0xFFFFFFFFFFFFFFEAu64
             }
-            << ufd_xufs_write_at(int(ufd_table[fdi].slot), int(pos), buf, int(len))
+            << ufd_xufs_write_at(int((*ps).ufd_table[fdi].slot), int(pos), buf, int(len))
         }
-        if ufd_table[fdi].kind == u8(UFD_V9P) {
-            << ufd_v9p_write_at(int(ufd_table[fdi].slot), int(pos), buf, len, false)
+        if (*ps).ufd_table[fdi].kind == u8(UFD_V9P) {
+            << ufd_v9p_write_at(int((*ps).ufd_table[fdi].slot), int(pos), buf, len, false)
         }
         << 0xFFFFFFFFFFFFFFF7u64
     }
@@ -986,25 +1033,26 @@ pub fn sys_fstat_fd(fd u64, stat_ptr u64) u64 {
     $st := [18]u64{}
     fdi := int(fd)
     unsafe {
-        if fdi >= 3 && fdi < UFD_CAP && ufd_table[fdi].kind == u8(UFD_XUFS) {
-            slot := int(ufd_table[fdi].slot)
+        ps := user_proc_state()
+        if fdi >= 3 && fdi < UFD_CAP && (*ps).ufd_table[fdi].kind == u8(UFD_XUFS) {
+            slot := int((*ps).ufd_table[fdi].slot)
             fsize := vfs_ro_file_size((&user_xfiles[slot].path[0]) as *raw u8, int(user_xfiles[slot].path_len))
             if fsize < 0 {
                 << 0xFFFFFFFFFFFFFFFEu64
             }
             fill_linux_x64_stat(($&st[0]) as *raw u64, u64(slot + 100), u32(0x81A4), u64(fsize))
-        } else if fdi >= 3 && fdi < UFD_CAP && ufd_table[fdi].kind == u8(UFD_V9P) {
-            slot := int(ufd_table[fdi].slot)
+        } else if fdi >= 3 && fdi < UFD_CAP && (*ps).ufd_table[fdi].kind == u8(UFD_V9P) {
+            slot := int((*ps).ufd_table[fdi].slot)
             vsz := ufd_v9p_file_size(slot)
             if vsz < 0 {
                 << 0xFFFFFFFFFFFFFFFEu64
             }
             fill_linux_x64_stat(($&st[0]) as *raw u64, u64(slot + 300), u32(0x81ED), u64(vsz))
-        } else if fdi >= 3 && fdi < UFD_CAP && ufd_table[fdi].kind == u8(UFD_DIR) {
+        } else if fdi >= 3 && fdi < UFD_CAP && (*ps).ufd_table[fdi].kind == u8(UFD_DIR) {
             fill_linux_x64_stat(($&st[0]) as *raw u64, u64(fdi + 400), u32(0x41ED), u64(4096))
-        } else if fdi >= 3 && fdi < UFD_CAP && ufd_table[fdi].kind == u8(UFD_AUXV) {
+        } else if fdi >= 3 && fdi < UFD_CAP && (*ps).ufd_table[fdi].kind == u8(UFD_AUXV) {
             fill_linux_x64_stat(($&st[0]) as *raw u64, u64(10), u32(0x8124), u64(32))
-        } else if fdi >= 3 && fdi < UFD_CAP && (ufd_table[fdi].kind == u8(UFD_PIPE_R) || ufd_table[fdi].kind == u8(UFD_PIPE_W) || ufd_table[fdi].kind == u8(UFD_KQUEUE)) {
+        } else if fdi >= 3 && fdi < UFD_CAP && ((*ps).ufd_table[fdi].kind == u8(UFD_PIPE_R) || (*ps).ufd_table[fdi].kind == u8(UFD_PIPE_W) || (*ps).ufd_table[fdi].kind == u8(UFD_KQUEUE)) {
             fill_linux_x64_stat(($&st[0]) as *raw u64, fd, u32(0x1180), u64(0))
         } else if fdi == VFD_FONT || fdi == VFD_MONO || fdi == VFD_CJK || fdi == VFD_ICONS {
             $fp := "/etc/font.ttf"
@@ -1117,9 +1165,10 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
     if fd >= u64(3) && fd < u64(UFD_CAP) {
         ufdi := int(fd)
         unsafe {
-            kind := int(ufd_table[ufdi].kind)
+            ps := user_proc_state()
+            kind := int((*ps).ufd_table[ufdi].kind)
             if kind != UFD_NONE {
-                slot := int(ufd_table[ufdi].slot)
+                slot := int((*ps).ufd_table[ufdi].slot)
                 if kind == UFD_PIPE_R {
                     up := user_pipe_at(slot)
                     pbuf_r := user_pipe_buf_ptr(slot)
@@ -1154,23 +1203,23 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
                     << u64(done)
                 }
                 if kind == UFD_XUFS {
-                    rc := ufd_xufs_read_at(slot, ufd_table[ufdi].off, buf, len)
+                    rc := ufd_xufs_read_at(slot, (*ps).ufd_table[ufdi].off, buf, len)
                     if rc < 0xFFFFFFFFFFFFF000u64 {
-                        ufd_table[ufdi].off += int(rc)
+                        (*ps).ufd_table[ufdi].off += int(rc)
                     }
                     << rc
                 }
                 if kind == UFD_V9P {
-                    rc := ufd_v9p_read_at(slot, ufd_table[ufdi].off, buf, len)
+                    rc := ufd_v9p_read_at(slot, (*ps).ufd_table[ufdi].off, buf, len)
                     if rc < 0xFFFFFFFFFFFFF000u64 {
-                        ufd_table[ufdi].off += int(rc)
+                        (*ps).ufd_table[ufdi].off += int(rc)
                     }
                     << rc
                 }
                 if kind == UFD_AUXV {
-                    rc := ufd_auxv_read(ufd_table[ufdi].off, buf, len)
+                    rc := ufd_auxv_read((*ps).ufd_table[ufdi].off, buf, len)
                     if rc < 0xFFFFFFFFFFFFF000u64 {
-                        ufd_table[ufdi].off += int(rc)
+                        (*ps).ufd_table[ufdi].off += int(rc)
                     }
                     << rc
                 }
@@ -1215,6 +1264,7 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
         else if vfdi == VFD_CJK { font_p = "/etc/cjk.ttf" }
         else if vfdi == VFD_ICONS { font_p = "/etc/icons.ttf" }
         unsafe {
+            ps := user_proc_state()
             cl := cpu_local()
             pml4 := (*cl).active_user_pml4
             for i in 0:font_p.len {
@@ -1229,7 +1279,7 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
             while done < req {
                 $chunk := req - done
                 if chunk > 16384 { chunk = 16384 }
-                n := fs_read_at(nbuf, font_p.len, vfd_off[vfdi], pbuf, chunk)
+                n := fs_read_at(nbuf, font_p.len, (*ps).vfd_off[vfdi], pbuf, chunk)
                 if n <= 0 { <- }
                 dst_va := buf + u64(done)
                 // Ensure any fresh demand-paged user page is mapped before kernel memcpy
@@ -1244,7 +1294,8 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
                 if !user_copy_to_user(dst_va, pbuf, usize(n)) {
                     << 0xFFFFFFFFFFFFFFF2u64
                 }
-                vfd_off[vfdi] += n
+                ps_rw := ps as $&UserProcState
+                ps_rw.vfd_off[vfdi] += n
                 done += n
             }
             << u64(done)
@@ -1255,7 +1306,8 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
         << 0xFFFFFFFFFFFFFFF7u64 // -EBADF (-9)
     }
     unsafe {
-        if vfd_eof[fdi] != u8(0) {
+        ps := user_proc_state() as $&UserProcState
+        if ps.vfd_eof[fdi] != u8(0) {
             << u64(0)
         }
         pbuf := vproc_buf_ptr()
@@ -1283,9 +1335,9 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
         } else if fd == u64(VFD_OSLOG) {
             plen = user_format_telemetry(5, pbuf)
         }
-        cur_off := vfd_off[fdi]
+        cur_off := ps.vfd_off[fdi]
         if cur_off >= plen {
-            vfd_eof[fdi] = u8(1)
+            ps.vfd_eof[fdi] = u8(1)
             << u64(0)
         }
         $to_copy := plen - cur_off
@@ -1297,9 +1349,9 @@ fn sys_read_fd(fd u64, buf u64, len u64) u64 {
                 << 0xFFFFFFFFFFFFFFF2u64
             }
         }
-        vfd_off[fdi] = cur_off + to_copy
-        if vfd_off[fdi] >= plen {
-            vfd_eof[fdi] = u8(1)
+        ps.vfd_off[fdi] = cur_off + to_copy
+        if ps.vfd_off[fdi] >= plen {
+            ps.vfd_eof[fdi] = u8(1)
         }
         << u64(to_copy)
     }
@@ -1412,9 +1464,10 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
     if fd >= u64(3) && fd < u64(UFD_CAP) {
         ufdi := int(fd)
         unsafe {
-            kind := int(ufd_table[ufdi].kind)
+            ps := user_proc_state()
+            kind := int((*ps).ufd_table[ufdi].kind)
             if kind != UFD_NONE {
-                slot := int(ufd_table[ufdi].slot)
+                slot := int((*ps).ufd_table[ufdi].slot)
                 if kind == UFD_PIPE_W {
                     if !user_range_ok(buf, len, u64(65536)) {
                         cl := cpu_local()
@@ -1454,7 +1507,7 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
                     << u64(done)
                 }
                 if kind == UFD_XUFS {
-                    if (ufd_table[ufdi].flags & u32(3)) == u32(0) {
+                    if ((*ps).ufd_table[ufdi].flags & u32(3)) == u32(0) {
                         << 0xFFFFFFFFFFFFFFF7u64
                     }
                     if !user_range_ok(buf, len, u64(262144)) {
@@ -1462,20 +1515,20 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
                         (*cl).rejected_ptrs += u64(1)
                         << 0xFFFFFFFFFFFFFFF2u64
                     }
-                    if (ufd_table[ufdi].flags & u32(LNX_O_APPEND)) != u32(0) {
+                    if ((*ps).ufd_table[ufdi].flags & u32(LNX_O_APPEND)) != u32(0) {
                         fsize := vfs_ro_file_size((&user_xfiles[slot].path[0]) as *raw u8, int(user_xfiles[slot].path_len))
                         if fsize >= 0 {
-                            ufd_table[ufdi].off = fsize
+                            (*ps).ufd_table[ufdi].off = fsize
                         }
                     }
-                    rc := ufd_xufs_write_at(slot, ufd_table[ufdi].off, buf, int(len))
+                    rc := ufd_xufs_write_at(slot, (*ps).ufd_table[ufdi].off, buf, int(len))
                     if rc < 0xFFFFFFFFFFFFF000u64 {
-                        ufd_table[ufdi].off += int(rc)
+                        (*ps).ufd_table[ufdi].off += int(rc)
                     }
                     << rc
                 }
                 if kind == UFD_V9P {
-                    if (ufd_table[ufdi].flags & u32(3)) == u32(0) {
+                    if ((*ps).ufd_table[ufdi].flags & u32(3)) == u32(0) {
                         << 0xFFFFFFFFFFFFFFF7u64
                     }
                     if !user_read_range_ok(buf, len, u64(1048576)) {
@@ -1483,14 +1536,14 @@ fn sys_write_fd(fd u64, buf u64, len u64) u64 {
                         (*cl).rejected_ptrs += u64(1)
                         << 0xFFFFFFFFFFFFFFF2u64
                     }
-                    is_app := (ufd_table[ufdi].flags & u32(LNX_O_APPEND)) != u32(0)
-                    rc := ufd_v9p_write_at(slot, ufd_table[ufdi].off, buf, len, is_app)
+                    is_app := ((*ps).ufd_table[ufdi].flags & u32(LNX_O_APPEND)) != u32(0)
+                    rc := ufd_v9p_write_at(slot, (*ps).ufd_table[ufdi].off, buf, len, is_app)
                     if rc < 0xFFFFFFFFFFFFF000u64 {
                         if is_app {
                             vsz := ufd_v9p_file_size(slot)
-                            if vsz >= 0 { ufd_table[ufdi].off = vsz }
+                            if vsz >= 0 { (*ps).ufd_table[ufdi].off = vsz }
                         } else {
-                            ufd_table[ufdi].off += int(rc)
+                            (*ps).ufd_table[ufdi].off += int(rc)
                         }
                     }
                     << rc
@@ -1814,16 +1867,17 @@ fn sys_mmap_anon_locked(len u64) u64 {
     }
     aligned := ((sz + u64(4095)) / u64(4096)) * u64(4096)
     unsafe {
+        ps := user_proc_state() as $&UserProcState
         $i := 0
-        while i < mmap_free_count {
-            if mmap_free_slots[i].len >= aligned {
-                addr := mmap_free_slots[i].base
-                if mmap_free_slots[i].len == aligned {
-                    mmap_free_count -= 1
-                    mmap_free_slots[i] = mmap_free_slots[mmap_free_count]
+        while i < ps.mmap_free_count {
+            if ps.mmap_free_slots[i].len >= aligned {
+                addr := ps.mmap_free_slots[i].base
+                if ps.mmap_free_slots[i].len == aligned {
+                    ps.mmap_free_count -= 1
+                    ps.mmap_free_slots[i] = ps.mmap_free_slots[ps.mmap_free_count]
                 } else {
-                    mmap_free_slots[i].base += aligned
-                    mmap_free_slots[i].len -= aligned
+                    ps.mmap_free_slots[i].base += aligned
+                    ps.mmap_free_slots[i].len -= aligned
                 }
                 << addr
             }
@@ -1872,13 +1926,14 @@ fn sys_munmap_anon_locked(addr u64, len u64, out_pml4 *raw u64, out_va *raw u64,
             }
         }
 
+        ps := user_proc_state() as $&UserProcState
         end := start + aligned
         $li := -1
         $ri := -1
         $i := 0
-        while i < mmap_free_count {
-            sb := mmap_free_slots[i].base
-            se := sb + mmap_free_slots[i].len
+        while i < ps.mmap_free_count {
+            sb := ps.mmap_free_slots[i].base
+            se := sb + ps.mmap_free_slots[i].len
             if se == start { li = i }
             if sb == end { ri = i }
             i += 1
@@ -1886,9 +1941,9 @@ fn sys_munmap_anon_locked(addr u64, len u64, out_pml4 *raw u64, out_va *raw u64,
 
         if end == (*cl).mmap_cursor {
             if li >= 0 {
-                (*cl).mmap_cursor = mmap_free_slots[li].base
-                mmap_free_count -= 1
-                mmap_free_slots[li] = mmap_free_slots[mmap_free_count]
+                (*cl).mmap_cursor = ps.mmap_free_slots[li].base
+                ps.mmap_free_count -= 1
+                ps.mmap_free_slots[li] = ps.mmap_free_slots[ps.mmap_free_count]
             } else {
                 (*cl).mmap_cursor = start
             }
@@ -1896,31 +1951,31 @@ fn sys_munmap_anon_locked(addr u64, len u64, out_pml4 *raw u64, out_va *raw u64,
         }
 
         if li >= 0 && ri >= 0 {
-            total_end := mmap_free_slots[ri].base + mmap_free_slots[ri].len
-            mmap_free_slots[li].len = total_end - mmap_free_slots[li].base
-            mmap_free_count -= 1
-            if ri < mmap_free_count {
-                mmap_free_slots[ri] = mmap_free_slots[mmap_free_count]
+            total_end := ps.mmap_free_slots[ri].base + ps.mmap_free_slots[ri].len
+            ps.mmap_free_slots[li].len = total_end - ps.mmap_free_slots[li].base
+            ps.mmap_free_count -= 1
+            if ri < ps.mmap_free_count {
+                ps.mmap_free_slots[ri] = ps.mmap_free_slots[ps.mmap_free_count]
             }
         } else if li >= 0 {
-            mmap_free_slots[li].len += aligned
+            ps.mmap_free_slots[li].len += aligned
         } else if ri >= 0 {
-            mmap_free_slots[ri].base = start
-            mmap_free_slots[ri].len += aligned
-        } else if mmap_free_count < MMAP_FREE_CAP {
-            mmap_free_slots[mmap_free_count] = MmapFreeSlot{base: start, len: aligned}
-            mmap_free_count += 1
+            ps.mmap_free_slots[ri].base = start
+            ps.mmap_free_slots[ri].len += aligned
+        } else if ps.mmap_free_count < MMAP_FREE_CAP {
+            ps.mmap_free_slots[ps.mmap_free_count] = MmapFreeSlot{base: start, len: aligned}
+            ps.mmap_free_count += 1
         }
 
         $rewound := true
         while rewound {
             rewound = false
             $k := 0
-            while k < mmap_free_count {
-                if mmap_free_slots[k].base + mmap_free_slots[k].len == (*cl).mmap_cursor {
-                    (*cl).mmap_cursor = mmap_free_slots[k].base
-                    mmap_free_count -= 1
-                    mmap_free_slots[k] = mmap_free_slots[mmap_free_count]
+            while k < ps.mmap_free_count {
+                if ps.mmap_free_slots[k].base + ps.mmap_free_slots[k].len == (*cl).mmap_cursor {
+                    (*cl).mmap_cursor = ps.mmap_free_slots[k].base
+                    ps.mmap_free_count -= 1
+                    ps.mmap_free_slots[k] = ps.mmap_free_slots[ps.mmap_free_count]
                     rewound = true
                     <-
                 }
@@ -1996,15 +2051,16 @@ fn sys_vmar_remap_anon_locked(old_addr u64, old_len u64, new_len u64, out_pml4 *
                 << old_addr
             }
         }
+        ps := user_proc_state() as $&UserProcState
         $i := 0
-        while i < mmap_free_count {
-            if mmap_free_slots[i].base == old_end && mmap_free_slots[i].len >= grow {
-                if mmap_free_slots[i].len == grow {
-                    mmap_free_count -= 1
-                    mmap_free_slots[i] = mmap_free_slots[mmap_free_count]
+        while i < ps.mmap_free_count {
+            if ps.mmap_free_slots[i].base == old_end && ps.mmap_free_slots[i].len >= grow {
+                if ps.mmap_free_slots[i].len == grow {
+                    ps.mmap_free_count -= 1
+                    ps.mmap_free_slots[i] = ps.mmap_free_slots[ps.mmap_free_count]
                 } else {
-                    mmap_free_slots[i].base += grow
-                    mmap_free_slots[i].len -= grow
+                    ps.mmap_free_slots[i].base += grow
+                    ps.mmap_free_slots[i].len -= grow
                 }
                 g_vmar_remap_inplace += u64(1)
                 << old_addr
@@ -2759,10 +2815,11 @@ fn sys_rt_sigaction(sig_u u64, act_ptr u64, oldact_ptr u64) u64 {
     }
     sig := int(sig_u)
     unsafe {
+        ps := user_proc_state()
         if oldact_ptr != u64(0) {
-            old_h := user_sig_handlers[sig]
-            old_r := user_sig_restorers[sig]
-            $old_f := user_sig_flags[sig]
+            old_h := (*ps).sig_handlers[sig]
+            old_r := (*ps).sig_restorers[sig]
+            $old_f := (*ps).sig_flags[sig]
             if old_r != u64(0) {
                 old_f = old_f | SA_RESTORER
             }
@@ -2789,9 +2846,10 @@ fn sys_rt_sigaction(sig_u u64, act_ptr u64, oldact_ptr u64) u64 {
             if restorer > u64(1) && !user_ptr_ok(restorer, u64(1)) {
                 << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
             }
-            user_sig_handlers[sig] = handler
-            user_sig_flags[sig] = flags
-            user_sig_restorers[sig] = restorer
+            ps_sig := ps as $&UserProcState
+            ps_sig.sig_handlers[sig] = handler
+            ps_sig.sig_flags[sig] = flags
+            ps_sig.sig_restorers[sig] = restorer
         }
     }
     << u64(0)
@@ -2806,8 +2864,9 @@ fn sys_deliver_signal_now(sig_u u64, saved_rax u64) u64 {
     }
     sig := int(sig_u)
     unsafe {
-        handler := user_sig_handlers[sig]
-        restorer := user_sig_restorers[sig]
+        ps := user_proc_state()
+        handler := (*ps).sig_handlers[sig]
+        restorer := (*ps).sig_restorers[sig]
         cl := cpu_local()
         if handler <= u64(1) || restorer <= u64(1) || (*cl).active_syscall_frame == u64(0) {
             << saved_rax
@@ -2835,11 +2894,11 @@ fn sys_deliver_signal_now(sig_u u64, saved_rax u64) u64 {
         sframe[9] = (*frame).r13
         sframe[10] = (*frame).r14
         sframe[11] = (*frame).r15
-        sframe[12] = user_sig_mask
+        sframe[12] = (*ps).sig_mask
         sframe[13] = sig_u
         sframe[14] = u64(0)
 
-        fpu_ptr := ($&sig_fpu_scratch[0]) as *raw u8
+        fpu_ptr := ((ps as usize) + usize(offsetof(UserProcState, sig_fpu_scratch))) as *raw u8
         mem.memset(fpu_ptr, u8(0), 512)
         arch.fxsave(fpu_ptr)
 
@@ -2858,13 +2917,13 @@ fn sys_deliver_signal_now(sig_u u64, saved_rax u64) u64 {
         (*frame).rip = handler
         (*frame).rsp = sig_rsp
         (*cl).sig_deliver_rdi = sig_u
-        if (user_sig_flags[sig] & SA_SIGINFO) != u64(0) {
+        if ((*ps).sig_flags[sig] & SA_SIGINFO) != u64(0) {
             (*cl).sig_deliver_rsi = sig_rsp + u64(632)
         } else {
             (*cl).sig_deliver_rsi = u64(0)
         }
-        if (user_sig_flags[sig] & SA_NODEFER) == u64(0) {
-            user_sig_mask = (user_sig_mask | sig_bit(sig_u)) & sig_bitnot(sig_unmaskable_bits())
+        if ((*ps).sig_flags[sig] & SA_NODEFER) == u64(0) {
+            (*ps).sig_mask = ((*ps).sig_mask | sig_bit(sig_u)) & sig_bitnot(sig_unmaskable_bits())
         }
     }
     << saved_rax
@@ -2878,9 +2937,10 @@ fn sys_deliver_signal(sig_u u64) u64 {
         << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
     }
     unsafe {
+        ps := user_proc_state()
         bit := sig_bit(sig_u)
-        if (user_sig_mask & bit) != u64(0) {
-            user_sig_pending = user_sig_pending | bit
+        if ((*ps).sig_mask & bit) != u64(0) {
+            (*ps).sig_pending = (*ps).sig_pending | bit
             << u64(0)
         }
     }
@@ -2892,8 +2952,9 @@ fn sys_rt_sigprocmask(how u64, set_ptr u64, oldset_ptr u64, sigsetsize u64) u64 
         << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
     }
     unsafe {
+        ps := user_proc_state()
         if oldset_ptr != u64(0) {
-            $old_m := user_sig_mask
+            $old_m := (*ps).sig_mask
             if !user_copy_to_user(oldset_ptr, ($&old_m) as *raw u8, usize(8)) {
                 << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
             }
@@ -2904,23 +2965,23 @@ fn sys_rt_sigprocmask(how u64, set_ptr u64, oldset_ptr u64, sigsetsize u64) u64 
                 << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
             }
             if how == u64(SIG_BLOCK) {
-                user_sig_mask = user_sig_mask | new_set
+                (*ps).sig_mask = (*ps).sig_mask | new_set
             } else if how == u64(SIG_UNBLOCK) {
-                user_sig_mask = user_sig_mask & sig_bitnot(new_set)
+                (*ps).sig_mask = (*ps).sig_mask & sig_bitnot(new_set)
             } else if how == u64(SIG_SETMASK) {
-                user_sig_mask = new_set
+                (*ps).sig_mask = new_set
             } else {
                 << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
             }
-            user_sig_mask = user_sig_mask & sig_bitnot(sig_unmaskable_bits())
-            deliverable := user_sig_pending & sig_bitnot(user_sig_mask)
+            (*ps).sig_mask = (*ps).sig_mask & sig_bitnot(sig_unmaskable_bits())
+            deliverable := (*ps).sig_pending & sig_bitnot((*ps).sig_mask)
             if deliverable != u64(0) {
                 $s := 1
                 while s < 32 {
                     bit := sig_bit(u64(s))
                     if (deliverable & bit) != u64(0) {
-                        user_sig_pending = user_sig_pending & sig_bitnot(bit)
-                        if user_sig_handlers[s] > u64(1) && user_sig_restorers[s] > u64(1) {
+                        (*ps).sig_pending = (*ps).sig_pending & sig_bitnot(bit)
+                        if (*ps).sig_handlers[s] > u64(1) && (*ps).sig_restorers[s] > u64(1) {
                             << sys_deliver_signal_now(u64(s), u64(0))
                         }
                     }
@@ -2934,6 +2995,7 @@ fn sys_rt_sigprocmask(how u64, set_ptr u64, oldset_ptr u64, sigsetsize u64) u64 
 
 fn sys_rt_sigreturn() u64 {
     unsafe {
+        ps := user_proc_state()
         cl := cpu_local()
         if (*cl).active_syscall_frame == u64(0) {
             << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
@@ -2951,7 +3013,7 @@ fn sys_rt_sigreturn() u64 {
         if sframe[1] != SIGFRAME_MAGIC || !user_ptr_ok(sframe[2], u64(1)) || !user_ptr_ok(sframe[4], u64(8)) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
-        fpu_ptr := ($&sig_fpu_scratch[0]) as *raw u8
+        fpu_ptr := ((ps as usize) + usize(offsetof(UserProcState, sig_fpu_scratch))) as *raw u8
         if !user_copy_from_user(fpu_ptr, sig_frame_va + u64(120), usize(512)) {
             << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
         }
@@ -2968,16 +3030,16 @@ fn sys_rt_sigreturn() u64 {
         (*frame).r13 = sframe[9]
         (*frame).r14 = sframe[10]
         (*frame).r15 = sframe[11]
-        user_sig_mask = sframe[12] & sig_bitnot(sig_unmaskable_bits())
+        (*ps).sig_mask = sframe[12] & sig_bitnot(sig_unmaskable_bits())
         ret_val := sframe[5]
-        deliverable := user_sig_pending & sig_bitnot(user_sig_mask)
+        deliverable := (*ps).sig_pending & sig_bitnot((*ps).sig_mask)
         if deliverable != u64(0) {
             $s := 1
             while s < 32 {
                 bit := sig_bit(u64(s))
                 if (deliverable & bit) != u64(0) {
-                    user_sig_pending = user_sig_pending & sig_bitnot(bit)
-                    if user_sig_handlers[s] > u64(1) && user_sig_restorers[s] > u64(1) {
+                    (*ps).sig_pending = (*ps).sig_pending & sig_bitnot(bit)
+                    if (*ps).sig_handlers[s] > u64(1) && (*ps).sig_restorers[s] > u64(1) {
                         << sys_deliver_signal_now(u64(s), ret_val)
                     }
                 }
@@ -3034,7 +3096,8 @@ fn sys_kqueue_create() u64 {
         << 0xFFFFFFFFFFFFFFE8u64
     }
     unsafe {
-        ufd_table[fd] = UfdEntry{kind: u8(UFD_KQUEUE), slot: u8(slot), pad: u16(0), flags: u32(0), off: 0}
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_KQUEUE), slot: u8(slot), pad: u16(0), flags: u32(0), off: 0}
     }
     << u64(fd)
 }
@@ -3045,10 +3108,11 @@ fn sys_kevent64(kq_fd u64, chg_ptr u64, nchg u64, evt_ptr u64, nevt u64) u64 {
         << 0xFFFFFFFFFFFFFFF7u64 // -EBADF
     }
     unsafe {
-        if ufd_table[fdi].kind != u8(UFD_KQUEUE) {
+        ps := user_proc_state()
+        if (*ps).ufd_table[fdi].kind != u8(UFD_KQUEUE) {
             << 0xFFFFFFFFFFFFFFF7u64
         }
-        slot := int(ufd_table[fdi].slot)
+        slot := int((*ps).ufd_table[fdi].slot)
         if nchg > u64(16) || nevt > u64(16) {
             << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
         }

@@ -18,6 +18,7 @@ pub const SMP_MAX_CPUS = 8
 extern "C" {
     let ap_trampoline_start u8
     let ap_trampoline_end u8
+    let lapic_timer_isr_asm u8
     let sqpoll_exit_ipi_asm u8
 }
 
@@ -82,12 +83,6 @@ static $g_bar_arrived sync.AtomicU32
 static $g_bar_sense sync.AtomicU32
 static $g_bar_rounds sync.AtomicU64
 @align(16)
-static $g_fxsave_orig [512]u8
-@align(16)
-static $g_fxsave_test [512]u8
-@align(16)
-static $g_fxsave_read [512]u8
-@align(16)
 static $g_smp_tasks [SMP_SCHED_TASKS]SmpCoopTask
 @align(16)
 static $g_smp_host_ctx [2]task.TaskContext
@@ -105,6 +100,9 @@ static $g_smp_sqpoll_ap_done sync.AtomicU64
 static $g_smp_sqpoll_exit_ipis sync.AtomicU64
 static $g_smp_ap_cmds [SMP_MAX_AP_CMDS]*raw u8
 static $g_smp_sqpoll_exit_hook *raw u8
+static $g_smp_ap_idle_hook *raw u8
+static $g_smp_lapic_tick_hook *raw u8
+static $g_smp_preempt_ctl_hook *raw u8
 
 pub fn smp_register_bsp_percpu(bsp_apic_id u8, lapic_base u64) {
     unsafe {
@@ -184,6 +182,23 @@ pub fn smp_register_sqpoll_exit_hook(f fn(*raw task.TrapFrame)) {
     }
 }
 
+pub fn smp_register_ap_sched_hooks(on_ap_idle fn(int), on_lapic_tick fn(*raw task.TrapFrame) u64, on_preempt_ctl fn(bool)) {
+    unsafe {
+        g_smp_ap_idle_hook = (on_ap_idle) as *raw u8
+        g_smp_lapic_tick_hook = (on_lapic_tick) as *raw u8
+        g_smp_preempt_ctl_hook = (on_preempt_ctl) as *raw u8
+    }
+}
+
+fn smp_ap_preempt_ctl(enable bool) {
+    unsafe {
+        if g_smp_preempt_ctl_hook != 0 as *raw u8 {
+            h := g_smp_preempt_ctl_hook as fn(bool)
+            h(enable)
+        }
+    }
+}
+
 pub fn smp_on_sqpoll_exit_irq(tf *raw task.TrapFrame) {
     unsafe {
         if g_smp_lapic_base != u64(0) {
@@ -221,14 +236,35 @@ pub fn smp_sqpoll_exit_ipis_total() u64 {
 @interrupt
 pub fn smp_ipi82_isr() {
     unsafe {
-        cid := arch.gs_read_u64(u64(0))
+        pc := smp_this_percpu()
+        cid := (*pc).cpu_id
         g_smp_ipi_cpu.store(cid)
         g_smp_ipi_count.fetch_add(u64(1))
-        pc := smp_this_percpu()
         (*pc).ipi_hits += u64(1)
         if g_smp_lapic_base != u64(0) {
             arch.lapic_eoi(g_smp_lapic_base)
         }
+    }
+}
+
+pub fn smp_on_lapic_timer_irq(tf *raw task.TrapFrame) u64 {
+    unsafe {
+        if g_smp_lapic_base != u64(0) {
+            pc := smp_this_percpu()
+            (*pc).timer_hits += u64(1)
+            cpu := smp_current_cpu_idx()
+            if cpu > 0 || (u64(arch.lapic_id(g_smp_lapic_base)) == g_smp_ap_id.load() && g_smp_ap_online.load() != u64(0)) {
+                g_ap_timer_ticks.fetch_add(u64(1))
+            } else {
+                g_smp_timer_count.fetch_add(u64(1))
+            }
+            arch.lapic_eoi(g_smp_lapic_base)
+            if cpu > 0 && g_smp_lapic_tick_hook != 0 as *raw u8 {
+                h := g_smp_lapic_tick_hook as fn(*raw task.TrapFrame) u64
+                << h(tf)
+            }
+        }
+        << tf as u64
     }
 }
 
@@ -342,10 +378,14 @@ pub fn smp_ap_main() {
         if (arch.read_cr4() & u64(arch.CR4_OSXSAVE)) != u64(0) {
             g_smp_ap_xcr0.store(xsave_read_xcr0())
         }
+        if g_smp_ap_idle_hook != 0 as *raw u8 {
+            idle_fn := g_smp_ap_idle_hook as fn(int)
+            idle_fn(1)
+        }
         g_smp_ap_online.store(u64(1))
         arch.sti()
         if lapic != u64(0) {
-            arch.lapic_timer_init(lapic, u8(0x83), u32(0x3), u32(400000), true)
+            arch.lapic_timer_init(lapic, u8(0x83), u32(0x3), u32(150000), true)
         }
 
         while true {
@@ -365,54 +405,58 @@ pub fn smp_ap_main() {
                 g_job_done.fetch_add(u64(1))
             } else {
                 cmd := g_smp_cmd.load()
-                if cmd == u64(1) {
-                    $k := 0
-                    while k < 20000 {
-                        if true {
-                            _g := g_smp_lock.acquire()
-                            g_smp_shared += u64(1)
+                if cmd != u64(0) {
+                    smp_ap_preempt_ctl(false)
+                    if cmd == u64(1) {
+                        $k := 0
+                        while k < 20000 {
+                            if true {
+                                _g := g_smp_lock.acquire()
+                                g_smp_shared += u64(1)
+                            }
+                            k += 1
                         }
-                        k += 1
+                        g_smp_cmd.store(u64(0))
+                        g_smp_ack.fetch_add(u64(1))
+                    } else if cmd == u64(2) {
+                        va := g_ap_peek_va.load()
+                        val := volatile_read(va as *raw u64)
+                        g_ap_peek_val.store(val)
+                        g_smp_cmd.store(u64(0))
+                        g_ap_peek_done.fetch_add(u64(1))
+                    } else if cmd == u64(3) {
+                        $bi := 0
+                        while bi < 1000 {
+                            smp_barrier2_wait()
+                            g_bar_rounds.fetch_add(u64(1))
+                            smp_barrier2_wait()
+                            bi += 1
+                        }
+                        g_smp_cmd.store(u64(0))
+                        g_smp_ack.fetch_add(u64(1))
+                    } else if cmd == u64(4) {
+                        g_smp_sched_ap_entered.store(u64(1))
+                        smp_sched_worker_loop(1)
+                        g_smp_cmd.store(u64(0))
+                        g_smp_ack.fetch_add(u64(1))
+                    } else if cmd == u64(6) {
+                        g_smp_ap_cr4.store(arch.read_cr4())
+                        if (arch.read_cr4() & u64(arch.CR4_OSXSAVE)) != u64(0) {
+                            g_smp_ap_xcr0.store(xsave_read_xcr0())
+                        }
+                        g_smp_cmd.store(u64(0))
+                        g_smp_ack.fetch_add(u64(1))
+                    } else if cmd == u64(7) {
+                        slab_ap_seqlock_writer_run()
+                        g_smp_cmd.store(u64(0))
+                        g_smp_ack.fetch_add(u64(1))
+                    } else if cmd > u64(0) && cmd < u64(SMP_MAX_AP_CMDS) && g_smp_ap_cmds[int(cmd)] != 0 as *raw u8 {
+                        h := g_smp_ap_cmds[int(cmd)] as fn()
+                        h()
+                        g_smp_cmd.store(u64(0))
+                        g_smp_ack.fetch_add(u64(1))
                     }
-                    g_smp_cmd.store(u64(0))
-                    g_smp_ack.fetch_add(u64(1))
-                } else if cmd == u64(2) {
-                    va := g_ap_peek_va.load()
-                    val := volatile_read(va as *raw u64)
-                    g_ap_peek_val.store(val)
-                    g_smp_cmd.store(u64(0))
-                    g_ap_peek_done.fetch_add(u64(1))
-                } else if cmd == u64(3) {
-                    $bi := 0
-                    while bi < 1000 {
-                        smp_barrier2_wait()
-                        g_bar_rounds.fetch_add(u64(1))
-                        smp_barrier2_wait()
-                        bi += 1
-                    }
-                    g_smp_cmd.store(u64(0))
-                    g_smp_ack.fetch_add(u64(1))
-                } else if cmd == u64(4) {
-                    g_smp_sched_ap_entered.store(u64(1))
-                    smp_sched_worker_loop(1)
-                    g_smp_cmd.store(u64(0))
-                    g_smp_ack.fetch_add(u64(1))
-                } else if cmd == u64(6) {
-                    g_smp_ap_cr4.store(arch.read_cr4())
-                    if (arch.read_cr4() & u64(arch.CR4_OSXSAVE)) != u64(0) {
-                        g_smp_ap_xcr0.store(xsave_read_xcr0())
-                    }
-                    g_smp_cmd.store(u64(0))
-                    g_smp_ack.fetch_add(u64(1))
-                } else if cmd == u64(7) {
-                    slab_ap_seqlock_writer_run()
-                    g_smp_cmd.store(u64(0))
-                    g_smp_ack.fetch_add(u64(1))
-                } else if cmd > u64(0) && cmd < u64(SMP_MAX_AP_CMDS) && g_smp_ap_cmds[int(cmd)] != 0 as *raw u8 {
-                    h := g_smp_ap_cmds[int(cmd)] as fn()
-                    h()
-                    g_smp_cmd.store(u64(0))
-                    g_smp_ack.fetch_add(u64(1))
+                    smp_ap_preempt_ctl(true)
                 } else {
                     polled := xkernel.xuring_poll_sqpoll_once()
                     if polled > 0 {
@@ -543,7 +587,7 @@ pub fn smp_self_test() bool {
         g_smp_lapic_base = madt.lapic_addr
         g_smp_bsp_id.store(u64(bsp_id))
         idt_set_gate_pub(0x82, (smp_ipi82_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
-        idt_set_gate_pub(0x83, (smp_lapic_timer_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
+        idt_set_gate_pub(0x83, ((&lapic_timer_isr_asm) as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
         idt_set_gate_pub(0x84, (smp_tlb_shootdown_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
         idt_set_gate_pub(0x85, ((&sqpoll_exit_ipi_asm) as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
 
@@ -934,15 +978,21 @@ pub fn smp_hpet_and_fpu_self_test() bool {
         }
 
         // FXSAVE / FXRSTOR SSE+FPU state round-trip test
-        orig_ptr := ($&g_fxsave_orig[0]) as *raw u8
-        test_ptr := ($&g_fxsave_test[0]) as *raw u8
-        read_ptr := ($&g_fxsave_read[0]) as *raw u8
+        fx_pa := pmm_alloc_frame()
+        if fx_pa == u64(0) {
+            serial_puts("[SMP-HPET] FAIL: FXSAVE frame OOM\n")
+            << false
+        }
+        orig_ptr := fx_pa as *raw u8
+        test_ptr := (fx_pa + u64(512)) as *raw u8
+        read_ptr := (fx_pa + u64(1024)) as *raw u8
         mem.memset(orig_ptr, u8(0), 512)
         mem.memset(test_ptr, u8(0), 512)
         mem.memset(read_ptr, u8(0), 512)
         arch.fxsave(orig_ptr)
         mxcsr := *(((orig_ptr as u64) + u64(24)) as *raw u32)
         if (mxcsr & u32(0xFFFF)) == u32(0) {
+            pmm_free_frame(fx_pa)
             serial_puts("[SMP-HPET] FAIL: FXSAVE invalid MXCSR=0\n")
             << false
         }
@@ -953,6 +1003,7 @@ pub fn smp_hpet_and_fpu_self_test() bool {
         arch.fxsave(read_ptr)
         got_xmm0 := *(((read_ptr as u64) + u64(160)) as *raw u64)
         arch.fxrstor(orig_ptr)
+        pmm_free_frame(fx_pa)
         if got_xmm0 != magic {
             serial_puts("[SMP-HPET] FAIL: FXSAVE/FXRSTOR XMM0 round-trip mismatch\n")
             << false

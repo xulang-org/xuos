@@ -27,6 +27,8 @@ extern "C" {
     let harden_pku_code_end u8
     let harden_umip_code_start u8
     let harden_umip_code_end u8
+    let smp_user_worker_code_start u8
+    let smp_user_worker_code_end u8
 }
 
 pub fn user_self_test() bool {
@@ -813,9 +815,10 @@ pub fn user_sig_self_test() bool {
         (*cl).active_syscall_frame = u64(0)
         (*cl).sig_deliver_rdi = u64(0)
         (*cl).sig_deliver_rsi = u64(0)
-        user_sig_mask = u64(0)
-        user_sig_pending = u64(0)
-        mmap_free_count = 0
+        ps := user_proc_state()
+        (*ps).sig_mask = u64(0)
+        (*ps).sig_pending = u64(0)
+        (*ps).mmap_free_count = 0
 
         deliver_cnt := *((data_pa + u64(0x40)) as *raw u64)
         arg_ok := *((data_pa + u64(0x48)) as *raw u64)
@@ -1014,9 +1017,10 @@ pub fn user_pie_aslr_self_test() bool {
         (*cl).active_syscall_frame = u64(0)
         (*cl).sig_deliver_rdi = u64(0)
         (*cl).sig_deliver_rsi = u64(0)
-        user_sig_mask = u64(0)
-        user_sig_pending = u64(0)
-        mmap_free_count = 0
+        ps := user_proc_state()
+        (*ps).sig_mask = u64(0)
+        (*ps).sig_pending = u64(0)
+        (*ps).mmap_free_count = 0
 
         if rc_mem != 0xA55A1234FEDCBA98u64 || (*cl).user_exit_code != 0xA55A1234FEDCBA98u64 || (*cl).fault_vec != u64(0) {
             ok = false
@@ -8502,4 +8506,139 @@ pub fn harden_umip_pku_self_test() bool {
         serial_puts("[UMIP-PKU] FAIL: verification check failed\n")
     }
     << ok
+}
+
+pub fn smp_user_sched_self_test() bool {
+    if !smp_ensure_online() {
+        serial_puts("[SMP-USER] FAIL: AP offline\n")
+        << false
+    }
+    ap_hw_ok := user_ap_hw_ready(1)
+    free_before := pmm_free_frames()
+    bsp_pre_0 := sched_cpu_user_preempts(0)
+    ap_pre_0 := sched_cpu_user_preempts(1)
+    bsp_sys_0 := user_cpu_syscalls(0)
+    ap_sys_0 := user_cpu_syscalls(1)
+
+    $pml4s := [4]u64{}
+    $tids := [4]int{-1, -1, -1, -1}
+    $setup_ok := true
+    $workers_ok := 0
+    $cr3_iso_ok := true
+
+    unsafe {
+        code_start := ((&smp_user_worker_code_start) as *raw u8) as u64
+        code_end := ((&smp_user_worker_code_end) as *raw u8) as u64
+        code_len := int(code_end - code_start)
+        if code_len <= 0 || code_len > PAGE_SIZE {
+            serial_puts("[SMP-USER] FAIL: invalid worker code size\n")
+            << false
+        }
+
+        nx := vmm_nx_bit()
+        $i := 0
+        while i < 4 {
+            p := vmm_create_user_pml4()
+            code_pa := pmm_alloc_frame()
+            priv_pa := pmm_alloc_frame()
+            stack_pa := pmm_alloc_frame()
+            if p == u64(0) || code_pa == u64(0) || priv_pa == u64(0) || stack_pa == u64(0) {
+                if code_pa != u64(0) { pmm_free_frame(code_pa) }
+                if priv_pa != u64(0) { pmm_free_frame(priv_pa) }
+                if stack_pa != u64(0) { pmm_free_frame(stack_pa) }
+                if p != u64(0) { vmm_destroy_user_pml4(p) }
+                setup_ok = false
+                <-
+            }
+            mem.memset(code_pa as *raw u8, u8(0), PAGE_SIZE)
+            mem.memcpy(code_pa as *raw u8, code_start as *raw u8, code_len)
+            mem.memset(priv_pa as *raw u8, u8(0), PAGE_SIZE)
+            *(priv_pa as *raw u32) = u32(0xA0000000) | u32(i)
+            mem.memset(stack_pa as *raw u8, u8(0), PAGE_SIZE)
+
+            m0 := vmm_map_page(p, 0x00400000u64, code_pa, u64(VMM_PAGE_PRESENT | VMM_PAGE_USER))
+            m1 := vmm_map_page(p, 0x00500000u64, priv_pa, u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | nx)
+            m2 := vmm_map_page(p, 0x00600000u64, stack_pa, u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) | nx)
+            pml4s[i] = p
+            if !m0 { pmm_free_frame(code_pa) }
+            if !m1 { pmm_free_frame(priv_pa) }
+            if !m2 { pmm_free_frame(stack_pa) }
+            if !m0 || !m1 || !m2 {
+                setup_ok = false
+                <-
+            }
+            i += 1
+        }
+
+        if setup_ok {
+            $si := 0
+            while si < 4 {
+                $aff := u8(0)
+                if si >= 2 { aff = u8(1) }
+                tids[si] = sched_spawn_user_raw("smpu", pml4s[si], 0x00400000u64, 0x00600FF0u64, u64(si), u64(0), aff, xkernel.PRIO_NORMAL, u8(0))
+                si += 1
+            }
+
+            $wi := 0
+            while wi < 4 {
+                if tids[wi] > 0 {
+                    $rc := u64(0)
+                    $sc := u64(0)
+                    $fv := u64(0)
+                    w_ok := sched_wait_user(tids[wi], u64(2000), ($&rc) as *raw u64, ($&sc) as *raw u64, ($&fv) as *raw u64)
+                    if w_ok && rc == u64(0x40 + wi) && fv == u64(0) {
+                        workers_ok += 1
+                    } else {
+                        cr3_iso_ok = false
+                    }
+                } else {
+                    cr3_iso_ok = false
+                }
+                wi += 1
+            }
+        } else {
+            cr3_iso_ok = false
+        }
+
+        $di := 0
+        while di < 4 {
+            if pml4s[di] != u64(0) {
+                vmm_destroy_user_pml4(pml4s[di])
+            }
+            di += 1
+        }
+    }
+
+    bsp_pre := sched_cpu_user_preempts(0) - bsp_pre_0
+    ap_pre := sched_cpu_user_preempts(1) - ap_pre_0
+    bsp_sys := user_cpu_syscalls(0) - bsp_sys_0
+    ap_sys := user_cpu_syscalls(1) - ap_sys_0
+    leak := free_before - pmm_free_frames()
+
+    all_ok := ap_hw_ok && setup_ok && workers_ok == 4 && cr3_iso_ok &&
+              bsp_pre >= u64(1) && ap_pre >= u64(1) &&
+              bsp_sys >= u64(20) && ap_sys >= u64(20) && leak == 0
+
+    serial_puts("[SMP-USER] ap_hw=")
+    if ap_hw_ok { serial_puts("OK") } else { serial_puts("FAIL") }
+    serial_puts(" cr3_iso=")
+    if cr3_iso_ok { serial_puts("OK") } else { serial_puts("FAIL") }
+    serial_puts(" workers=")
+    serial_put_dec(workers_ok)
+    serial_puts("/4 bsp_preempts=")
+    serial_put_dec(int(bsp_pre))
+    serial_puts(" ap_preempts=")
+    serial_put_dec(int(ap_pre))
+    serial_puts(" bsp_syscalls=")
+    serial_put_dec(int(bsp_sys))
+    serial_puts(" ap_syscalls=")
+    serial_put_dec(int(ap_sys))
+    serial_puts(" leak=")
+    serial_put_dec(leak)
+    if all_ok {
+        serial_puts(" PASS\n")
+    } else {
+        serial_puts(" FAIL\n")
+    }
+    << all_ok
 }

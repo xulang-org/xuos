@@ -256,6 +256,14 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 
+/* Per-CPU Local APIC periodic timer IRQ for AP preemption (vector 0x83 = 131, DPL=0) */
+.globl lapic_timer_isr_asm
+.align 8
+lapic_timer_isr_asm:
+    pushq $0
+    pushq $131
+    jmp isr_common
+
 /* Cross-core AP->BSP 0-syscall SQPOLL process retirement IPI (vector 0x85 = 133, DPL=0) */
 .globl sqpoll_exit_ipi_asm
 .align 8
@@ -291,6 +299,12 @@ isr_common:
     test %rax, %rax
     cmovz %rbx, %rax
     mov %rax, %rsp
+    cmp %rbx, %rax
+    je .Lrestore_regs
+    mov %rsp, %rbx
+    and $-16, %rsp
+    call xu_sched_post_switch
+    mov %rbx, %rsp
 
 .Lrestore_regs:
     popq %r15
@@ -818,6 +832,101 @@ user_demo_code_start:
     .ascii "[RING3] Hello from CPL=3 via syscall/sysret!\n"
 .Luser_msg_end:
 user_demo_code_end:
+
+/* Multi-core preemptive Ring-3 worker stub (RDI = worker_id 0..3):
+   - Checks private CR3 page at VA 0x500000 equals (0xA0000000 | worker_id)
+   - Exercises LNX_MMAP + demand-#PF write/read + LNX_MUNMAP
+   - Runs 16 busy-wait/syscall rounds so both BSP PIT and AP LAPIC preempt across tasks
+   - Verifies private CR3 cookie again after preemptions and exits via SYS_EXIT(0x40 + worker_id) */
+.align 16
+.globl smp_user_worker_code_start
+.globl smp_user_worker_code_end
+smp_user_worker_code_start:
+    movq %rdi, %r12
+    movq $0x500000, %r13
+    movl $0xA0000000, %r14d
+    orl %r12d, %r14d
+
+    movl (%r13), %eax
+    cmpl %r14d, %eax
+    jne .Lsmp_user_fail
+
+    /* LNX_MMAP(addr=0, len=4096, prot=3, flags=0x22, fd=-1, off=0) */
+    movq $9, %rax
+    xorq %rdi, %rdi
+    movq $4096, %rsi
+    movq $3, %rdx
+    movq $0x22, %r10
+    movq $-1, %r8
+    xorq %r9, %r9
+    syscall
+    cmpq $-4096, %rax
+    jae .Lsmp_user_fail
+    movq %rax, %r15
+    movl %r14d, (%r15)
+    movl (%r15), %eax
+    cmpl %r14d, %eax
+    jne .Lsmp_user_fail
+
+    /* LNX_MUNMAP(va, 4096) */
+    movq $11, %rax
+    movq %r15, %rdi
+    movq $4096, %rsi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_user_fail
+
+    /* Establish host-speed-independent 40-tick wall-clock window via SYS_GETINFO */
+    movq $2, %rax
+    syscall
+    cmpq $0x3300, %rax
+    jb .Lsmp_user_fail
+    leaq 40(%rax), %rbx
+    xorq %r15, %r15
+
+.Lsmp_user_loop:
+    movq $2000, %rcx
+.Lsmp_user_spin:
+    pause
+    decq %rcx
+    jnz .Lsmp_user_spin
+
+    /* LNX_GETPID (39) */
+    movq $39, %rax
+    syscall
+    testq %rax, %rax
+    jz .Lsmp_user_fail
+
+    /* SYS_GETINFO (2) -> 0x3300 + trap_ticks() */
+    movq $2, %rax
+    syscall
+    cmpq $0x3300, %rax
+    jb .Lsmp_user_fail
+
+    /* Re-verify private CR3 page wasn't clobbered across cross-core context switches */
+    movl (%r13), %edx
+    cmpl %r14d, %edx
+    jne .Lsmp_user_fail
+
+    incq %r15
+    cmpq $16, %r15
+    jb .Lsmp_user_loop
+    cmpq %rbx, %rax
+    jae .Lsmp_user_done
+    cmpq $50000, %r15
+    jb .Lsmp_user_loop
+
+.Lsmp_user_done:
+    /* SYS_EXIT(0x40 + worker_id) */
+    movq $60, %rax
+    leaq 0x40(%r12), %rdi
+    syscall
+
+.Lsmp_user_fail:
+    movq $60, %rax
+    movq $99, %rdi
+    syscall
+smp_user_worker_code_end:
 
 /* Ring 3 FSGSBASE + PKRU (CR4.PKE) protection key test stub:
    rdi = data_va, rsi = pku_va (mapped with PTE key 1), rdx = fs_target_va */

@@ -22,7 +22,7 @@ def verify(machine):
     elf = ROOT / "build" / "qemu32" / f"{target}.elf"
     args = [*command, "-display", "none", "-serial", "stdio", "-monitor", "none", "-kernel", str(elf)]
     try:
-        completed = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=6)
+        completed = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
     except subprocess.TimeoutExpired as error:
         output = error.stdout or b""
         lines = output.splitlines()

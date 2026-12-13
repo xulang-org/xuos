@@ -7,6 +7,7 @@ $freestanding
 // capability rights preservation (VMO/Channel/WaitSet/XuRing transfer), event-driven
 // WaitSet, and shared-memory batched async XuRing to Ring 3.
 
+#core/mem
 #core/sync
 
 pub const XU_SYS_CLASS = 0x03000000u64
@@ -118,7 +119,17 @@ pub const DRV_DMA_SYNC_FROM_DEVICE = u64(2)
 pub const XUCORE_INFO_MAGIC = 0x313045524F435558u64
 const CAP_DENY_SLOTS = 16
 const CAP_DENY_LOG_CAP = 16
+pub const SYS_MAX_CPUS = 8
 pub const XAPP_SESSION_ACTIVE = u32(0x80000000)
+
+@repr("C")
+pub struct SyscallSessionState {
+    pub ht_id u32
+    pub cap_mask u32
+    pub boot_chan_h u32
+    pub app_id_len int
+    pub app_id [48]u8
+}
 
 @repr("C")
 pub struct XuSysInfo {
@@ -157,12 +168,9 @@ struct CapDenyEvent {
     cap_bit u32
 }
 
-static $g_sys_ht_id u32 = u32(0)
-static $g_sys_calls u64 = u64(0)
-static $g_sys_cap_mask u32 = u32(0)
-static $g_sys_boot_chan_h u32 = u32(0)
-static $g_sys_app_id [48]u8
-static $g_sys_app_id_len int = 0
+static $g_sys_sessions [SYS_MAX_CPUS]SyscallSessionState
+static $g_sys_calls sync.AtomicU64
+static $g_cap_deny_lock sync.IrqSpinlock
 static $g_cap_deny_slots [16]CapDenySlot
 static $g_cap_deny_count int = 0
 static $g_cap_deny_log [16]CapDenyEvent
@@ -174,6 +182,58 @@ static $g_sys_locale [16]u8 = [
     u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)
 ]
 static $g_sys_locale_len int = 5
+
+fn own_sys_session() *raw SyscallSessionState {
+    $c := hal_cpu_id()
+    if c < 0 || c >= SYS_MAX_CPUS {
+        c = 0
+    }
+    unsafe {
+        << ($&g_sys_sessions[c]) as *raw SyscallSessionState
+    }
+}
+
+fn cur_sys_session() *raw SyscallSessionState {
+    $c := hal_cpu_id()
+    if c < 0 || c >= SYS_MAX_CPUS {
+        c = 0
+    }
+    unsafe {
+        own := ($&g_sys_sessions[c]) as *raw SyscallSessionState
+        if (*own).ht_id != u32(0) || (*own).cap_mask != u32(0) || (*own).app_id_len > 0 {
+            << own
+        }
+        if c != 0 {
+            s0 := ($&g_sys_sessions[0]) as *raw SyscallSessionState
+            if (*s0).ht_id != u32(0) || (*s0).cap_mask != u32(0) || (*s0).app_id_len > 0 {
+                << s0
+            }
+        }
+        << own
+    }
+}
+
+pub fn syscall_session_save(out *raw SyscallSessionState) {
+    if (out as usize) == usize(0) {
+        <<
+    }
+    unsafe {
+        s := own_sys_session()
+        *out = *s
+        mem.memset(s as *raw u8, u8(0), sizeof(SyscallSessionState))
+    }
+}
+
+pub fn syscall_session_restore(src *raw SyscallSessionState) {
+    unsafe {
+        s := own_sys_session()
+        if (src as usize) == usize(0) {
+            mem.memset(s as *raw u8, u8(0), sizeof(SyscallSessionState))
+            <<
+        }
+        *s = *src
+    }
+}
 
 fn sys_id_eq(a *raw u8, alen int, b *raw u8, blen int) bool {
     if alen != blen || alen <= 0 {
@@ -193,15 +253,19 @@ fn sys_id_eq(a *raw u8, alen int, b *raw u8, blen int) bool {
 
 fn syscall_record_cap_deny(bit u32) {
     unsafe {
-        if g_sys_app_id_len <= 0 {
+        s := cur_sys_session()
+        aid_len := (*s).app_id_len
+        if aid_len <= 0 {
             <<
         }
+        aid_ptr := ((s as usize) + usize(offsetof(SyscallSessionState, app_id))) as *raw u8
+        _g := g_cap_deny_lock.acquire()
         eslot := g_cap_deny_log_head & (CAP_DENY_LOG_CAP - 1)
         g_cap_deny_log_head += 1
         g_cap_deny_log[eslot].ticks = hal_ticks()
         $ej := 0
-        while ej < g_sys_app_id_len && ej < 47 {
-            g_cap_deny_log[eslot].id[ej] = g_sys_app_id[ej]
+        while ej < aid_len && ej < 47 {
+            g_cap_deny_log[eslot].id[ej] = (*s).app_id[ej]
             ej += 1
         }
         g_cap_deny_log[eslot].id[ej] = u8(0)
@@ -210,7 +274,7 @@ fn syscall_record_cap_deny(bit u32) {
 
         $i := 0
         while i < g_cap_deny_count {
-            if sys_id_eq(($&g_cap_deny_slots[i].id[0]) as *raw u8, g_cap_deny_slots[i].id_len, ($&g_sys_app_id[0]) as *raw u8, g_sys_app_id_len) {
+            if sys_id_eq(($&g_cap_deny_slots[i].id[0]) as *raw u8, g_cap_deny_slots[i].id_len, aid_ptr, aid_len) {
                 g_cap_deny_slots[i].denies += u32(1)
                 g_cap_deny_slots[i].last_deny_bit = bit
                 <<
@@ -221,12 +285,12 @@ fn syscall_record_cap_deny(bit u32) {
             idx := g_cap_deny_count
             g_cap_deny_count += 1
             $j := 0
-            while j < g_sys_app_id_len && j < 47 {
-                g_cap_deny_slots[idx].id[j] = g_sys_app_id[j]
+            while j < aid_len && j < 47 {
+                g_cap_deny_slots[idx].id[j] = (*s).app_id[j]
                 j += 1
             }
-            g_cap_deny_slots[idx].id[g_sys_app_id_len] = u8(0)
-            g_cap_deny_slots[idx].id_len = g_sys_app_id_len
+            g_cap_deny_slots[idx].id[aid_len] = u8(0)
+            g_cap_deny_slots[idx].id_len = aid_len
             g_cap_deny_slots[idx].denies = u32(1)
             g_cap_deny_slots[idx].last_deny_bit = bit
         }
@@ -235,6 +299,7 @@ fn syscall_record_cap_deny(bit u32) {
 
 pub fn syscall_cap_deny_log_count() int {
     unsafe {
+        _g := g_cap_deny_lock.acquire()
         if g_cap_deny_log_head > CAP_DENY_LOG_CAP {
             << CAP_DENY_LOG_CAP
         }
@@ -244,6 +309,7 @@ pub fn syscall_cap_deny_log_count() int {
 
 pub fn syscall_cap_deny_log_get(idx int, out_ticks *raw u64, out_id *raw u8, out_id_len *raw int, out_bit *raw u32) bool {
     unsafe {
+        _g := g_cap_deny_lock.acquire()
         $cnt := g_cap_deny_log_head
         if cnt > CAP_DENY_LOG_CAP { cnt = CAP_DENY_LOG_CAP }
         if idx < 0 || idx >= cnt {
@@ -272,6 +338,7 @@ pub fn syscall_cap_deny_count(id_ptr *raw u8, id_len int) u32 {
         << u32(0)
     }
     unsafe {
+        _g := g_cap_deny_lock.acquire()
         $i := 0
         while i < g_cap_deny_count {
             if sys_id_eq(($&g_cap_deny_slots[i].id[0]) as *raw u8, g_cap_deny_slots[i].id_len, id_ptr, id_len) {
@@ -288,6 +355,7 @@ pub fn syscall_cap_last_deny(id_ptr *raw u8, id_len int) u32 {
         << u32(0)
     }
     unsafe {
+        _g := g_cap_deny_lock.acquire()
         $i := 0
         while i < g_cap_deny_count {
             if sys_id_eq(($&g_cap_deny_slots[i].id[0]) as *raw u8, g_cap_deny_slots[i].id_len, id_ptr, id_len) {
@@ -301,31 +369,33 @@ pub fn syscall_cap_last_deny(id_ptr *raw u8, id_len int) u32 {
 
 pub fn syscall_session_set_app_id(id_ptr *raw u8, id_len int) {
     unsafe {
+        s := own_sys_session() as $&SyscallSessionState
         if (id_ptr as usize) == usize(0) || id_len <= 0 {
-            g_sys_app_id_len = 0
-            g_sys_app_id[0] = u8(0)
+            s.app_id_len = 0
+            s.app_id[0] = u8(0)
             <<
         }
         $n := id_len
         if n > 47 { n = 47 }
         $i := 0
         while i < n {
-            g_sys_app_id[i] = *(((id_ptr as usize) + usize(i)) as *raw u8)
+            s.app_id[i] = *(((id_ptr as usize) + usize(i)) as *raw u8)
             i += 1
         }
-        g_sys_app_id[n] = u8(0)
-        g_sys_app_id_len = n
+        s.app_id[n] = u8(0)
+        s.app_id_len = n
     }
 }
 
 pub fn syscall_session_get_app_id(out_buf *raw u8, out_len *raw int) {
     unsafe {
-        n := g_sys_app_id_len
+        s := cur_sys_session()
+        n := (*s).app_id_len
         if (out_len as usize) != usize(0) { *out_len = n }
         if (out_buf as usize) != usize(0) {
             $i := 0
             while i < n && i < 47 {
-                *(((out_buf as usize) + usize(i)) as *raw u8) = g_sys_app_id[i]
+                *(((out_buf as usize) + usize(i)) as *raw u8) = (*s).app_id[i]
                 i += 1
             }
             *(((out_buf as usize) + usize(n)) as *raw u8) = u8(0)
@@ -335,15 +405,18 @@ pub fn syscall_session_get_app_id(out_buf *raw u8, out_len *raw int) {
 
 pub fn syscall_subsystem_reset() {
     unsafe {
-        if g_sys_ht_id != u32(0) {
-            _drop_ht := HandleTable{id: u64(g_sys_ht_id)}
-            _ := _drop_ht.is_valid()
-            g_sys_ht_id = u32(0)
+        $ci := 0
+        while ci < SYS_MAX_CPUS {
+            ht_id := g_sys_sessions[ci].ht_id
+            if ht_id != u32(0) {
+                _drop_ht := HandleTable{id: u64(ht_id)}
+                _ := _drop_ht.is_valid()
+            }
+            mem.memset((($&g_sys_sessions[ci]) as *raw SyscallSessionState) as *raw u8, u8(0), sizeof(SyscallSessionState))
+            ci += 1
         }
-        g_sys_calls = u64(0)
-        g_sys_cap_mask = u32(0)
-        g_sys_boot_chan_h = u32(0)
-        g_sys_app_id_len = 0
+        g_sys_calls.store(u64(0))
+        g_cap_deny_lock = sync.irq_spinlock_new()
         g_cap_deny_count = 0
         g_cap_deny_log_head = 0
         g_last_ipc_reply_len = 0
@@ -352,19 +425,19 @@ pub fn syscall_subsystem_reset() {
 
 pub fn syscall_session_is_sandboxed() bool {
     unsafe {
-        << g_sys_app_id_len > 0
+        << (*cur_sys_session()).app_id_len > 0
     }
 }
 
 pub fn syscall_session_cap_mask() u32 {
     unsafe {
-        << g_sys_cap_mask
+        << (*cur_sys_session()).cap_mask
     }
 }
 
 pub fn syscall_session_has_cap(bit u32) bool {
     unsafe {
-        if (g_sys_cap_mask & bit) != u32(0) {
+        if ((*cur_sys_session()).cap_mask & bit) != u32(0) {
             << true
         }
     }
@@ -374,31 +447,33 @@ pub fn syscall_session_has_cap(bit u32) bool {
 
 pub fn syscall_session_get_boot_h() u32 {
     unsafe {
-        << g_sys_boot_chan_h
+        << (*cur_sys_session()).boot_chan_h
     }
 }
 
 pub fn syscall_session_set_boot_h(h u32) {
     unsafe {
-        g_sys_boot_chan_h = h
+        (*own_sys_session()).boot_chan_h = h
     }
 }
 
 pub fn syscall_session_detach(out_ht *raw u32, out_caps *raw u32) {
     unsafe {
-        if (out_ht as usize) != usize(0) { *out_ht = g_sys_ht_id }
-        if (out_caps as usize) != usize(0) { *out_caps = g_sys_cap_mask }
-        g_sys_ht_id = u32(0)
-        g_sys_cap_mask = u32(0)
-        g_sys_boot_chan_h = u32(0)
-        g_sys_app_id_len = 0
+        s := own_sys_session()
+        if (out_ht as usize) != usize(0) { *out_ht = (*s).ht_id }
+        if (out_caps as usize) != usize(0) { *out_caps = (*s).cap_mask }
+        (*s).ht_id = u32(0)
+        (*s).cap_mask = u32(0)
+        (*s).boot_chan_h = u32(0)
+        (*s).app_id_len = 0
     }
 }
 
 pub fn syscall_session_attach(ht u32, caps u32) {
     unsafe {
-        g_sys_ht_id = ht
-        g_sys_cap_mask = caps
+        s := own_sys_session()
+        (*s).ht_id = ht
+        (*s).cap_mask = caps
     }
 }
 
@@ -406,7 +481,7 @@ pub fn syscall_session_attach(ht u32, caps u32) {
 /// Call right after syscall_session_detach(); no-op when the parent was unsandboxed.
 pub fn syscall_session_inherit(parent_caps u32, parent_id *raw u8, parent_id_len int) {
     if parent_id_len <= 0 { << }
-    unsafe { g_sys_cap_mask = parent_caps }
+    unsafe { (*own_sys_session()).cap_mask = parent_caps }
     syscall_session_set_app_id(parent_id, parent_id_len)
 }
 
@@ -471,15 +546,16 @@ pub fn syscall_locale_set_raw(buf *raw u8, len int) bool {
 
 pub fn syscall_total_calls() u64 {
     unsafe {
-        << g_sys_calls
+        << g_sys_calls.load()
     }
 }
 
 /// Ensures the active Ring 3 session has a live XuCore HandleTable.
 fn ensure_session_ht() u32 {
     unsafe {
-        if g_sys_ht_id != u32(0) {
-            << g_sys_ht_id
+        s := cur_sys_session()
+        if (*s).ht_id != u32(0) {
+            << (*s).ht_id
         }
     }
     $ht := handle_table_create()
@@ -488,7 +564,7 @@ fn ensure_session_ht() u32 {
     }
     id := ht.into_raw()
     unsafe {
-        g_sys_ht_id = id
+        (*cur_sys_session()).ht_id = id
     }
     << id
 }
@@ -616,11 +692,12 @@ pub fn syscall_resolve_waitset_write(ws_h int, out_ws_id *raw u32) int {
 pub fn syscall_session_cleanup() {
     $ht_id := u32(0)
     unsafe {
-        ht_id = g_sys_ht_id
-        g_sys_ht_id = u32(0)
-        g_sys_cap_mask = u32(0)
-        g_sys_boot_chan_h = u32(0)
-        g_sys_app_id_len = 0
+        s := own_sys_session()
+        ht_id = (*s).ht_id
+        (*s).ht_id = u32(0)
+        (*s).cap_mask = u32(0)
+        (*s).boot_chan_h = u32(0)
+        (*s).app_id_len = 0
     }
     if ht_id != u32(0) {
         _drop_ht := HandleTable{id: u64(ht_id)}
@@ -641,12 +718,24 @@ pub fn syscall_session_seed_xex_ipc(cap_mask u32, msg_ptr *raw u8, msg_len int, 
         << false
     }
     syscall_session_cleanup()
-    ht_id := ensure_session_ht()
+    $ht_id := u32(0)
+    unsafe {
+        s := own_sys_session()
+        if (*s).ht_id != u32(0) {
+            ht_id = (*s).ht_id
+        } else {
+            $ht := handle_table_create()
+            if ht.is_valid() {
+                ht_id = ht.into_raw()
+                (*s).ht_id = ht_id
+            }
+        }
+    }
     if ht_id == u32(0) {
         << false
     }
     unsafe {
-        g_sys_cap_mask = cap_mask
+        (*own_sys_session()).cap_mask = cap_mask
     }
 
     $ea := u32(0)
@@ -677,7 +766,7 @@ pub fn syscall_session_seed_xex_ipc(cap_mask u32, msg_ptr *raw u8, msg_len int, 
         << false
     }
     unsafe {
-        g_sys_boot_chan_h = u32(boot_h)
+        (*own_sys_session()).boot_chan_h = u32(boot_h)
     }
 
     $cnt := 0
@@ -804,7 +893,7 @@ pub fn syscall_ring_create_coalesced(flags u64, io_pages int, ws_key u64, out_ha
         << KERR_NOT_SUPPORTED
     }
     unsafe {
-        g_sys_calls += u64(1)
+        _ := g_sys_calls.fetch_add(u64(1))
     }
     if (out_handles as usize) == usize(0) || io_pages <= 0 || io_pages > VMO_MAX_PAGES {
         << KERR_INVALID_ARG
@@ -908,7 +997,7 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         << kerr_u64(KERR_NOT_SUPPORTED)
     }
     unsafe {
-        g_sys_calls += u64(1)
+        _ := g_sys_calls.fetch_add(u64(1))
     }
 
     if nr == XU_SYS_CLOCK_NOW {
@@ -1236,7 +1325,7 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << kerr_u64(KERR_INVALID_ARG)
         }
         $bh := u32(0)
-        unsafe { bh = g_sys_boot_chan_h }
+        unsafe { bh = (*cur_sys_session()).boot_chan_h }
         if bh == u32(0) {
             << kerr_u64(KERR_BAD_HANDLE)
         }
@@ -1278,7 +1367,7 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << kerr_u64(KERR_INVALID_ARG)
         }
         $bh := u32(0)
-        unsafe { bh = g_sys_boot_chan_h }
+        unsafe { bh = (*cur_sys_session()).boot_chan_h }
         if bh == u32(0) {
             << kerr_u64(KERR_BAD_HANDLE)
         }

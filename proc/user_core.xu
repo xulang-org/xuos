@@ -30,6 +30,7 @@ const USER_ELF_STACK_TOP = 0x000000800FF00000u64
 const USER_TLS_VA = 0x000000800EE00000u64
 const USER_XEX_STARTINFO_VA = 0x000000800EE01000u64
 const USER_KSTACK_BYTES = 8 * PAGE_SIZE
+pub const SCHED_USER_STATE_PAGES = 2
 const DF_IST1_STACK_BASE = 0x010D0000u64
 const MMAP_FREE_CAP = 256
 const UFD_CAP = 64
@@ -320,28 +321,23 @@ static_assert(sizeof(SyscallFrame) == 80 && offsetof(SyscallFrame, r15) == 8 && 
 
 static user_gdt_template [5]u64 = [0u64, 0x00AF9A000000FFFFu64, 0x00AF92000000FFFFu64, 0x00AFF2000000FFFFu64, 0x00AFFA000000FFFFu64]
 
-@align(16)
-static $user_gdt [7]u64
-static $user_gdtr arch.GdtPointer
-@align(16)
-static $user_tss Tss64
 @align(64)
 static $g_cpu_locals [SMP_MAX_CPUS]CpuLocal
 @align(16)
 static $user_fmt_buf [128]u8
 @repr("C")
-struct MmapFreeSlot {
-    base u64
-    len u64
+pub struct MmapFreeSlot {
+    pub base u64
+    pub len u64
 }
 
 @repr("C")
-struct UfdEntry {
-    kind u8
-    slot u8
-    pad u16
-    flags u32
-    off int
+pub struct UfdEntry {
+    pub kind u8
+    pub slot u8
+    pub pad u16
+    pub flags u32
+    pub off int
 }
 
 @repr("C")
@@ -364,12 +360,73 @@ struct UserXufsFile {
     path [104]u8
 }
 
+@repr("C")
 @align(16)
-static $vfd_eof [UFD_CAP]u8
+pub struct UserProcState {
+    pub sig_fpu_scratch [512]u8
+    pub mmap_free_slots [MMAP_FREE_CAP]MmapFreeSlot
+    pub mmap_free_count int
+    pub ufd_table [UFD_CAP]UfdEntry
+    pub vfd_eof [UFD_CAP]u8
+    pub vfd_off [UFD_CAP]int
+    pub sig_handlers [32]u64
+    pub sig_restorers [32]u64
+    pub sig_flags [32]u64
+    pub sig_mask u64
+    pub sig_pending u64
+}
+
+@repr("C")
 @align(16)
-static $vfd_off [UFD_CAP]int
-@align(16)
-static $ufd_table [UFD_CAP]UfdEntry
+pub struct SchedUserState {
+    pub entry_rip u64
+    pub user_rsp u64
+    pub user_pml4 u64
+    pub init_rdi u64
+    pub init_rsi u64
+    pub init_rdx u64
+    pub guest_abi u64
+    pub exit_code u64
+    pub syscall_count u64
+    pub fault_vec u64
+    pub xproc_pid u32
+    pub ppid u32
+    pub done u32
+    pub started u8
+    pub personality u8
+    pub personality_locked u8
+    pub pad0 u8
+    pub saved_cpu_local CpuLocal
+    pub saved_sys_session xkernel.SyscallSessionState
+    pub proc_state UserProcState
+}
+
+static_assert(sizeof(SchedUserState) <= SCHED_USER_STATE_PAGES * PAGE_SIZE, "SchedUserState exceeds 2 pages")
+static_assert((offsetof(SchedUserState, proc_state) % 16) == 0 && (offsetof(UserProcState, sig_fpu_scratch) % 16) == 0, "FPU scratch must be 16-byte aligned")
+
+@repr("C")
+@align(64)
+pub struct UserCpuHw {
+    pub gdt [7]u64
+    pub gdtr arch.GdtPointer
+    pub pad_gdtr [6]u8
+    pub tss Tss64
+    pub kstack_base u64
+    pub kstack_top u64
+    pub ist1_base u64
+    pub ist1_top u64
+    pub default_proc_state *raw UserProcState
+    pub active_proc_state *raw UserProcState
+    pub hw_ready u32
+    pub pad_hw u32
+}
+
+static_assert(sizeof(UserProcState) <= 2 * PAGE_SIZE, "UserProcState exceeds 2 pages")
+static_assert(sizeof(UserCpuHw) * SMP_MAX_CPUS <= PAGE_SIZE, "UserCpuHw table exceeds 1 page")
+
+static $g_user_cpu_hw_pa u64 = u64(0)
+static $g_user_proc_pool_pa u64 = u64(0)
+
 fn user_pipe_at(idx int) *raw UserPipe {
     << (usize(0x01098000) + usize(idx * sizeof(UserPipe))) as *raw UserPipe
 }
@@ -378,9 +435,6 @@ fn user_pipe_buf_ptr(idx int) *raw u8 {
 }
 @align(16)
 static $user_xfiles [USER_MAX_FILES]UserXufsFile
-@align(16)
-static $mmap_free_slots [MMAP_FREE_CAP]MmapFreeSlot
-static $mmap_free_count int
 fn vproc_buf_ptr() *raw u8 {
     << usize(0x01050000) as *raw u8
 }
@@ -431,16 +485,6 @@ static $g_last_macho_ro_got int
 static $g_last_got_pte u64
 static $g_last_elf_load_bias u64
 static $g_last_elf_reloc_count u64
-@align(16)
-static $user_sig_handlers [32]u64
-@align(16)
-static $user_sig_restorers [32]u64
-@align(16)
-static $user_sig_flags [32]u64
-static $user_sig_mask u64
-static $user_sig_pending u64
-@align(16)
-static $sig_fpu_scratch [512]u8
 
 static sig_test_main [275]u8 = [
     0xB8, 0x0D, 0x00, 0x00, 0x00, 0xBF, 0x0A, 0x00, 0x00, 0x00, 0x49, 0xBD, 0x00, 0x10, 0x00, 0x00,
@@ -485,6 +529,26 @@ static pie_test_code [17]u8 = [
     0x0F, 0x05
 ]
 
+static $g_user_cpu_syscalls [SMP_MAX_CPUS]sync.AtomicU64
+
+pub fn user_note_cpu_syscall() {
+    cpu := smp_current_cpu_idx()
+    if cpu >= 0 && cpu < SMP_MAX_CPUS {
+        unsafe {
+            _ := g_user_cpu_syscalls[cpu].fetch_add(u64(1))
+        }
+    }
+}
+
+pub fn user_cpu_syscalls(cpu int) u64 {
+    if cpu < 0 || cpu >= SMP_MAX_CPUS {
+        << u64(0)
+    }
+    unsafe {
+        << g_user_cpu_syscalls[cpu].load()
+    }
+}
+
 pub fn boot_auto_ui() bool {
     unsafe {
         p := (&os_boot_auto_ui) as *raw u64
@@ -506,17 +570,16 @@ pub fn cpu_local() *raw CpuLocal {
     << cpu_local_for(smp_current_cpu_idx())
 }
 
-pub fn active_user_cpu_local() *raw CpuLocal {
-    cur := cpu_local()
+pub fn active_user_cpu_idx() int {
+    cur := smp_current_cpu_idx()
     unsafe {
-        if (*cur).active_user_pml4 != u64(0) {
+        if (*cpu_local_for(cur)).active_user_pml4 != u64(0) {
             << cur
         }
         $i := 0
         while i < SMP_MAX_CPUS {
-            cand := cpu_local_for(i)
-            if (*cand).active_user_pml4 != u64(0) {
-                << cand
+            if (*cpu_local_for(i)).active_user_pml4 != u64(0) {
+                << i
             }
             i += 1
         }
@@ -524,17 +587,157 @@ pub fn active_user_cpu_local() *raw CpuLocal {
     << cur
 }
 
-pub fn user_init_ap(cpu int) {
+pub fn active_user_cpu_local() *raw CpuLocal {
+    << cpu_local_for(active_user_cpu_idx())
+}
+
+pub fn user_cpu_hw_for(cpu int) *raw UserCpuHw {
+    $idx := cpu
+    if idx < 0 || idx >= SMP_MAX_CPUS {
+        idx = 0
+    }
+    unsafe {
+        << (usize(g_user_cpu_hw_pa) + usize(idx) * usize(sizeof(UserCpuHw))) as *raw UserCpuHw
+    }
+}
+
+pub fn user_tss_for(cpu int) *raw Tss64 {
+    hw := user_cpu_hw_for(cpu)
+    unsafe {
+        << ((hw as usize) + usize(offsetof(UserCpuHw, tss))) as *raw Tss64
+    }
+}
+
+pub fn user_proc_state_for(cpu int) *raw UserProcState {
+    hw := user_cpu_hw_for(cpu)
+    unsafe {
+        if (*hw).active_proc_state != 0 as *raw UserProcState {
+            << (*hw).active_proc_state
+        }
+        << (*hw).default_proc_state
+    }
+}
+
+pub fn user_proc_state() *raw UserProcState {
+    << user_proc_state_for(active_user_cpu_idx())
+}
+
+pub fn user_set_active_proc_state(cpu int, ps *raw UserProcState) {
+    hw := user_cpu_hw_for(cpu)
+    unsafe {
+        if (ps as usize) == usize(0) {
+            (*hw).active_proc_state = (*hw).default_proc_state
+        } else {
+            (*hw).active_proc_state = ps
+        }
+    }
+}
+
+fn user_load_cpu_gdt_tss_msrs(cpu int, set_gs_zero bool) {
     if cpu < 0 || cpu >= SMP_MAX_CPUS {
         <<
     }
     unsafe {
+        hw := user_cpu_hw_for(cpu) as $&UserCpuHw
         cl_ptr := cpu_local_for(cpu)
-        kstack_top := 0x010C0000u64 + u64(USER_KSTACK_BYTES)
+        if hw.kstack_top == u64(0) {
+            if cpu == 0 {
+                hw.kstack_base = 0x010C0000u64
+                hw.kstack_top = 0x010C0000u64 + u64(USER_KSTACK_BYTES)
+            } else {
+                kb := pmm_alloc_contiguous(8)
+                if kb != u64(0) {
+                    hw.kstack_base = kb
+                    hw.kstack_top = kb + u64(USER_KSTACK_BYTES)
+                } else {
+                    hw.kstack_top = 0x010C0000u64 + u64(USER_KSTACK_BYTES)
+                }
+            }
+        }
+        if hw.ist1_top == u64(0) {
+            if cpu == 0 {
+                hw.ist1_base = DF_IST1_STACK_BASE
+                hw.ist1_top = DF_IST1_STACK_BASE + u64(16384)
+            } else {
+                ib := pmm_alloc_contiguous(4)
+                if ib != u64(0) {
+                    hw.ist1_base = ib
+                    hw.ist1_top = ib + u64(16384)
+                } else {
+                    hw.ist1_top = DF_IST1_STACK_BASE + u64(16384)
+                }
+            }
+        }
+
+        hw_ptr := hw as *raw UserCpuHw
+        gdt_ptr := ((hw_ptr as usize) + usize(offsetof(UserCpuHw, gdt))) as *raw u64
+        tss_ptr := ((hw_ptr as usize) + usize(offsetof(UserCpuHw, tss))) as *raw Tss64
+        gdtr := ((hw_ptr as usize) + usize(offsetof(UserCpuHw, gdtr))) as *raw arch.GdtPointer
+        mem.memset(gdt_ptr as *raw u8, u8(0), sizeof([7]u64))
+        mem.memset(tss_ptr as *raw u8, u8(0), sizeof(Tss64))
+        for i in 0:5 {
+            hw.gdt[i] = user_gdt_template[i]
+        }
+        tss_base := tss_ptr as u64
+        tss_limit := u64(sizeof(Tss64) - 1)
+        tss_lo := (tss_limit & u64(0xFFFF)) |
+                  ((tss_base & u64(0xFFFFFF)) << u64(16)) |
+                  (u64(0x89) << u64(40)) |
+                  (((tss_base >> u64(24)) & u64(0xFF)) << u64(56))
+        tss_hi := tss_base >> u64(32)
+        hw.gdt[5] = tss_lo
+        hw.gdt[6] = tss_hi
+
+        (*tss_ptr).rsp0 = hw.kstack_top
+        (*tss_ptr).ist1 = hw.ist1_top
+        (*tss_ptr).iomap_base = u16(sizeof(Tss64))
+
+        *gdtr = arch.GdtPointer{
+            limit: u16(sizeof([7]u64) - 1),
+            base: gdt_ptr as u64
+        }
+        arch.load_gdt(gdtr)
+        arch.load_tr(u16(0x28))
+
         mem.memset(cl_ptr as *raw u8, u8(0), sizeof(CpuLocal))
-        (*cl_ptr).kernel_rsp = kstack_top
+        (*cl_ptr).kernel_rsp = hw.kstack_top
         (*cl_ptr).rng_state = 0x9E3779B97F4A7C15u64 ^ u64(cpu + 1)
+
+        efer := arch.rdmsr(u32(arch.MSR_IA32_EFER))
+        arch.wrmsr(u32(arch.MSR_IA32_EFER), efer | u64(1)) // IA32_EFER.SCE
+
+        star := (u64(0x0013) << u64(48)) | (u64(0x0008) << u64(32))
+        arch.wrmsr(u32(arch.MSR_IA32_STAR), star)
+
+        lstar := ((&syscall_entry_asm) as *raw u8) as u64
+        arch.wrmsr(u32(arch.MSR_IA32_LSTAR), lstar)
+        arch.wrmsr(u32(arch.MSR_IA32_FMASK), u64(0x40600)) // Mask AC, IF, and DF on syscall
+        if set_gs_zero {
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        }
         arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl_ptr as u64)
+        hw.hw_ready = u32(1)
+    }
+}
+
+pub fn user_init_ap(cpu int) {
+    if cpu <= 0 || cpu >= SMP_MAX_CPUS {
+        <<
+    }
+    user_load_cpu_gdt_tss_msrs(cpu, false)
+}
+
+pub fn user_ap_hw_ready(cpu int) bool {
+    if cpu <= 0 || cpu >= SMP_MAX_CPUS {
+        << false
+    }
+    unsafe {
+        hw0 := user_cpu_hw_for(0)
+        hw := user_cpu_hw_for(cpu)
+        << (*hw).hw_ready != u32(0) &&
+           (*hw).kstack_top != u64(0) && (*hw).kstack_top != (*hw0).kstack_top &&
+           (*hw).ist1_top != u64(0) && (*hw).ist1_top != (*hw0).ist1_top &&
+           (*hw).tss.rsp0 != u64(0) && (*hw).tss.rsp0 != (*hw0).tss.rsp0
     }
 }
 
@@ -547,7 +750,7 @@ pub fn user_is_active() bool {
 
 pub fn user_tss_ist1() u64 {
     unsafe {
-        tss_ptr := ($&user_tss) as *raw Tss64
+        tss_ptr := user_tss_for(smp_current_cpu_idx())
         << (*tss_ptr).ist1
     }
 }
@@ -568,60 +771,42 @@ pub fn user_mix_entropy(seed u64) {
 
 pub fn user_init() {
     unsafe {
-        gdt_ptr := ($&user_gdt[0]) as *raw u64
-        tss_ptr := ($&user_tss) as *raw Tss64
-        cl_ptr := cpu_local_for(0)
-        gdtr := ($&user_gdtr) as *raw arch.GdtPointer
-        kstack_top := 0x010C0000u64 + u64(USER_KSTACK_BYTES)
-
-        mem.memset(gdt_ptr as *raw u8, u8(0), sizeof([7]u64))
-        mem.memset(tss_ptr as *raw u8, u8(0), sizeof(Tss64))
+        g_user_cpu_hw_pa = pmm_alloc_frame()
+        if g_user_cpu_hw_pa != u64(0) {
+            mem.memset(g_user_cpu_hw_pa as *raw u8, u8(0), PAGE_SIZE)
+        }
+        g_user_proc_pool_pa = pmm_alloc_contiguous(2 * SMP_MAX_CPUS)
+        if g_user_proc_pool_pa != u64(0) {
+            mem.memset(g_user_proc_pool_pa as *raw u8, u8(0), 2 * SMP_MAX_CPUS * PAGE_SIZE)
+        }
         mem.memset((($&g_cpu_locals[0]) as *raw CpuLocal) as *raw u8, u8(0), sizeof([SMP_MAX_CPUS]CpuLocal))
-
-        for i in 0:5 {
-            user_gdt[i] = user_gdt_template[i]
+        $ci := 0
+        while ci < SMP_MAX_CPUS {
+            g_user_cpu_syscalls[ci].store(u64(0))
+            hw := user_cpu_hw_for(ci)
+            ps := (usize(g_user_proc_pool_pa) + usize(ci * 2 * PAGE_SIZE)) as *raw UserProcState
+            (*hw).default_proc_state = ps
+            (*hw).active_proc_state = ps
+            if ci > 0 && ci < 4 {
+                kb := pmm_alloc_contiguous(8)
+                ib := pmm_alloc_contiguous(4)
+                if kb != u64(0) {
+                    (*hw).kstack_base = kb
+                    (*hw).kstack_top = kb + u64(USER_KSTACK_BYTES)
+                }
+                if ib != u64(0) {
+                    (*hw).ist1_base = ib
+                    (*hw).ist1_top = ib + u64(16384)
+                }
+            }
+            ci += 1
         }
-
-        tss_base := tss_ptr as u64
-        tss_limit := u64(sizeof(Tss64) - 1)
-        tss_lo := (tss_limit & u64(0xFFFF)) |
-                  ((tss_base & u64(0xFFFFFF)) << u64(16)) |
-                  (u64(0x89) << u64(40)) |
-                  (((tss_base >> u64(24)) & u64(0xFF)) << u64(56))
-        tss_hi := tss_base >> u64(32)
-        user_gdt[5] = tss_lo
-        user_gdt[6] = tss_hi
-
-        (*tss_ptr).rsp0 = kstack_top
-        (*tss_ptr).ist1 = DF_IST1_STACK_BASE + u64(16384)
-        (*tss_ptr).iomap_base = u16(sizeof(Tss64))
-
-        *gdtr = arch.GdtPointer{
-            limit: u16(sizeof([7]u64) - 1),
-            base: gdt_ptr as u64
-        }
-        arch.load_gdt(gdtr)
-        arch.load_tr(u16(0x28))
-
+        user_load_cpu_gdt_tss_msrs(0, true)
         idt_set_gate_ist(8, u8(1))
         idt_set_gate_ist(2, u8(1))
-
-        (*cl_ptr).kernel_rsp = kstack_top
-        (*cl_ptr).rng_state = 0x9E3779B97F4A7C15u64
-
-        efer := arch.rdmsr(u32(arch.MSR_IA32_EFER))
-        arch.wrmsr(u32(arch.MSR_IA32_EFER), efer | u64(1)) // IA32_EFER.SCE
-
-        star := (u64(0x0013) << u64(48)) | (u64(0x0008) << u64(32))
-        arch.wrmsr(u32(arch.MSR_IA32_STAR), star)
-
-        lstar := ((&syscall_entry_asm) as *raw u8) as u64
-        arch.wrmsr(u32(arch.MSR_IA32_LSTAR), lstar)
-        arch.wrmsr(u32(arch.MSR_IA32_FMASK), u64(0x40600)) // Mask AC, IF, and DF on syscall
-        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
-        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl_ptr as u64)
     }
     _ := app_cap_ptr()
+    _ := vfs_io_buf_ptr()
     smp_register_ap_init_hook(user_init_ap)
     fb_register_cursor_suppress_hook(user_is_ui_smoke_mode)
     rng_register_entropy_sink(user_mix_entropy)
@@ -772,8 +957,9 @@ pub fn user_arch_note_fb_present() {
 
 pub fn user_arch_on_tcp_handle_open() {
     unsafe {
-        vfd_eof[VFD_TCP] = u8(0)
-        vfd_off[VFD_TCP] = 0
+        ps := user_proc_state() as $&UserProcState
+        ps.vfd_eof[VFD_TCP] = u8(0)
+        ps.vfd_off[VFD_TCP] = 0
     }
 }
 
@@ -885,6 +1071,7 @@ pub fn user_handle_cow_pf(cr2 u64, err u64) bool {
         << false
     }
     unsafe {
+        _g := g_vmar_lock.acquire()
         cl := cpu_local()
         pml4 := (*cl).active_user_pml4
         if pml4 == u64(0) {

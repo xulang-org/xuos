@@ -476,6 +476,7 @@ def main() -> int:
                 "barriertest",
                 "kwxtest",
                 "smpschedtest",
+                "smpusertest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -751,6 +752,17 @@ def main() -> int:
             out_smpsched = sess.send_cmd("smpschedtest")
             must_parse_kv(out_smpsched, "SMP-SCHED", "smpschedtest", min_ints={"cpus": 2}, eq_ints={"tasks": 4})
             must_pass(out_smpsched, "SMP-SCHED", "smpschedtest")
+
+            out_smpuser = sess.send_cmd("smpusertest")
+            must_parse_kv(
+                out_smpuser,
+                "SMP-USER",
+                "smpusertest",
+                eq={"ap_hw": "OK", "cr3_iso": "OK", "workers": "4/4"},
+                eq_ints={"leak": 0},
+                min_ints={"bsp_preempts": 1, "ap_preempts": 1, "bsp_syscalls": 20, "ap_syscalls": 20},
+            )
+            must_pass(out_smpuser, "SMP-USER", "smpusertest")
 
             out_msix = sess.send_cmd("msixtest")
             must_parse_hex(out_msix, r"\[MSIX\] vec=0x([0-9a-fA-F]+)", "msixtest", eq_val=0x50)
