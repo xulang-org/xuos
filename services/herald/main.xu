@@ -4,6 +4,9 @@
 #xuos/sysd
 #xuos/compositor
 #xuos/xunp
+#xuos/pkg
+
+static $g_pkg_stage_buf [65536]u8
 
 fn herald_spawn_daemon_cmd(bundle &string, boot_cmd &string, out_proc $&int, out_boot $&int, out_pid $&u32) bool {
     *out_proc = 0
@@ -502,6 +505,223 @@ fn herald_run_live_compositor() int {
     << 22
 }
 
+fn herald_pkg_rpc(op u8, seq u32, arg0 u64, arg1 u64, desc_name &string, out_status $&u8, out_arg0 $&u64, out_arg1 $&u64) bool {
+    *out_status = u8(255)
+    *out_arg0 = u64(0)
+    *out_arg1 = u64(0)
+    svc := pkg.PKG_SVC_NAME
+    ch := pkg.rt_svc_connect(&svc, seq)
+    if ch <= 0 { << false }
+    $req := pkg.pkg_msg_init(op, u8(0), seq, arg0, arg1)
+    if desc_name.len > 0 {
+        pkg.pkg_msg_set_name($&req, desc_name)
+    }
+    $tx_raw := [64]u8{}
+    $rx_raw := [64]u8{}
+    $ok := false
+    unsafe {
+        tptr := (($&tx_raw[0]) as *raw u8) as u64
+        rptr := (($&rx_raw[0]) as *raw u8) as u64
+        _ := pkg.pkg_encode_msg(&req, tptr)
+        if pkg.rt_chan_send_bytes(ch, int(seq), tptr, 64, 0) == 0 {
+            $t := 0
+            while t < 300 {
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                crc := pkg.rt_chan_recv_bytes(ch, $&rtag, $&rcap, rptr, 64, $&rlen)
+                if crc == 0 {
+                    if rcap > 0 { _ := pkg.rt_handle_close(rcap) }
+                    $rep := pkg.pkg_msg_init(u8(0), u8(0), u32(0), u64(0), u64(0))
+                    if pkg.pkg_decode_msg(rptr, rlen, $&rep) && rep.seq == seq {
+                        *out_status = rep.status
+                        *out_arg0 = rep.arg0
+                        *out_arg1 = rep.arg1
+                        ok = true
+                    }
+                    <-
+                }
+                if crc != sys.KERR_WOULD_BLOCK { <- }
+                pkg.rt_sleep_tick()
+                t += 1
+            }
+        }
+    }
+    _ := pkg.rt_handle_close(ch)
+    << ok
+}
+
+fn herald_run_live_pkg() int {
+    pkgd_bundle := "/apps/XuPkgD.xapp"
+    pkg_svc := pkg.PKG_SVC_NAME
+    demo_bundle := "/apps/XuPkgDemo.xapp"
+    $pkgd_ph := 0
+    $pkgd_bh := 0
+    $pkgd_pid := u32(0)
+    if !herald_spawn_daemon(&pkgd_bundle, $&pkgd_ph, $&pkgd_bh, $&pkgd_pid) {
+        << 31
+    }
+    pkgd_ready := herald_wait_service_pid(&pkg_svc, pkgd_pid, 600)
+
+    $st := u8(0)
+    $a0 := u64(0)
+    $a1 := u64(0)
+    empty_s := ""
+    ping_ok := pkgd_ready && herald_pkg_rpc(pkg.PKG_OP_PING, u32(1), u64(0), u64(0), &empty_s, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK && a0 == u64(pkgd_pid)
+
+    // Load native .xex reference payload & compute real SHA-256 + keyed signature
+    $src_bin := "/apps/XuNative.xapp/bin/main-x64.xex"
+    $bin_entry := "bin/main-x64.xex"
+    $vh_src := pkg.rt_vnode_open(&src_bin, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+    if vh_src <= 0 {
+        src_bin = "/apps/XuNative.xapp/bin/main-arm64.xex"
+        bin_entry = "bin/main-arm64.xex"
+        vh_src = pkg.rt_vnode_open(&src_bin, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+    }
+    $src_sz := 0
+    $src_sha := ""
+    $src_sig := ""
+    if vh_src > 0 {
+        $f_sz := u64(0)
+        $f_mode := u32(0)
+        $f_ino := u64(0)
+        if pkg.rt_vnode_stat(vh_src, $&f_sz, $&f_mode, $&f_ino) && f_sz >= u64(128) && f_sz <= u64(65536) {
+            unsafe {
+                src_sz = pkg.rt_vnode_read_bytes(vh_src, u64(0), (($&g_pkg_stage_buf[0]) as *raw u8) as u64, int(f_sz))
+                if src_sz == int(f_sz) {
+                    bptr := (($&g_pkg_stage_buf[0]) as *raw u8) as u64
+                    src_sha = pkg.pkg_sha256_hex(bptr, src_sz)
+                    id_demo := "org.xulang.pkgdemo"
+                    ver_demo := "0.1.0"
+                    src_sig = pkg.pkg_compute_bundle_sig_hex(&id_demo, &ver_demo, &bin_entry, &src_sha)
+                }
+            }
+        }
+        _ := pkg.rt_handle_close(vh_src)
+    }
+
+    bad_path := "/tmp/pkg_bad.xun"
+    good_path := "/tmp/pkg_demo.xun"
+    bad_name := "pkg_bad.xun"
+    good_name := "pkg_demo.xun"
+
+    $tamper_ok := false
+    $install_ok := false
+    $verify_ok := false
+    if ping_ok && src_sha.len == 64 && src_sig.len == 64 {
+        bad_sig := "0000000000000000000000000000000000000000000000000000000000000000"
+        bad_doc := "id=org.xulang.pkgdemo\nbundle=XuPkgDemo.xapp\nversion=0.1.0\nentry=" + bin_entry + "\nsrc_bin=" + src_bin + "\nsha256=" + src_sha + "\nsig=" + bad_sig + "\n"
+        good_doc := "id=org.xulang.pkgdemo\nbundle=XuPkgDemo.xapp\nversion=0.1.0\nentry=" + bin_entry + "\nsrc_bin=" + src_bin + "\nsha256=" + src_sha + "\nsig=" + src_sig + "\n"
+        _ := pkg.rt_vnode_write_text(&bad_path, &bad_doc)
+        _ := pkg.rt_vnode_write_text(&good_path, &good_doc)
+        _ := pkg.rt_vfs_sync()
+
+        if herald_pkg_rpc(pkg.PKG_OP_INSTALL, u32(2), u64(0), u64(0), &bad_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_BAD_SIG {
+            tamper_ok = true
+        }
+        if herald_pkg_rpc(pkg.PKG_OP_INSTALL, u32(3), u64(0), u64(0), &good_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK && a0 == u64(src_sz) {
+            install_ok = true
+        }
+        if install_ok && herald_pkg_rpc(pkg.PKG_OP_VERIFY, u32(4), u64(0), u64(0), &good_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK {
+            verify_ok = true
+        }
+    }
+
+    // Exercise App-Data VFS isolation & persistence across separate PIDs
+    $appdata_ok := false
+    if install_ok && verify_ok {
+        cmd_w := "PKG-APP:W"
+        $phw := 0
+        $bhw := 0
+        $pidw := u32(0)
+        $w_ok := false
+        if herald_spawn_daemon_cmd(&demo_bundle, &cmd_w, $&phw, $&bhw, $&pidw) {
+            rep_w := herald_wait_boot_reply(bhw, 400)
+            $ecw := i64(-1)
+            _ := sysd.rt_proc_wait(phw, $&ecw, u64(400))
+            _ := sysd.rt_handle_close(phw)
+            _ := sysd.rt_handle_close(bhw)
+            w_ok = ecw == i64(0) && rep_w == "OK:W"
+        }
+
+        cmd_r := "PKG-APP:R"
+        $phr := 0
+        $bhr := 0
+        $pidr := u32(0)
+        $r_ok := false
+        if w_ok && herald_spawn_daemon_cmd(&demo_bundle, &cmd_r, $&phr, $&bhr, $&pidr) {
+            rep_r := herald_wait_boot_reply(bhr, 400)
+            $ecr := i64(-1)
+            _ := sysd.rt_proc_wait(phr, $&ecr, u64(400))
+            _ := sysd.rt_handle_close(phr)
+            _ := sysd.rt_handle_close(bhr)
+            r_ok = ecr == i64(0) && rep_r == "OK:R"
+        }
+        appdata_ok = w_ok && r_ok
+    }
+
+    // Trigger real hardware fault (#PF on x64 / Data Abort on ARM64) & archive via XuPkgD
+    $crash_ok := false
+    $dump_cap_deny := false
+    $crash_vec := u64(0)
+    $crash_addr := u64(0)
+    if appdata_ok {
+        cmd_c := "PKG-CRASH"
+        $phc := 0
+        $bhc := 0
+        $pidc := u32(0)
+        $faulted := false
+        if herald_spawn_daemon_cmd(&demo_bundle, &cmd_c, $&phc, $&bhc, $&pidc) {
+            $ecc := i64(0)
+            wrc_c := sysd.rt_proc_wait(phc, $&ecc, u64(400))
+            _ := sysd.rt_handle_close(phc)
+            _ := sysd.rt_handle_close(bhc)
+            _ := pidc
+            faulted = wrc_c == 0 && ecc != i64(0)
+        }
+        if faulted && herald_pkg_rpc(pkg.PKG_OP_RECORD_CRASH, u32(5), u64(0), u64(0), &empty_s, $&st, $&crash_vec, $&crash_addr) {
+            crash_ok = st == pkg.PKG_STATUS_OK && crash_vec != u64(0) && crash_addr == u64(0xDEAD)
+        }
+        // Herald lacks xuos.sys.crash -> reading /var/crash/pkgd-last.crash must be denied
+        crash_file := "/var/crash/pkgd-last.crash"
+        vh_deny := pkg.rt_vnode_open(&crash_file, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+        dump_cap_deny = vh_deny == sys.KERR_ACCESS_DENIED
+        if vh_deny > 0 { _ := pkg.rt_handle_close(vh_deny) }
+    }
+
+    $remove_ok := false
+    if install_ok {
+        if herald_pkg_rpc(pkg.PKG_OP_REMOVE, u32(6), u64(0), u64(0), &good_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK {
+            remove_ok = true
+        }
+    }
+
+    _ := herald_pkg_rpc(pkg.PKG_OP_SHUTDOWN, u32(7), u64(0), u64(0), &empty_s, $&st, $&a0, $&a1)
+    $ec_p := i64(-1)
+    if sysd.rt_proc_wait(pkgd_ph, $&ec_p, u64(400)) != 0 {
+        _ := sysd.rt_proc_kill(pkgd_ph, i64(-9))
+        _ := sysd.rt_proc_wait(pkgd_ph, $&ec_p, u64(200))
+    }
+    _ := sysd.rt_handle_close(pkgd_ph)
+    _ := sysd.rt_handle_close(pkgd_bh)
+    _ := pkg.rt_vnode_unlink(&bad_path)
+    _ := pkg.rt_vnode_unlink(&good_path)
+    _ := pkg.rt_vfs_sync()
+
+    all_ok := ping_ok && tamper_ok && install_ok && verify_ok && appdata_ok && crash_ok && dump_cap_deny && remove_ok && ec_p == i64(0)
+    $rc := 32
+    if all_ok { rc = 0 }
+    println("[PKG-LIVE] install=" + sysd.flag_str(install_ok && verify_ok, "ok", "fail") +
+            " tamper_reject=" + sysd.flag_str(tamper_ok, "ok", "fail") +
+            " appdata_persist=" + sysd.flag_str(appdata_ok, "ok", "fail") +
+            " crash_vec=" + str(int(crash_vec)) +
+            " crash_addr=" + str(int(crash_addr)) +
+            " dump_cap_deny=" + sysd.flag_str(dump_cap_deny, "ok", "fail") +
+            " remove=" + sysd.flag_str(remove_ok, "ok", "fail") +
+            " rc=" + str(rc))
+    << rc
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := sysd.rt_bootstrap_recv($&btag)
@@ -510,6 +730,9 @@ fn main() int {
     }
     if bmsg == "COMP" {
         << herald_run_live_compositor()
+    }
+    if bmsg == "PKG" {
+        << herald_run_live_pkg()
     }
     raw := sysd.rt_profile_telemetry()
     tel := sysd.parse_sys_telemetry(&raw)

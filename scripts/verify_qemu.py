@@ -244,6 +244,7 @@ def main() -> int:
     xupowerd_xex = os.path.join(build_dir, "xupowerd.xex")
     xuportald_xex = os.path.join(build_dir, "xuportald.xex")
     xuxunpd_xex = os.path.join(build_dir, "xuxunpd.xex")
+    xupkgd_xex = os.path.join(build_dir, "xupkgd.xex")
     xumobile_xex = os.path.join(build_dir, "xumobile.xex")
     xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
@@ -263,6 +264,7 @@ def main() -> int:
     xupowerd_manifest = os.path.join(root_dir, "services", "powerd", "manifest.xun")
     xuportald_manifest = os.path.join(root_dir, "services", "portald", "manifest.xun")
     xuxunpd_manifest = os.path.join(root_dir, "services", "xunpd", "manifest.xun")
+    xupkgd_manifest = os.path.join(root_dir, "services", "pkgd", "manifest.xun")
     xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
     xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
@@ -303,6 +305,7 @@ def main() -> int:
         xupowerd_xex,
         xuportald_xex,
         xuxunpd_xex,
+        xupkgd_xex,
         xumobile_xex,
         xuembedded_xex,
         xunative_manifest,
@@ -320,6 +323,7 @@ def main() -> int:
         xupowerd_manifest,
         xuportald_manifest,
         xuxunpd_manifest,
+        xupkgd_manifest,
         xumobile_manifest,
         xuembedded_manifest,
         linux_app,
@@ -387,6 +391,8 @@ def main() -> int:
             f"/apps/XuPortalD.xapp/bin/main-x64.xex={xuportald_xex}",
             f"/apps/XuXunpD.xapp/manifest.xun={xuxunpd_manifest}",
             f"/apps/XuXunpD.xapp/bin/main-x64.xex={xuxunpd_xex}",
+            f"/apps/XuPkgD.xapp/manifest.xun={xupkgd_manifest}",
+            f"/apps/XuPkgD.xapp/bin/main-x64.xex={xupkgd_xex}",
             f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
             f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
             f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
@@ -472,6 +478,7 @@ def main() -> int:
                 "multidrvtest",
                 "svcbustest",
                 "comptest",
+                "pkgtest",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -1187,6 +1194,46 @@ def main() -> int:
                 min_ints={"presents": 4},
             )
             must_pass(out_comp, "COMPTEST", "comptest")
+
+            out_pkg = sess.send_cmd("pkgtest")
+            must_parse_kv(
+                out_pkg,
+                "PKGD",
+                "pkgtest:smoke",
+                eq={
+                    "id": "org.xulang.pkgd",
+                    "sha256": "ok",
+                    "sig": "ok",
+                    "vfs_cap": "ok",
+                    "crash_cap": "ok",
+                },
+            )
+            must_parse_kv(
+                out_pkg,
+                "PKG-LIVE",
+                "pkgtest:live",
+                eq={
+                    "install": "ok",
+                    "tamper_reject": "ok",
+                    "appdata_persist": "ok",
+                    "dump_cap_deny": "ok",
+                    "remove": "ok",
+                },
+                eq_ints={"crash_vec": 14, "crash_addr": 0xDEAD, "rc": 0},
+            )
+            must_parse_kv(
+                out_pkg,
+                "PKGTEST",
+                "pkgtest",
+                eq={
+                    "ktest": "OK",
+                    "smoke": "OK",
+                    "live": "OK",
+                },
+                eq_ints={"leak": 0, "rc": 0},
+                min_ints={"syscalls": 20},
+            )
+            must_pass(out_pkg, "PKGTEST", "pkgtest")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})

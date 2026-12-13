@@ -51,7 +51,7 @@ KERNEL_SHELL_STUB_SRCS := shell/diag_stub.xu
 SURFACE_PKG_SRCS   := surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
 DRIVER_CORE_PKG_SRCS := drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/iommu_msix.xu drivers/z_sim_hooks_off.xu
 DRIVER_SIM_PKG_SRCS  := drivers/dma_fence.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu drivers/z_sim_arena_x64.xu drivers/z_sim_arena_static.xu drivers/z_sim_hooks_on.xu
-XKERNEL_CORE_PKG_SRCS := xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/service.xu xkernel/fence.xu xkernel/display.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/surface_policy.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/vnode.xu xkernel/z_pool_storage.xu xkernel/z_pool_storage_static.xu xkernel/z_pool_storage_x64.xu xkernel/z_pool_storage_arm64.xu
+XKERNEL_CORE_PKG_SRCS := xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/service.xu xkernel/fence.xu xkernel/display.xu xkernel/crash.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/surface_policy.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/vnode.xu xkernel/z_pool_storage.xu xkernel/z_pool_storage_static.xu xkernel/z_pool_storage_x64.xu xkernel/z_pool_storage_arm64.xu
 XKERNEL_DIAG_PKG_SRCS := xkernel/selftest.xu xkernel/z_selftest_subsys.xu
 KERNEL_CORE_PKG_SRCS := kmeta/mod.xu $(DRIVER_CORE_PKG_SRCS) $(XKERNEL_CORE_PKG_SRCS)
 KERNEL_PKG_SRCS      := $(KERNEL_CORE_PKG_SRCS) $(DRIVER_SIM_PKG_SRCS) $(XKERNEL_DIAG_PKG_SRCS) $(SURFACE_PKG_SRCS)
@@ -66,12 +66,14 @@ SYSD_PKG_SRCS := $(wildcard sysd/*.xu)
 XDF_PKG_SRCS := $(wildcard xdf/*.xu)
 COMPOSITOR_PKG_SRCS := $(wildcard compositor/*.xu)
 XUNP_PKG_SRCS := $(wildcard xunp/*.xu)
+PKG_PKG_SRCS := $(wildcard pkg/*.xu)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 DISPLAYD_SRCS := services/displayd/main.xu services/displayd/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
-HERALD_SRCS := services/herald/main.xu services/herald/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS) $(COMPOSITOR_PKG_SRCS) $(XUNP_PKG_SRCS)
+HERALD_SRCS := services/herald/main.xu services/herald/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS) $(COMPOSITOR_PKG_SRCS) $(XUNP_PKG_SRCS) $(PKG_PKG_SRCS)
 LIFECYCLED_SRCS := services/lifecycled/main.xu services/lifecycled/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS)
 POWERD_SRCS := services/powerd/main.xu services/powerd/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS)
 PORTALD_SRCS := services/portald/main.xu services/portald/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS)
+PKGD_SRCS := services/pkgd/main.xu services/pkgd/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS) $(PKG_PKG_SRCS)
 XUNPD_SRCS := services/xunpd/main.xu services/xunpd/xu.xun $(SYS_PKG_SRCS) $(XUNP_PKG_SRCS)
 MOBILE_SHELL_SRCS := shells/mobile/main.xu shells/mobile/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 EMBEDDED_HMI_SRCS := shells/embedded/main.xu shells/embedded/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
@@ -280,6 +282,9 @@ build/xuportald.xex: $(PORTALD_SRCS) $(wildcard $(XU)) | build
 build/xuxunpd.xex: $(XUNPD_SRCS) $(wildcard $(XU)) | build
 	$(XU) build --target=xuos-x64 services/xunpd -o build/xuxunpd.xex
 
+build/xupkgd.xex: $(PKGD_SRCS) $(wildcard $(XU)) | build
+	$(XU) build --target=xuos-x64 services/pkgd -o build/xupkgd.xex
+
 build/boot.o: arch/x86_64/boot.S | build
 	$(CROSS_AS) --64 arch/x86_64/boot.S -o build/boot.o
 
@@ -298,7 +303,7 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/virtio_drvhost.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex build/xudisplayd.xex build/xuherald.xex build/xulifecycled.xex build/xupowerd.xex build/xuportald.xex build/xuxunpd.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/virtio_drvhost.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex build/xudisplayd.xex build/xuherald.xex build/xulifecycled.xex build/xupowerd.xex build/xuportald.xex build/xuxunpd.xex build/xupkgd.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -341,6 +346,8 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuPortalD.xapp/bin/main-x64.xex=build/xuportald.xex \
 		/apps/XuXunpD.xapp/manifest.xun=services/xunpd/manifest.xun \
 		/apps/XuXunpD.xapp/bin/main-x64.xex=build/xuxunpd.xex \
+		/apps/XuPkgD.xapp/manifest.xun=services/pkgd/manifest.xun \
+		/apps/XuPkgD.xapp/bin/main-x64.xex=build/xupkgd.xex \
 		/apps/XuMobile.xapp/manifest.xun=shells/mobile/manifest.xun \
 		/apps/XuMobile.xapp/bin/main-x64.xex=build/xumobile.xex \
 		/apps/XuEmbedded.xapp/manifest.xun=shells/embedded/manifest.xun \
@@ -396,7 +403,10 @@ endif
 	$(XU) check --target=xuos-x64 services/portald
 	$(XU) check --lib xunp/protocol.xu xunp/frontend.xu xunp/transport_host.xu
 	$(XU) check --lib --target=xuos-x64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
+	$(XU) check --lib pkg/crypto.xu pkg/protocol.xu pkg/runtime_host.xu
+	$(XU) check --lib --target=xuos-x64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
 	$(XU) check --target=xuos-x64 services/xunpd
+	$(XU) check --target=xuos-x64 services/pkgd
 	$(XU) check --target=xuos-x64 shells/mobile
 	$(XU) check --target=xuos-x64 shells/embedded
 	$(XU) check --target=x64-none --cfg=release $(KERNEL_RELEASE_SRCS)
@@ -662,6 +672,9 @@ build/arm64/xuportald_arm64.xex: $(PORTALD_SRCS) $(wildcard $(XU)) | build/arm64
 build/arm64/xuxunpd_arm64.xex: $(XUNPD_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 services/xunpd -o $@
 
+build/arm64/xupkgd_arm64.xex: $(PKGD_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 services/pkgd -o $@
+
 build/arm64/xumobile_arm64.xex: $(MOBILE_SHELL_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 shells/mobile -o $@
 
@@ -679,9 +692,9 @@ build/arm64/windows_arm64_app.exe: userprog/guest_cli.xu $(wildcard $(XU)) | bui
 
 ARM64_GUEST_BINS := build/arm64/linux_arm64_app build/arm64/macos_arm64_app build/arm64/windows_arm64_app.exe
 
-ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex build/arm64/xudisplayd_arm64.xex build/arm64/xuherald_arm64.xex build/arm64/xulifecycled_arm64.xex build/arm64/xupowerd_arm64.xex build/arm64/xuportald_arm64.xex build/arm64/xuxunpd_arm64.xex build/arm64/xumobile_arm64.xex build/arm64/xuembedded_arm64.xex
+ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex build/arm64/xudisplayd_arm64.xex build/arm64/xuherald_arm64.xex build/arm64/xulifecycled_arm64.xex build/arm64/xupowerd_arm64.xex build/arm64/xuportald_arm64.xex build/arm64/xuxunpd_arm64.xex build/arm64/xupkgd_arm64.xex build/arm64/xumobile_arm64.xex build/arm64/xuembedded_arm64.xex
 
-build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_drvhost_arm64.elf apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_drvhost_arm64.elf apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
 	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
 		/bin/virtio_drvhost_arm64.elf=build/arm64/virtio_drvhost_arm64.elf \
 		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
@@ -719,6 +732,8 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_d
 		/apps/XuPortalD.xapp/bin/main-arm64.xex=build/arm64/xuportald_arm64.xex \
 		/apps/XuXunpD.xapp/manifest.xun=services/xunpd/manifest.xun \
 		/apps/XuXunpD.xapp/bin/main-arm64.xex=build/arm64/xuxunpd_arm64.xex \
+		/apps/XuPkgD.xapp/manifest.xun=services/pkgd/manifest.xun \
+		/apps/XuPkgD.xapp/bin/main-arm64.xex=build/arm64/xupkgd_arm64.xex \
 		/apps/XuMobile.xapp/manifest.xun=shells/mobile/manifest.xun \
 		/apps/XuMobile.xapp/bin/main-arm64.xex=build/arm64/xumobile_arm64.xex \
 		/apps/XuEmbedded.xapp/manifest.xun=shells/embedded/manifest.xun \
@@ -786,7 +801,9 @@ endif
 	$(XU) check --target=xuos-arm64 services/powerd
 	$(XU) check --target=xuos-arm64 services/portald
 	$(XU) check --lib --target=xuos-arm64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
+	$(XU) check --lib --target=xuos-arm64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
 	$(XU) check --target=xuos-arm64 services/xunpd
+	$(XU) check --target=xuos-arm64 services/pkgd
 	$(XU) check --target=xuos-arm64 shells/mobile
 	$(XU) check --target=xuos-arm64 shells/embedded
 

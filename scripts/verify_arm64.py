@@ -46,6 +46,7 @@ XEX_FILES = [
     BUILD_ARM64 / "xuhallmark_arm64.xex",
     BUILD_ARM64 / "xudisplayd_arm64.xex",
     BUILD_ARM64 / "xuxunpd_arm64.xex",
+    BUILD_ARM64 / "xupkgd_arm64.xex",
     BUILD_ARM64 / "xumobile_arm64.xex",
     BUILD_ARM64 / "xuembedded_arm64.xex",
 ]
@@ -643,9 +644,10 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         must_parse_kv(out, "LIFECYCLED", "arm64_lifecycled", eq={"ABI": "xuos", "profile": "desktop", "mode": "advisory", "pinned_safe": "OK", "audio_kept": "OK", "emb_static": "OK"}, eq_ints={"frozen": 0, "evicted": 0}, min_ints={"xapps": 10, "free_kib": 1})
         must_parse_kv(out, "POWERD", "arm64_powerd", eq={"ABI": "xuos", "profile": "desktop", "cap_power": "OK", "wl_block": "OK", "sleep": "s3", "emb_sleep": "wfi_retention"}, eq_ints={"opp_nom": 3200, "opp_therm": 1800})
         must_parse_kv(out, "PORTALD", "arm64_portald", eq={"ABI": "xuos", "profile": "desktop", "grant": "session", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
+        must_parse_kv(out, "PKGD", "arm64_pkgd", eq={"id": "org.xulang.pkgd", "sha256": "ok", "sig": "ok", "vfs_cap": "ok", "crash_cap": "ok"})
         m_sysd = must_match_regex(out, r"XUOS-ARM64\s+SYSD\s+\((\d+)/(\d+)\):\s+PASS", "arm64_sysd")
-        if (int(m_sysd.group(1)), int(m_sysd.group(2))) != (4, 4):
-            raise AssertionError(f"[arm64_sysd] Expected 4/4 system daemons, got {m_sysd.groups()}")
+        if (int(m_sysd.group(1)), int(m_sysd.group(2))) != (5, 5):
+            raise AssertionError(f"[arm64_sysd] Expected 5/5 system daemons, got {m_sysd.groups()}")
 
         drvhost_rows = {}
         for mh in re.finditer(r"(?m)^\[A64-DRVHOST\]\s+([^\r\n]+)\r?$", out):

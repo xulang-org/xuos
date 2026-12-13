@@ -388,3 +388,20 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
    - `services/displayd/main.xu`（`"SERVE"` 模式）持有 Display Master，注册 `org.xulang.displayd`，通过 `WaitSet` 多路复用最多 8 个客户端连接，强制对客户端提交的 `OBJ_VMO` 执行“禁止 RW 映射 + 只读 RO zero-copy 映射”，按 `z` 序执行 `fb_blit_vmo_rect` 并 `display_commit_direct` 刷新物理后备帧缓冲，再签发只读 `release_fence`。
    - `shells/embedded/main.xu` 运行 `COMP-CLI:1`（Cobalt -> Emerald，`Z=1`）、`COMP-CLI:2`（Crimson，`Z=5`，与 Client 1 重叠）以及刻意持未触发 fence 退出的 `COMP-CRASH`（验证崩溃自动 abort 与表面回收）。
    - 内核诊断命令 `comptest`（`comp_self_test()` + `XuHerald.xapp "COMP"`）验证三平台内核心自检（含 ARM64 `<< 31` 与 Embedded `<< 38`）、直接读取 `display.fb_back_addr()` 验证真实硬件像素 Z-order 叠加（重叠区精确为 `0xFFE11D48`，未 commit 的崩溃客户端像素未写入）及零 PMM / 内核对象泄漏。
+
+
+## 25. P11.3 持久化存储、签名包管理（`XuPkgD`）与真实硬件异常 Crash Dump 闭环
+
+1. **按 AppID 隔离的持久化 VFS 与特权挂载作用域（`xkernel/xapp.xu`, `xkernel/vfs.xu`, `xucore/xucore_vfs.xu`）**：
+   - 新增细粒度能力位：`XAPP_CAP_APP_DATA (1024 / "xuos.vfs.appdata")`、`XAPP_CAP_PKG_ADMIN (2048 / "xuos.pkg.admin")` 与 `XAPP_CAP_CRASH_ADMIN (4096 / "xuos.sys.crash")`。
+   - 新增基于 XuFS v3 的三个受控挂载作用域：`VFS_MNT_APP_SCOPE`（`/data/apps`）、`VFS_MNT_CRASH_SCOPE`（`/var/crash`）与 `VFS_MNT_PKG_SCOPE`（`/apps`），并将 `xucore_xufs_write` 最大写入偏移上限提升至 1 MiB (`u64(1048576)`)。
+   - `vfs_check_path_access` 强制实施最小权限与路径隔离：持有 `xuos.vfs.appdata` 的沙箱应用仅可读写 `/data/apps/<own_app_id>/...` 并跨应用拒绝读写与删除；`/apps` 仅允许 `xuos.pkg.admin` 写入/删除（普通应用 `xuos.vfs.ro` 只读，且 `xuos.vfs.rw:/tmp` 无法越权写入 `/apps`、`/data/apps` 或 `/var/crash`）；`/var/crash` 读写与 `XU_SYS_CRASH_READ` 系统调用仅对 `xuos.sys.crash` 开放。
+2. **跨架构硬件异常 Crash Telemetry 环形缓冲区（`xkernel/crash.xu`, `XU_SYS_CRASH_READ 0x030000C8`, `XU_SYS_VNODE_UNLINK 0x030000B4`）**：
+   - 在 `@xuos/xkernel` 建立 8 槽位自旋锁保护 `XuCrashRecord` (128 B `@repr("C")`) 环形缓冲区，自动捕获 x86_64（`#PF/#GP/#UD`，`proc/sched.xu` 与 `proc/user_loader.xu`）及 ARM64（EL0 Data/Instruction Abort，`arch/arm64/proc/proc_arm64.xu`）异常现场（PID、架构、异常向量、RIP/ELR、CR2/FAR、错误码、退出码、系统调用计数与可信 `app_id`）。
+   - 三平台内核自检（x64、ARM64 `<< 32`、Embedded `<< 39`）通过 `xkernel.pkg_and_crash_self_test()` 统一回归，内核 `.bss` 增量仅约 1 KiB。
+3. **纯 Xu `#xuos/pkg` 库与最小特权包守护进程 `XuPkgD.xapp`**：
+   - 新增平台无关包库 `@xuos/pkg`（`pkg/{crypto,protocol,runtime_xuos,runtime_host}.xu`），提供纯 Xu FIPS 180-4 SHA-256、Castagnoli CRC-32C、`.xex` 头部校验、键控包签名（`SHA256("XUOS-PKG-TRUST-V1:" + ...)`）、64 B `PkgRpcMsg`（`PKG_MAGIC = 0x58504B47`）以及含校验和的 Crash 报告格式化器；`scripts/check_layering.py` 强制内核零引用 `#xuos/pkg` 且各守护进程零交叉。
+   - `/apps/XuPkgD.xapp` 严格遵循最小特权原则（仅声明 `xuos.vfs.ro`、`xuos.pkg.admin`、`xuos.sys.crash`、`xuos.sys.service`，刻意不授予 `xuos.vfs.rw:/tmp` 与 `xuos.vfs.appdata`），提供独立烟雾自检（`[PKGD]`）及 `"SERVE"` 守护模式下的 `INSTALL / VERIFY / RECORD_CRASH / REMOVE / QUERY / SHUTDOWN` RPC 闭环。
+4. **端到端多 PID 实时验证（`pkgtest`）**：
+   - `XuHerald.xapp` `"PKG"` 模式调度 `XuPkgD.xapp` 完成：篡改签名包拒收、真实签名包 `/apps/XuPkgDemo.xapp` 安装与重读校验、跨 PID `/data/apps/org.xulang.pkgdemo` 持久化读写与跨应用越权拦截、故意触发真实 `#PF` (`0xDEAD`) 异常后由 `XuPkgD` 采集写入 `/var/crash/pkgd-last.crash`（验证无 `xuos.sys.crash` 权限的 `XuHerald` 读取被拒 `-4`）、干净卸载与零文件/帧泄漏回收。
+
