@@ -19,51 +19,8 @@ LAYERS = {
     "main": 7,
 }
 
-# Tracked P4 debt: `proc -> bridge` direct references to be retired when
-# personality syscalls/loaders register via syscall tables/traits in P4.
-ALLOWED_PROC_TO_BRIDGE = {
-    ("proc/exec_vfs.xu", "nt_env_ensure_init"),
-    ("proc/user_core.xu", "COMMPAGE_SIZE"),
-    ("proc/user_core.xu", "COMMPAGE_VA"),
-    ("proc/user_core.xu", "USER_PE_BASE"),
-    ("proc/user_core.xu", "USER_PE_LIMIT"),
-    ("proc/user_loader.xu", "COMMPAGE_VA"),
-    ("proc/user_loader.xu", "commpage_boot_sec"),
-    ("proc/user_loader.xu", "commpage_boot_tsc"),
-    ("proc/user_loader.xu", "commpage_refresh_timebase"),
-    ("proc/user_loader.xu", "commpage_tsc_khz"),
-    ("proc/user_loader.xu", "load_pe_binary"),
-    ("proc/user_syscall.xu", "MACH_TRAP_CLASS"),
-    ("proc/user_syscall.xu", "MACH_TRAP_MASK"),
-    ("proc/user_syscall.xu", "WINDRV_SYS_CLASS"),
-    ("proc/user_syscall.xu", "WINDRV_SYS_MASK"),
-    ("proc/user_syscall.xu", "WIN_SYS_CLASS"),
-    ("proc/user_syscall.xu", "WIN_SYS_MASK"),
-    ("proc/user_syscall.xu", "cs_syscall_csops"),
-    ("proc/user_syscall.xu", "mach_trap_dispatch"),
-    ("proc/user_syscall.xu", "sandbox_mac_syscall"),
-    ("proc/user_syscall.xu", "sandbox_reset_process"),
-    ("proc/user_syscall.xu", "win_syscall_dispatch"),
-    ("proc/user_syscall.xu", "windrv_syscall_dispatch"),
-    ("proc/user_vfs_mm.xu", "Kevent64"),
-    ("proc/user_vfs_mm.xu", "apfs_self_test"),
-    ("proc/user_vfs_mm.xu", "codesign_self_test"),
-    ("proc/user_vfs_mm.xu", "commpage_sysctl_query"),
-    ("proc/user_vfs_mm.xu", "darwin_notify_self_test"),
-    ("proc/user_vfs_mm.xu", "gcd_self_test"),
-    ("proc/user_vfs_mm.xu", "iokit_format_proc"),
-    ("proc/user_vfs_mm.xu", "kqueue_alloc_slot"),
-    ("proc/user_vfs_mm.xu", "kqueue_apply_change_kernel"),
-    ("proc/user_vfs_mm.xu", "kqueue_close_slot"),
-    ("proc/user_vfs_mm.xu", "kqueue_poll_events_kernel"),
-    ("proc/user_vfs_mm.xu", "launchd_self_test"),
-    ("proc/user_vfs_mm.xu", "mach_cleanup_user_ports"),
-    ("proc/user_vfs_mm.xu", "mach_format_proc"),
-    ("proc/user_vfs_mm.xu", "oslog_format_proc"),
-    ("proc/user_vfs_mm.xu", "oslog_unfair_lock_self_test"),
-    ("proc/user_vfs_mm.xu", "sandbox_self_test"),
-    ("proc/user_xapp.xu", "cs_sha256"),
-}
+# All proc -> bridge layering inversions retired via Personality/BridgeOps hooks in P4.
+ALLOWED_PROC_TO_BRIDGE = set()
 
 
 def bucket_of(path: str):
