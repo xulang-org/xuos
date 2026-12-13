@@ -6,10 +6,9 @@ $freestanding
 #core/sync
 
 pub const PAGE_SIZE = 4096
-const PMM_BITMAP_BYTES = 16384
-const PMM_MAX_FRAMES = 131072
+const PMM_MAX_FRAMES = 524288 // up to 2 GiB
 const PMM_RESERVED_FRAMES = 4352 // 0x0000_0000 .. 0x0110_0000 (17 MiB; [16,17) MiB holds supervisor tables)
-const PCP_MAX_CPUS = 2
+const PCP_MAX_CPUS = 8
 const PCP_MAG_CAP = 32
 const PCP_BATCH = 16
 
@@ -44,22 +43,25 @@ pub struct PcpMagazine {
 pub struct PmmRegionConfig {
     pub pool_base u64
     pub refcnt_base u64
+    pub bitmap_base u64
     pub pinned_lo u64
     pub pinned_hi u64
     pub total_frames int
     pub reserved_frames int
+    pub start_all_used u32
+    pub pad0 u32
 }
 
 static $g_pmm_state PmmState
 static $g_pcp [PCP_MAX_CPUS]PcpMagazine
 static $g_pmm_pool_base u64 = u64(0)
 static $g_pmm_refcnt_base u64 = 0x01000000u64
+static $g_pmm_bitmap_base u64 = 0x01100000u64
+static $g_pmm_bitmap_bytes int = 16384
 static $g_pmm_pinned_lo u64 = u64(0)
 static $g_pmm_pinned_hi u64 = u64(0)
 static $g_pmm_reserved_frames int = PMM_RESERVED_FRAMES
 
-@align(64)
-static $pmm_bitmap [PMM_BITMAP_BYTES]u8
 fn pmm_refcnt_ptr(frame int) *raw u16 {
     unsafe {
         << (usize(g_pmm_refcnt_base) + usize(frame * 2)) as *raw u16
@@ -105,8 +107,7 @@ fn pmm_acct_free(n int) {
 
 fn bitmap_byte(idx int) *raw u8 {
     unsafe {
-        base := (($&pmm_bitmap[0]) as *raw u8) as usize
-        << (base + usize(idx)) as *raw u8
+        << (usize(g_pmm_bitmap_base) + usize(idx)) as *raw u8
     }
 }
 
@@ -142,6 +143,7 @@ pub fn pmm_init_region(cfg *raw PmmRegionConfig) {
         }
         g_pmm_pool_base = (*cfg).pool_base
         g_pmm_refcnt_base = (*cfg).refcnt_base
+        g_pmm_bitmap_base = (*cfg).bitmap_base
         g_pmm_pinned_lo = (*cfg).pinned_lo
         g_pmm_pinned_hi = (*cfg).pinned_hi
         $frames := (*cfg).total_frames
@@ -160,30 +162,143 @@ pub fn pmm_init_region(cfg *raw PmmRegionConfig) {
         }
         g_pmm_reserved_frames = rsvd
 
-        mem.memset(($&pmm_bitmap[0]) as *raw u8, u8(0xFF), PMM_BITMAP_BYTES)
-        mem.memset(usize(g_pmm_refcnt_base) as *raw u8, u8(0), PMM_MAX_FRAMES * 2)
-        $rf := 0
-        while rf < rsvd {
-            *pmm_refcnt_ptr(rf) = u16(1)
-            rf += 1
-        }
+        bbytes := (frames + 7) / 8
+        g_pmm_bitmap_bytes = bbytes
+        mem.memset(usize(g_pmm_bitmap_base) as *raw u8, u8(0xFF), bbytes)
+        mem.memset(usize(g_pmm_refcnt_base) as *raw u8, u8(0), frames * 2)
 
-        $f := rsvd
-        while f < frames {
-            pmm_clear_bit(f)
-            f += 1
+        $init_used := rsvd
+        if (*cfg).start_all_used != u32(0) {
+            $rf := 0
+            while rf < frames {
+                *pmm_refcnt_ptr(rf) = u16(1)
+                rf += 1
+            }
+            init_used = frames
+        } else {
+            $rf := 0
+            while rf < rsvd {
+                *pmm_refcnt_ptr(rf) = u16(1)
+                rf += 1
+            }
+            $f := rsvd
+            while f < frames {
+                pmm_clear_bit(f)
+                f += 1
+            }
         }
 
         st := pmm_state()
         *st = PmmState{
             mem_bytes: u64(frames) * u64(PAGE_SIZE),
             total_frames: frames,
-            free_frames: frames - rsvd,
-            used_frames: rsvd,
-            reserved_frames: rsvd,
+            free_frames: frames - init_used,
+            used_frames: init_used,
+            reserved_frames: init_used,
             next_hint: rsvd,
             lock: sync.irq_spinlock_new()
         }
+    }
+}
+
+pub fn pmm_release_usable_range(base_pa u64, len u64) {
+    if len == u64(0) {
+        <<
+    }
+    unsafe {
+        st := pmm_state()
+        _sg := (*st).lock.acquire()
+        pool_start := g_pmm_pool_base + u64(g_pmm_reserved_frames) * u64(PAGE_SIZE)
+        pool_end := g_pmm_pool_base + u64((*st).total_frames) * u64(PAGE_SIZE)
+        $s := ((base_pa + u64(PAGE_SIZE - 1)) / u64(PAGE_SIZE)) * u64(PAGE_SIZE)
+        $e := base_pa + len
+        if e < base_pa {
+            e = pool_end
+        }
+        e = e - (e & u64(PAGE_SIZE - 1))
+        if s < pool_start {
+            s = pool_start
+        }
+        if e > pool_end {
+            e = pool_end
+        }
+        if e <= s {
+            <<
+        }
+        f_start := int((s - g_pmm_pool_base) >> u64(12))
+        f_end := int((e - g_pmm_pool_base) >> u64(12))
+        $released := 0
+        $f := f_start
+        while f < f_end {
+            if pmm_test_bit(f) {
+                pmm_clear_bit(f)
+                arch.atomic_store_u16(pmm_refcnt_ptr(f), u16(0))
+                released += 1
+            }
+            f += 1
+        }
+        if released > 0 {
+            if f_start < (*st).next_hint {
+                (*st).next_hint = f_start
+            }
+            _ := arch.atomic_fetch_add_u64(($&g_pmm_state.free_frames) as *raw u64, u64(released))
+            _ := arch.atomic_fetch_sub_u64(($&g_pmm_state.used_frames) as *raw u64, u64(released))
+            (*st).reserved_frames -= released
+        }
+    }
+}
+
+pub fn pmm_reserve_range(base_pa u64, len u64) {
+    if len == u64(0) {
+        <<
+    }
+    unsafe {
+        st := pmm_state()
+        _sg := (*st).lock.acquire()
+        pool_start := g_pmm_pool_base + u64(g_pmm_reserved_frames) * u64(PAGE_SIZE)
+        pool_end := g_pmm_pool_base + u64((*st).total_frames) * u64(PAGE_SIZE)
+        $s := base_pa - (base_pa & u64(PAGE_SIZE - 1))
+        $e := ((base_pa + len + u64(PAGE_SIZE - 1)) / u64(PAGE_SIZE)) * u64(PAGE_SIZE)
+        if e < base_pa {
+            e = pool_end
+        }
+        if s < pool_start {
+            s = pool_start
+        }
+        if e > pool_end {
+            e = pool_end
+        }
+        if e <= s {
+            <<
+        }
+        f_start := int((s - g_pmm_pool_base) >> u64(12))
+        f_end := int((e - g_pmm_pool_base) >> u64(12))
+        $taken := 0
+        $f := f_start
+        while f < f_end {
+            if !pmm_test_bit(f) {
+                pmm_set_bit(f)
+                arch.atomic_store_u16(pmm_refcnt_ptr(f), u16(1))
+                taken += 1
+            }
+            f += 1
+        }
+        if taken > 0 {
+            pmm_acct_alloc(taken)
+            (*st).reserved_frames += taken
+        }
+    }
+}
+
+pub fn pmm_is_frame_free(pa u64) bool {
+    frame := pmm_pa_to_frame(pa)
+    unsafe {
+        st := pmm_state()
+        _sg := (*st).lock.acquire()
+        if frame < g_pmm_reserved_frames || frame >= (*st).total_frames {
+            << false
+        }
+        << !pmm_test_bit(frame)
     }
 }
 

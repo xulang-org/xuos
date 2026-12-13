@@ -1,11 +1,16 @@
 @main
 $freestanding
 
+#core/alloc
 #core/mem
 #core/sync
 
 const HEAP_MAGIC = 0x4845415058554F53
 const HEAP_HDR_SIZE = sizeof(HeapBlock)
+const HEAP_SLAB_PAGES = 16
+const HEAP_SLAB_MAX = 2048
+const HEAP_MAX_SEGMENTS = 16
+const HEAP_GROW_MIN_PAGES = 64
 
 @repr("C")
 pub struct HeapBlock {
@@ -32,7 +37,20 @@ pub struct HeapState {
     pub lock sync.IrqSpinlock
 }
 
+@repr("C")
+struct HeapSeg {
+    base u64
+    pages int
+}
+
 static $g_heap_state HeapState
+static $g_heap_slab alloc.SlabAllocator
+static $g_heap_slab_ready int = 0
+static $g_heap_segs [HEAP_MAX_SEGMENTS]HeapSeg
+static $g_heap_seg_count int = 0
+static $g_heap_slab_allocs u64 = u64(0)
+static $g_heap_slab_frees u64 = u64(0)
+static $g_heap_grow_count u64 = u64(0)
 
 pub fn heap_state() *raw HeapState {
     unsafe {
@@ -40,10 +58,54 @@ pub fn heap_state() *raw HeapState {
     }
 }
 
+pub fn heap_slab_allocs() u64 {
+    unsafe { << g_heap_slab_allocs }
+}
+
+pub fn heap_slab_frees() u64 {
+    unsafe { << g_heap_slab_frees }
+}
+
+pub fn heap_grow_count() u64 {
+    unsafe { << g_heap_grow_count }
+}
+
+pub fn heap_segment_count() int {
+    unsafe { << g_heap_seg_count }
+}
+
+fn heap_slab_slot_size(size int) usize {
+    $s := usize(16)
+    while s < usize(size) && s <= usize(HEAP_SLAB_MAX) {
+        s = s << usize(1)
+    }
+    << s
+}
+
 pub fn heap_init(pages int) bool {
     unsafe {
         mem.memset((($&g_heap_state) as *raw HeapState) as *raw u8, u8(0), sizeof(HeapState))
+        mem.memset((($&g_heap_slab) as *raw alloc.SlabAllocator) as *raw u8, u8(0), sizeof(alloc.SlabAllocator))
+        mem.memset((($&g_heap_segs[0]) as *raw HeapSeg) as *raw u8, u8(0), sizeof([HEAP_MAX_SEGMENTS]HeapSeg))
+        g_heap_slab_ready = 0
+        g_heap_seg_count = 0
+        g_heap_slab_allocs = u64(0)
+        g_heap_slab_frees = u64(0)
+        g_heap_grow_count = u64(0)
     }
+
+    slab_pa := pmm_alloc_contiguous(HEAP_SLAB_PAGES)
+    if slab_pa != u64(0) {
+        unsafe {
+            sp := ($&g_heap_slab) as *raw alloc.SlabAllocator
+            if alloc.slab_init(sp, slab_pa as *raw u8, usize(HEAP_SLAB_PAGES * 4096)) {
+                g_heap_slab_ready = 1
+            } else {
+                pmm_free_contiguous(slab_pa, HEAP_SLAB_PAGES)
+            }
+        }
+    }
+
     base := pmm_alloc_contiguous(pages)
     if base == u64(0) {
         << false
@@ -63,15 +125,23 @@ pub fn heap_init(pages int) bool {
             pad: u64(0)
         }
 
+        g_heap_segs[0] = HeapSeg{ base: base, pages: pages }
+        g_heap_seg_count = 1
+
+        $slab_bytes := u64(0)
+        if g_heap_slab_ready != 0 {
+            slab_bytes = u64(g_heap_slab.size)
+        }
+
         st := heap_state()
         *st = HeapState{
             base: base,
-            size: total_bytes,
+            size: total_bytes + slab_bytes,
             head_addr: base,
             total_allocs: u64(0),
             total_frees: u64(0),
             bytes_used: u64(0),
-            bytes_free: usable,
+            bytes_free: usable + slab_bytes,
             block_count: 1,
             lock: sync.irq_spinlock_new()
         }
@@ -79,19 +149,8 @@ pub fn heap_init(pages int) bool {
     << true
 }
 
-pub fn kmalloc(size int) *raw u8 {
-    if size <= 0 {
-        << 0 as *raw u8
-    }
-    $req := ((size + 15) / 16) * 16
-    if req < 16 {
-        req = 16
-    }
-
+fn heap_alloc_list_locked(st *raw HeapState, req int) *raw u8 {
     unsafe {
-        st := heap_state()
-        guard := (*st).lock.acquire()
-
         $cur := (*st).head_addr
         while cur != u64(0) {
             blk := cur as *raw HeapBlock
@@ -139,16 +198,131 @@ pub fn kmalloc(size int) *raw u8 {
     << 0 as *raw u8
 }
 
+pub fn kmalloc(size int) *raw u8 {
+    if size <= 0 {
+        << 0 as *raw u8
+    }
+    $req := ((size + 15) / 16) * 16
+    if req < 16 {
+        req = 16
+    }
+
+    $can_grow := false
+    unsafe {
+        st := heap_state()
+        if true {
+            guard := (*st).lock.acquire()
+            _ := guard
+            if g_heap_slab_ready != 0 && size <= HEAP_SLAB_MAX {
+                sp := g_heap_slab.alloc_bytes(usize(size))
+                if sp != 0 as *raw u8 {
+                    slot_sz := u64(heap_slab_slot_size(size))
+                    g_heap_slab_allocs += u64(1)
+                    (*st).total_allocs += u64(1)
+                    (*st).bytes_used += slot_sz
+                    if (*st).bytes_free >= slot_sz {
+                        (*st).bytes_free -= slot_sz
+                    }
+                    << sp
+                }
+            }
+            p := heap_alloc_list_locked(st, req)
+            if p != 0 as *raw u8 {
+                << p
+            }
+            can_grow = g_heap_seg_count < HEAP_MAX_SEGMENTS
+        }
+    }
+    if !can_grow {
+        << 0 as *raw u8
+    }
+
+    need_bytes := req + HEAP_HDR_SIZE
+    $grow_pages := (need_bytes + 4095) / 4096
+    if grow_pages < HEAP_GROW_MIN_PAGES {
+        grow_pages = HEAP_GROW_MIN_PAGES
+    }
+    seg_pa := pmm_alloc_contiguous(grow_pages)
+    if seg_pa == u64(0) {
+        << 0 as *raw u8
+    }
+
+    $drop_new_seg := false
+    $ret_ptr := 0 as *raw u8
+    unsafe {
+        st := heap_state()
+        if true {
+            guard := (*st).lock.acquire()
+            _ := guard
+            if g_heap_seg_count < HEAP_MAX_SEGMENTS {
+                seg_bytes := u64(grow_pages * 4096)
+                seg_usable := seg_bytes - u64(HEAP_HDR_SIZE)
+                old_head := (*st).head_addr
+                blk := seg_pa as *raw HeapBlock
+                *blk = HeapBlock{
+                    magic: u64(HEAP_MAGIC),
+                    size: seg_usable,
+                    is_free: u64(1),
+                    next: old_head,
+                    prev: u64(0),
+                    pad: u64(0)
+                }
+                if old_head != u64(0) {
+                    ob := old_head as *raw HeapBlock
+                    (*ob).prev = seg_pa
+                }
+                (*st).head_addr = seg_pa
+                (*st).block_count += 1
+                (*st).size += seg_bytes
+                (*st).bytes_free += seg_usable
+                g_heap_segs[g_heap_seg_count] = HeapSeg{ base: seg_pa, pages: grow_pages }
+                g_heap_seg_count += 1
+                g_heap_grow_count += u64(1)
+            } else {
+                drop_new_seg = true
+            }
+            ret_ptr = heap_alloc_list_locked(st, req)
+        }
+    }
+    if drop_new_seg {
+        pmm_free_contiguous(seg_pa, grow_pages)
+    }
+    << ret_ptr
+}
+
 pub fn kfree(ptr *raw u8) {
     if ptr == 0 as *raw u8 {
         <<
     }
-    $blk_addr := (ptr as u64) - u64(HEAP_HDR_SIZE)
 
     unsafe {
         st := heap_state()
         guard := (*st).lock.acquire()
+        _ := guard
 
+        if g_heap_slab_ready != 0 {
+            addr := ptr as u64
+            sbase := g_heap_slab.base
+            ssize := u64(g_heap_slab.size)
+            if ssize > u64(0) && addr >= sbase && addr < sbase + ssize {
+                chunk := ssize / u64(8)
+                cls := int((addr - sbase) / chunk)
+                if cls >= 0 && cls < 8 {
+                    slot_sz := usize(16) << usize(cls)
+                    if g_heap_slab.free_bytes(ptr, slot_sz) {
+                        (*st).total_frees += u64(1)
+                        g_heap_slab_frees += u64(1)
+                        if (*st).bytes_used >= u64(slot_sz) {
+                            (*st).bytes_used -= u64(slot_sz)
+                        }
+                        (*st).bytes_free += u64(slot_sz)
+                    }
+                }
+                <<
+            }
+        }
+
+        blk_addr := (ptr as u64) - u64(HEAP_HDR_SIZE)
         blk := blk_addr as *raw HeapBlock
         if (*blk).magic != u64(HEAP_MAGIC) || (*blk).is_free != u64(0) {
             <<
@@ -159,9 +333,9 @@ pub fn kfree(ptr *raw u8) {
         (*st).bytes_used = (*st).bytes_used - (*blk).size
         (*st).bytes_free += (*blk).size
 
-        // Coalesce with next block if free
+        // Coalesce with next block ONLY if physically adjacent inside same segment
         nxt_addr := (*blk).next
-        if nxt_addr != u64(0) {
+        if nxt_addr != u64(0) && nxt_addr == blk_addr + u64(HEAP_HDR_SIZE) + (*blk).size {
             nxt := nxt_addr as *raw HeapBlock
             if (*nxt).magic == u64(HEAP_MAGIC) && (*nxt).is_free == u64(1) {
                 (*blk).size += u64(HEAP_HDR_SIZE) + (*nxt).size
@@ -177,11 +351,12 @@ pub fn kfree(ptr *raw u8) {
             }
         }
 
-        // Coalesce with previous block if free
+        // Coalesce with previous block ONLY if physically adjacent inside same segment
         prv_addr := (*blk).prev
         if prv_addr != u64(0) {
             prv := prv_addr as *raw HeapBlock
-            if (*prv).magic == u64(HEAP_MAGIC) && (*prv).is_free == u64(1) {
+            if (prv_addr + u64(HEAP_HDR_SIZE) + (*prv).size) == blk_addr &&
+               (*prv).magic == u64(HEAP_MAGIC) && (*prv).is_free == u64(1) {
                 (*prv).size += u64(HEAP_HDR_SIZE) + (*blk).size
                 after := (*blk).next
                 (*prv).next = after
@@ -200,16 +375,47 @@ pub fn kfree(ptr *raw u8) {
 pub fn heap_self_test() bool {
     $used_before := u64(0)
     $blocks_before := 0
+    $sa_before := heap_slab_allocs()
+    $sf_before := heap_slab_frees()
     unsafe {
         st := heap_state()
         used_before = (*st).bytes_used
         blocks_before = (*st).block_count
     }
 
-    p1 := kmalloc(32)
-    p2 := kmalloc(128)
-    p3 := kmalloc(256)
-    p4 := kmalloc(64)
+    // 1. Small allocations hit the 8-class SlabAllocator
+    s1 := kmalloc(32)
+    s2 := kmalloc(256)
+    s3 := kmalloc(1024)
+    if s1 == 0 as *raw u8 || s2 == 0 as *raw u8 || s3 == 0 as *raw u8 {
+        << false
+    }
+    if heap_slab_allocs() < sa_before + u64(3) {
+        << false
+    }
+    unsafe {
+        *(s1 as *raw u64) = 0x51AB101010101010u64
+        *(s2 as *raw u64) = 0x51AB202020202020u64
+        *(s3 as *raw u64) = 0x51AB303030303030u64
+        if *(s1 as *raw u64) != 0x51AB101010101010u64 ||
+           *(s2 as *raw u64) != 0x51AB202020202020u64 ||
+           *(s3 as *raw u64) != 0x51AB303030303030u64 {
+            << false
+        }
+    }
+    kfree(s1)
+    kfree(s1) // Double-free must be safely ignored by SlabAllocator
+    kfree(s2)
+    kfree(s3)
+    if heap_slab_frees() != sf_before + u64(3) {
+        << false
+    }
+
+    // 2. Large (> 2048 B) allocations exercise linked-list split & bidirectional coalescing
+    p1 := kmalloc(2560)
+    p2 := kmalloc(3072)
+    p3 := kmalloc(4096)
+    p4 := kmalloc(2080)
 
     if p1 == 0 as *raw u8 || p2 == 0 as *raw u8 || p3 == 0 as *raw u8 || p4 == 0 as *raw u8 {
         << false

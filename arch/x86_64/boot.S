@@ -112,6 +112,8 @@ _boot64:
     /* Extract mem_upper_kb from Multiboot1 info if valid. */
     mov $130048, %rcx              /* fallback: 127 MiB upper (128 MiB total) */
     movq $0, os_boot_auto_ui(%rip)
+    movq $0, os_boot_mmap_addr(%rip)
+    movq $0, os_boot_mmap_len(%rip)
     mov saved_mb_magic(%rip), %eax
     cmp $0x2BADB002, %eax
     jne .Lmb_done
@@ -124,15 +126,15 @@ _boot64:
     mov 8(%rdi), %ecx              /* mb_info->mem_upper (in KiB) */
 .Lmb_chk_ui:
     test $4, %edx
-    jz .Lmb_done
+    jz .Lmb_chk_mmap
     mov 16(%rdi), %esi
     test %rsi, %rsi
-    jz .Lmb_done
+    jz .Lmb_chk_mmap
     mov $0x20, %al                 /* previous char (' ' = token start boundary) */
 .Lcmd_scan:
     mov (%rsi), %ah
     test %ah, %ah
-    jz .Lmb_done
+    jz .Lmb_chk_mmap
     cmp $0x20, %al
     jne .Lcmd_next
     cmp $0x75, %ah                 /* 'u' */
@@ -146,11 +148,18 @@ _boot64:
     jne .Lcmd_next
 .Lcmd_found_ui:
     movq $1, os_boot_auto_ui(%rip)
-    jmp .Lmb_done
+    jmp .Lmb_chk_mmap
 .Lcmd_next:
     mov %ah, %al
     inc %rsi
     jmp .Lcmd_scan
+.Lmb_chk_mmap:
+    testl $0x40, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MEM_MAP */
+    jz .Lmb_done
+    movl 44(%rdi), %eax            /* mb_info->mmap_length */
+    movq %rax, os_boot_mmap_len(%rip)
+    movl 48(%rdi), %eax            /* mb_info->mmap_addr */
+    movq %rax, os_boot_mmap_addr(%rip)
 .Lmb_done:
 
     /* Populate BootInfo directly in linked .bss.boot symbol os_boot_info. */
@@ -899,6 +908,12 @@ os_boot_info:
     .skip 64
 .globl os_boot_auto_ui
 os_boot_auto_ui:
+    .skip 8
+.globl os_boot_mmap_addr
+os_boot_mmap_addr:
+    .skip 8
+.globl os_boot_mmap_len
+os_boot_mmap_len:
     .skip 8
 .align 4096
 boot_pml4:

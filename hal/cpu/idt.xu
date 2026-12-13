@@ -13,6 +13,8 @@ pub const PIT_HZ = 1000
 
 extern "C" {
     let os_boot_info BootInfo
+    let os_boot_mmap_addr u64
+    let os_boot_mmap_len u64
     let isr_stub_table u64
     let _kernel_end u8
     let _extable_start u8
@@ -53,6 +55,22 @@ static $idtr arch.IdtPointer
 static $g_trap_stats TrapStats
 static $g_msix50_count sync.AtomicU64
 static $g_extable_recoveries u64 = u64(0)
+static $g_e820_count int = 0
+static $g_e820_usable_count int = 0
+static $g_e820_usable_bytes u64 = u64(0)
+static $g_e820_max_pa u64 = u64(0)
+
+pub fn boot_e820_count() int {
+    unsafe { << g_e820_count }
+}
+
+pub fn boot_e820_usable_bytes() u64 {
+    unsafe { << g_e820_usable_bytes }
+}
+
+pub fn boot_e820_max_pa() u64 {
+    unsafe { << g_e820_max_pa }
+}
 
 pub fn idt_extable_recoveries() u64 {
     unsafe {
@@ -86,23 +104,124 @@ pub fn pmm_init() {
     unsafe {
         mem.memset(usize(0x01040000) as *raw u8, u8(0), 786432)
         bi := boot_info()
-        total_kb := int((*bi).mem_upper_kb) + 1024
-        $frames := total_kb / 4
+        mmap_addr := os_boot_mmap_addr
+        mmap_len := os_boot_mmap_len
+        pmm_cap_pa := u64(524288) * u64(PAGE_SIZE) // 2 GiB
+
+        $cnt := 0
+        $u_cnt := 0
+        $u_bytes := u64(0)
+        $max_pa := u64(0)
+        if mmap_addr != u64(0) && mmap_len >= u64(24) {
+            $cur := mmap_addr
+            end_addr := mmap_addr + mmap_len
+            $steps := 0
+            while cur + u64(24) <= end_addr && steps < 64 {
+                esize := u64(*(usize(cur) as *raw u32))
+                if esize < u64(20) || cur + u64(4) + esize > end_addr {
+                    <-
+                }
+                base := *(usize(cur + u64(4)) as *raw u64)
+                length := *(usize(cur + u64(12)) as *raw u64)
+                etype := *(usize(cur + u64(20)) as *raw u32)
+                cnt += 1
+                if etype == u32(1) && length > u64(0) {
+                    u_cnt += 1
+                    u_bytes += length
+                    if base < pmm_cap_pa {
+                        $seg_end := base + length
+                        if seg_end < base || seg_end > pmm_cap_pa {
+                            seg_end = pmm_cap_pa
+                        }
+                        if seg_end > max_pa {
+                            max_pa = seg_end
+                        }
+                    }
+                }
+                cur += u64(4) + esize
+                steps += 1
+            }
+        }
+        g_e820_count = cnt
+        g_e820_usable_count = u_cnt
+        g_e820_usable_bytes = u_bytes
+        g_e820_max_pa = max_pa
+
+        $use_e820 := u_cnt > 0 && max_pa > u64(4352 * PAGE_SIZE)
+        $frames := 0
+        if use_e820 {
+            frames = int(max_pa / u64(PAGE_SIZE))
+        } else {
+            total_kb := int((*bi).mem_upper_kb) + 1024
+            frames = total_kb / 4
+        }
         if frames < 4096 {
             frames = 4096
         }
+        if frames > 524288 {
+            frames = 524288
+        }
+
+        bitmap_pages := ((frames + 7) / 8 + 4095) / 4096
+        bitmap_base := 0x01100000u64
+        $refcnt_base := 0x01000000u64
+        $rsvd := 4352 + bitmap_pages
         if frames > 131072 {
-            frames = 131072
+            refcnt_base = bitmap_base + u64(bitmap_pages * 4096)
+            refcnt_pages := (frames * 2 + 4095) / 4096
+            rsvd = 4352 + bitmap_pages + refcnt_pages
+        }
+
+        $start_used := u32(0)
+        if use_e820 {
+            start_used = u32(1)
         }
         $cfg := PmmRegionConfig{
             pool_base: u64(0),
-            refcnt_base: 0x01000000u64,
+            refcnt_base: refcnt_base,
+            bitmap_base: bitmap_base,
             pinned_lo: u64(0),
             pinned_hi: u64(0),
             total_frames: frames,
-            reserved_frames: 4352
+            reserved_frames: rsvd,
+            start_all_used: start_used,
+            pad0: u32(0)
         }
         pmm_init_region(($&cfg) as *raw PmmRegionConfig)
+
+        if use_e820 {
+            // Pass 1: release all usable RAM ranges (type 1)
+            $cur1 := mmap_addr
+            end1 := mmap_addr + mmap_len
+            $s1 := 0
+            while cur1 + u64(24) <= end1 && s1 < 64 {
+                esize := u64(*(usize(cur1) as *raw u32))
+                if esize < u64(20) || cur1 + u64(4) + esize > end1 { <- }
+                base := *(usize(cur1 + u64(4)) as *raw u64)
+                length := *(usize(cur1 + u64(12)) as *raw u64)
+                etype := *(usize(cur1 + u64(20)) as *raw u32)
+                if etype == u32(1) && length > u64(0) {
+                    pmm_release_usable_range(base, length)
+                }
+                cur1 += u64(4) + esize
+                s1 += 1
+            }
+            // Pass 2: re-reserve any overlapping non-usable/ACPI regions (type != 1)
+            $cur2 := mmap_addr
+            $s2 := 0
+            while cur2 + u64(24) <= end1 && s2 < 64 {
+                esize := u64(*(usize(cur2) as *raw u32))
+                if esize < u64(20) || cur2 + u64(4) + esize > end1 { <- }
+                base := *(usize(cur2 + u64(4)) as *raw u64)
+                length := *(usize(cur2 + u64(12)) as *raw u64)
+                etype := *(usize(cur2 + u64(20)) as *raw u32)
+                if etype != u32(1) && length > u64(0) {
+                    pmm_reserve_range(base, length)
+                }
+                cur2 += u64(4) + esize
+                s2 += 1
+            }
+        }
     }
 }
 
