@@ -1,6 +1,6 @@
 # XUOS (`xuos`)
 
-A freestanding x86_64 Long Mode hybrid microkernel written in **Xu (`--profile=freestanding --target=x64-none --no-sse`, Xu v0.16.2+)**, modeled after **Apple's XNU / Darwin architecture (Mach + BSD + IOKit + Security + SkyLight)** alongside full Linux/POSIX compatibility and featuring **60 hardware-verified subsystems**:
+A freestanding x86_64 Long Mode hybrid microkernel written in **Xu (`--profile=freestanding --target=x64-none --no-sse`, Xu v0.18.4+)**, modeled after **Apple's XNU / Darwin architecture (Mach + BSD + IOKit + Security + SkyLight)** alongside full Linux/POSIX compatibility and featuring **60 hardware-verified subsystems**:
 - **Apple XNU / Darwin Hybrid Core (`#49–#60`)**:
   - **XNU Mach IPC & Zero-Copy OOL CoW (`mach.xu`, `machtest`)**: Capability-counted Mach ports & rights (`RECEIVE`, `SEND`, single-use `SEND_ONCE`), `SYSCALL_CLASS_MACH` (`0x01000000`) fast traps (`mach_reply_port`, `task_self_trap`, `thread_self_trap`, `host_self_trap`, `mach_msg_trap`, `mach_port_alloc`, `mach_port_deallocate_trap`, `mach_timebase_info_trap`), and 4 KiB Out-of-Line Copy-on-Write descriptors (`MACH_MSG_OOL_DESCRIPTOR` + `MACH_MSG_VIRTUAL_COPY`) verified across genuine Ring 3 `#PF` CoW page splits.
   - **Darwin BSD `kqueue` / `kevent64` (`kqueue.xu`, `kqueuetest`)**: 48-byte `kevent64_s` event notification multiplexer (`0x0200016A` / `0x02000171`) supporting `EV_ADD`, `EV_ENABLE`, `EV_DISABLE`, `EV_DELETE`, `EV_ONESHOT`, `EV_CLEAR`, and filters `EVFILT_READ` (wired to real user pipes & `XuFS`), `EVFILT_WRITE`, `EVFILT_TIMER` (TSC-calibrated deadlines), and `EVFILT_USER` (`NOTE_TRIGGER` + `NOTE_FFAND`/`NOTE_FFOR`/`NOTE_FFCOPY`).
@@ -69,7 +69,7 @@ make verify-arm64
 
 ## Embedded XuOS & ESP-IDF Integration
 
-`make verify-embedded` exercises `xkernel`, the cooperative dispatcher (`arch/embedded/scheduler.xu`), and the SMP preemptive scheduler (`arch/embedded/preempt_sched.xu`) on RV32 QEMU `virt` and Cortex-M4 QEMU `mps2-an386`. Set `XU` to a Xu 0.17.1 compiler with the embedded backend changes.
+`make verify-embedded` exercises `xkernel`, the cooperative dispatcher (`arch/embedded/scheduler.xu`), and the SMP preemptive scheduler (`arch/embedded/preempt_sched.xu`) on RV32 QEMU `virt` and Cortex-M4 QEMU `mps2-an386`. Set `XU` to a Xu 0.18.4+ compiler with the embedded backend changes.
 
 With ESP-IDF 6.1.1's toolchain active, `make esp32p4` builds `build/esp32p4/xuos.bin` for ESP32-P4 rev. 3.x and a 64 KiB flash-page bootloader. The standalone image starts at the ESP-IDF second-stage bootloader handoff, initializes CLIC interrupts + 1 ms `SYSTIMER` preemption + CPU1 SMP startup, and runs `xkernel` self-tests, time-sliced preemption, and cross-core `XuChannel` + IPI wakeups without FreeRTOS.
 
