@@ -190,3 +190,13 @@ xuos/
 3. **底层反向依赖钩子化**：通过 `IdtTrapHooks`、`smp_register_ap_cmd` / `smp_register_sqpoll_exit_hook`、`vmm_register_shared_user_page`、`vm_compress_register_log_hook`、`fb_register_cursor_suppress_hook`、`rng_register_entropy_sink` 及 `sched_start(entry)` 等回调注入机制，消除 `hal/cpu`、`hal/mm`、`drivers`、`proc -> shell`、`bridge -> shell` 与 `shell -> main` 的全部下层向上引用，并把 `kernel_halt_forever`、`harden_umip_pku_self_test`、`user_darwin_xnu_self_test`、`vfs_verify_guest_file_and_clean` 与 `board_x64_boot_ids` 归位至所属层。
 4. **`surfaces` 策略抽离与 Shell 拆分**：将极简的形态策略匹配逻辑（`surface_negotiate_profile` / `surface_is_manifest_compatible`）抽离至 `xkernel/surface_policy.xu`，使内核加载器与 ARM64 宿主零依赖 `#xuos/surfaces`；同时将 Shell 拆分为核心态 `shell/shell.xu`、诊断命令集 `shell/diag_cmds.xu` 与发布桩 `shell/diag_stub.xu`，使 `make release`（`build/os_release.elf`）彻底不编译、不链接 `surfaces/*`、`shell/diag_cmds.xu`、`shell/user_selftest.xu` 与 `shell/sim_fixture.xu`（镜像体积由 `2.6M` 降至 `1.4M`），并在 `scripts/verify_release.py` 中校验 `.symmap` 无诊断/surfaces 残留符号。
 5. **构建期分层门禁**：`scripts/check_layering.py` 已接入 `make check`，持续阻断任何新的下层向上引用、`#xuos/surfaces` 核心泄露、`hal/{fs,net}` 回流、Release 诊断源码包含以及新增 `proc -> bridge` 债务。
+
+---
+
+## 10. 进程模型、系统调用隔离与统一调度器（P4）
+
+1. **硬件异常表保护的用户态拷贝（`.ex_table`）**：在 `arch/x86_64/{linker.ld,boot.S}` 与 `hal/cpu/idt.xu` 引入内核态 `os_copy_user_raw` / `os_copy_cstr_user_raw` 与 `_extable_start.._extable_end` 修复表，内核拷贝命中未映射或异常用户 VA 时安全恢复并清除 `RFLAGS.AC`，彻底移除 SMAP 裸指针直读。
+2. **能力移动语义与 XuRing VFS v2 去重编码**：`XU_SYS_CHAN_SEND` 与 `XURING_OP_CHAN_SEND` 在句柄传输成功后原子关闭发送端句柄（仅语义移动）；XuRing VFS 操作编码引入 `arg0[39:32]` 子操作码字段（`XURING_VFS_OP_{DATA,STAT,LISTDIR,UNLINK,MKDIR,RENAME,SYNC,WRITE_NOTRUNC}`）并拒绝跨类型参数混淆。
+3. **Personality 隔离、原生错误归一化与 `proc -> bridge` 清零**：新增 `proc/personality.xu` 注册 macOS/Windows 桥接函数表与诊断钩子，`scripts/check_layering.py` 门禁严格强制 `tracked_p4_proc_bridge=0/0`；`syscall_dispatch` 按进程 Personality 严格隔离分发范围，原生 `XU_SYS_*`（除 `host_xuos_fs.xu` 兼容的 VFS 入口外）统一返回 `KERR_*`。
+4. **每进程动态 `ProcContext` 与真实 PID/PPID**：`proc/proc_ctx.xu` 与 `xkernel/process.xu`（`proc_attach_existing` / `proc_detach_and_reap`）为每个进入 Ring 3 的进程分配独立 8 页内核栈与上下文快照并维护父子 `pid`/`parent_pid` 链，移除 `saved_ufd_table` 等静态备份与固定 `0x010C8000` 子进程内核栈，并向 Linux / macOS / Windows 与 XEX 暴露真实 PID。
+5. **统一 `xkernel/task.xu` 调度器与阻塞式 `WaitSet`**：`proc/sched.xu` 统一对接 `xkernel/task.xu` 的 4 频段优先级调度、无滴答休眠截止期与任务生命周期，`hal/cpu/idt.xu` IRQ0 经 `IdtTrapHooks.xtask_on_tick` 驱动定时唤醒，`XU_SYS_WAITSET_WAIT` 基于 `xtask_block_wait` 与 `ws.notify_count()` 丢唤醒防护实现真实阻塞等待。
