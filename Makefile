@@ -274,15 +274,22 @@ ESP32P4_OBJCOPY ?= riscv32-esp-elf-objcopy
 ESP32P4_FLAGS := -march=rv32imafc_zicsr_zifencei -mabi=ilp32f
 ESP32P4_PIE_FLAGS := -march=rv32imafcb_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv -mabi=ilp32f
 XUMOS_ROOT ?= $(abspath ../xumos)
-ESP32P4_XU_SRCS := $(filter-out arch/esp32p4/shell_p4.xu arch/esp32p4/fb_p4.xu,$(wildcard arch/esp32p4/*.xu))
+ESP32P4_COMMON_XU_SRCS := $(filter-out arch/esp32p4/shell_p4.xu arch/esp32p4/fb_p4.xu arch/esp32p4/diag_p4.xu arch/esp32p4/diag_stub_p4.xu,$(wildcard arch/esp32p4/*.xu))
+ESP32P4_XU_SRCS := kconfig/diag_on.xu $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_p4.xu
+ESP32P4_RELEASE_XU_SRCS := kconfig/diag_off.xu $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_stub_p4.xu
 EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(wildcard xkernel/*.xu) drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu
+EMBEDDED_CORE_XU_SRCS := $(filter-out arch/embedded/selftest.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu,$(EMBEDDED_XU_SRCS))
 XUMOS_XU_SRCS := $(wildcard $(XUMOS_ROOT)/shell/*.xu) $(wildcard $(XUMOS_ROOT)/xu/*.xu)
 XUOS_LATTICE_XU_SRC := $(XUMOS_ROOT)/components/xuos_lattice/xuos_lattice_gfx.xu
 
-.PHONY: esp32p4 esp32p4-objs esp32p4-flash
+.PHONY: esp32p4 esp32p4-objs esp32p4-flash check-esp32p4
 ESP32P4_OBJS := build/esp32p4/boot_s.o build/esp32p4/pie_fast_s.o build/esp32p4/p4_assets_s.o build/esp32p4/xuos_lattice_span_s.o build/esp32p4/xex_entry_s.o build/esp32p4/kernel.o build/esp32p4/xumos_app.o build/esp32p4/xuos_lattice_xu.o
 esp32p4-objs: $(ESP32P4_OBJS)
 esp32p4: build/esp32p4/xuos.bin
+
+check-esp32p4:
+	$(XU) check --target=esp32p4 $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
+	$(XU) check --target=esp32p4 $(ESP32P4_RELEASE_XU_SRCS) $(EMBEDDED_CORE_XU_SRCS)
 
 ESP32P4_PORT ?= /dev/cu.usbmodem21201
 
@@ -436,9 +443,11 @@ build/qemu32/thumb.elf: arch/qemu32/main.xu $(QEMU32_XEX_SRCS) build/qemu32/gen_
 QEMU_AARCH64 ?= qemu-system-aarch64
 ARM64_ACCEL ?= $(shell if [ "$$(uname -s)-$$(uname -m)" = "Darwin-arm64" ]; then echo "-accel hvf -cpu host"; else echo "-accel tcg,thread=multi -cpu max"; fi)
 
-.PHONY: arm64 verify-arm64 check-arm64 qemu-arm64 gui-arm64
+.PHONY: arm64 arm64-release verify-arm64 verify-arm64-release check-arm64 qemu-arm64 gui-arm64
 
 arm64: build/arm64/arm64.elf build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img
+
+arm64-release: build/arm64/arm64_release.elf build/arm64/arm64_release.img
 
 build/arm64:
 	mkdir -p $@
@@ -524,8 +533,11 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest
 build/arm64/gen_xex_arm64.xu: build/arm64/app_arm64.xex scripts/embed_xex32.py | build/arm64
 	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64'
 
-ARM64_SHARED_SRCS := hal/arch.xu hal/mm/pmm.xu arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu fs/xufs.xu drivers/net/virtio_net.xu net/dhcp_dns.xu net/http_client.xu net/socket.xu proc/xucore_vfs.xu proc/xucore_sys.xu $(wildcard xkernel/*.xu) drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
-ARM64_XU_SRCS := kconfig/diag_on.xu arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/xex_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/guest_arm64.xu arch/arm64/shell_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
+ARM64_COMMON_SHARED_SRCS := hal/arch.xu hal/mm/pmm.xu fs/xufs.xu drivers/net/virtio_net.xu net/dhcp_dns.xu net/http_client.xu net/socket.xu proc/xucore_vfs.xu proc/xucore_sys.xu $(KERNEL_CORE_PKG_SRCS)
+ARM64_SHARED_SRCS := $(ARM64_COMMON_SHARED_SRCS) arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu $(SURFACE_PKG_SRCS)
+ARM64_CORE_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/guest_arm64.xu arch/arm64/shell_arm64.xu
+ARM64_XU_SRCS := kconfig/diag_on.xu $(ARM64_CORE_XU_SRCS) arch/arm64/diag_arm64.xu arch/arm64/xex_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
+ARM64_RELEASE_XU_SRCS := kconfig/diag_off.xu $(ARM64_CORE_XU_SRCS) arch/arm64/diag_stub_arm64.xu $(ARM64_COMMON_SHARED_SRCS)
 
 build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --profile=freestanding --target=arm64-none -o $@ $(filter %.xu,$^)
@@ -533,8 +545,15 @@ build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(wildcard $(XU)) | build/arm64
 build/arm64/arm64.img: build/arm64/arm64.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64.elf $@
 
+build/arm64/arm64_release.elf: $(ARM64_RELEASE_XU_SRCS) $(wildcard $(XU)) | build/arm64
+	XU_SYMMAP=build/arm64/arm64_release.symmap $(XU) build --profile=freestanding --target=arm64-none -o $@ $(filter %.xu,$^)
+
+build/arm64/arm64_release.img: build/arm64/arm64_release.elf scripts/mkarm64img.py | build/arm64
+	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64_release.elf $@
+
 check-arm64: build/arm64/gen_xex_arm64.xu
 	$(XU) check --target=arm64-none $(ARM64_XU_SRCS)
+	$(XU) check --target=arm64-none $(ARM64_RELEASE_XU_SRCS)
 	$(XU) check --target=xuos-arm64 apps/arm64_xex/main.xu
 	$(XU) check --target=xuos-arm64 apps/native/main.xu apps/native/sys_arm64.xu
 	$(XU) check --target=xuos-arm64 apps/hosted/main.xu
@@ -556,4 +575,7 @@ gui-arm64: build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.
 
 verify-arm64: build/arm64/arm64.elf build/arm64/arm64.img build/arm64/disk.img build/nvme.img build/sata.img $(ARM64_XEX_BINS)
 	$(PYTHON) scripts/verify_arm64.py
+
+verify-arm64-release: arm64-release build/arm64/disk.img build/nvme.img build/sata.img
+	$(PYTHON) scripts/verify_arm64_release.py
 
