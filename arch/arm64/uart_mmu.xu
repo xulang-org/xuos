@@ -19,7 +19,6 @@ pub const VIRTIO_MMIO_BASE   = 0x0A000000u64
 pub const VIRTIO_MMIO_STRIDE = 0x00000200u64
 pub const VIRTIO_MMIO_SLOTS  = 32
 
-pub const PAGE_SIZE          = 4096
 pub const VMM_PAGE_PRESENT   = 1
 pub const VMM_PAGE_WRITABLE  = 2
 pub const VMM_PAGE_USER      = 4
@@ -44,8 +43,9 @@ pub const USER_STACK_BYTES   = 0x00020000u64
 pub const USER_HEAP_PA       = 0x44000000u64
 pub const USER_HEAP_BYTES    = 0x01C00000u64
 
+pub const PMM_REFCNT_PA      = 0x45F00000u64
 pub const PMM_POOL_BASE      = 0x46000000u64
-pub const PMM_MAX_FRAMES     = 106496 // up to 0x6000_0000 (416 MiB @ -m 512M)
+pub const A64_PMM_MAX_FRAMES = 106496 // up to 0x6000_0000 (416 MiB @ -m 512M)
 
 // Legacy embedded `.xex` test window (L2[256..271], 0x6000_0000..0x6200_0000)
 pub const USER_XEX_VA        = 0x60000000u64
@@ -101,12 +101,6 @@ static $g_boot_rtc_sec u64 = u64(1765411200)
 static $g_ram_end_pa u64 = 0x50000000u64
 static $g_bootargs [128]u8
 static $g_bootargs_len int = 0
-
-static $g_pmm_lock sync.IrqSpinlock
-static $g_pmm_refs [PMM_MAX_FRAMES]u16
-static $g_pmm_total int = 0
-static $g_pmm_free int = 0
-static $g_pmm_hint int = 0
 
 static $g_vmm_lock sync.IrqSpinlock
 static $g_vmm_active_l0 u64 = L0_PA
@@ -518,187 +512,28 @@ pub fn arm64_bootargs_has(token &string) bool {
     << false
 }
 
-// ===== Refcounted 4 KiB Physical Frame Allocator (PMM) =====
+// ===== Refcounted 4 KiB Physical Frame Allocator (backed by shared hal/mm/pmm.xu) =====
 
 pub fn pmm_init() {
     unsafe {
-        g_pmm_lock = sync.irq_spinlock_new()
         $end_pa := g_ram_end_pa
         if end_pa <= PMM_POOL_BASE {
             end_pa = 0x50000000u64
         }
         $frames := int((end_pa - PMM_POOL_BASE) / u64(4096))
-        if frames > PMM_MAX_FRAMES {
-            frames = PMM_MAX_FRAMES
+        if frames > A64_PMM_MAX_FRAMES {
+            frames = A64_PMM_MAX_FRAMES
         }
-        for i in 0:PMM_MAX_FRAMES {
-            g_pmm_refs[i] = u16(0)
+        $cfg := PmmRegionConfig{
+            pool_base: PMM_POOL_BASE,
+            refcnt_base: PMM_REFCNT_PA,
+            pinned_lo: KERN_RAM_BASE,
+            pinned_hi: PMM_POOL_BASE,
+            total_frames: frames,
+            reserved_frames: 0
         }
-        g_pmm_total = frames
-        g_pmm_free = frames
-        g_pmm_hint = 0
+        pmm_init_region(($&cfg) as *raw PmmRegionConfig)
     }
-}
-
-fn pmm_pa_to_idx(pa u64) int {
-    if pa < PMM_POOL_BASE || (pa & u64(0xFFF)) != u64(0) {
-        << -1
-    }
-    idx := int((pa - PMM_POOL_BASE) >> u64(12))
-    unsafe {
-        if idx < 0 || idx >= g_pmm_total {
-            << -1
-        }
-    }
-    << idx
-}
-
-pub fn pmm_alloc_frame() u64 {
-    unsafe {
-        _g := g_pmm_lock.acquire()
-        if g_pmm_free <= 0 || g_pmm_total <= 0 {
-            << u64(0)
-        }
-        total := g_pmm_total
-        $idx := g_pmm_hint
-        if idx < 0 || idx >= total {
-            idx = 0
-        }
-        for _ in 0:total {
-            if g_pmm_refs[idx] == u16(0) {
-                g_pmm_refs[idx] = u16(1)
-                g_pmm_free -= 1
-                $next := idx + 1
-                if next >= total { next = 0 }
-                g_pmm_hint = next
-                pa := PMM_POOL_BASE + u64(idx) * u64(4096)
-                << pa
-            }
-            idx += 1
-            if idx >= total {
-                idx = 0
-            }
-        }
-    }
-    << u64(0)
-}
-
-pub fn pmm_free_frame(pa u64) {
-    idx := pmm_pa_to_idx(pa)
-    if idx < 0 {
-        <<
-    }
-    unsafe {
-        _g := g_pmm_lock.acquire()
-        cur := g_pmm_refs[idx]
-        if cur == u16(0) {
-            <<
-        }
-        if cur == u16(1) {
-            g_pmm_refs[idx] = u16(0)
-            g_pmm_free += 1
-            if idx < g_pmm_hint {
-                g_pmm_hint = idx
-            }
-        } else {
-            g_pmm_refs[idx] = cur - u16(1)
-        }
-    }
-}
-
-pub fn pmm_ref_inc(pa u64) u16 {
-    idx := pmm_pa_to_idx(pa)
-    if idx < 0 {
-        // Pinned kernel/device alias page outside PMM pool (e.g. static buffer)
-        if pa >= KERN_RAM_BASE && pa < PMM_POOL_BASE && (pa & u64(0xFFF)) == u64(0) {
-            << u16(2)
-        }
-        << u16(0)
-    }
-    unsafe {
-        _g := g_pmm_lock.acquire()
-        cur := g_pmm_refs[idx]
-        if cur == u16(0) || cur >= u16(65534) {
-            << u16(0)
-        }
-        next := cur + u16(1)
-        g_pmm_refs[idx] = next
-        << next
-    }
-}
-
-pub fn pmm_ref_count(pa u64) u16 {
-    idx := pmm_pa_to_idx(pa)
-    if idx < 0 {
-        if pa >= KERN_RAM_BASE && pa < PMM_POOL_BASE && (pa & u64(0xFFF)) == u64(0) {
-            << u16(2)
-        }
-        << u16(0)
-    }
-    unsafe {
-        _g := g_pmm_lock.acquire()
-        << g_pmm_refs[idx]
-    }
-}
-
-pub fn pmm_alloc_contiguous(count int) u64 {
-    if count <= 0 {
-        << u64(0)
-    }
-    if count == 1 {
-        << pmm_alloc_frame()
-    }
-    unsafe {
-        _g := g_pmm_lock.acquire()
-        if g_pmm_free < count || g_pmm_total < count {
-            << u64(0)
-        }
-        limit := g_pmm_total - count
-        $start := 0
-        while start <= limit {
-            if g_pmm_refs[start] == u16(0) {
-                $ok := true
-                $k := 1
-                while k < count {
-                    if g_pmm_refs[start + k] != u16(0) {
-                        ok = false
-                        start = start + k
-                        <-
-                    }
-                    k += 1
-                }
-                if ok {
-                    for j in 0:count {
-                        g_pmm_refs[start + j] = u16(1)
-                    }
-                    g_pmm_free -= count
-                    << PMM_POOL_BASE + u64(start) * u64(4096)
-                }
-            }
-            start += 1
-        }
-    }
-    << u64(0)
-}
-
-pub fn pmm_free_contiguous(pa u64, count int) {
-    if count <= 0 || pa == u64(0) {
-        <<
-    }
-    for i in 0:count {
-        pmm_free_frame(pa + u64(i) * u64(4096))
-    }
-}
-
-pub fn pmm_free_frames() int {
-    unsafe {
-        _g := g_pmm_lock.acquire()
-        << g_pmm_free
-    }
-}
-
-pub fn pmm_total_frames() int {
-    unsafe { << g_pmm_total }
 }
 
 // ===== 4-Level 48-Bit Per-Process Hardware MMU (TTBR0_EL1) =====

@@ -8,6 +8,7 @@ import sys
 
 LAYERS = {
     "kconfig": 0,
+    "hal/arch": 1,
     "hal/cpu": 1,
     "hal/mm": 1,
     "drivers": 2,
@@ -26,6 +27,8 @@ ALLOWED_PROC_TO_BRIDGE = set()
 def bucket_of(path: str):
     if path == "main.xu":
         return "main"
+    if path == "hal/arch.xu":
+        return "hal/arch"
     for prefix in ("kconfig", "hal/cpu", "hal/mm", "drivers", "fs", "net", "proc", "bridge", "shell"):
         if path.startswith(prefix + "/"):
             return prefix
@@ -100,7 +103,7 @@ def main() -> int:
     proc_bridge_seen = set()
     for path, src_bucket, txt in main_files:
         # No #xuos/surfaces imports outside shell/diag_cmds.xu
-        if src_bucket in ("main", "kconfig", "hal/cpu", "hal/mm", "drivers", "fs", "net", "proc", "bridge") or path in ("shell/shell.xu", "shell/diag_stub.xu"):
+        if src_bucket in ("main", "kconfig", "hal/arch", "hal/cpu", "hal/mm", "drivers", "fs", "net", "proc", "bridge") or path in ("shell/shell.xu", "shell/diag_stub.xu"):
             if re.search(r"^\s*#xuos/surfaces\b", txt, re.M):
                 errors.append(f"forbidden #xuos/surfaces import in {path}")
 
