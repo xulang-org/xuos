@@ -5,6 +5,7 @@ $freestanding
 #core/mem
 #core/sync
 #core/task
+#xuos/xkernel
 
 const TCB_STRIDE = sizeof(TaskControlBlock)
 const MAX_TASKS = 16
@@ -150,6 +151,67 @@ pub fn sched_init() {
     }
 }
 
+pub fn sched_set_preempt(enable bool) {
+    unsafe {
+        st := sched_state()
+        if enable {
+            (*st).enabled = 1
+        } else {
+            (*st).enabled = 0
+        }
+    }
+}
+
+pub fn sched_current_xtid() u32 {
+    unsafe {
+        st := sched_state()
+        cur := (*st).current_tid
+        if cur >= 0 && cur < MAX_TASKS {
+            << u32((*tcb_at(cur)).pad0)
+        }
+    }
+    << u32(0)
+}
+
+fn sched_find_tcb_by_xtid(xtid u32) int {
+    if xtid == u32(0) {
+        << -1
+    }
+    unsafe {
+        $i := 0
+        while i < MAX_TASKS {
+            t := tcb_at(i)
+            if (*t).state != task.TASK_UNUSED && u32((*t).pad0) == xtid {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn sched_sync_tcb_states() {
+    unsafe {
+        $i := 0
+        while i < MAX_TASKS {
+            t := tcb_at(i)
+            if (*t).state != task.TASK_UNUSED && (*t).pad0 != u64(0) {
+                xst := xkernel.xtask_state(u32((*t).pad0))
+                if xst == xkernel.XTASK_RUNNING {
+                    (*t).state = task.TASK_RUNNING
+                } else if xst == xkernel.XTASK_READY {
+                    (*t).state = task.TASK_READY
+                } else if xst == xkernel.XTASK_BLOCKED_SLEEP || xst == xkernel.XTASK_BLOCKED_CHAN || xst == xkernel.XTASK_BLOCKED_WAIT || xst == xkernel.XTASK_SUSPENDED {
+                    (*t).state = task.TASK_BLOCKED
+                } else if xst == xkernel.XTASK_UNUSED {
+                    (*t).state = task.TASK_DEAD
+                }
+            }
+            i += 1
+        }
+    }
+}
+
 @noreturn
 fn task_exit_trampoline() {
     arch.cli()
@@ -159,6 +221,11 @@ fn task_exit_trampoline() {
         if cur >= 0 && cur < MAX_TASKS {
             tcb := tcb_at(cur)
             (*tcb).state = task.TASK_DEAD
+            xtid := u32((*tcb).pad0)
+            (*tcb).pad0 = u64(0)
+            if xtid != u32(0) {
+                _ := xkernel.xtask_exit(xtid)
+            }
         }
     }
     arch.sti()
@@ -167,7 +234,7 @@ fn task_exit_trampoline() {
     }
 }
 
-pub fn sched_spawn(name string, entry u64) int {
+pub fn sched_spawn_prio(name string, entry u64, prio u8, prio_sub u8) int {
     stack_base := pmm_alloc_contiguous(TASK_STACK_PAGES)
     if stack_base == u64(0) {
         << -1
@@ -208,6 +275,12 @@ pub fn sched_spawn(name string, entry u64) int {
         (*tf).rsp = stack_top - u64(8)
         (*tf).ss = u64(0x10)
 
+        $xtid := u32(0)
+        if xkernel.xtask_spawn_pinned(u32(0), prio, prio_sub, u8(0), false, entry, tf_addr, ($&xtid) as *raw u32) != xkernel.KERR_OK {
+            pmm_free_contiguous(stack_base, TASK_STACK_PAGES)
+            << -1
+        }
+
         tcb := tcb_at(tid)
         *tcb = TaskControlBlock{
             tid: tid,
@@ -221,7 +294,7 @@ pub fn sched_spawn(name string, entry u64) int {
             name_len: 0,
             name_w0: u64(0),
             name_w1: u64(0),
-            pad0: u64(0),
+            pad0: u64(xtid),
             pad1: u64(0),
             pad2: u64(0),
             pad3: u64(0),
@@ -233,42 +306,53 @@ pub fn sched_spawn(name string, entry u64) int {
     }
 }
 
+pub fn sched_spawn(name string, entry u64) int {
+    << sched_spawn_prio(name, entry, xkernel.PRIO_NORMAL, u8(0))
+}
+
 pub fn sched_sleep(ticks int) {
     if ticks <= 0 {
         <<
     }
     target := trap_ticks() + u64(ticks)
+    $xtid := u32(0)
+    $preempt_on := 1
     arch.cli()
     unsafe {
         st := sched_state()
+        preempt_on = (*st).enabled
         cur := (*st).current_tid
         if cur >= 0 && cur < MAX_TASKS {
             tcb := tcb_at(cur)
             (*tcb).wake_tick = target
             (*tcb).state = task.TASK_BLOCKED
+            xtid = u32((*tcb).pad0)
+            if xtid != u32(0) {
+                _ := xkernel.xtask_sleep_until(xtid, target)
+            }
         }
     }
     arch.sti()
     while trap_ticks() < target {
         arch.halt()
     }
+    if preempt_on == 0 && xtid != u32(0) {
+        _ := xkernel.xtask_set_running(xtid, u8(0))
+        unsafe {
+            st := sched_state()
+            cur := (*st).current_tid
+            if cur >= 0 && cur < MAX_TASKS {
+                (*tcb_at(cur)).state = task.TASK_RUNNING
+            }
+        }
+    }
 }
 
-// Called only from IRQ0 trap_handler (IF=0). Must NOT acquire IrqSpinlock.
+// Called only from IRQ0 trap_handler (IF=0). Must NOT hold locks across context switch.
 pub fn sched_on_timer_tick(tf *raw task.TrapFrame) u64 {
     unsafe {
         st := sched_state()
         now := trap_ticks()
-
-        // Wake any sleeping tasks whose wake_tick has arrived
-        $w := 0
-        while w < MAX_TASKS {
-            wt := tcb_at(w)
-            if (*wt).state == task.TASK_BLOCKED && now >= (*wt).wake_tick {
-                (*wt).state = task.TASK_READY
-            }
-            w += 1
-        }
 
         if (*st).enabled == 0 {
             << tf as u64
@@ -278,49 +362,40 @@ pub fn sched_on_timer_tick(tf *raw task.TrapFrame) u64 {
         cur_tcb := tcb_at(cur)
         (*cur_tcb).saved_rsp = tf as u64
         (*cur_tcb).ticks += u64(1)
+        cur_xtid := u32((*cur_tcb).pad0)
+        if cur_xtid == u32(0) {
+            << tf as u64
+        }
+        xkernel.xtask_set_rsp(cur_xtid, tf as u64)
 
-        if (*cur_tcb).state == task.TASK_RUNNING && (*st).quantum_rem > 1 {
-            (*st).quantum_rem -= 1
+        if !xkernel.xtask_tick_preempt_kernel(u8(0), now, cur_xtid) {
             << tf as u64
         }
 
-        if (*cur_tcb).state == task.TASK_RUNNING {
+        was_running := xkernel.xtask_state(cur_xtid) == xkernel.XTASK_RUNNING
+        if was_running {
+            _ := xkernel.xtask_requeue_running(cur_xtid)
             (*cur_tcb).state = task.TASK_READY
         }
 
-        // Round-robin over non-idle READY tasks first (tid 1 is idle)
-        $chosen := -1
-        $offset := 1
-        while offset <= MAX_TASKS {
-            cand := (cur + offset) % MAX_TASKS
-            if cand != 1 {
-                ct := tcb_at(cand)
-                if (*ct).state == task.TASK_READY {
-                    chosen = cand
-                    <-
-                }
-            }
-            offset += 1
+        $next_xtid := u32(0)
+        if was_running {
+            next_xtid = xkernel.xtask_pick_next_kernel(u8(0), cur_xtid)
+        }
+        if next_xtid == u32(0) {
+            next_xtid = xkernel.xtask_pick_next_kernel(u8(0), u32(0))
         }
 
-        // Fallback to idle task (tid 1) if no other task is READY
-        if chosen < 0 {
-            idle_tcb := tcb_at(1)
-            if (*idle_tcb).state == task.TASK_READY {
-                chosen = 1
-            } else {
-                chosen = cur
-            }
-        }
-
-        next_tcb := tcb_at(chosen)
-        (*next_tcb).state = task.TASK_RUNNING
-        (*st).quantum_rem = (*st).quantum_len
-
-        if chosen == cur {
+        chosen := sched_find_tcb_by_xtid(next_xtid)
+        if chosen < 0 || chosen == cur {
+            (*cur_tcb).state = task.TASK_RUNNING
+            _ := xkernel.xtask_set_running(cur_xtid, u8(0))
             << tf as u64
         }
 
+        sched_sync_tcb_states()
+        next_tcb := tcb_at(chosen)
+        (*next_tcb).state = task.TASK_RUNNING
         (*st).current_tid = chosen
         (*st).total_switches += u64(1)
         (*next_tcb).switches += u64(1)
@@ -452,6 +527,12 @@ pub fn sched_start(entry fn()) {
         }
         shell_name := "shell"
         set_tcb_name(0, &shell_name)
+
+        $shell_xtid := u32(0)
+        if xkernel.xtask_spawn_pinned(u32(0), xkernel.PRIO_NORMAL, u8(0), u8(0), false, u64(0), u64(0), ($&shell_xtid) as *raw u32) == xkernel.KERR_OK {
+            (*tcb0).pad0 = u64(shell_xtid)
+            _ := xkernel.xtask_set_running(shell_xtid, u8(0))
+        }
 
         st := sched_state()
         (*st).current_tid = 0
