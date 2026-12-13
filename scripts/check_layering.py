@@ -1,38 +1,158 @@
 #!/usr/bin/env python3
-"""Build-time layering & release-composition check for XuOS."""
+"""Build-time physical Xu package DAG, cross-arch isolation, and release-composition check for XuOS."""
 
 import glob
 import os
 import re
 import sys
 
+# Strict kernel layer ranks (L0 -> L7 + optional L6-only surfaces)
 LAYERS = {
-    "kconfig": 0,
-    "hal/arch": 1,
-    "hal/cpu": 1,
-    "hal/mm": 1,
-    "drivers": 2,
-    "fs": 3,
-    "net": 3,
-    "proc": 4,
-    "bridge": 5,
-    "shell": 6,
-    "main": 7,
+    "xuos/kconfig": 0,
+    "xuos/kmeta": 0,
+    "xuos/hal": 0,
+    "xuos/hal/pmm": 1,
+    "xuos/xkernel": 1,
+    "xuos/drivers": 1,
+    "xuos/hal/x64": 2,
+    "xuos/drivers/net": 3,
+    "xuos/drivers/bus": 3,
+    "xuos/drivers/storage": 3,
+    "xuos/drivers/input": 3,
+    "xuos/drivers/entropy": 3,
+    "xuos/drivers/fs": 3,
+    "xuos/drivers/display": 4,
+    "xuos/drivers/audio": 4,
+    "xuos/drivers/board_x64": 5,
+    "xuos/fs": 6,
+    "xuos/net": 6,
+    "xuos/xucore": 7,
+    "xuos/proc": 8,
+    "xuos/bridge/macos": 9,
+    "xuos/bridge/windows": 9,
+    "xuos/surfaces": 10,
+    "xuos/surfaces/embedded_ui": 10,
+    "xuos/surfaces/mobile_ui": 10,
+    "xuos/surfaces/desktop_ui": 10,
+    "xuos/surfaces/server_ui": 10,
+    "xuos/shell": 11,
+    "main": 12,
 }
 
-# All proc -> bridge layering inversions retired via Personality/BridgeOps hooks in P4.
-ALLOWED_PROC_TO_BRIDGE = set()
+# Permitted intra-layer edges (directed DAG within the same layer rank)
+ALLOWED_SAME_LAYER_EDGES = {
+    ("xuos/drivers/display", "xuos/drivers/input"),
+    ("xuos/drivers/audio", "xuos/drivers/bus"),
+}
+
+SHARED_CROSS_ARCH_PKGS = {
+    "xuos/kconfig",
+    "xuos/kmeta",
+    "xuos/hal",
+    "xuos/hal/pmm",
+    "xuos/xkernel",
+    "xuos/drivers",
+    "xuos/drivers/net",
+    "xuos/fs",
+    "xuos/net",
+    "xuos/xucore",
+}
+
+X64_ONLY_PKGS = {
+    "xuos/hal/x64",
+    "xuos/drivers/bus",
+    "xuos/drivers/storage",
+    "xuos/drivers/input",
+    "xuos/drivers/display",
+    "xuos/drivers/audio",
+    "xuos/drivers/entropy",
+    "xuos/drivers/fs",
+    "xuos/drivers/board_x64",
+    "xuos/proc",
+    "xuos/bridge/macos",
+    "xuos/bridge/windows",
+    "xuos/shell",
+}
+
+RELEASE_EXCLUDED_DIAG_FILES = {
+    "kconfig/diag_on.xu",
+    "shell/diag_cmds.xu",
+    "shell/user_selftest.xu",
+    "shell/sim_fixture.xu",
+}
+
+RELEASE_ONLY_STUB_FILES = {
+    "kconfig/diag_off.xu",
+    "shell/diag_stub.xu",
+}
 
 
-def bucket_of(path: str):
+def expected_pkg_of(path: str) -> str | None:
     if path == "main.xu":
         return "main"
     if path == "hal/arch.xu":
-        return "hal/arch"
-    for prefix in ("kconfig", "hal/cpu", "hal/mm", "drivers", "fs", "net", "proc", "bridge", "shell"):
-        if path.startswith(prefix + "/"):
-            return prefix
+        return "xuos/hal"
+    if path.startswith("drivers/") and path.count("/") == 1:
+        return "xuos/drivers"
+    if path == "surfaces/mod.xu":
+        return "xuos/surfaces"
+    for prefix in (
+        "kconfig/",
+        "kmeta/",
+        "hal/pmm/",
+        "hal/x64/",
+        "xkernel/",
+        "drivers/net/",
+        "drivers/bus/",
+        "drivers/storage/",
+        "drivers/input/",
+        "drivers/display/",
+        "drivers/audio/",
+        "drivers/entropy/",
+        "drivers/fs/",
+        "drivers/board_x64/",
+        "fs/",
+        "net/",
+        "xucore/",
+        "proc/",
+        "bridge/macos/",
+        "bridge/windows/",
+        "shell/",
+        "surfaces/embedded_ui/",
+        "surfaces/mobile_ui/",
+        "surfaces/desktop_ui/",
+        "surfaces/server_ui/",
+    ):
+        if path.startswith(prefix):
+            return "xuos/" + prefix.rstrip("/")
     return None
+
+
+def parse_file_header(src: str) -> tuple[str | None, list[str], list[str]]:
+    """Return (pkg_decl, compile_tags, imported_pkgs) from a .xu file."""
+    pkg_decl: str | None = None
+    tags: list[str] = []
+    imports: list[str] = []
+    for raw in src.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("//"):
+            continue
+        if s.startswith("@"):
+            if s == "@main" or s.startswith("@xuos/"):
+                pkg_decl = s[1:]
+            continue
+        if s.startswith("$"):
+            tags.extend(tok.strip() for tok in s.split("$") if tok.strip())
+            continue
+        m = re.match(
+            r"^(?:[A-Za-z_][A-Za-z0-9_]*\s+)?#([A-Za-z0-9_/.-]+)(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?$",
+            s,
+        )
+        if m:
+            imports.append(m.group(1))
+            continue
+        break
+    return pkg_decl, tags, imports
 
 
 def strip_comments_and_strings(src: str) -> str:
@@ -40,8 +160,45 @@ def strip_comments_and_strings(src: str) -> str:
     return re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
 
 
-def parse_makefile_vars(path: str) -> dict:
-    vars_map = {}
+def tarjan_cycles(adj: dict[str, set[str]]) -> list[list[str]]:
+    idx = 0
+    stack: list[str] = []
+    onstack: set[str] = set()
+    indices: dict[str, int] = {}
+    low: dict[str, int] = {}
+    sccs: list[list[str]] = []
+
+    def strong(v: str) -> None:
+        nonlocal idx
+        indices[v] = low[v] = idx
+        idx += 1
+        stack.append(v)
+        onstack.add(v)
+        for w in sorted(adj.get(v, ())):
+            if w not in indices:
+                strong(w)
+                low[v] = min(low[v], low[w])
+            elif w in onstack:
+                low[v] = min(low[v], indices[w])
+        if low[v] == indices[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                onstack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1 or (len(comp) == 1 and v in adj.get(v, ())):
+                sccs.append(sorted(comp))
+
+    for node in sorted(adj):
+        if node not in indices:
+            strong(node)
+    return sccs
+
+
+def parse_makefile_vars(path: str) -> dict[str, str]:
+    vars_map: dict[str, str] = {}
     with open(path, "r", encoding="utf-8") as f:
         for raw in f:
             m = re.match(r"^([A-Za-z0-9_]+)\s*[:?]?=\s*(.*)$", raw.rstrip("\n"))
@@ -50,7 +207,7 @@ def parse_makefile_vars(path: str) -> dict:
     return vars_map
 
 
-def expand_make_var(vars_map: dict, name: str, seen=None) -> str:
+def expand_make_var(vars_map: dict[str, str], name: str, seen=None) -> str:
     if seen is None:
         seen = set()
     if name in seen:
@@ -66,8 +223,16 @@ def expand_make_var(vars_map: dict, name: str, seen=None) -> str:
     prev = None
     while prev != val:
         prev = val
-        val = re.sub(r"\$\(wildcard\s+([^)]+)\)", lambda m: " ".join(sorted(glob.glob(m.group(1).strip()))), val)
-        val = re.sub(r"\$\(([A-Za-z0-9_]+)\)", lambda m: expand_make_var(vars_map, m.group(1), seen.copy()), val)
+        val = re.sub(
+            r"\$\(wildcard\s+([^)]+)\)",
+            lambda m: " ".join(sorted(glob.glob(m.group(1).strip()))),
+            val,
+        )
+        val = re.sub(
+            r"\$\(([A-Za-z0-9_]+)\)",
+            lambda m: expand_make_var(vars_map, m.group(1), seen.copy()),
+            val,
+        )
         val = re.sub(r"\$\(filter-out\s+([^,]+),([^)]+)\)", repl_filter_out, val)
     return val
 
@@ -75,57 +240,105 @@ def expand_make_var(vars_map: dict, name: str, seen=None) -> str:
 def main() -> int:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     os.chdir(root)
-    errors = []
+    errors: list[str] = []
 
-    # 1. Verify hal/fs and hal/net no longer exist
-    for forbidden_dir in ("hal/fs", "hal/net"):
+    # 1. Verify legacy flat directories remain empty/removed
+    for forbidden_dir in ("hal/fs", "hal/net", "hal/cpu", "hal/mm"):
         if glob.glob(f"{forbidden_dir}/**/*.xu", recursive=True) or glob.glob(f"{forbidden_dir}/*.xu"):
-            errors.append(f"non-HAL files remain under {forbidden_dir}/")
+            errors.append(f"legacy flat files remain under {forbidden_dir}/")
 
-    # 2. Scan all @main kernel sources for upward dependencies & surface coupling
-    main_files = []
+    # 2. Enforce physical @xuos/* package identity and strict DAG over actual #xuos/* imports
+    main_files: list[str] = []
+    pkg_adj: dict[str, set[str]] = {}
+    discovered_pkgs: set[str] = set()
+    surface_leaks = 0
+    cross_arch_leaks = 0
+    lower_inversions = 0
+
     for path in sorted(glob.glob("**/*.xu", recursive=True)):
-        if path.startswith(("build/", "arch/", "apps/", "userprog/", "idf/")):
+        if path.startswith(("build/", "arch/", "apps/", "userprog/", "idf/", "sys/", "xdf/", "libxudf/")):
             continue
         with open(path, "r", encoding="utf-8") as f:
             txt = f.read()
-        if txt.startswith("@main"):
-            b = bucket_of(path)
-            if b:
-                main_files.append((path, b, txt))
+        pkg_decl, tags, imports = parse_file_header(txt)
 
-    defs = {}
-    for path, bucket, txt in main_files:
-        for m in re.finditer(r"^(?:pub\s+)?(?:fn|struct|const|static\s+\$?)\s*([A-Za-z_][A-Za-z0-9_]*)", txt, re.M):
-            sym = m.group(1)
-            if sym != "main":
-                defs[sym] = (bucket, path)
+        if pkg_decl == "main":
+            main_files.append(path)
 
-    proc_bridge_seen = set()
-    for path, src_bucket, txt in main_files:
-        # No #xuos/surfaces, #xuos/sys, or #xuos/xdf imports outside permitted boundaries
-        if src_bucket in ("main", "kconfig", "hal/arch", "hal/cpu", "hal/mm", "drivers", "fs", "net", "proc", "bridge") or path in ("shell/shell.xu", "shell/diag_stub.xu"):
-            if re.search(r"^\s*#xuos/surfaces\b", txt, re.M):
-                errors.append(f"forbidden #xuos/surfaces import in {path}")
-        if re.search(r"^\s*#xuos/(?:sys|xdf)\b", txt, re.M):
-            errors.append(f"forbidden #xuos/sys or #xuos/xdf user-pkg import in kernel {path}")
+        exp_pkg = expected_pkg_of(path)
+        if exp_pkg is None:
+            errors.append(f"unexpected kernel source location outside declared package tree: {path}")
+            continue
 
-        code = strip_comments_and_strings(txt)
-        for sym in sorted(set(re.findall(r"(?<!\.)\b([A-Za-z_][A-Za-z0-9_]*)\b", code))):
-            if sym not in defs:
+        if pkg_decl != exp_pkg:
+            errors.append(f"package mismatch in {path}: expected @{exp_pkg}, found @{pkg_decl}")
+            continue
+
+        discovered_pkgs.add(pkg_decl)
+        pkg_adj.setdefault(pkg_decl, set())
+
+        # Release compile-tag hygiene on kconfig and shell
+        if path in RELEASE_EXCLUDED_DIAG_FILES and "!cfg(release)" not in tags:
+            errors.append(f"{path} must declare $!cfg(release) tag")
+        if path in RELEASE_ONLY_STUB_FILES and "cfg(release)" not in tags:
+            errors.append(f"{path} must declare $cfg(release) tag")
+
+        # Kernel files must never import userland packages
+        for imp in imports:
+            if imp in ("xuos/sys", "xuos/xdf"):
+                errors.append(f"forbidden #{imp} user-pkg import in kernel {path}")
                 continue
-            dst_bucket, dst_path = defs[sym]
-            if dst_bucket == src_bucket:
+            if not imp.startswith("xuos/"):
                 continue
-            if LAYERS[src_bucket] < LAYERS[dst_bucket]:
-                if src_bucket == "proc" and dst_bucket == "bridge":
-                    proc_bridge_seen.add((path, sym))
-                    if (path, sym) not in ALLOWED_PROC_TO_BRIDGE:
-                        errors.append(f"new proc->bridge debt {path}: {sym} ({dst_path})")
-                else:
-                    errors.append(f"layering inversion {src_bucket}(L{LAYERS[src_bucket]})->{dst_bucket}(L{LAYERS[dst_bucket]}): {path} references {sym} ({dst_path})")
 
-    # Check arch/arm64 & arch/esp32p4 core/release-stub files for surface/embedded/sim/fork leaks (P5)
+            # Surface import restriction: only surfaces/* or $!cfg(release) shell files may import xuos/surfaces*
+            if imp == "xuos/surfaces" or imp.startswith("xuos/surfaces/"):
+                allowed_surface_consumer = (
+                    pkg_decl == "xuos/surfaces"
+                    or pkg_decl.startswith("xuos/surfaces/")
+                    or (pkg_decl == "xuos/shell" and "!cfg(release)" in tags)
+                )
+                if not allowed_surface_consumer:
+                    surface_leaks += 1
+                    errors.append(f"forbidden #{imp} import in {path}")
+
+            if imp not in LAYERS:
+                errors.append(f"unknown kernel package import #{imp} in {path}")
+                continue
+
+            if imp == pkg_decl:
+                continue
+
+            pkg_adj[pkg_decl].add(imp)
+            pkg_adj.setdefault(imp, set())
+
+            # Cross-arch shared packages must never depend on x64-only packages
+            if pkg_decl in SHARED_CROSS_ARCH_PKGS and imp in X64_ONLY_PKGS:
+                cross_arch_leaks += 1
+                errors.append(f"cross-arch leak: shared @{pkg_decl} imports x64-only #{imp} in {path}")
+
+            # Strict topological layering
+            src_layer = LAYERS[pkg_decl]
+            dst_layer = LAYERS[imp]
+            if dst_layer > src_layer:
+                lower_inversions += 1
+                errors.append(
+                    f"layering inversion @{pkg_decl}(L{src_layer}) -> #{imp}(L{dst_layer}) in {path}"
+                )
+            elif dst_layer == src_layer and (pkg_decl, imp) not in ALLOWED_SAME_LAYER_EDGES:
+                lower_inversions += 1
+                errors.append(
+                    f"unapproved same-layer edge @{pkg_decl}(L{src_layer}) -> #{imp} in {path}"
+                )
+
+    if main_files != ["main.xu"]:
+        errors.append(f"expected sole x64 @main file ['main.xu'], found {main_files}")
+
+    cycles = tarjan_cycles(pkg_adj)
+    for comp in cycles:
+        errors.append(f"package import cycle detected: {' <-> '.join(comp)}")
+
+    # 3. Check arch/arm64 & arch/esp32p4 core/release-stub files for surface/embedded/sim/fork leaks (P5)
     for arm_core_file in (
         "arch/arm64/main.xu",
         "arch/arm64/shell_arm64.xu",
@@ -138,12 +351,14 @@ def main() -> int:
             with open(arm_core_file, "r", encoding="utf-8") as f:
                 txt = f.read()
             if re.search(r"^\s*#xuos/(?:surfaces|embedded|sys|xdf)\b", txt, re.M):
+                surface_leaks += 1
                 errors.append(f"forbidden #xuos/(surfaces|embedded|sys|xdf) import in {arm_core_file}")
 
     for p4_core_file in ("arch/esp32p4/main.xu", "arch/esp32p4/diag_stub_p4.xu"):
         if os.path.exists(p4_core_file):
             with open(p4_core_file, "r", encoding="utf-8") as f:
                 if re.search(r"^\s*#xuos/(?:surfaces|sys|xdf)\b", f.read(), re.M):
+                    surface_leaks += 1
                     errors.append(f"forbidden #xuos/(surfaces|sys|xdf) import in {p4_core_file}")
 
     for dup_app_file in (
@@ -159,6 +374,7 @@ def main() -> int:
         if os.path.exists(dup_app_file):
             errors.append(f"duplicated user wrapper returned: {dup_app_file}")
 
+    cross_arch_forks = 0
     forked_defs = {
         "arch/arm64/uart_mmu.xu": ("pmm_alloc_frame", "pmm_free_frame", "pmm_ref_inc", "g_pmm_refs"),
         "arch/arm64/vfs_arm64.xu": (
@@ -183,6 +399,7 @@ def main() -> int:
                 ftxt = f.read()
             for sym in forbidden_syms:
                 if re.search(rf"^(?:pub\s+)?(?:fn|struct|const|static\s+\$?)\s*{sym}\b", ftxt, re.M):
+                    cross_arch_forks += 1
                     errors.append(f"forked arch symbol {sym} returned in {fpath}")
 
     if os.path.exists("arch/arm64/virtio_arm64.xu"):
@@ -197,18 +414,28 @@ def main() -> int:
                 if sim_call in p4_code:
                     errors.append(f"simulated {sim_call} call remains in arch/esp32p4/main.xu")
 
-    # 3. Verify release build excludes diag_cmds / user_selftest / sim_fixture / surfaces/* across x86_64, arm64, and esp32p4
+    # 4. Verify Makefile single-entry and release stripping rules across x86_64, arm64, and esp32p4
     mk_vars = parse_makefile_vars("Makefile")
-    rel_main = set(expand_make_var(mk_vars, "KERNEL_RELEASE_SRCS").split())
+    main_cli = set(expand_make_var(mk_vars, "KERNEL_MAIN_SRCS").split())
+    rel_cli = set(expand_make_var(mk_vars, "KERNEL_RELEASE_SRCS").split())
+    if main_cli != {"main.xu"}:
+        errors.append(f"KERNEL_MAIN_SRCS must be {{'main.xu'}}, got {sorted(main_cli)}")
+    if rel_cli != {"main.xu"}:
+        errors.append(f"KERNEL_RELEASE_SRCS must be {{'main.xu'}}, got {sorted(rel_cli)}")
+
     rel_all = set(expand_make_var(mk_vars, "XU_RELEASE_SRCS").split())
     for forbidden_file in ("shell/diag_cmds.xu", "shell/user_selftest.xu", "shell/sim_fixture.xu", "surfaces/mod.xu"):
-        if forbidden_file in rel_main or forbidden_file in rel_all:
-            errors.append(f"release build unexpectedly includes {forbidden_file}")
+        if forbidden_file in rel_all:
+            errors.append(f"XU_RELEASE_SRCS unexpectedly includes {forbidden_file}")
+
+    arm64_rel_deps = set(expand_make_var(mk_vars, "ARM64_RELEASE_DEPS").split())
+    for req_shared in ("hal/arch.xu", "hal/pmm/pmm.xu", "xucore/xucore_vfs.xu", "xucore/xucore_sys.xu"):
+        if req_shared not in arm64_rel_deps:
+            errors.append(f"ARM64_RELEASE_DEPS missing shared {req_shared}")
+    if "surfaces/mod.xu" in arm64_rel_deps:
+        errors.append("ARM64_RELEASE_DEPS unexpectedly includes surfaces/mod.xu")
 
     arm64_rel = set(expand_make_var(mk_vars, "ARM64_RELEASE_XU_SRCS").split())
-    for req_shared in ("hal/arch.xu", "hal/mm/pmm.xu", "proc/xucore_vfs.xu", "proc/xucore_sys.xu"):
-        if req_shared not in arm64_rel:
-            errors.append(f"ARM64_RELEASE_XU_SRCS missing shared {req_shared}")
     for forbidden_arm in ("arch/arm64/diag_arm64.xu", "arch/arm64/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu"):
         if forbidden_arm in arm64_rel:
             errors.append(f"ARM64_RELEASE_XU_SRCS unexpectedly includes {forbidden_arm}")
@@ -225,9 +452,9 @@ def main() -> int:
         return 1
 
     print(
-        f"LAYERING CHECK OK (main_files={len(main_files)}, "
-        f"lower_inversions=0, surface_leaks=0, cross_arch_forks=0, release_stripped=yes, "
-        f"tracked_p4_proc_bridge={len(proc_bridge_seen)}/{len(ALLOWED_PROC_TO_BRIDGE)})"
+        f"LAYERING CHECK OK (main_files={len(main_files)}, packages={len(discovered_pkgs)}, "
+        f"cycles={len(cycles)}, lower_inversions={lower_inversions}, cross_arch_leaks={cross_arch_leaks}, "
+        f"surface_leaks={surface_leaks}, cross_arch_forks={cross_arch_forks}, release_stripped=yes)"
     )
     return 0
 

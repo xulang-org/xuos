@@ -245,3 +245,17 @@ xuos/
    - `scripts/verify_qemu.py` 引入 `must_parse_int` / `must_parse_hex` 计算式/范围断言，覆盖引导参数、PMM 页帧守恒、`selftest`（122 项 `[SELFTEST-SUMMARY]`）、SMP/HPET/ASLR/WKdm/GCD/Vnode/P6 实时指标；`scripts/audit_verify_literals.py` 同步统计 `computed_checks` 并支持 `--max-literal-hits` 阈值门禁。
 4. **文档与代码现状对齐**：
    - 同步更新 `README.md`、`docs/XU_KERNEL_ARCHITECTURE.md`、`docs/LIBXUDF_C_ABI.md` 与 `docs/DRIVER_AND_SURFACE_ARCHITECTURE.md`，明确标注历史背景、核内已验证能力与远期外置目标。
+
+---
+
+## 14. 深度架构演进与构建期物理包隔离（P8）
+
+1. **零字面量验证门禁与 `.bss` 空间回收（P8.1）**：
+   - 将 `app_cap_buf`（48 KiB）迁出 `.bss` 至启动期连续 PMM 页帧，在 `shell/diag_cmds.xu` 引入统一 `diag_report()`，并将 `scripts/verify_qemu.py` 全部字符串字面量断言重构为 `must_pass` / `must_parse_kv` / 计算式校验，`Makefile` `check:` 接入 `audit_verify_literals.py --max-literal-hits 0`（0 条静态字面量命中）。
+2. **`DriverHost` 能力句柄、`IOMMU`/Bounce DMA 隔离与 Ring-3 `libxudf`（P8.2）**：
+   - `xkernel/handle.xu` 新增 `OBJ_DRVHOST` 代数句柄（取代裸 `host_id`，支持右值衰减转交与吊销）；`drivers/iommu_msix.xu` 接入 `IommuDomain` 有界 bounce buffer 与崩溃撤销；构建独立 C 静态库 `libxudf/libxudf.a` 与 Ring-3 DriverHost 并在 QEMU CPL=3 下实测闭环。
+3. **真正的多核抢占式 Ring-3 进程调度（P8.3）**：
+   - 为每核配置独立 GDT/TSS/`RSP0`/IST1/`SYSCALL` MSR、`UserProcState`、`SyscallSessionState`、`ProcContext` 与 Personality 路由（同时保留 AP SQPOLL 到 BSP 状态的一致回退）；AP LAPIC 周期定时器向量 `0x83` 与 `isr_common` `xu_sched_post_switch` 实现跨核多 CR3 Ring-3 并发抢占、延迟栈释放与 `smpusertest` 验证。
+4. **构建期物理包隔离与编译器强制 DAG（P8.4）**：
+   - 消除扁平 `@main` 共享命名空间，仅 `main.xu` 保留 `@main`（`main_files=1`），其余内核源码按域物理拆分为 `@xuos/kconfig`（`$!cfg(release)` / `$cfg(release)` + `--cfg=release`）、跨架构共享包（`@xuos/kmeta`、`@xuos/hal`、`@xuos/hal/pmm`、`@xuos/xkernel`、`@xuos/drivers`、`@xuos/drivers/net`、`@xuos/fs`、`@xuos/net`、`@xuos/xucore`）与 x64 独占包（`@xuos/hal/x64`、`@xuos/drivers/{bus,storage,input,display,audio,entropy,fs,board_x64}`、`@xuos/proc`、`@xuos/bridge/{macos,windows}`、`@xuos/shell`）。
+   - `hal/pmm/pmm.xu`（自 `hal/mm/pmm.xu` 迁入）、`hal/x64/*.xu`（自 `hal/{cpu,mm}` 整合）、`drivers/board_x64/board_x64.xu`（自 `drivers/bus/` 迁出并承载 `pci_msix_self_test()`）、`xucore/xucore_{vfs,sys}.xu`（自 `proc/` 迁入）与 `proc/core_user.xu` 按包拓扑单向依赖布局；`scripts/check_layering.py` 升级为校验 `@xuos/*` 与 `#xuos/*` 编译图无环（Tarjan SCC）、零跨架构泄漏与 Release `--cfg=release` 隔离的包级别门禁。
