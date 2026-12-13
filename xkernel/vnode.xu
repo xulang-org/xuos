@@ -1,0 +1,1113 @@
+@xuos/xkernel
+$freestanding
+
+#core/mem
+#core/sync
+
+// Unified Cross-Architecture Vnode Layer (`xkernel/vnode.xu`).
+// Provides backend-neutral vnode identity, generation-checked handles, refcounting,
+// LRU caching (evicting zero-ref entries), RO/RW mount enforcement, and lock-safe
+// dispatch across XuFS v3, FAT32, and EXT2 backends without holding vnode locks
+// across underlying block/filesystem I/O.
+
+pub const VNODE_TYPE_NONE = u8(0)
+pub const VNODE_TYPE_REG  = u8(1)
+pub const VNODE_TYPE_DIR  = u8(2)
+pub const VNODE_TYPE_DEV  = u8(3)
+pub const VNODE_TYPE_PROC = u8(4)
+
+pub const VNODE_POOL_CAP     = 32
+pub const VNODE_PATH_MAX     = 128
+pub const VNODE_MAX_BACKENDS = 16
+
+@repr("C")
+pub struct VnodeStatInfo {
+    pub size u64
+    pub mode u32
+    pub pad u32
+    pub ino u64
+}
+
+@repr("C")
+pub struct VnodeIoReq {
+    pub off u64
+    pub buf *raw u8
+    pub len int
+    pub trunc u8
+}
+
+@repr("C")
+pub struct VnodeRenameReq {
+    pub src_p *raw u8
+    pub src_len int
+    pub src_rel int
+    pub dst_p *raw u8
+    pub dst_len int
+    pub dst_rel int
+}
+
+pub struct VnodeOps {
+    pub active u8
+    pub stat fn(*raw u8, int, int, *raw VnodeStatInfo) bool
+    pub read_at fn(*raw u8, int, int, *raw VnodeIoReq) int
+    pub write_at fn(*raw u8, int, int, *raw VnodeIoReq) int
+    pub listdir fn(*raw u8, int, int, *raw VnodeIoReq) int
+    pub unlink fn(*raw u8, int, int) bool
+    pub mkdir fn(*raw u8, int, int) bool
+    pub rename fn(*raw VnodeRenameReq) bool
+    pub sync fn() bool
+}
+
+@repr("C")
+pub struct Vnode {
+    pub active u8
+    pub backend u8
+    pub vtype u8
+    pub pad0 u8
+    pub gen u32
+    pub refs u32
+    pub mount_flags u32
+    pub path_len int
+    pub rel_off int
+    pub ino u64
+    pub size u64
+    pub mode u32
+    pub pad1 u32
+    pub lru_tick u64
+    pub path [VNODE_PATH_MAX]u8
+}
+
+struct VnodeOpsRaw {
+    active u8
+    stat *raw u8
+    read_at *raw u8
+    write_at *raw u8
+    listdir *raw u8
+    unlink *raw u8
+    mkdir *raw u8
+    rename *raw u8
+    sync *raw u8
+}
+
+fn pack_vnode_ops(ops VnodeOps) VnodeOpsRaw {
+    << VnodeOpsRaw{
+        active: ops.active,
+        stat: (ops.stat) as *raw u8,
+        read_at: (ops.read_at) as *raw u8,
+        write_at: (ops.write_at) as *raw u8,
+        listdir: (ops.listdir) as *raw u8,
+        unlink: (ops.unlink) as *raw u8,
+        mkdir: (ops.mkdir) as *raw u8,
+        rename: (ops.rename) as *raw u8,
+        sync: (ops.sync) as *raw u8
+    }
+}
+
+fn unpack_vnode_ops(r VnodeOpsRaw) VnodeOps {
+    unsafe {
+        << VnodeOps{
+            active: r.active,
+            stat: r.stat as fn(*raw u8, int, int, *raw VnodeStatInfo) bool,
+            read_at: r.read_at as fn(*raw u8, int, int, *raw VnodeIoReq) int,
+            write_at: r.write_at as fn(*raw u8, int, int, *raw VnodeIoReq) int,
+            listdir: r.listdir as fn(*raw u8, int, int, *raw VnodeIoReq) int,
+            unlink: r.unlink as fn(*raw u8, int, int) bool,
+            mkdir: r.mkdir as fn(*raw u8, int, int) bool,
+            rename: r.rename as fn(*raw VnodeRenameReq) bool,
+            sync: r.sync as fn() bool
+        }
+    }
+}
+
+static $g_vnode_lock sync.IrqSpinlock
+static $g_vnode_ops [VNODE_MAX_BACKENDS]VnodeOpsRaw
+static $g_vnodes [VNODE_POOL_CAP]Vnode
+static $g_vnode_inited u8 = u8(0)
+static $g_vnode_mount_hook *raw u8
+static $g_vnode_hits u64 = u64(0)
+static $g_vnode_misses u64 = u64(0)
+static $g_vnode_tick u64 = u64(0)
+
+fn empty_vnode_ops() VnodeOps {
+    << VnodeOps{
+        active: u8(0),
+        stat: vnode_nop_stat,
+        read_at: vnode_nop_read,
+        write_at: vnode_nop_write,
+        listdir: vnode_nop_listdir,
+        unlink: vnode_nop_unlink,
+        mkdir: vnode_nop_mkdir,
+        rename: vnode_nop_rename,
+        sync: vnode_nop_sync
+    }
+}
+
+fn vnode_nop_stat(p *raw u8, plen int, roff int, info *raw VnodeStatInfo) bool {
+    _ := p _ := plen _ := roff _ := info
+    << false
+}
+
+fn vnode_nop_read(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff _ := req
+    << -1
+}
+
+fn vnode_nop_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff _ := req
+    << -1
+}
+
+fn vnode_nop_listdir(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff _ := req
+    << -1
+}
+
+fn vnode_nop_unlink(p *raw u8, plen int, roff int) bool {
+    _ := p _ := plen _ := roff
+    << false
+}
+
+fn vnode_nop_mkdir(p *raw u8, plen int, roff int) bool {
+    _ := p _ := plen _ := roff
+    << false
+}
+
+fn vnode_nop_rename(req *raw VnodeRenameReq) bool {
+    _ := req
+    << false
+}
+
+fn vnode_nop_sync() bool {
+    << true
+}
+
+// Built-in generic block-filesystem VnodeOps adapters (FAT32 + EXT2)
+fn vnode_fat32_stat(p *raw u8, plen int, roff int, info *raw VnodeStatInfo) bool {
+    if plen <= roff {
+        if !vfs_is_fat32_mounted() { << false }
+        unsafe {
+            *info = VnodeStatInfo{size: u64(0), mode: u32(0x41ED), pad: u32(0), ino: u64(1)}
+        }
+        << true
+    }
+    unsafe {
+        $sz := u64(0)
+        $md := u32(0)
+        $ino := u64(0)
+        if !vfs_mounted_blkfs_stat(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) {
+            << false
+        }
+        *info = VnodeStatInfo{size: sz, mode: md, pad: u32(0), ino: ino}
+        << true
+    }
+}
+
+fn vnode_fat32_read(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    if plen <= roff { << -1 }
+    unsafe {
+        r := *req
+        << vfs_mounted_blkfs_read_at(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len)
+    }
+}
+
+fn vnode_fat32_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    if plen <= roff { << -1 }
+    unsafe {
+        r := *req
+        << vfs_mounted_blkfs_write_at(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len, r.trunc != u8(0))
+    }
+}
+
+fn vnode_fat32_listdir(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    $rlen := plen - roff
+    if rlen < 0 { rlen = 0 }
+    unsafe {
+        r := *req
+        << vfs_mounted_blkfs_listdir(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, rlen, r.buf, r.len)
+    }
+}
+
+fn vnode_fat32_unlink(p *raw u8, plen int, roff int) bool {
+    if plen <= roff { << false }
+    unsafe {
+        << vfs_mounted_blkfs_unlink(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff)
+    }
+}
+
+fn vnode_fat32_mkdir(p *raw u8, plen int, roff int) bool {
+    if plen <= roff { << false }
+    unsafe {
+        << vfs_mounted_blkfs_mkdir(VFS_BACKEND_FAT32, ((p as usize) + usize(roff)) as *raw u8, plen - roff)
+    }
+}
+
+fn vnode_fat32_rename(req *raw VnodeRenameReq) bool {
+    unsafe {
+        r := *req
+        if r.src_len <= r.src_rel || r.dst_len <= r.dst_rel { << false }
+        << vfs_mounted_blkfs_rename(VFS_BACKEND_FAT32, ((r.src_p as usize) + usize(r.src_rel)) as *raw u8, r.src_len - r.src_rel, ((r.dst_p as usize) + usize(r.dst_rel)) as *raw u8, r.dst_len - r.dst_rel)
+    }
+}
+
+fn vnode_ext2_stat(p *raw u8, plen int, roff int, info *raw VnodeStatInfo) bool {
+    if plen <= roff {
+        if !vfs_is_ext2_mounted() { << false }
+        unsafe {
+            *info = VnodeStatInfo{size: u64(0), mode: u32(0x41ED), pad: u32(0), ino: u64(1)}
+        }
+        << true
+    }
+    unsafe {
+        $sz := u64(0)
+        $md := u32(0)
+        $ino := u64(0)
+        if !vfs_mounted_blkfs_stat(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) {
+            << false
+        }
+        *info = VnodeStatInfo{size: sz, mode: md, pad: u32(0), ino: ino}
+        << true
+    }
+}
+
+fn vnode_ext2_read(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    if plen <= roff { << -1 }
+    unsafe {
+        r := *req
+        << vfs_mounted_blkfs_read_at(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len)
+    }
+}
+
+fn vnode_ext2_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    if plen <= roff { << -1 }
+    unsafe {
+        r := *req
+        << vfs_mounted_blkfs_write_at(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff, r.off, r.buf, r.len, r.trunc != u8(0))
+    }
+}
+
+fn vnode_ext2_listdir(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    $rlen := plen - roff
+    if rlen < 0 { rlen = 0 }
+    unsafe {
+        r := *req
+        << vfs_mounted_blkfs_listdir(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, rlen, r.buf, r.len)
+    }
+}
+
+fn vnode_ext2_unlink(p *raw u8, plen int, roff int) bool {
+    if plen <= roff { << false }
+    unsafe {
+        << vfs_mounted_blkfs_unlink(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff)
+    }
+}
+
+fn vnode_ext2_mkdir(p *raw u8, plen int, roff int) bool {
+    if plen <= roff { << false }
+    unsafe {
+        << vfs_mounted_blkfs_mkdir(VFS_BACKEND_EXT2, ((p as usize) + usize(roff)) as *raw u8, plen - roff)
+    }
+}
+
+fn vnode_ext2_rename(req *raw VnodeRenameReq) bool {
+    unsafe {
+        r := *req
+        if r.src_len <= r.src_rel || r.dst_len <= r.dst_rel { << false }
+        << vfs_mounted_blkfs_rename(VFS_BACKEND_EXT2, ((r.src_p as usize) + usize(r.src_rel)) as *raw u8, r.src_len - r.src_rel, ((r.dst_p as usize) + usize(r.dst_rel)) as *raw u8, r.dst_len - r.dst_rel)
+    }
+}
+
+fn vnode_blkfs_sync() bool {
+    << vfs_sync_all()
+}
+
+pub fn vnode_subsystem_init() {
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        if g_vnode_inited != u8(0) {
+            <<
+        }
+        $bi := 0
+        while bi < VNODE_MAX_BACKENDS {
+            g_vnode_ops[bi] = pack_vnode_ops(empty_vnode_ops())
+            bi += 1
+        }
+        $vi := 0
+        while vi < VNODE_POOL_CAP {
+            mem.memset((($&g_vnodes[vi]) as *raw Vnode) as *raw u8, u8(0), sizeof(Vnode))
+            g_vnodes[vi].gen = u32(1)
+            vi += 1
+        }
+        g_vnode_ops[int(VFS_BACKEND_FAT32)] = pack_vnode_ops(VnodeOps{
+            active: u8(1),
+            stat: vnode_fat32_stat,
+            read_at: vnode_fat32_read,
+            write_at: vnode_fat32_write,
+            listdir: vnode_fat32_listdir,
+            unlink: vnode_fat32_unlink,
+            mkdir: vnode_fat32_mkdir,
+            rename: vnode_fat32_rename,
+            sync: vnode_blkfs_sync
+        })
+        g_vnode_ops[int(VFS_BACKEND_EXT2)] = pack_vnode_ops(VnodeOps{
+            active: u8(1),
+            stat: vnode_ext2_stat,
+            read_at: vnode_ext2_read,
+            write_at: vnode_ext2_write,
+            listdir: vnode_ext2_listdir,
+            unlink: vnode_ext2_unlink,
+            mkdir: vnode_ext2_mkdir,
+            rename: vnode_ext2_rename,
+            sync: vnode_blkfs_sync
+        })
+        g_vnode_hits = u64(0)
+        g_vnode_misses = u64(0)
+        g_vnode_tick = u64(0)
+        g_vnode_inited = u8(1)
+    }
+}
+
+fn vnode_ensure_init() {
+    unsafe {
+        if g_vnode_inited == u8(0) {
+            vnode_subsystem_init()
+        }
+    }
+}
+
+pub fn vnode_register_backend(backend u8, ops VnodeOps) bool {
+    if int(backend) >= VNODE_MAX_BACKENDS {
+        << false
+    }
+    vnode_ensure_init()
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        $next_ops := ops
+        next_ops.active = u8(1)
+        g_vnode_ops[int(backend)] = pack_vnode_ops(next_ops)
+    }
+    << true
+}
+
+pub fn vnode_set_mount_hook(f fn(u8)) {
+    vnode_ensure_init()
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        g_vnode_mount_hook = (f) as *raw u8
+    }
+}
+
+fn encode_vnode_id(slot int, gen u32) u32 {
+    << (gen << u32(16)) | u32(slot & 0xFFFF)
+}
+
+fn decode_vnode_slot(vid u32) int {
+    if vid == u32(0) {
+        << -1
+    }
+    slot := int(vid & u32(0xFFFF))
+    if slot < 0 || slot >= VNODE_POOL_CAP {
+        << -1
+    }
+    << slot
+}
+
+fn decode_vnode_gen(vid u32) u32 {
+    << vid >> u32(16)
+}
+
+fn vnode_path_matches_slot(slot int, backend u8, path *raw u8, plen int) bool {
+    unsafe {
+        vp := ($&g_vnodes[slot]) as *raw Vnode
+        if (*vp).active == u8(0) || (*vp).backend != backend || (*vp).path_len != plen {
+            << false
+        }
+        $i := 0
+        while i < plen {
+            if (*vp).path[i] != *(((path as usize) + usize(i)) as *raw u8) {
+                << false
+            }
+            i += 1
+        }
+        << true
+    }
+}
+
+fn vnode_find_slot_locked(backend u8, path *raw u8, plen int) int {
+    $i := 0
+    while i < VNODE_POOL_CAP {
+        if vnode_path_matches_slot(i, backend, path, plen) {
+            << i
+        }
+        i += 1
+    }
+    << -1
+}
+
+fn vnode_invalidate_path_locked(backend u8, path *raw u8, plen int) {
+    unsafe {
+        $i := 0
+        while i < VNODE_POOL_CAP {
+            if vnode_path_matches_slot(i, backend, path, plen) {
+                if g_vnodes[i].refs == u32(0) {
+                    g_vnodes[i].active = u8(0)
+                    g_vnodes[i].path_len = 0
+                }
+                // Force fresh stat for future lookups even if pinned by dropping path match when unlinked:
+                g_vnodes[i].path_len = 0
+            }
+            i += 1
+        }
+    }
+}
+
+fn vnode_resolve_bind_and_mount(in_p *raw u8, in_len int, is_write bool,
+                                out_p *raw u8, out_len *raw int,
+                                out_backend *raw u8, out_rel_off *raw int, out_flags *raw u32) bool {
+    if (in_p as usize) == usize(0) || in_len <= 0 || (out_p as usize) == usize(0) {
+        << false
+    }
+    $tlen := in_len
+    unsafe {
+        while tlen > 1 && *(((in_p as usize) + usize(tlen - 1)) as *raw u8) == u8(47) {
+            tlen -= 1
+        }
+        if tlen >= VNODE_PATH_MAX {
+            << false
+        }
+        $bflags := u32(0)
+        $rlen := vfs_rewrite_bind_path(in_p, tlen, out_p, VNODE_PATH_MAX, ($&bflags) as *raw u32)
+        if rlen > 0 {
+            if is_write && (bflags & VFS_MNT_RW) == u32(0) {
+                << false
+            }
+            while rlen > 1 && *(((out_p as usize) + usize(rlen - 1)) as *raw u8) == u8(47) {
+                rlen -= 1
+            }
+        } else {
+            mem.memcpy(out_p, in_p, tlen)
+            *(((out_p as usize) + usize(tlen)) as *raw u8) = u8(0)
+            rlen = tlen
+        }
+        if rlen <= 0 || rlen >= VNODE_PATH_MAX {
+            << false
+        }
+        $rel_off := 0
+        $mflags := u32(0)
+        backend := vfs_resolve_mount(out_p, rlen, ($&rel_off) as *raw int, ($&mflags) as *raw u32)
+        if backend == VFS_BACKEND_NONE || int(backend) >= VNODE_MAX_BACKENDS {
+            << false
+        }
+        *out_len = rlen
+        *out_backend = backend
+        *out_rel_off = rel_off
+        *out_flags = mflags
+        << true
+    }
+}
+
+pub fn vnode_lookup(path *raw u8, path_len int, out_vid *raw u32) int {
+    if (out_vid as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    vnode_ensure_init()
+
+    $bpath := [128]u8{}
+    $blen := 0
+    $backend := VFS_BACKEND_NONE
+    $rel_off := 0
+    $mflags := u32(0)
+    unsafe {
+        bp := ($&bpath[0]) as *raw u8
+        if !vnode_resolve_bind_and_mount(path, path_len, false, bp, ($&blen) as *raw int, ($&backend) as *raw u8, ($&rel_off) as *raw int, ($&mflags) as *raw u32) {
+            << KERR_INVALID_ARG
+        }
+
+        $ops := empty_vnode_ops()
+        $mhook := 0 as *raw u8
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            ops = unpack_vnode_ops(g_vnode_ops[int(backend)])
+            if ops.active == u8(0) {
+                << KERR_NOT_SUPPORTED
+            }
+            mhook = g_vnode_mount_hook
+            hit := vnode_find_slot_locked(backend, bp, blen)
+            if hit >= 0 {
+                g_vnode_tick += u64(1)
+                g_vnode_hits += u64(1)
+                g_vnodes[hit].refs += u32(1)
+                g_vnodes[hit].lru_tick = g_vnode_tick
+                *out_vid = encode_vnode_id(hit, g_vnodes[hit].gen)
+                << KERR_OK
+            }
+            g_vnode_misses += u64(1)
+        }
+
+        // Execute mount hook & backend stat strictly OUTSIDE g_vnode_lock
+        if mhook != 0 as *raw u8 && (backend == VFS_BACKEND_FAT32 || backend == VFS_BACKEND_EXT2) {
+            mf := mhook as fn(u8)
+            mf(backend)
+        }
+        $st := VnodeStatInfo{size: u64(0), mode: u32(0), pad: u32(0), ino: u64(0)}
+        stat_fn := ops.stat
+        if !stat_fn(bp, blen, rel_off, ($&st) as *raw VnodeStatInfo) {
+            << KERR_NOT_FOUND
+        }
+        sz := st.size
+        mode := st.mode
+        ino := st.ino
+        $vt := VNODE_TYPE_REG
+        if (mode & u32(0xF000)) == u32(0x4000) {
+            vt = VNODE_TYPE_DIR
+        }
+
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            g_vnode_tick += u64(1)
+            existing := vnode_find_slot_locked(backend, bp, blen)
+            if existing >= 0 {
+                g_vnodes[existing].size = sz
+                g_vnodes[existing].mode = mode
+                g_vnodes[existing].ino = ino
+                g_vnodes[existing].vtype = vt
+                g_vnodes[existing].refs += u32(1)
+                g_vnodes[existing].lru_tick = g_vnode_tick
+                *out_vid = encode_vnode_id(existing, g_vnodes[existing].gen)
+                << KERR_OK
+            }
+
+            $slot := -1
+            $lru_slot := -1
+            $lru_val := 0xFFFFFFFFFFFFFFFFu64
+            $i := 0
+            while i < VNODE_POOL_CAP {
+                if g_vnodes[i].active == u8(0) {
+                    slot = i
+                    <-
+                }
+                if g_vnodes[i].refs == u32(0) && g_vnodes[i].lru_tick < lru_val {
+                    lru_val = g_vnodes[i].lru_tick
+                    lru_slot = i
+                }
+                i += 1
+            }
+            if slot < 0 {
+                slot = lru_slot
+            }
+            if slot < 0 {
+                << KERR_NO_SPACE
+            }
+            $next_gen := g_vnodes[slot].gen + u32(1)
+            if next_gen == u32(0) || next_gen > u32(0xFFFF) {
+                next_gen = u32(1)
+            }
+            g_vnodes[slot].active = u8(1)
+            g_vnodes[slot].backend = backend
+            g_vnodes[slot].vtype = vt
+            g_vnodes[slot].gen = next_gen
+            g_vnodes[slot].refs = u32(1)
+            g_vnodes[slot].mount_flags = mflags
+            g_vnodes[slot].path_len = blen
+            g_vnodes[slot].rel_off = rel_off
+            g_vnodes[slot].ino = ino
+            g_vnodes[slot].size = sz
+            g_vnodes[slot].mode = mode
+            g_vnodes[slot].lru_tick = g_vnode_tick
+            $k := 0
+            while k < blen {
+                g_vnodes[slot].path[k] = bpath[k]
+                k += 1
+            }
+            g_vnodes[slot].path[blen] = u8(0)
+            *out_vid = encode_vnode_id(slot, next_gen)
+            << KERR_OK
+        }
+    }
+    << KERR_IO_ERROR
+}
+
+pub fn vnode_retain(vid u32) bool {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) {
+        << false
+    }
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        if g_vnodes[slot].active != u8(0) && g_vnodes[slot].gen == gen {
+            g_vnodes[slot].refs += u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn vnode_release(vid u32) {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) {
+        <<
+    }
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        if g_vnodes[slot].active != u8(0) && g_vnodes[slot].gen == gen && g_vnodes[slot].refs > u32(0) {
+            g_vnodes[slot].refs -= u32(1)
+            if g_vnodes[slot].refs == u32(0) && g_vnodes[slot].path_len == 0 {
+                g_vnodes[slot].active = u8(0)
+            }
+        }
+    }
+}
+
+pub fn vnode_stat(vid u32, out_size *raw u64, out_mode *raw u32, out_ino *raw u64) bool {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) || (out_size as usize) == usize(0) || (out_mode as usize) == usize(0) || (out_ino as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        if g_vnodes[slot].active == u8(0) || g_vnodes[slot].gen != gen || g_vnodes[slot].refs == u32(0) {
+            << false
+        }
+        *out_size = g_vnodes[slot].size
+        *out_mode = g_vnodes[slot].mode
+        *out_ino = g_vnodes[slot].ino
+        << true
+    }
+}
+
+pub fn vnode_read_at(vid u32, off u64, dst *raw u8, max_len int) int {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) || (dst as usize) == usize(0) || max_len < 0 {
+        << -1
+    }
+    if max_len == 0 {
+        << 0
+    }
+    $path_copy := [128]u8{}
+    $plen := 0
+    $rel_off := 0
+    $ops := empty_vnode_ops()
+    unsafe {
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            if g_vnodes[slot].active == u8(0) || g_vnodes[slot].gen != gen || g_vnodes[slot].refs == u32(0) || g_vnodes[slot].path_len <= 0 {
+                << -1
+            }
+            plen = g_vnodes[slot].path_len
+            rel_off = g_vnodes[slot].rel_off
+            $k := 0
+            while k < plen {
+                path_copy[k] = g_vnodes[slot].path[k]
+                k += 1
+            }
+            path_copy[plen] = u8(0)
+            ops = unpack_vnode_ops(g_vnode_ops[int(g_vnodes[slot].backend)])
+        }
+        if ops.active == u8(0) {
+            << -1
+        }
+        $req := VnodeIoReq{off: off, buf: dst, len: max_len, trunc: u8(0)}
+        rf := ops.read_at
+        << rf(($&path_copy[0]) as *raw u8, plen, rel_off, ($&req) as *raw VnodeIoReq)
+    }
+}
+
+pub fn vnode_write_at(vid u32, off u64, src *raw u8, len int, trunc bool) int {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) || len < 0 || (len > 0 && (src as usize) == usize(0)) {
+        << -1
+    }
+    $path_copy := [128]u8{}
+    $plen := 0
+    $rel_off := 0
+    $ops := empty_vnode_ops()
+    unsafe {
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            if g_vnodes[slot].active == u8(0) || g_vnodes[slot].gen != gen || g_vnodes[slot].refs == u32(0) || g_vnodes[slot].path_len <= 0 {
+                << -1
+            }
+            if (g_vnodes[slot].mount_flags & VFS_MNT_RW) == u32(0) {
+                << -1
+            }
+            plen = g_vnodes[slot].path_len
+            rel_off = g_vnodes[slot].rel_off
+            $k := 0
+            while k < plen {
+                path_copy[k] = g_vnodes[slot].path[k]
+                k += 1
+            }
+            path_copy[plen] = u8(0)
+            ops = unpack_vnode_ops(g_vnode_ops[int(g_vnodes[slot].backend)])
+        }
+        if ops.active == u8(0) {
+            << -1
+        }
+        $tflag := u8(0)
+        if trunc { tflag = u8(1) }
+        $req := VnodeIoReq{off: off, buf: src, len: len, trunc: tflag}
+        wf := ops.write_at
+        n := wf(($&path_copy[0]) as *raw u8, plen, rel_off, ($&req) as *raw VnodeIoReq)
+        if n >= 0 {
+            end_sz := off + u64(n)
+            if true {
+                _vg2 := g_vnode_lock.acquire()
+                _ := _vg2
+                if g_vnodes[slot].active != u8(0) && g_vnodes[slot].gen == gen {
+                    if trunc || end_sz > g_vnodes[slot].size {
+                        g_vnodes[slot].size = end_sz
+                    }
+                }
+            }
+        }
+        << n
+    }
+}
+
+pub fn vnode_listdir(vid u32, dst *raw u8, max_len int) int {
+    slot := decode_vnode_slot(vid)
+    gen := decode_vnode_gen(vid)
+    if slot < 0 || gen == u32(0) || (dst as usize) == usize(0) || max_len <= 0 {
+        << -1
+    }
+    $path_copy := [128]u8{}
+    $plen := 0
+    $rel_off := 0
+    $ops := empty_vnode_ops()
+    unsafe {
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            if g_vnodes[slot].active == u8(0) || g_vnodes[slot].gen != gen || g_vnodes[slot].refs == u32(0) || g_vnodes[slot].path_len <= 0 {
+                << -1
+            }
+            plen = g_vnodes[slot].path_len
+            rel_off = g_vnodes[slot].rel_off
+            $k := 0
+            while k < plen {
+                path_copy[k] = g_vnodes[slot].path[k]
+                k += 1
+            }
+            path_copy[plen] = u8(0)
+            ops = unpack_vnode_ops(g_vnode_ops[int(g_vnodes[slot].backend)])
+        }
+        if ops.active == u8(0) {
+            << -1
+        }
+        $req := VnodeIoReq{off: u64(0), buf: dst, len: max_len, trunc: u8(0)}
+        lf := ops.listdir
+        << lf(($&path_copy[0]) as *raw u8, plen, rel_off, ($&req) as *raw VnodeIoReq)
+    }
+}
+
+pub fn vnode_unlink_path(path *raw u8, path_len int) bool {
+    vnode_ensure_init()
+    $bpath := [128]u8{}
+    $blen := 0
+    $backend := VFS_BACKEND_NONE
+    $rel_off := 0
+    $mflags := u32(0)
+    unsafe {
+        bp := ($&bpath[0]) as *raw u8
+        if !vnode_resolve_bind_and_mount(path, path_len, true, bp, ($&blen) as *raw int, ($&backend) as *raw u8, ($&rel_off) as *raw int, ($&mflags) as *raw u32) {
+            << false
+        }
+        if (mflags & VFS_MNT_RW) == u32(0) || blen <= rel_off {
+            << false
+        }
+        $ops := empty_vnode_ops()
+        $mhook := 0 as *raw u8
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            ops = unpack_vnode_ops(g_vnode_ops[int(backend)])
+            mhook = g_vnode_mount_hook
+        }
+        if ops.active == u8(0) {
+            << false
+        }
+        if mhook != 0 as *raw u8 && (backend == VFS_BACKEND_FAT32 || backend == VFS_BACKEND_EXT2) {
+            mf := mhook as fn(u8)
+            mf(backend)
+        }
+        uf := ops.unlink
+        ok := uf(bp, blen, rel_off)
+        if ok {
+            _vg2 := g_vnode_lock.acquire()
+            vnode_invalidate_path_locked(backend, bp, blen)
+        }
+        << ok
+    }
+}
+
+pub fn vnode_mkdir_path(path *raw u8, path_len int) bool {
+    vnode_ensure_init()
+    $bpath := [128]u8{}
+    $blen := 0
+    $backend := VFS_BACKEND_NONE
+    $rel_off := 0
+    $mflags := u32(0)
+    unsafe {
+        bp := ($&bpath[0]) as *raw u8
+        if !vnode_resolve_bind_and_mount(path, path_len, true, bp, ($&blen) as *raw int, ($&backend) as *raw u8, ($&rel_off) as *raw int, ($&mflags) as *raw u32) {
+            << false
+        }
+        if (mflags & VFS_MNT_RW) == u32(0) || blen <= rel_off {
+            << false
+        }
+        $ops := empty_vnode_ops()
+        $mhook := 0 as *raw u8
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            ops = unpack_vnode_ops(g_vnode_ops[int(backend)])
+            mhook = g_vnode_mount_hook
+        }
+        if ops.active == u8(0) {
+            << false
+        }
+        if mhook != 0 as *raw u8 && (backend == VFS_BACKEND_FAT32 || backend == VFS_BACKEND_EXT2) {
+            mf := mhook as fn(u8)
+            mf(backend)
+        }
+        mf_op := ops.mkdir
+        << mf_op(bp, blen, rel_off)
+    }
+}
+
+pub fn vnode_rename_path(src_path *raw u8, src_len int, dst_path *raw u8, dst_len int) bool {
+    vnode_ensure_init()
+    $bo := [128]u8{}
+    $bn := [128]u8{}
+    $olen := 0
+    $nlen := 0
+    $oback := VFS_BACKEND_NONE
+    $nback := VFS_BACKEND_NONE
+    $orel := 0
+    $nrel := 0
+    $omflags := u32(0)
+    $nmflags := u32(0)
+    unsafe {
+        op := ($&bo[0]) as *raw u8
+        np := ($&bn[0]) as *raw u8
+        if !vnode_resolve_bind_and_mount(src_path, src_len, true, op, ($&olen) as *raw int, ($&oback) as *raw u8, ($&orel) as *raw int, ($&omflags) as *raw u32) ||
+           !vnode_resolve_bind_and_mount(dst_path, dst_len, true, np, ($&nlen) as *raw int, ($&nback) as *raw u8, ($&nrel) as *raw int, ($&nmflags) as *raw u32) {
+            << false
+        }
+        if oback != nback || (omflags & VFS_MNT_RW) == u32(0) || (nmflags & VFS_MNT_RW) == u32(0) || olen <= orel || nlen <= nrel {
+            << false
+        }
+        $ops := empty_vnode_ops()
+        $mhook := 0 as *raw u8
+        if true {
+            _vg := g_vnode_lock.acquire()
+            _ := _vg
+            ops = unpack_vnode_ops(g_vnode_ops[int(oback)])
+            mhook = g_vnode_mount_hook
+        }
+        if ops.active == u8(0) {
+            << false
+        }
+        if mhook != 0 as *raw u8 && (oback == VFS_BACKEND_FAT32 || oback == VFS_BACKEND_EXT2) {
+            mf := mhook as fn(u8)
+            mf(oback)
+        }
+        $rreq := VnodeRenameReq{src_p: op, src_len: olen, src_rel: orel, dst_p: np, dst_len: nlen, dst_rel: nrel}
+        rf := ops.rename
+        ok := rf(($&rreq) as *raw VnodeRenameReq)
+        if ok {
+            _vg2 := g_vnode_lock.acquire()
+            vnode_invalidate_path_locked(oback, op, olen)
+            vnode_invalidate_path_locked(nback, np, nlen)
+        }
+        << ok
+    }
+}
+
+pub fn vnode_sync_all() bool {
+    vnode_ensure_init()
+    $all_ok := vfs_sync_all()
+    $bi := 0
+    while bi < VNODE_MAX_BACKENDS {
+        $ops := empty_vnode_ops()
+        unsafe {
+            _vg := g_vnode_lock.acquire()
+            ops = unpack_vnode_ops(g_vnode_ops[bi])
+        }
+        if ops.active != u8(0) && bi != int(VFS_BACKEND_FAT32) && bi != int(VFS_BACKEND_EXT2) {
+            sf := ops.sync
+            if !sf() {
+                all_ok = false
+            }
+        }
+        bi += 1
+    }
+    << all_ok
+}
+
+pub fn vnode_stats(out_hits *raw u64, out_misses *raw u64, out_active_refs *raw u32) {
+    vnode_ensure_init()
+    unsafe {
+        _vg := g_vnode_lock.acquire()
+        if (out_hits as usize) != usize(0) { *out_hits = g_vnode_hits }
+        if (out_misses as usize) != usize(0) { *out_misses = g_vnode_misses }
+        if (out_active_refs as usize) != usize(0) {
+            $tot := u32(0)
+            $i := 0
+            while i < VNODE_POOL_CAP {
+                if g_vnodes[i].active != u8(0) {
+                    tot += g_vnodes[i].refs
+                }
+                i += 1
+            }
+            *out_active_refs = tot
+        }
+    }
+}
+
+// ===== Cross-Arch Vnode Self-Test (isolated backend id 14, works on all targets) =====
+
+static $g_vt_exists u8 = u8(1)
+static $g_vt_val [32]u8
+static $g_vt_len int = 10
+
+fn vt_mock_stat(p *raw u8, plen int, roff int, info *raw VnodeStatInfo) bool {
+    _ := p _ := plen _ := roff
+    unsafe {
+        if g_vt_exists == u8(0) { << false }
+        *info = VnodeStatInfo{size: u64(g_vt_len), mode: u32(0x81A4), pad: u32(0), ino: u64(77)}
+    }
+    << true
+}
+
+fn vt_mock_read(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff
+    unsafe {
+        r := *req
+        if g_vt_exists == u8(0) || int(r.off) >= g_vt_len { << 0 }
+        ioff := int(r.off)
+        $n := g_vt_len - ioff
+        if n > r.len { n = r.len }
+        mem.memcpy(r.buf, (($&g_vt_val[ioff]) as *raw u8), n)
+        << n
+    }
+}
+
+fn vt_mock_write(p *raw u8, plen int, roff int, req *raw VnodeIoReq) int {
+    _ := p _ := plen _ := roff
+    unsafe {
+        r := *req
+        if int(r.off) != 0 || r.len > 32 { << -1 }
+        mem.memcpy(($&g_vt_val[0]) as *raw u8, r.buf, r.len)
+        g_vt_exists = u8(1)
+        g_vt_len = r.len
+        << r.len
+    }
+}
+
+fn vt_mock_unlink(p *raw u8, plen int, roff int) bool {
+    _ := p _ := plen _ := roff
+    unsafe { g_vt_exists = u8(0) }
+    << true
+}
+
+pub fn vnode_selftest() bool {
+    vnode_ensure_init()
+    mock_backend := u8(14)
+    ops := VnodeOps{
+        active: u8(1),
+        stat: vt_mock_stat,
+        read_at: vt_mock_read,
+        write_at: vt_mock_write,
+        listdir: vnode_nop_listdir,
+        unlink: vt_mock_unlink,
+        mkdir: vnode_nop_mkdir,
+        rename: vnode_nop_rename,
+        sync: vnode_nop_sync
+    }
+    if !vnode_register_backend(mock_backend, ops) {
+        << false
+    }
+
+    unsafe {
+        g_vt_exists = u8(1)
+        s0 := "vnode-seed"
+        for i in 0:s0.len { g_vt_val[i] = u8(s0[i]) }
+        g_vt_len = s0.len
+    }
+
+    s_rw := "/__vn_rw"
+    s_ro := "/__vn_ro"
+    s_rw_f := "/__vn_rw/a"
+    s_ro_f := "/__vn_ro/a"
+    s_wr := "updated"
+    $b_rw := [16]u8{}
+    $b_ro := [16]u8{}
+    $b_rw_f := [16]u8{}
+    $b_ro_f := [16]u8{}
+    $b_wr := [16]u8{}
+    $rd := [32]u8{}
+    for i in 0:s_rw.len { b_rw[i] = u8(s_rw[i]) }
+    for i in 0:s_ro.len { b_ro[i] = u8(s_ro[i]) }
+    for i in 0:s_rw_f.len { b_rw_f[i] = u8(s_rw_f[i]) }
+    for i in 0:s_ro_f.len { b_ro_f[i] = u8(s_ro_f[i]) }
+    for i in 0:s_wr.len { b_wr[i] = u8(s_wr[i]) }
+
+    $ok := true
+    unsafe {
+        if !vfs_mount_register(($&b_rw[0]) as *raw u8, s_rw.len, mock_backend, VFS_MNT_RW, 0 as *raw u8, 0) ||
+           !vfs_mount_register(($&b_ro[0]) as *raw u8, s_ro.len, mock_backend, VFS_MNT_RO, 0 as *raw u8, 0) {
+            << false
+        }
+
+        $hits0 := u64(0) $misses0 := u64(0) $refs0 := u32(0)
+        vnode_stats(($&hits0) as *raw u64, ($&misses0) as *raw u64, ($&refs0) as *raw u32)
+
+        $vid1 := u32(0)
+        $vid2 := u32(0)
+        if vnode_lookup(($&b_rw_f[0]) as *raw u8, s_rw_f.len, ($&vid1) as *raw u32) != KERR_OK { ok = false }
+        if vnode_lookup(($&b_rw_f[0]) as *raw u8, s_rw_f.len, ($&vid2) as *raw u32) != KERR_OK { ok = false }
+
+        $hits1 := u64(0) $misses1 := u64(0) $refs1 := u32(0)
+        vnode_stats(($&hits1) as *raw u64, ($&misses1) as *raw u64, ($&refs1) as *raw u32)
+        if hits1 < hits0 + u64(1) || misses1 < misses0 + u64(1) || refs1 < refs0 + u32(2) { ok = false }
+
+        $sz := u64(0) $md := u32(0) $ino := u64(0)
+        if !vnode_stat(vid1, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) || sz != u64(10) || ino != u64(77) { ok = false }
+        rn := vnode_read_at(vid1, u64(0), ($&rd[0]) as *raw u8, 32)
+        if rn != 10 { ok = false }
+        wn := vnode_write_at(vid1, u64(0), ($&b_wr[0]) as *raw u8, s_wr.len, true)
+        if wn != s_wr.len { ok = false }
+
+        // RO mount must deny write
+        $vid_ro := u32(0)
+        if vnode_lookup(($&b_ro_f[0]) as *raw u8, s_ro_f.len, ($&vid_ro) as *raw u32) == KERR_OK {
+            if vnode_write_at(vid_ro, u64(0), ($&b_wr[0]) as *raw u8, s_wr.len, true) >= 0 { ok = false }
+            vnode_release(vid_ro)
+        } else {
+            ok = false
+        }
+
+        vnode_release(vid2)
+        vnode_release(vid1)
+
+        if !vnode_unlink_path(($&b_rw_f[0]) as *raw u8, s_rw_f.len) { ok = false }
+        $vid_gone := u32(0)
+        if vnode_lookup(($&b_rw_f[0]) as *raw u8, s_rw_f.len, ($&vid_gone) as *raw u32) == KERR_OK {
+            vnode_release(vid_gone)
+            ok = false
+        }
+
+        _ := vfs_mount_unregister(($&b_rw[0]) as *raw u8, s_rw.len)
+        _ := vfs_mount_unregister(($&b_ro[0]) as *raw u8, s_ro.len)
+    }
+    << ok
+}
