@@ -237,7 +237,7 @@ xuos/
 ## 13. 工程收尾与单一真相源（P7）
 
 1. **共享用户态基础包 `#xuos/sys` 与 `#xuos/xdf` 去重**：
-   - 在 `sys/`（`abi.xu`、`xuos.xu`、`host_linux.xu`、`host_macos.xu`）与 `xdf/`（`sw.xu`）抽出统一定制系统调用封装与软件光栅化画布，所有 7 个 GUI `.xapp`（`atelier`、`desktop`、`folio`、`forge`、`hallmark`、`prompt`、`scope`）通过 `apps/*/xu.xun` 的 `require: { xuos: "file:../.." }` 依赖本地包引入 `#xuos/sys` 与 `#xuos/xdf`，消除 8 份重复的 `fb_xuos.xu` / `xdf_sw.xu` 拷贝。
+   - 在 `sys/`（`abi.xu`、`xuos.xu`、`ring.xu`、`host_linux.xu`、`host_macos.xu`、`host_windows.xu`）与 `xdf/`（`sw.xu`）抽出统一定制系统调用封装、XuRing/VMO/TCP/VFS/Audio 共享客户端与软件光栅化画布，所有 7 个 GUI `.xapp`（`atelier`、`desktop`、`folio`、`forge`、`hallmark`、`prompt`、`scope`）通过 `apps/*/xu.xun` 的 `require: { xuos: "file:../.." }` 依赖本地包引入 `#xuos/sys` 与 `#xuos/xdf`，消除 8 份重复的 `fb_xuos.xu` / `xdf_sw.xu` 拷贝；`apps/desktop/fb_xuos.xu` 与同级 `../horizon`（`XuBrowser`）共同复用 `#xuos/sys`（`sys/ring.xu`）的 XuRing/VMO/音频客户端。
    - `scripts/check_layering.py` 禁止内核层级反向导入 `#xuos/sys` 或 `#xuos/xdf`，并拦截重复副本回流。
 2. **版本单一真相源门禁 (`scripts/check_versions.py`)**：
    - 以仓库根目录 `xu.xun`（`version: !ver 0.63.0`、`xu: !ver 0.18.4`）为唯一版本源，接入 `make check` 流水线：校验所有 `apps/*/xu.xun` 的 `version`、匹配工具链 `xu: !ver` 与 `require.xuos == "file:../.."`，拒绝 `README.md` 残留过时编译器版本号，并提供可选 `--check-tag` 校验发布标签。

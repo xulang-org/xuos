@@ -1,0 +1,586 @@
+@xuos/sys
+$xuos
+
+#core/arch
+#strings
+
+static $g_ring_h u64 = u64(0)
+static $g_ring_va u64 = u64(0)
+static $g_tcp_vmo_h i32 = i32(0)
+static $g_tcp_vmo_va u64 = u64(0)
+static $g_fb_vmo_h u64 = u64(0)
+static $g_ring_input_stash_len int = 0
+static $g_ring_input_cap_ok int = 0
+
+fn app_copy_bytes(dst u64, src u64, n int) {
+    if n <= 0 || dst == u64(0) || src == u64(0) {
+        <<
+    }
+    unsafe {
+        $i := 0
+        n8 := n - (n & 7)
+        while i < n8 {
+            *((dst + u64(i)) as *raw u64) = *((src + u64(i)) as *raw u64)
+            i += 8
+        }
+        while i < n {
+            *((dst + u64(i)) as *raw u8) = *((src + u64(i)) as *raw u8)
+            i += 1
+        }
+    }
+}
+
+fn ensure_app_xuring() bool {
+    unsafe {
+        if g_ring_va != u64(0) {
+            << true
+        }
+        $pair := [2]i32{i32(0), i32(0)}
+        rc := arch.syscall1(XU_SYS_RING_CREATE, (($&pair[0]) as *raw i32) as u64)
+        if rc != u64(0) || pair[0] <= i32(0) || pair[1] <= i32(0) {
+            << false
+        }
+        rva := arch.syscall3(XU_SYS_VMAR_MAP, u64(pair[1]), u64(0), RIGHT_READ | RIGHT_WRITE | RIGHT_MAP)
+        if rva == u64(0) || rva >= 0xFFFFFFFFFFFFF000u64 {
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, u64(pair[0]))
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, u64(pair[1]))
+            << false
+        }
+        hdr := rva as *raw AppRingHeader
+        if (*hdr).magic != XURING_MAGIC {
+            << false
+        }
+        g_ring_h = u64(pair[0])
+        g_ring_va = rva
+        << true
+    }
+}
+
+fn ensure_tcp_io_vmo() bool {
+    unsafe {
+        if g_tcp_vmo_va != u64(0) {
+            << true
+        }
+        vh := arch.syscall1(XU_SYS_VMO_CREATE, u64(4))
+        if vh == u64(0) || vh >= 0xFFFFFFFFFFFF0000u64 {
+            << false
+        }
+        packed := u64(4) | ((RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) << u64(32))
+        va := arch.syscall3(XU_SYS_VMAR_MAP_RANGE, vh, u64(0), packed)
+        if va == u64(0) || va >= 0xFFFFFFFFFFFFF000u64 {
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, vh)
+            << false
+        }
+        g_tcp_vmo_h = i32(vh)
+        g_tcp_vmo_va = va
+        << true
+    }
+}
+
+fn ring_submit_one(sqe AppSqe, out_aux $&u64) i64 {
+    *out_aux = u64(0)
+    if !ensure_app_xuring() {
+        << i64(-11)
+    }
+    unsafe {
+        hdr := g_ring_va as *raw AppRingHeader
+        sq_t := (*hdr).sq_tail
+        sq_idx := int(sq_t & u32(31))
+        sq_ptr := (g_ring_va + u64(XURING_SQ_OFF + sq_idx * 40)) as *raw AppSqe
+        *sq_ptr = sqe
+        (*hdr).sq_tail = sq_t + u32(1)
+        rc := arch.syscall2(XU_SYS_RING_ENTER, g_ring_h, u64(1))
+        if rc == u64(0) || rc >= 0xFFFFFFFFFFFFF000u64 {
+            << i64(-10)
+        }
+        cq_h := (*hdr).cq_head
+        cq_idx := int(cq_h & u32(31))
+        cq_ptr := (g_ring_va + u64(XURING_CQ_OFF + cq_idx * 24)) as *raw AppCqe
+        res := (*cq_ptr).res
+        *out_aux = (*cq_ptr).aux
+        (*hdr).cq_head = (*hdr).cq_tail
+        << res
+    }
+}
+
+pub fn ring_fb_map() u64 {
+    _ := ensure_app_xuring()
+    unsafe {
+        fh := arch.syscall1(XU_SYS_FB_VMO_CREATE, u64(0))
+        if fh > u64(0) && fh < 0xFFFFFFFFFFFF0000u64 {
+            packed := u64(1000) | ((RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) << u64(32))
+            va := arch.syscall3(XU_SYS_VMAR_MAP_RANGE, fh, u64(0), packed)
+            if va != u64(0) && va < 0xFFFFFFFFFFFFF000u64 {
+                g_fb_vmo_h = fh
+                << va
+            }
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, fh)
+        }
+    }
+    << fb_zerocopy_map()
+}
+
+pub fn ring_fb_present(y0 int, y1 int) bool {
+    if ensure_app_xuring() {
+        unsafe {
+            hdr := g_ring_va as *raw AppRingHeader
+            sq_t := (*hdr).sq_tail
+            arg_pres := u64(0) | ((u64(y0) & u64(0xFFFF)) << u64(16)) | ((u64(y1) & u64(0xFFFF)) << u64(32))
+            sq0 := (g_ring_va + u64(XURING_SQ_OFF + int(sq_t & u32(31)) * 40)) as *raw AppSqe
+            *sq0 = AppSqe{
+                opcode: XURING_OP_UI_STEP,
+                flags: u8(0),
+                pad0: u16(0),
+                handle: i32(0),
+                arg0: arg_pres,
+                addr: u64(0),
+                len: u32(0),
+                attach_h: i32(0),
+                user_data: u64(1)
+            }
+            if g_ring_input_stash_len == 0 && g_ring_input_cap_ok >= 0 {
+                sq1 := (g_ring_va + u64(XURING_SQ_OFF + int((sq_t + u32(1)) & u32(31)) * 40)) as *raw AppSqe
+                *sq1 = AppSqe{
+                    opcode: XURING_OP_UI_STEP,
+                    flags: XURING_SQE_RING_BUF,
+                    pad0: u16(0),
+                    handle: i32(0),
+                    arg0: u64(1),
+                    addr: u64(RING_INP_OFF),
+                    len: u32(RING_INP_CAP),
+                    attach_h: i32(0),
+                    user_data: u64(2)
+                }
+                (*hdr).sq_tail = sq_t + u32(2)
+                rc := arch.syscall2(XU_SYS_RING_ENTER, g_ring_h, u64(2))
+                if rc == u64(2) {
+                    cq_h := (*hdr).cq_head
+                    cq0 := (g_ring_va + u64(XURING_CQ_OFF + int(cq_h & u32(31)) * 24)) as *raw AppCqe
+                    cq1 := (g_ring_va + u64(XURING_CQ_OFF + int((cq_h + u32(1)) & u32(31)) * 24)) as *raw AppCqe
+                    pres_res := (*cq0).res
+                    inp_res := (*cq1).res
+                    (*hdr).cq_head = (*hdr).cq_tail
+                    if inp_res > i64(0) && inp_res <= i64(RING_INP_CAP) {
+                        g_ring_input_stash_len = int(inp_res)
+                    } else if inp_res < i64(0) {
+                        g_ring_input_cap_ok = -1
+                    }
+                    << pres_res >= i64(0)
+                }
+                (*hdr).cq_head = (*hdr).cq_tail
+            } else {
+                (*hdr).sq_tail = sq_t + u32(1)
+                rc := arch.syscall2(XU_SYS_RING_ENTER, g_ring_h, u64(1))
+                if rc == u64(1) {
+                    cq_h := (*hdr).cq_head
+                    cq0 := (g_ring_va + u64(XURING_CQ_OFF + int(cq_h & u32(31)) * 24)) as *raw AppCqe
+                    pres_res := (*cq0).res
+                    (*hdr).cq_head = (*hdr).cq_tail
+                    << pres_res >= i64(0)
+                }
+                (*hdr).cq_head = (*hdr).cq_tail
+            }
+        }
+    }
+    << fb_zerocopy_present(y0, y1)
+}
+
+pub fn ring_input_poll(buf_ptr u64, max_bytes int) int {
+    if max_bytes <= 0 || buf_ptr == u64(0) {
+        << 0
+    }
+    if ensure_app_xuring() {
+        unsafe {
+            if g_ring_input_stash_len > 0 {
+                $take := g_ring_input_stash_len
+                if take > max_bytes {
+                    take = max_bytes - (max_bytes & 15)
+                }
+                if take > 0 {
+                    app_copy_bytes(buf_ptr, g_ring_va + u64(RING_INP_OFF), take)
+                    rem := g_ring_input_stash_len - take
+                    if rem > 0 {
+                        $si := 0
+                        while si < rem {
+                            *((g_ring_va + u64(RING_INP_OFF + si)) as *raw u8) = *((g_ring_va + u64(RING_INP_OFF + take + si)) as *raw u8)
+                            si += 1
+                        }
+                    }
+                    g_ring_input_stash_len = rem
+                    << take
+                }
+            }
+            $req := max_bytes
+            if req > RING_INP_CAP { req = RING_INP_CAP }
+            $aux := u64(0)
+            res := ring_submit_one(AppSqe{
+                opcode: XURING_OP_UI_STEP,
+                flags: XURING_SQE_RING_BUF,
+                pad0: u16(0),
+                handle: i32(0),
+                arg0: u64(1),
+                addr: u64(RING_INP_OFF),
+                len: u32(req),
+                attach_h: i32(0),
+                user_data: u64(3)
+            }, $&aux)
+            if res < i64(0) {
+                << -1
+            }
+            got := int(res)
+            if got > 0 && got <= req {
+                app_copy_bytes(buf_ptr, g_ring_va + u64(RING_INP_OFF), got)
+            }
+            << got
+        }
+    }
+    << input_native_poll(buf_ptr, max_bytes)
+}
+
+pub fn vfs_native_read_vmo(path &string) string {
+    if path.len <= 0 || path.len > 64 || !ensure_app_xuring() {
+        << ""
+    }
+    unsafe {
+        pdesc := path as *raw u64
+        app_copy_bytes(g_ring_va + u64(RING_VFS_OFF), *pdesc, path.len)
+    }
+    $stat_aux := u64(0)
+    stat_sz := ring_submit_one(AppSqe{
+        opcode: XURING_OP_VFS_READ,
+        flags: u8(0),
+        pad0: u16(path.len),
+        handle: i32(RING_VFS_OFF),
+        arg0: XURING_VFS_OP_STAT,
+        addr: u64(0),
+        len: u32(0),
+        attach_h: i32(0),
+        user_data: u64(4)
+    }, $&stat_aux)
+    if stat_sz == i64(1073741824) {
+        << ""
+    }
+    $pages := 80
+    $expected_len := 0
+    if stat_sz > i64(0) && stat_sz <= i64(VMO_MAX_PAGES * 4096) {
+        expected_len = int(stat_sz)
+        pages = (expected_len + 4095) / 4096
+        if pages < 1 { pages = 1 }
+        if pages > VMO_MAX_PAGES { pages = VMO_MAX_PAGES }
+    } else if stat_sz > i64(VMO_MAX_PAGES * 4096) {
+        << ""
+    } else if *path == "/etc/cjk.ttf" || strings.ends_with(path, ".ttf") {
+        pages = 512
+    }
+    $vh := u64(0)
+    $vmo_va := u64(0)
+    unsafe {
+        vh = arch.syscall1(XU_SYS_VMO_CREATE, u64(pages))
+        if vh == u64(0) || vh >= 0xFFFFFFFFFFFF0000u64 {
+            << ""
+        }
+        packed := u64(pages) | ((RIGHT_READ | RIGHT_WRITE | RIGHT_MAP) << u64(32))
+        vmo_va = arch.syscall3(XU_SYS_VMAR_MAP_RANGE, vh, u64(0), packed)
+        if vmo_va == u64(0) || vmo_va >= 0xFFFFFFFFFFFFF000u64 {
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, vh)
+            << ""
+        }
+        pdesc := path as *raw u64
+        app_copy_bytes(g_ring_va + u64(RING_VFS_OFF), *pdesc, path.len)
+    }
+    $aux := u64(0)
+    res := ring_submit_one(AppSqe{
+        opcode: XURING_OP_VFS_READ,
+        flags: XURING_SQE_VMO_IO,
+        pad0: u16(path.len),
+        handle: i32(RING_VFS_OFF),
+        arg0: u64(0),
+        addr: u64(0),
+        len: u32(pages * 4096),
+        attach_h: i32(vh),
+        user_data: u64(4)
+    }, $&aux)
+    $out := ""
+    if res > i64(0) && res <= i64(pages * 4096) {
+        n := int(res)
+        $complete := n < pages * 4096
+        if expected_len > 0 { complete = n == expected_len }
+        if complete {
+            z := " "
+            $buf := strings.repeat(&z, n)
+            unsafe {
+                bdesc := ($&buf) as *raw u64
+                app_copy_bytes(*bdesc, vmo_va, n)
+            }
+            out = buf
+        }
+    }
+    unsafe {
+        _ := arch.syscall2(XU_SYS_VMAR_FREE, vmo_va, u64(pages * 4096))
+        _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, vh)
+    }
+    << out
+}
+
+pub fn ring_tcp_open(host_port &string, out_ip $&u32) int {
+    if host_port.len < 3 || host_port.len > 256 {
+        *out_ip = u32(0)
+        << -1
+    }
+    if ensure_app_xuring() {
+        unsafe {
+            desc := host_port as *raw u64
+            app_copy_bytes(g_ring_va + u64(RING_TCP_OFF), *desc, host_port.len)
+        }
+        $aux := u64(0)
+        res := ring_submit_one(AppSqe{
+            opcode: XURING_OP_NET_TCP,
+            flags: XURING_SQE_RING_BUF,
+            pad0: u16(0),
+            handle: i32(0),
+            arg0: u64(1),
+            addr: u64(RING_TCP_OFF),
+            len: u32(host_port.len),
+            attach_h: i32(0),
+            user_data: u64(5)
+        }, $&aux)
+        *out_ip = u32(aux)
+        << int(res)
+    }
+    $ip_val := u32(0)
+    $rc := u64(0)
+    unsafe {
+        desc := host_port as *raw u64
+        rc = arch.syscall3(XU_SYS_NET_TCP_OPEN, *desc, u64(host_port.len), (($&ip_val) as *raw u8) as u64)
+    }
+    *out_ip = ip_val
+    << int(i64(rc))
+}
+
+pub fn ring_tcp_close() bool {
+    if ensure_app_xuring() {
+        $aux := u64(0)
+        res := ring_submit_one(AppSqe{
+            opcode: XURING_OP_NET_TCP,
+            flags: u8(0),
+            pad0: u16(0),
+            handle: i32(0),
+            arg0: u64(0),
+            addr: u64(0),
+            len: u32(0),
+            attach_h: i32(0),
+            user_data: u64(6)
+        }, $&aux)
+        << res == i64(0)
+    }
+    << net_native_tcp_close()
+}
+
+pub fn ring_tcp_read(max_len int, out_data $&string) int {
+    *out_data = ""
+    if max_len <= 0 {
+        << 0
+    }
+    $cap := max_len
+    if cap > 16384 { cap = 16384 }
+    if ensure_app_xuring() && ensure_tcp_io_vmo() {
+        $tvh := i32(0)
+        unsafe { tvh = g_tcp_vmo_h }
+        $aux := u64(0)
+        res := ring_submit_one(AppSqe{
+            opcode: XURING_OP_NET_TCP,
+            flags: XURING_SQE_VMO_IO,
+            pad0: u16(0),
+            handle: i32(0),
+            arg0: u64(2),
+            addr: u64(0),
+            len: u32(cap),
+            attach_h: tvh,
+            user_data: u64(7)
+        }, $&aux)
+        if res > i64(0) && res <= i64(cap) {
+            n := int(res)
+            z := " "
+            $buf := strings.repeat(&z, n)
+            unsafe {
+                desc := ($&buf) as *raw u64
+                app_copy_bytes(*desc, g_tcp_vmo_va, n)
+            }
+            *out_data = buf
+        }
+        << int(res)
+    }
+    << net_native_tcp_read(cap, out_data)
+}
+
+pub fn ring_tcp_write(data &string) int {
+    if data.len <= 0 {
+        << 0
+    }
+    if ensure_app_xuring() && ensure_tcp_io_vmo() {
+        $done := 0
+        while done < data.len {
+            $chunk := data.len - done
+            if chunk > 16384 { chunk = 16384 }
+            $tvh := i32(0)
+            unsafe {
+                desc := data as *raw u64
+                app_copy_bytes(g_tcp_vmo_va, *desc + u64(done), chunk)
+                tvh = g_tcp_vmo_h
+            }
+            $aux := u64(0)
+            res := ring_submit_one(AppSqe{
+                opcode: XURING_OP_NET_TCP,
+                flags: XURING_SQE_VMO_IO,
+                pad0: u16(0),
+                handle: i32(0),
+                arg0: u64(3),
+                addr: u64(0),
+                len: u32(chunk),
+                attach_h: tvh,
+                user_data: u64(8)
+            }, $&aux)
+            if res <= i64(0) {
+                if done > 0 { << done }
+                << int(res)
+            }
+            done += int(res)
+        }
+        << done
+    }
+    << net_native_tcp_write(data)
+}
+
+pub fn ring_tcp_handle() int {
+    if ensure_app_xuring() {
+        $aux := u64(0)
+        res := ring_submit_one(AppSqe{
+            opcode: XURING_OP_NET_TCP,
+            flags: u8(0),
+            pad0: u16(0),
+            handle: i32(0),
+            arg0: u64(4),
+            addr: u64(0),
+            len: u32(0),
+            attach_h: i32(0),
+            user_data: u64(9)
+        }, $&aux)
+        << int(res)
+    }
+    << net_native_tcp_handle()
+}
+
+pub fn xapp_native_spawn(bundle &string) int {
+    if bundle.len <= 0 || bundle.len > 48 {
+        << -1
+    }
+    $rc := u64(0)
+    unsafe {
+        desc := bundle as *raw u64
+        rc = arch.syscall3(XU_SYS_SPAWN_XAPP, *desc, u64(bundle.len), u64(0))
+    }
+    if rc >= 0xFFFFFFFFFFFFF000u64 {
+        << -1
+    }
+    << int(rc)
+}
+
+pub fn xapp_native_spawn_cap(bundle &string) int {
+    if bundle.len <= 0 || bundle.len > 48 {
+        << -1
+    }
+    $rc := u64(0)
+    unsafe {
+        desc := bundle as *raw u64
+        rc = arch.syscall3(XU_SYS_SPAWN_XAPP, *desc, u64(bundle.len), u64(1))
+    }
+    if rc >= 0xFFFFFFFFFFFFF000u64 {
+        << -1
+    }
+    << int(rc)
+}
+
+pub fn xapp_native_spawn_msg(bundle &string, msg &string) int {
+    if bundle.len <= 0 || bundle.len > 48 || msg.len > 128 {
+        << -1
+    }
+    $rc := u64(0)
+    packed := u64(bundle.len) | (u64(msg.len) << u64(32))
+    unsafe {
+        bdesc := bundle as *raw u64
+        $mptr := u64(0)
+        if msg.len > 0 {
+            mdesc := msg as *raw u64
+            mptr = *mdesc
+        }
+        rc = arch.syscall3(XU_SYS_SPAWN_XAPP_MSG, *bdesc, packed, mptr)
+    }
+    if rc >= 0xFFFFFFFFFFFFF000u64 {
+        << -1
+    }
+    << int(rc)
+}
+
+pub fn xapp_native_last_reply() string {
+    z := " "
+    $buf := strings.repeat(&z, 128)
+    $n := 0
+    unsafe {
+        desc := ($&buf) as *raw u64
+        rc := arch.syscall2(XU_SYS_LAST_IPC_REPLY, *desc, u64(128))
+        if rc == u64(0) || rc >= 0xFFFFFFFFFFFFF000u64 {
+            << ""
+        }
+        n = int(rc)
+    }
+    if n <= 0 || n > 128 {
+        << ""
+    }
+    << buf[0:n]
+}
+
+pub fn sys_native_kworker_spawn() bool {
+    unsafe {
+        rc := arch.syscall1(XU_SYS_KWORKER_SPAWN, u64(0))
+        << rc < 0xFFFFFFFFFFFFF000u64
+    }
+}
+
+pub fn audio_native_is_ready() bool {
+    unsafe {
+        rc := arch.syscall2(XU_SYS_AUDIO_CTL, u64(0), u64(0))
+        << rc < 0xFFFFFFFFFFFFF000u64
+    }
+}
+
+pub fn audio_native_write_pcm16(samples &[]i16, offset int, count int) int {
+    if count <= 0 || offset < 0 || offset >= samples.len {
+        << 0
+    }
+    $end := offset + count
+    if end > samples.len {
+        end = samples.len
+    }
+    avail := end - offset
+    if avail < 2 {
+        << 0
+    }
+    unsafe {
+        ptr := u64(((&samples[offset]) as *raw i16) as usize)
+        rc := arch.syscall2(XU_SYS_AUDIO_WRITE, ptr, u64(avail * 2))
+        if rc >= 0xFFFFFFFFFFFFF000u64 {
+            << 0
+        }
+        << int(rc)
+    }
+}
+
+pub fn audio_native_ctl(cmd int, arg int) int {
+    unsafe {
+        rc := arch.syscall2(XU_SYS_AUDIO_CTL, u64(cmd), u64(arg))
+        if rc >= 0xFFFFFFFFFFFFF000u64 {
+            << -1
+        }
+        << int(rc)
+    }
+}
