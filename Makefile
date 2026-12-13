@@ -22,9 +22,10 @@ PYTHON ?= python3
 
 # 6-Layer Modular Architecture (arch / hal / drivers / xkernel+proc / surfaces+bridge / apps+shell)
 KERNEL_ENTRY_SRCS  := main.xu
-KERNEL_HAL_ARCH    := hal/arch.xu
+KERNEL_KCONFIG_SRCS := kconfig/diag_on.xu kconfig/diag_off.xu
+KERNEL_SHARED_HAL_SRCS := hal/arch.xu hal/pmm/pmm.xu
 KERNEL_HAL_CPU     := hal/cpu/serial.xu hal/cpu/idt.xu hal/cpu/apic.xu hal/cpu/smp.xu hal/cpu/xsave.xu hal/cpu/harden.xu hal/cpu/rtc.xu hal/cpu/substrate.xu
-KERNEL_HAL_MM      := hal/mm/pmm.xu hal/mm/vmm.xu hal/mm/heap.xu hal/mm/slab.xu hal/mm/vm_compress.xu
+KERNEL_HAL_MM      := hal/mm/vmm.xu hal/mm/heap.xu hal/mm/slab.xu hal/mm/vm_compress.xu
 KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu drivers/bus/board_x64.xu
 KERNEL_DRV_STORAGE := drivers/storage/blk.xu drivers/storage/nvme.xu drivers/storage/ahci.xu
 KERNEL_DRV_DISPLAY := drivers/display/fb.xu drivers/display/vgpu.xu drivers/display/font.xu
@@ -45,10 +46,10 @@ KERNEL_SHELL_STUB_SRCS := shell/diag_stub.xu
 SURFACE_PKG_SRCS   := surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
 KERNEL_PKG_SRCS    := kmeta/mod.xu drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu $(SURFACE_PKG_SRCS) xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/surface_policy.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/vnode.xu xkernel/selftest.xu
 KERNEL_CORE_PKG_SRCS   := $(filter-out $(SURFACE_PKG_SRCS),$(KERNEL_PKG_SRCS))
-KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) kconfig/diag_on.xu $(KERNEL_HAL_ARCH) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_FS_SRCS) $(KERNEL_NET_SRCS) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_CORE_SRCS) $(KERNEL_SHELL_DIAG_SRCS)
-KERNEL_RELEASE_SRCS := $(KERNEL_ENTRY_SRCS) kconfig/diag_off.xu $(KERNEL_HAL_ARCH) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_FS_SRCS) $(KERNEL_NET_SRCS) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_CORE_SRCS) $(KERNEL_SHELL_STUB_SRCS)
-XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_PKG_SRCS)
-XU_RELEASE_SRCS    := $(KERNEL_RELEASE_SRCS) $(KERNEL_CORE_PKG_SRCS)
+KERNEL_MAIN_SRCS   := $(KERNEL_ENTRY_SRCS) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_FS_SRCS) $(KERNEL_NET_SRCS) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_CORE_SRCS) $(KERNEL_SHELL_DIAG_SRCS)
+KERNEL_RELEASE_SRCS := $(KERNEL_ENTRY_SRCS) $(KERNEL_HAL_CPU) $(KERNEL_HAL_MM) $(KERNEL_DRV_SRCS) $(KERNEL_FS_SRCS) $(KERNEL_NET_SRCS) $(KERNEL_PROC_SRCS) $(KERNEL_BRIDGE_MAC) $(KERNEL_BRIDGE_WIN) $(KERNEL_SHELL_CORE_SRCS) $(KERNEL_SHELL_STUB_SRCS)
+XU_SRCS            := $(KERNEL_MAIN_SRCS) $(KERNEL_KCONFIG_SRCS) $(KERNEL_SHARED_HAL_SRCS) $(KERNEL_PKG_SRCS)
+XU_RELEASE_SRCS    := $(KERNEL_RELEASE_SRCS) $(KERNEL_KCONFIG_SRCS) $(KERNEL_SHARED_HAL_SRCS) $(KERNEL_CORE_PKG_SRCS)
 SYS_PKG_SRCS := $(wildcard sys/*.xu)
 XDF_PKG_SRCS := $(wildcard xdf/*.xu)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
@@ -196,7 +197,7 @@ build/os.elf: build/os64.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64.elf build/os.elf
 
 build/kernel_xu_release.o: $(XU_RELEASE_SRCS) xu.xun | build
-	XU_SYMMAP=build/kernel_xu_release.symmap $(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --no-sse --emit-obj $(KERNEL_RELEASE_SRCS) -o build/kernel_xu_release.o
+	XU_SYMMAP=build/kernel_xu_release.symmap $(XU) build --profile=freestanding --target=x64-none --chip=x86-64-generic --no-sse --cfg=release --emit-obj $(KERNEL_RELEASE_SRCS) -o build/kernel_xu_release.o
 
 build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linker.ld
 	$(CROSS_LD) -T arch/x86_64/linker.ld -z max-page-size=0x1000 -nostdlib build/boot.o build/kernel_xu_release.o -o build/os64_release.elf
@@ -270,7 +271,7 @@ check:
 	$(XU) check --target=xuos-x64 apps/folio
 	$(XU) check --target=xuos-x64 apps/atelier
 	$(XU) check --target=xuos-x64 apps/hallmark
-	$(XU) check --target=x64-none $(KERNEL_RELEASE_SRCS)
+	$(XU) check --target=x64-none --cfg=release $(KERNEL_RELEASE_SRCS)
 
 qemu: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
 	$(QEMU) -m 512M -cpu $(CPU_FLAGS) -smp 2 -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -audiodev none,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -display none -no-reboot
@@ -298,8 +299,8 @@ ESP32P4_FLAGS := -march=rv32imafc_zicsr_zifencei -mabi=ilp32f
 ESP32P4_PIE_FLAGS := -march=rv32imafcb_zicsr_zifencei_zaamo_zalrsc_xesploop_xespv -mabi=ilp32f
 XUMOS_ROOT ?= $(abspath ../xumos)
 ESP32P4_COMMON_XU_SRCS := $(filter-out arch/esp32p4/shell_p4.xu arch/esp32p4/fb_p4.xu arch/esp32p4/diag_p4.xu arch/esp32p4/diag_stub_p4.xu,$(wildcard arch/esp32p4/*.xu))
-ESP32P4_XU_SRCS := kconfig/diag_on.xu $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_p4.xu
-ESP32P4_RELEASE_XU_SRCS := kconfig/diag_off.xu $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_stub_p4.xu
+ESP32P4_XU_SRCS := $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_p4.xu
+ESP32P4_RELEASE_XU_SRCS := $(ESP32P4_COMMON_XU_SRCS) arch/esp32p4/diag_stub_p4.xu
 EMBEDDED_XU_SRCS := $(wildcard arch/embedded/*.xu) $(wildcard xkernel/*.xu) drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/dma_fence.xu drivers/iommu_msix.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu
 EMBEDDED_CORE_XU_SRCS := $(filter-out arch/embedded/selftest.xu surfaces/mod.xu surfaces/embedded_ui/mod.xu,$(EMBEDDED_XU_SRCS))
 XUMOS_XU_SRCS := $(wildcard $(XUMOS_ROOT)/shell/*.xu) $(wildcard $(XUMOS_ROOT)/xu/*.xu)
@@ -312,7 +313,7 @@ esp32p4: build/esp32p4/xuos.bin
 
 check-esp32p4:
 	$(XU) check --target=esp32p4 $(ESP32P4_XU_SRCS) $(EMBEDDED_XU_SRCS)
-	$(XU) check --target=esp32p4 $(ESP32P4_RELEASE_XU_SRCS) $(EMBEDDED_CORE_XU_SRCS)
+	$(XU) check --target=esp32p4 --cfg=release $(ESP32P4_RELEASE_XU_SRCS) $(EMBEDDED_CORE_XU_SRCS)
 
 ESP32P4_PORT ?= /dev/cu.usbmodem21201
 
@@ -556,27 +557,28 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) apps/native/manifest
 build/arm64/gen_xex_arm64.xu: build/arm64/app_arm64.xex scripts/embed_xex32.py | build/arm64
 	$(PYTHON) scripts/embed_xex32.py build/arm64/app_arm64.xex $@ '$$arm64'
 
-ARM64_COMMON_SHARED_SRCS := hal/arch.xu hal/mm/pmm.xu fs/xufs.xu drivers/net/virtio_net.xu net/dhcp_dns.xu net/http_client.xu net/socket.xu proc/xucore_vfs.xu proc/xucore_sys.xu $(KERNEL_CORE_PKG_SRCS)
-ARM64_SHARED_SRCS := $(ARM64_COMMON_SHARED_SRCS) arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu $(SURFACE_PKG_SRCS)
+ARM64_COMMON_SHARED_SRCS := fs/xufs.xu drivers/net/virtio_net.xu net/dhcp_dns.xu net/http_client.xu net/socket.xu proc/xucore_vfs.xu proc/xucore_sys.xu
+ARM64_SHARED_DEPS := $(KERNEL_KCONFIG_SRCS) $(KERNEL_SHARED_HAL_SRCS) $(ARM64_COMMON_SHARED_SRCS) $(KERNEL_CORE_PKG_SRCS) $(SURFACE_PKG_SRCS)
+ARM64_SHARED_SRCS := $(ARM64_COMMON_SHARED_SRCS) arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu
 ARM64_CORE_XU_SRCS := arch/arm64/main.xu arch/arm64/uart_mmu.xu arch/arm64/smp_arm64.xu arch/arm64/virtio_arm64.xu arch/arm64/vfs_arm64.xu arch/arm64/proc_arm64.xu arch/arm64/guest_arm64.xu arch/arm64/shell_arm64.xu
-ARM64_XU_SRCS := kconfig/diag_on.xu $(ARM64_CORE_XU_SRCS) arch/arm64/diag_arm64.xu arch/arm64/xex_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
-ARM64_RELEASE_XU_SRCS := kconfig/diag_off.xu $(ARM64_CORE_XU_SRCS) arch/arm64/diag_stub_arm64.xu $(ARM64_COMMON_SHARED_SRCS)
+ARM64_XU_SRCS := $(ARM64_CORE_XU_SRCS) arch/arm64/diag_arm64.xu arch/arm64/xex_arm64.xu build/arm64/gen_xex_arm64.xu $(ARM64_SHARED_SRCS)
+ARM64_RELEASE_XU_SRCS := $(ARM64_CORE_XU_SRCS) arch/arm64/diag_stub_arm64.xu $(ARM64_COMMON_SHARED_SRCS)
 
-build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(wildcard $(XU)) | build/arm64
-	$(XU) build --profile=freestanding --target=arm64-none -o $@ $(filter %.xu,$^)
+build/arm64/arm64.elf: $(ARM64_XU_SRCS) $(ARM64_SHARED_DEPS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --profile=freestanding --target=arm64-none -o $@ $(ARM64_XU_SRCS)
 
 build/arm64/arm64.img: build/arm64/arm64.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64.elf $@
 
-build/arm64/arm64_release.elf: $(ARM64_RELEASE_XU_SRCS) $(wildcard $(XU)) | build/arm64
-	XU_SYMMAP=build/arm64/arm64_release.symmap $(XU) build --profile=freestanding --target=arm64-none -o $@ $(filter %.xu,$^)
+build/arm64/arm64_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_SHARED_DEPS) $(wildcard $(XU)) | build/arm64
+	XU_SYMMAP=build/arm64/arm64_release.symmap $(XU) build --profile=freestanding --target=arm64-none --cfg=release -o $@ $(ARM64_RELEASE_XU_SRCS)
 
 build/arm64/arm64_release.img: build/arm64/arm64_release.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64_release.elf $@
 
 check-arm64: build/arm64/gen_xex_arm64.xu
 	$(XU) check --target=arm64-none $(ARM64_XU_SRCS)
-	$(XU) check --target=arm64-none $(ARM64_RELEASE_XU_SRCS)
+	$(XU) check --target=arm64-none --cfg=release $(ARM64_RELEASE_XU_SRCS)
 	$(XU) check --target=xuos-arm64 apps/arm64_xex/main.xu
 	$(XU) check --target=xuos-arm64 apps/native/main.xu apps/native/sys_arm64.xu
 	$(XU) check --target=xuos-arm64 apps/hosted/main.xu
