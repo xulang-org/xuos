@@ -259,3 +259,14 @@ xuos/
 4. **构建期物理包隔离与编译器强制 DAG（P8.4）**：
    - 消除扁平 `@main` 共享命名空间，仅 `main.xu` 保留 `@main`（`main_files=1`），其余内核源码按域物理拆分为 `@xuos/kconfig`（`$!cfg(release)` / `$cfg(release)` + `--cfg=release`）、跨架构共享包（`@xuos/kmeta`、`@xuos/hal`、`@xuos/hal/pmm`、`@xuos/xkernel`、`@xuos/drivers`、`@xuos/drivers/net`、`@xuos/fs`、`@xuos/net`、`@xuos/xucore`）与 x64 独占包（`@xuos/hal/x64`、`@xuos/drivers/{bus,storage,input,display,audio,entropy,fs,board_x64}`、`@xuos/proc`、`@xuos/bridge/{macos,windows}`、`@xuos/shell`）。
    - `hal/pmm/pmm.xu`（自 `hal/mm/pmm.xu` 迁入）、`hal/x64/*.xu`（自 `hal/{cpu,mm}` 整合）、`drivers/board_x64/board_x64.xu`（自 `drivers/bus/` 迁出并承载 `pci_msix_self_test()`）、`xucore/xucore_{vfs,sys}.xu`（自 `proc/` 迁入）与 `proc/core_user.xu` 按包拓扑单向依赖布局；`scripts/check_layering.py` 升级为校验 `@xuos/*` 与 `#xuos/*` 编译图无环（Tarjan SCC）、零跨架构泄漏与 Release `--cfg=release` 隔离的包级别门禁。
+
+---
+
+## 15. Release 裁剪与 `.bss` 对象池解放（P9.1）
+
+1. **模拟驱动与核内自检从 `--cfg=release` 剥离**：
+   - 将 `@xuos/drivers` 下 22 个硬件模拟模型（`dma_fence`、`suspend_dirty`、`qos_telemetry`、`clk_ras`、`pmu_opp`、`pcie_sriov`、`cxl_mem`、`ufshci_mcq`、`nvme_zns`、`virtio_*`）与核内自检（`drivers/z_sim_hooks_on.xu`、`xkernel/selftest.xu`、`xkernel/z_selftest_subsys.xu`）统一标注 `$!cfg(release)`，Release 模式仅保留空桩 `drivers/z_sim_hooks_off.xu`（`$cfg(release)`）。
+   - `Makefile` 将 `KERNEL_CORE_PKG_SRCS` / `EMBEDDED_CORE_XU_SRCS` 与 `DRIVER_SIM_PKG_SRCS` / `XKERNEL_DIAG_PKG_SRCS` 物理分离，`scripts/check_layering.py` 门禁确保 x86_64、ARM64 与 ESP32-P4 Release 目标零模拟与自检残留。
+2. **XuCore 核心对象池迁出 `.bss` 至启动期 PMM 连续页帧**：
+   - 将 `xkernel/channel.xu`（`ChanPairSlot[32]`）、`xkernel/owned.xu`（`VmoSlot[64]`）与 `xkernel/waitset.xu`（`WaitSetSlot[64]`）改造成指针视图，通过 `xkernel/z_pool_storage.xu` 提供 `xucore_pool_storage_bytes()` 与 `xucore_bind_pool_storage()`。
+   - x86_64（`main.xu`）与 ARM64（`arch/arm64/proc_arm64.xu`）通过 `z_pool_storage_{x64,arm64}.xu` 在启动期 `xkernel.init()` 前向 PMM 申请连续页帧绑定，释放约 `91 KiB` 内核 `.bss` 空间（`os64.elf` `_kernel_end` 远离 `0x00400000` 上限）；32 位嵌入式目标经 `z_pool_storage_static.xu`（`$!x64` `$!arm64`）保持静态后备不变。

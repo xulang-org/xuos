@@ -55,17 +55,34 @@ struct WaitSetSlot {
 }
 
 static $g_ws_lock sync.IrqSpinlock
-static $g_ws_pool [WAITSET_MAX]WaitSetSlot
+static $g_ws_pool_ptr *raw WaitSetSlot
 static $g_ws_active_count sync.AtomicU32
 static $g_irq_seq [WAITSET_IRQ_VECS]sync.AtomicU32
+
+fn xws_base() *raw WaitSetSlot {
+    unsafe {
+        if (g_ws_pool_ptr as usize) == usize(0) {
+            g_ws_pool_ptr = xws_default_storage()
+        }
+        << g_ws_pool_ptr
+    }
+}
+
+fn ws_slot(idx int) *raw WaitSetSlot {
+    base := xws_base()
+    << ((base as usize) + usize(idx) * usize(sizeof(WaitSetSlot))) as *raw WaitSetSlot
+}
 
 pub fn waitset_wait_tag(ws_id u32) u32 {
     << WAITSET_TAG_BASE | ws_id
 }
 
 pub fn waitset_subsystem_reset() {
+    base := xws_base()
     unsafe {
-        mem.memset((($&g_ws_pool[0]) as *raw WaitSetSlot) as *raw u8, u8(0), sizeof([WAITSET_MAX]WaitSetSlot))
+        if (base as usize) != usize(0) {
+            mem.memset(base as *raw u8, u8(0), sizeof([WAITSET_MAX]WaitSetSlot))
+        }
         mem.memset((($&g_irq_seq[0]) as *raw sync.AtomicU32) as *raw u8, u8(0), sizeof([WAITSET_IRQ_VECS]sync.AtomicU32))
         g_ws_lock = sync.irq_spinlock_new()
         g_ws_active_count = sync.atomic_u32_new(u32(0))
@@ -88,22 +105,23 @@ pub fn waitset_irq_seq(irq_vec u32) u32 {
 }
 
 pub fn waitset_retain_id(id u32) bool {
-    if id == u32(0) || id > u32(WAITSET_MAX) {
+    if id == u32(0) || id > u32(WAITSET_MAX) || (xws_base() as usize) == usize(0) {
         << false
     }
     idx := int(id) - 1
     unsafe {
         _g := g_ws_lock.acquire()
-        if g_ws_pool[idx].active == u8(0) || g_ws_pool[idx].refs == u32(0) {
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) || sw.refs == u32(0) {
             << false
         }
-        g_ws_pool[idx].refs += u32(1)
+        sw.refs += u32(1)
         << true
     }
 }
 
 pub fn waitset_release_id(id u32) {
-    if id == u32(0) || id > u32(WAITSET_MAX) {
+    if id == u32(0) || id > u32(WAITSET_MAX) || (xws_base() as usize) == usize(0) {
         <<
     }
     idx := int(id) - 1
@@ -111,14 +129,15 @@ pub fn waitset_release_id(id u32) {
     unsafe {
         if true {
             _g := g_ws_lock.acquire()
-            if g_ws_pool[idx].active == u8(0) {
+            sw := ws_slot(idx) as $&WaitSetSlot
+            if sw.active == u8(0) {
                 <<
             }
-            if g_ws_pool[idx].refs > u32(1) {
-                g_ws_pool[idx].refs -= u32(1)
+            if sw.refs > u32(1) {
+                sw.refs -= u32(1)
                 <<
             }
-            mem.memset((($&g_ws_pool[idx]) as *raw WaitSetSlot) as *raw u8, u8(0), sizeof(WaitSetSlot))
+            mem.memset(ws_slot(idx) as *raw u8, u8(0), sizeof(WaitSetSlot))
             if g_ws_active_count.load() > u32(0) {
                 _ := g_ws_active_count.fetch_sub(u32(1))
             }
@@ -131,7 +150,7 @@ pub fn waitset_release_id(id u32) {
 }
 
 fn waitset_notify_source(src_kind u8, src_id u32, fired_sigs u32) int {
-    if src_kind == WAIT_SRC_NONE || src_id == u32(0) || fired_sigs == u32(0) {
+    if src_kind == WAIT_SRC_NONE || src_id == u32(0) || fired_sigs == u32(0) || (xws_base() as usize) == usize(0) {
         << 0
     }
     unsafe {
@@ -149,14 +168,15 @@ fn waitset_notify_source(src_kind u8, src_id u32, fired_sigs u32) int {
             }
             $w := 0
             while w < WAITSET_MAX {
-                if g_ws_pool[w].active != u8(0) {
+                sw := ws_slot(w) as $&WaitSetSlot
+                if sw.active != u8(0) {
                     $b := 0
                     while b < WAITSET_ENTRIES {
-                        if g_ws_pool[w].bindings[b].used != u8(0) &&
-                           g_ws_pool[w].bindings[b].src_kind == src_kind &&
-                           g_ws_pool[w].bindings[b].ep_id == src_id &&
-                           (g_ws_pool[w].bindings[b].interest & fired_sigs) != u32(0) {
-                            g_ws_pool[w].notify_seq += u64(1)
+                        if sw.bindings[b].used != u8(0) &&
+                           sw.bindings[b].src_kind == src_kind &&
+                           sw.bindings[b].ep_id == src_id &&
+                           (sw.bindings[b].interest & fired_sigs) != u32(0) {
+                            sw.notify_seq += u64(1)
                             matched_ids[matched_cnt] = u32(w + 1)
                             matched_cnt += 1
                             <-
@@ -216,22 +236,26 @@ pub fn (ws &WaitSetRef) is_valid() bool {
 }
 
 pub fn (ws &WaitSetRef) notify_count() u64 {
-    if !ws.is_valid() {
+    if !ws.is_valid() || (xws_base() as usize) == usize(0) {
         << u64(0)
     }
     idx := int(ws.id) - 1
     unsafe {
         _g := g_ws_lock.acquire()
-        if g_ws_pool[idx].active == u8(0) {
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) {
             << u64(0)
         }
-        << g_ws_pool[idx].notify_seq
+        << sw.notify_seq
     }
 }
 
 fn (ws &WaitSetRef) bind_source(src_kind u8, src_id u32, interest u32, key u64) int {
     if !ws.is_valid() || src_kind == WAIT_SRC_NONE || src_id == u32(0) || interest == u32(0) {
         << KERR_INVALID_ARG
+    }
+    if (xws_base() as usize) == usize(0) {
+        << KERR_NO_MEM
     }
     if src_kind == WAIT_SRC_IRQ && src_id >= u32(WAITSET_IRQ_VECS) {
         << KERR_INVALID_ARG
@@ -243,21 +267,22 @@ fn (ws &WaitSetRef) bind_source(src_kind u8, src_id u32, interest u32, key u64) 
     idx := int(ws.id) - 1
     unsafe {
         _g := g_ws_lock.acquire()
-        if g_ws_pool[idx].active == u8(0) {
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) {
             << KERR_BAD_HANDLE
         }
         $free_i := -1
         $i := 0
         while i < WAITSET_ENTRIES {
-            if g_ws_pool[idx].bindings[i].used != u8(0) &&
-               g_ws_pool[idx].bindings[i].src_kind == src_kind &&
-               g_ws_pool[idx].bindings[i].ep_id == src_id {
-                g_ws_pool[idx].bindings[i].interest = interest
-                g_ws_pool[idx].bindings[i].seen_seq = init_seq
-                g_ws_pool[idx].bindings[i].key = key
+            if sw.bindings[i].used != u8(0) &&
+               sw.bindings[i].src_kind == src_kind &&
+               sw.bindings[i].ep_id == src_id {
+                sw.bindings[i].interest = interest
+                sw.bindings[i].seen_seq = init_seq
+                sw.bindings[i].key = key
                 << KERR_OK
             }
-            if g_ws_pool[idx].bindings[i].used == u8(0) && free_i < 0 {
+            if sw.bindings[i].used == u8(0) && free_i < 0 {
                 free_i = i
             }
             i += 1
@@ -265,12 +290,12 @@ fn (ws &WaitSetRef) bind_source(src_kind u8, src_id u32, interest u32, key u64) 
         if free_i < 0 {
             << KERR_NO_SPACE
         }
-        g_ws_pool[idx].bindings[free_i].used = u8(1)
-        g_ws_pool[idx].bindings[free_i].src_kind = src_kind
-        g_ws_pool[idx].bindings[free_i].ep_id = src_id
-        g_ws_pool[idx].bindings[free_i].interest = interest
-        g_ws_pool[idx].bindings[free_i].seen_seq = init_seq
-        g_ws_pool[idx].bindings[free_i].key = key
+        sw.bindings[free_i].used = u8(1)
+        sw.bindings[free_i].src_kind = src_kind
+        sw.bindings[free_i].ep_id = src_id
+        sw.bindings[free_i].interest = interest
+        sw.bindings[free_i].seen_seq = init_seq
+        sw.bindings[free_i].key = key
     }
     << KERR_OK
 }
@@ -279,21 +304,25 @@ fn (ws &WaitSetRef) unbind_source(src_kind u8, src_id u32) int {
     if !ws.is_valid() || src_kind == WAIT_SRC_NONE || src_id == u32(0) {
         << KERR_INVALID_ARG
     }
+    if (xws_base() as usize) == usize(0) {
+        << KERR_NO_MEM
+    }
     idx := int(ws.id) - 1
     unsafe {
         _g := g_ws_lock.acquire()
-        if g_ws_pool[idx].active == u8(0) {
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) {
             << KERR_BAD_HANDLE
         }
         $i := 0
         while i < WAITSET_ENTRIES {
-            if g_ws_pool[idx].bindings[i].used != u8(0) &&
-               g_ws_pool[idx].bindings[i].src_kind == src_kind &&
-               g_ws_pool[idx].bindings[i].ep_id == src_id {
-                g_ws_pool[idx].bindings[i].used = u8(0)
-                g_ws_pool[idx].bindings[i].src_kind = WAIT_SRC_NONE
-                g_ws_pool[idx].bindings[i].ep_id = u32(0)
-                g_ws_pool[idx].bindings[i].seen_seq = u32(0)
+            if sw.bindings[i].used != u8(0) &&
+               sw.bindings[i].src_kind == src_kind &&
+               sw.bindings[i].ep_id == src_id {
+                sw.bindings[i].used = u8(0)
+                sw.bindings[i].src_kind = WAIT_SRC_NONE
+                sw.bindings[i].ep_id = u32(0)
+                sw.bindings[i].seen_seq = u32(0)
                 << KERR_OK
             }
             i += 1
@@ -330,6 +359,9 @@ fn (ws &WaitSetRef) poll_internal(out_events *raw WaitEvent, max_events int, con
     if !ws.is_valid() || max_events <= 0 || (out_events as usize) == usize(0) {
         << KERR_INVALID_ARG
     }
+    if (xws_base() as usize) == usize(0) {
+        << KERR_NO_MEM
+    }
     idx := int(ws.id) - 1
     $snap_slot := [16]int{}
     $snap_kind := [16]u8{}
@@ -341,18 +373,19 @@ fn (ws &WaitSetRef) poll_internal(out_events *raw WaitEvent, max_events int, con
     unsafe {
         if true {
             _g := g_ws_lock.acquire()
-            if g_ws_pool[idx].active == u8(0) {
+            sw := ws_slot(idx) as $&WaitSetSlot
+            if sw.active == u8(0) {
                 << KERR_BAD_HANDLE
             }
             $i := 0
             while i < WAITSET_ENTRIES {
-                if g_ws_pool[idx].bindings[i].used != u8(0) {
+                if sw.bindings[i].used != u8(0) {
                     snap_slot[snap_cnt] = i
-                    snap_kind[snap_cnt] = g_ws_pool[idx].bindings[i].src_kind
-                    snap_eps[snap_cnt] = g_ws_pool[idx].bindings[i].ep_id
-                    snap_int[snap_cnt] = g_ws_pool[idx].bindings[i].interest
-                    snap_seq[snap_cnt] = g_ws_pool[idx].bindings[i].seen_seq
-                    snap_key[snap_cnt] = g_ws_pool[idx].bindings[i].key
+                    snap_kind[snap_cnt] = sw.bindings[i].src_kind
+                    snap_eps[snap_cnt] = sw.bindings[i].ep_id
+                    snap_int[snap_cnt] = sw.bindings[i].interest
+                    snap_seq[snap_cnt] = sw.bindings[i].seen_seq
+                    snap_key[snap_cnt] = sw.bindings[i].key
                     snap_cnt += 1
                 }
                 i += 1
@@ -378,12 +411,13 @@ fn (ws &WaitSetRef) poll_internal(out_events *raw WaitEvent, max_events int, con
                     pending = delta
                     if consume_irq {
                         _g := g_ws_lock.acquire()
+                        sw := ws_slot(idx) as $&WaitSetSlot
                         bs := snap_slot[k]
-                        if g_ws_pool[idx].active != u8(0) &&
-                           g_ws_pool[idx].bindings[bs].used != u8(0) &&
-                           g_ws_pool[idx].bindings[bs].src_kind == WAIT_SRC_IRQ &&
-                           g_ws_pool[idx].bindings[bs].ep_id == snap_eps[k] {
-                            g_ws_pool[idx].bindings[bs].seen_seq = cur_seq
+                        if sw.active != u8(0) &&
+                           sw.bindings[bs].used != u8(0) &&
+                           sw.bindings[bs].src_kind == WAIT_SRC_IRQ &&
+                           sw.bindings[bs].ep_id == snap_eps[k] {
+                            sw.bindings[bs].seen_seq = cur_seq
                         }
                     }
                 }
@@ -443,15 +477,19 @@ pub struct WaitSet {
 }
 
 pub fn waitset_create() WaitSet {
+    if (xws_base() as usize) == usize(0) {
+        << WaitSet{id: u64(0)}
+    }
     $slot := -1
     unsafe {
         _g := g_ws_lock.acquire()
         $i := 0
         while i < WAITSET_MAX {
-            if g_ws_pool[i].active == u8(0) {
-                mem.memset((($&g_ws_pool[i]) as *raw WaitSetSlot) as *raw u8, u8(0), sizeof(WaitSetSlot))
-                g_ws_pool[i].active = u8(1)
-                g_ws_pool[i].refs = u32(1)
+            sw := ws_slot(i) as $&WaitSetSlot
+            if sw.active == u8(0) {
+                mem.memset(ws_slot(i) as *raw u8, u8(0), sizeof(WaitSetSlot))
+                sw.active = u8(1)
+                sw.refs = u32(1)
                 _ := g_ws_active_count.fetch_add(u32(1))
                 slot = i
                 <-
