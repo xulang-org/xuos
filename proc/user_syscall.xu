@@ -1132,6 +1132,200 @@ pub fn drvhost_cap_self_test() bool {
     << all_ok
 }
 
+fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64, arg_u64 u64) u64 {
+    plen := int(path_len)
+    if path_va == u64(0) || plen <= 0 || plen >= 128 {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $raw_p := [128]u8{}
+    $norm_p := [128]u8{}
+    $nlen := 0
+    unsafe {
+        if !user_copy_from_user(($&raw_p[0]) as *raw u8, path_va, usize(plen)) {
+            << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+        }
+        raw_p[plen] = u8(0)
+        nlen = xkernel.vfs_canonicalize_path(0 as *raw u8, 0, ($&raw_p[0]) as *raw u8, plen, ($&norm_p[0]) as *raw u8, 128)
+        if nlen <= 0 {
+            << kerr_u64(xkernel.KERR_INVALID_ARG)
+        }
+        if !xkernel.vfs_check_path_access(($&norm_p[0]) as *raw u8, nlen, false) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+    }
+
+    req_caps := u32(flags_and_caps & u64(0xFFFFFFFF))
+    sflags := u32(flags_and_caps >> u64(32))
+    $child_caps := req_caps
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if xkernel.syscall_session_is_sandboxed() {
+            child_caps = req_caps & xkernel.syscall_session_cap_mask()
+            xkernel.syscall_session_get_app_id(($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int)
+        } else if (sflags & xkernel.PROC_SPAWN_SANDBOX) != u32(0) {
+            sb_id := "xuos.sandbox.child"
+            for si in 0:sb_id.len {
+                app_id[si] = u8(sb_id[si] & 255)
+            }
+            app_id[sb_id.len] = u8(0)
+            app_id_len = sb_id.len
+        }
+    }
+
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        << kerr_u64(xkernel.KERR_NO_SPACE)
+    }
+
+    $child_boot_h := u32(0)
+    if boot_chan_h != u64(0) {
+        $ep_id := u32(0)
+        $ep_rights := u8(0)
+        unsafe {
+            trc := xkernel.syscall_take_session_channel(int(boot_chan_h), ($&ep_id) as *raw u32, ($&ep_rights) as *raw u8)
+            if trc != xkernel.KERR_OK {
+                << kerr_u64(trc)
+            }
+        }
+        bh := child_ht.insert(xkernel.OBJ_CHANNEL, ep_id, ep_rights)
+        if bh < 0 {
+            xkernel.cap_release_object(xkernel.OBJ_CHANNEL, ep_id)
+            << kerr_u64(bh)
+        }
+        child_boot_h = u32(bh)
+    }
+
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $child_pml4 := u64(0)
+    unsafe {
+        child_pml4 = prepare_user_binary(($&norm_p[0]) as *raw u8, nlen, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if child_pml4 == u64(0) {
+        << kerr_u64(xkernel.KERR_NOT_FOUND)
+    }
+
+    $pers := u8(0)
+    unsafe {
+        pers = proc_infer_personality(abi, ($&norm_p[0]) as *raw u8, nlen)
+    }
+    $affinity := xkernel.CORE_ANY
+    if (sflags & xkernel.PROC_SPAWN_PIN_AP) != u32(0) && x64.smp_ap_is_online() {
+        affinity = u8(1)
+    }
+
+    child_ht_id := child_ht.into_raw()
+    $child_pid := u32(0)
+    $tid := -1
+    unsafe {
+        tid = sched_spawn_user_async(
+            ($&norm_p[0]) as *raw u8, nlen, child_pml4, entry, user_rsp,
+            arg_u64, u64(child_boot_h), u64(0), abi, pers,
+            proc_current_pid(), child_ht_id, child_caps, child_boot_h,
+            ($&app_id[0]) as *raw u8, app_id_len, affinity, xkernel.PRIO_NORMAL, true,
+            ($&child_pid) as *raw u32
+        )
+    }
+    if tid < 0 {
+        x64.vmm_destroy_user_pml4(child_pml4)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << kerr_u64(xkernel.KERR_NO_MEM)
+    }
+
+    proc_h := xkernel.syscall_insert_session_proc(child_pid, xkernel.RIGHT_ALL, true)
+    if proc_h < 0 {
+        _ := xkernel.proc_request_kill(child_pid, i64(-9))
+        xkernel.cap_release_object(xkernel.OBJ_PROC, child_pid)
+        << kerr_u64(proc_h)
+    }
+    if boot_chan_h != u64(0) {
+        _ := xkernel.syscall_close_session_handle(int(boot_chan_h))
+    }
+    << u64(proc_h)
+}
+
+fn proc_sys_wait(proc_h u64, out_exit_va u64, timeout_ticks u64) u64 {
+    if out_exit_va != u64(0) && !user_range_ok(out_exit_va, u64(8), u64(8)) {
+        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    $target_pid := u32(0)
+    unsafe {
+        rc := xkernel.syscall_resolve_proc(int(proc_h), xkernel.RIGHT_WAIT, ($&target_pid) as *raw u32)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    $info := xkernel.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    $wait_ticks := timeout_ticks
+    if wait_ticks > u64(600000) {
+        wait_ticks = u64(600000)
+    }
+    deadline := x64.trap_ticks() + wait_ticks
+    cur_xtid := sched_current_xtid()
+    self_pid := proc_current_pid()
+    wtag := xkernel.proc_wait_tag(target_pid)
+
+    while true {
+        unsafe {
+            qrc := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+            if qrc != xkernel.KERR_OK {
+                << kerr_u64(qrc)
+            }
+            if info.state == xkernel.PROC_EXITED {
+                _ := sched_reap_user_by_pid(target_pid, u64(50), true, 0 as *raw u64, 0 as *raw u64, 0 as *raw u64)
+                if out_exit_va != u64(0) {
+                    $ec := u64(info.exit_code)
+                    if !user_copy_to_user(out_exit_va, ($&ec) as *raw u8, usize(8)) {
+                        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                    }
+                }
+                << u64(0)
+            }
+            if timeout_ticks == u64(0) {
+                << kerr_u64(xkernel.KERR_WOULD_BLOCK)
+            }
+            if x64.trap_ticks() >= deadline {
+                << kerr_u64(xkernel.KERR_TIMED_OUT)
+            }
+            if xkernel.proc_is_kill_pending(self_pid) {
+                << kerr_u64(xkernel.KERR_WOULD_BLOCK)
+            }
+            if cur_xtid != u32(0) && xkernel.xtask_block_wait(cur_xtid, wtag, deadline) == xkernel.KERR_OK {
+                qrc2 := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+                if qrc2 == xkernel.KERR_OK && info.state == xkernel.PROC_EXITED {
+                    _ := xkernel.xtask_unblock(cur_xtid)
+                } else {
+                    while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && x64.trap_ticks() < deadline {
+                        arch.sti()
+                        arch.halt()
+                        arch.cli()
+                        if xkernel.proc_is_kill_pending(self_pid) {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                        qrc3 := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+                        if qrc3 == xkernel.KERR_OK && info.state == xkernel.PROC_EXITED {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                    }
+                }
+                _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+            } else {
+                _ := sys_sleep_tick()
+            }
+        }
+    }
+    << kerr_u64(xkernel.KERR_TIMED_OUT)
+}
+
 @export("xu_syscall_dispatch")
 pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
     unsafe {
@@ -1203,7 +1397,7 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
                                     arch.halt()
                                     arch.cli()
                                     _ := xkernel.xuring_poll_sqpoll_once()
-                                    if ws.notify_count() != seq_before {
+                                    if ws.notify_count() != seq_before || xkernel.proc_is_kill_pending(proc_current_pid()) {
                                         _ := xkernel.xtask_unblock(cur_xtid)
                                         <-
                                     }
@@ -1318,6 +1512,16 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             }
             if nr == xkernel.XU_SYS_DRV_IRQ_BIND {
                 << drv_sys_irq_bind(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_VNODE_OPEN {
+                xucore.xucore_vnode_ensure_init()
+                << xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_PROC_SPAWN {
+                << proc_sys_spawn(a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_PROC_WAIT {
+                << proc_sys_wait(a0, a1, a2)
             }
             << xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
         }
