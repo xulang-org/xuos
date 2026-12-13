@@ -233,6 +233,7 @@ build/sata.img: scripts/mkext2.py | build
 check:
 	$(PYTHON) scripts/check_layering.py
 	$(PYTHON) scripts/check_versions.py
+	$(PYTHON) scripts/audit_verify_literals.py --max-literal-hits 0
 	$(XU) check --target=x64-none $(KERNEL_MAIN_SRCS)
 	$(XU) check --target=x64-none userprog/vfs_ipc.xu
 	$(XU) check --target=x64-none userprog/darwin_xnu.xu

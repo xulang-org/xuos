@@ -27,7 +27,7 @@ def extract_verify_checks(verify_path: str) -> tuple[list[dict], int]:
                         if len(node.args) >= 3 and isinstance(node.args[2], ast.Constant) and isinstance(node.args[2].value, str):
                             ctx = node.args[2].value
                         results.append({"line": node.lineno, "needle": node.args[1].value, "ctx": ctx})
-                elif fn in ("must_parse_int", "must_parse_hex"):
+                elif fn in ("must_parse_int", "must_parse_hex", "must_pass", "must_parse_kv"):
                     computed_checks += 1
             elif isinstance(node.func, ast.Attribute) and node.func.attr in ("search", "findall"):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "re":
