@@ -1,6 +1,6 @@
 # XuOS 跨生态驱动兼容与 Windows 底层环境模拟架构规范
 
-> **定位声明**：本文档配合 [DRIVER_MANAGEMENT_ARCHITECTURE.md](file:///Users/dmy/work/xulang-org/xuos/docs/DRIVER_MANAGEMENT_ARCHITECTURE.md) 阐述 `XuDF` 之上的 **Linux / Windows / macOS 三大生态驱动兼容模型** 与 **从底层向上构建的 Windows 运行环境（NT Object Manager / DosDevices 盘符映射 / 注册表 / PE32+ 用户态与 `.sys` 微端口驱动宿主）**。
+> **定位声明**：本文档配合 [DRIVER_MANAGEMENT_ARCHITECTURE.md](DRIVER_MANAGEMENT_ARCHITECTURE.md) 阐述 `XuDF` 之上的 **Linux / Windows / macOS 三大生态驱动兼容模型** 与 **从底层向上构建的 Windows 运行环境（NT Object Manager / DosDevices 盘符映射 / 注册表 / PE32+ 用户态与 `.sys` 微端口驱动宿主）**。
 
 ---
 

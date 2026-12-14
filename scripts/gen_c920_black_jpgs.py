@@ -9,7 +9,8 @@ import sys
 
 from PIL import Image
 
-ZB_TOOLS = "/Users/dmy/work/xulang-org/zb/tools"
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ZB_TOOLS = os.environ.get("ZB_TOOLS", os.path.abspath(os.path.join(_REPO_ROOT, "..", "zb", "tools")))
 sys.path.insert(0, ZB_TOOLS)
 import cam_profile as cp
 
@@ -28,7 +29,7 @@ C920_MODES = [
     (320, 240),
 ]
 
-OUT_BIN = "/Users/dmy/work/xulang-org/xuos/arch/esp32p4/usb_black_jpgs.bin"
+OUT_BIN = os.path.join(_REPO_ROOT, "arch", "esp32p4", "usb_black_jpgs.bin")
 
 
 def make_dark_sensor_image(w: int, h: int, idx: int) -> Image.Image:

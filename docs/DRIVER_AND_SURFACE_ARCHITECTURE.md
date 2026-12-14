@@ -1,6 +1,6 @@
-# XuOS 六层统一硬件驱动层与四端独立界面层架构规范 (`v0.63.0`)
+# XuOS 六层统一硬件驱动层与四端独立界面层架构规范 (`v0.64.0`)
 
-> **驱动管理详细规划**：关于 `DeviceNode` 设备树、`DriverModule` 生命周期、多实例 `ClassOps`、真实 IRQ 分发与 `DriverHost` 能力隔离的完整设计，请参见 [DRIVER_MANAGEMENT_ARCHITECTURE.md](file:///Users/dmy/work/xulang-org/xuos/docs/DRIVER_MANAGEMENT_ARCHITECTURE.md)。
+> **驱动管理详细规划**：关于 `DeviceNode` 设备树、`DriverModule` 生命周期、多实例 `ClassOps`、真实 IRQ 分发与 `DriverHost` 能力隔离的完整设计，请参见 [DRIVER_MANAGEMENT_ARCHITECTURE.md](DRIVER_MANAGEMENT_ARCHITECTURE.md)。
 >
 > **演进与发布剥离说明（P2/P3/P5/P7）**：`drivers/` 现包含 42 个 freestanding `.xu` 模块（含 `drivers/fs/v9p.xu`，`0` 处 `#hal` 逆向依赖）；`surfaces/*` 仅保留在开发/自检及用户态形态协商路径，x86_64/ARM64/ESP32-P4 三平台 Release 内核构建均已通过 `kconfig/diag_off.xu` 与 `shell/diag_stub.xu` 完全剥离 `surfaces/*` 与模拟固件夹具（由 `scripts/check_layering.py` 强制门禁）。
 

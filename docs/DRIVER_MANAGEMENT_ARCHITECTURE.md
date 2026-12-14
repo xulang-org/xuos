@@ -122,14 +122,14 @@
 
 ## 6. 跨生态驱动兼容与 Windows 底层环境扩展
 
-- 详见 [FOREIGN_DRIVER_AND_WIN_ENV_ARCHITECTURE.md](file:///Users/dmy/work/xulang-org/xuos/docs/FOREIGN_DRIVER_AND_WIN_ENV_ARCHITECTURE.md)：在 `XuDF`、`ClassOps` 与 `DriverHost` 之上构建冻结 C-ABI（`XU_SYS_DRV_*`）支撑 `LinuxKPI` / `WinDrvHost` / `DriverKit`，并自底向上实现 NT Object Manager (`\Device\*`)、DosDevices 盘符映射 (`C:`, `D:`, `E:`, `H:`, `Z:`, `\\.\PhysicalDriveN`) 与 Windows 运行环境模拟。
+- 详见 [FOREIGN_DRIVER_AND_WIN_ENV_ARCHITECTURE.md](FOREIGN_DRIVER_AND_WIN_ENV_ARCHITECTURE.md)：在 `XuDF`、`ClassOps` 与 `DriverHost` 之上构建冻结 C-ABI（`XU_SYS_DRV_*`）支撑 `LinuxKPI` / `WinDrvHost` / `DriverKit`，并自底向上实现 NT Object Manager (`\Device\*`)、DosDevices 盘符映射 (`C:`, `D:`, `E:`, `H:`, `Z:`, `\\.\PhysicalDriveN`) 与 Windows 运行环境模拟。
 
 
 ---
 
 ## 6. 分阶段实施路线图
 
-- **Stage 0（架构定稿）**：完成本规范文档并与 [DRIVER_AND_SURFACE_ARCHITECTURE.md](file:///Users/dmy/work/xulang-org/xuos/docs/DRIVER_AND_SURFACE_ARCHITECTURE.md) 互链对齐。
+- **Stage 0（架构定稿）**：完成本规范文档并与 [DRIVER_AND_SURFACE_ARCHITECTURE.md](DRIVER_AND_SURFACE_ARCHITECTURE.md) 互链对齐。
 - **Stage 1（管理核心落地）**：实现 `drivers/class_ops.xu`、`drivers/devmgr.xu`、`drivers/drvhost.xu`，集成至 `drivers/mod.xu` 并通过全平台编译与嵌入式自检。
 - **Stage 2（x86_64 全量接入）**：新增 `drivers/bus/board_x64.xu` 统一 PCI/Platform 枚举与探针，`main.xu` 接入统一启动，`hal/cpu/idt.xu` 切入真实 IRQ 分发，`proc/user_vfs_mm.xu` 切入 `ClassOps` 块读写。
 - **Stage 3（跨架构与桥接收敛）**：重构 `arch/arm64/virtio_arm64.xu`、`arch/esp32p4/main.xu` 接入 `DevMgr` 与 `ClassOps`（修正 ARM64 `caps` 误传设备 ID 问题），同步 `bridge/macos/iokit.xu`。

@@ -2,7 +2,7 @@
 
 > **定位声明**：XUOS 不是“用 Xu 语言重写一遍 XNU/Darwin 或 Linux”，而是拥有独立架构与原生 ABI 的 **XuCore** 内核——把 Xu 语言的核心特长（零 GC 编译期所有权、原生 CSP 协程与强类型通道、符号化错误流、严格隔离的 `unsafe` 边界）直接转化为操作系统内核机制；Linux、macOS、Windows 应用支持则统一降级为薄的**功能桥接层（Functional Bridges）**。
 >
-> **实现状态说明（v0.63.0，P1–P7 架构整治完成）**：第 1 节表格记录的是 P1 改造前的历史基线诊断；当前代码已完成 P1–P7 全阶段落地，关键重构进展如下：`unsafe` 边界收敛并集中至 HAL/MM/Syscall 底层、原生 `XU_SYS_*` 错误码归一化为 `KERR_*`、系统调用经 `proc/personality.xu` 按进程 Personality 隔离分发、每进程动态 `ProcContext`（独立 8 页内核栈）与真实 PID/PPID、`xkernel/task.xu` + `xkernel/vnode.xu` + `hal/arch.xu` 跨架构抽象统一、`#xuos/sys` 与 `#xuos/xdf` 用户态包去重提取，以及由根目录 `xu.xun` 驱动的单一版本门禁。
+> **实现状态说明（v0.64.0，P1–P7 架构整治完成）**：第 1 节表格记录的是 P1 改造前的历史基线诊断；当前代码已完成 P1–P7 全阶段落地，关键重构进展如下：`unsafe` 边界收敛并集中至 HAL/MM/Syscall 底层、原生 `XU_SYS_*` 错误码归一化为 `KERR_*`、系统调用经 `proc/personality.xu` 按进程 Personality 隔离分发、每进程动态 `ProcContext`（独立 8 页内核栈）与真实 PID/PPID、`xkernel/task.xu` + `xkernel/vnode.xu` + `hal/arch.xu` 跨架构抽象统一、`#xuos/sys` 与 `#xuos/xdf` 用户态包去重提取，以及由根目录 `xu.xun` 驱动的单一版本门禁。
 
 ---
 
@@ -240,7 +240,7 @@ xuos/
    - 在 `sys/`（`abi.xu`、`xuos.xu`、`ring.xu`、`host_linux.xu`、`host_macos.xu`、`host_windows.xu`）与 `xdf/`（`sw.xu`）抽出统一定制系统调用封装、XuRing/VMO/TCP/VFS/Audio 共享客户端与软件光栅化画布，所有 7 个 GUI `.xapp`（`atelier`、`desktop`、`folio`、`forge`、`hallmark`、`prompt`、`scope`）通过 `apps/*/xu.xun` 的 `require: { xuos: "file:../.." }` 依赖本地包引入 `#xuos/sys` 与 `#xuos/xdf`，消除 8 份重复的 `fb_xuos.xu` / `xdf_sw.xu` 拷贝；`apps/desktop/fb_xuos.xu` 与同级 `../horizon`（`XuBrowser`）共同复用 `#xuos/sys`（`sys/ring.xu`）的 XuRing/VMO/音频客户端。
    - `scripts/check_layering.py` 禁止内核层级反向导入 `#xuos/sys` 或 `#xuos/xdf`，并拦截重复副本回流。
 2. **版本单一真相源门禁 (`scripts/check_versions.py`)**：
-   - 以仓库根目录 `xu.xun`（`version: !ver 0.63.0`、`xu: !ver 0.18.4`）为唯一版本源，接入 `make check` 流水线：校验所有 `apps/*/xu.xun` 的 `version`、匹配工具链 `xu: !ver` 与 `require.xuos == "file:../.."`，拒绝 `README.md` 残留过时编译器版本号，并提供可选 `--check-tag` 校验发布标签。
+   - 以仓库根目录 `xu.xun`（`version: !ver 0.64.0`、`xu: !ver 0.18.4`）为唯一版本源，接入 `make check` 流水线：校验所有 `apps/*/xu.xun` 的 `version`、匹配工具链 `xu: !ver` 与 `require.xuos == "file:../.."`，拒绝 `README.md` 残留过时编译器版本号，并提供可选 `--check-tag` 校验发布标签。
 3. **计算式校验与验证门禁**：
    - `scripts/verify_qemu.py` 引入 `must_parse_int` / `must_parse_hex` 计算式/范围断言，覆盖引导参数、PMM 页帧守恒、`selftest`（122 项 `[SELFTEST-SUMMARY]`）、SMP/HPET/ASLR/WKdm/GCD/Vnode/P6 实时指标；`scripts/audit_verify_literals.py` 同步统计 `computed_checks` 并支持 `--max-literal-hits` 阈值门禁。
 4. **文档与代码现状对齐**：

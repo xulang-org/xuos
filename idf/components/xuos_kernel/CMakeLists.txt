@@ -18,7 +18,7 @@ if(DEFINED ENV{ZB_XU_ROOT} AND NOT "$ENV{ZB_XU_ROOT}" STREQUAL "")
 elseif(EXISTS "${XUOS_ROOT}/../xu/bin/xu")
     get_filename_component(XU_REPO "${XUOS_ROOT}/../xu" ABSOLUTE)
 else()
-    set(XU_REPO "/Users/dmy/work/xulang-org/xu")
+    get_filename_component(XU_REPO "${XUOS_ROOT}/../xu" ABSOLUTE)
 endif()
 
 set(XU_BIN "${XU_REPO}/bin/xu")
