@@ -568,12 +568,12 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "virtio-net-device,netdev=n0",
         ]
         try:
-            completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
         except subprocess.TimeoutExpired as exc:
             for w in workers:
                 w.stop()
             out = (exc.stdout or b"").decode("utf-8", errors="replace")
-            return False, f"QEMU timed out after 60s:\n{out}"
+            return False, f"QEMU timed out after 90s:\n{out}"
         except OSError as exc:
             for w in workers:
                 w.stop()
@@ -705,6 +705,131 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         m_dh = must_match_regex(out, r"XUOS-ARM64\s+DRVHOST\+XUNP\s+\((\d+)/(\d+)\):\s+PASS", "arm64_drvhost_xunp")
         if (int(m_dh.group(1)), int(m_dh.group(2))) != (5, 5):
             raise AssertionError(f"[arm64_drvhost_xunp] Expected 5/5 DriverHosts, got {m_dh.groups()}")
+
+        must_parse_kv(
+            out,
+            "A64-SMP-USER",
+            "arm64_smp_user",
+            eq={"ap_hw": "OK", "ttbr0_iso": "OK", "workers": "4/4"},
+            eq_ints={"leak": 0},
+            min_ints={"bsp_preempts": 1, "ap_preempts": 1, "bsp_syscalls": 20, "ap_syscalls": 20},
+        )
+        must_match_regex(out, r"\[A64-SMP-USER\][^\r\n]*\bPASS\b", "arm64_smp_user_pass")
+
+        must_parse_kv(
+            out,
+            "HERALD-CLUSTER",
+            "arm64_herald_cluster",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "daemons": "5/5",
+                "acl_deny": "OK",
+                "rpc_power": "OK",
+                "rpc_portal": "OK",
+                "rpc_lifecycle": "OK",
+                "rpc_display": "OK",
+                "rpc_xunp": "OK",
+                "crash_sig": "OK",
+                "auto_unreg": "OK",
+                "restart_pid_new": "OK",
+                "post_restart_rpc": "OK",
+                "shutdown": "OK",
+            },
+            eq_ints={"distinct_pids": 5},
+        )
+        must_parse_kv(
+            out,
+            "A64-SVCBUS",
+            "arm64_svcbus",
+            eq={"ktest": "OK", "cluster": "OK", "daemons": "5/5", "restart": "OK"},
+            eq_ints={"leak": 0},
+            min_ints={"syscalls": 20},
+        )
+
+        must_parse_kv(
+            out,
+            "COMP-LIVE",
+            "arm64_comp_live",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "clients": "2/2",
+                "master": "OK",
+                "direct_fb_deny": "OK",
+                "vmo_ro": "OK",
+                "fence_ro_deny": "OK",
+                "crash_abort": "OK",
+                "master_release": "OK",
+            },
+            eq_ints={"distinct_pids": 3},
+            min_ints={"presents": 4},
+        )
+        must_parse_kv(
+            out,
+            "A64-COMPTEST",
+            "arm64_comptest",
+            eq={"ktest": "OK", "live": "OK", "hw_fb": "OK", "z_order": "OK", "master_free": "OK"},
+            eq_ints={"leak": 0},
+            min_ints={"presents": 4},
+        )
+
+        must_parse_kv(
+            out,
+            "PKG-LIVE",
+            "arm64_pkg_live",
+            eq={
+                "install": "ok",
+                "tamper_reject": "ok",
+                "appdata_persist": "ok",
+                "dump_cap_deny": "ok",
+                "remove": "ok",
+            },
+            eq_ints={"crash_vec": 36, "crash_addr": 0xDEAD, "rc": 0},
+        )
+        must_parse_kv(
+            out,
+            "A64-PKGTEST",
+            "arm64_pkgtest",
+            eq={"ktest": "OK", "smoke": "OK", "live": "OK"},
+            eq_ints={"leak": 0},
+            min_ints={"syscalls": 20},
+        )
+
+        must_parse_kv(
+            out,
+            "NET-LIVE",
+            "arm64_net_live",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "master": "OK",
+                "acl_deny": "OK",
+                "bypass_deny": "OK",
+                "raw_deny": "OK",
+                "arp_icmp": "OK",
+                "tcp_xunp": "OK",
+                "udp_xunp": "OK",
+                "tamper_reject": "OK",
+                "crash_reclaim": "OK",
+                "restart": "OK",
+            },
+            eq_ints={"distinct_pids": 3, "rc": 0},
+            min_ints={"tx": 4, "rx": 4},
+        )
+        must_parse_kv(
+            out,
+            "A64-NETDTEST",
+            "arm64_netdtest",
+            eq={"ktest": "OK", "smoke": "OK", "live": "OK"},
+            eq_ints={"leak": 0},
+            min_ints={"syscalls": 20},
+        )
+
+        m_lc = must_match_regex(out, r"XUOS-ARM64\s+LIVE-CLUSTERS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_live_clusters")
+        if (int(m_lc.group(1)), int(m_lc.group(2))) != (4, 4):
+            raise AssertionError(f"[arm64_live_clusters] Expected 4/4 live clusters, got {m_lc.groups()}")
+
         must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 
         # Verify on-disk persistence written into VirtIO-Blk XuFS during run

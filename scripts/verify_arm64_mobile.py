@@ -43,6 +43,8 @@ def main() -> int:
         "arm64_run_full_os_selftests",
         "arm64_run_sysd_suite",
         "arm64_run_p104_suite",
+        "arm64_run_smp_user_test",
+        "arm64_run_live_clusters_suite",
         "xex_arm64_verify_and_exec",
         "embedded_boot_self_test",
         "a64_linux_app_self_test",

@@ -439,4 +439,18 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
 5. **x86_64 单调时钟域统一（`hal/x64/idt.xu`, `bridge/macos/commpage.xu`, `main.xu`）**：
    - 新增 `x64.idt_register_tsc_timebase()` 与 `x64.mono_ticks_ms()` 并同步至 `commpage_init()` 标定的 RDTSC 时基，将 `ArchPlatformOps.op_ticks` / `HalOps.ticks`（即 `xkernel.hal_ticks()`、`XuRing` `XURING_OP_TIMEOUT` 绝对超时与 `vfs_writeback_tick`）切至与用户态 `time.now()` 同源的单调时间域（与 ARM64 `CNTPCT_EL0` 对齐），同时保留纯 PIT IRQ0 计数 `x64.trap_ticks()` 用于硬件中断检验。
 
+## 28. P12.2 ARM64 抢占式异步多 PID 调度与 Live 守护进程集群对等
+
+1. **GICv2 + CNTV EL1 抢占定时器与独立 IRQ 向量（`arch/arm64/hal/uart_mmu.xu`, `arch/arm64/proc/sched_arm64.xu`）**：
+   - 保持 `VBAR_EL1` 同步异常入口（`[tpidr_el1, #0]` -> `a64_os_sync_handler`），新增独立 `@naked a64_irq_trap_entry`（经 `[tpidr_el1, #8]` 分发至 `a64_os_irq_handler`）及 IRQ 开中断 EL0 进入路径 `a64_os_enter_el0_preempt`（`SPSR_EL1 = 0x40`）；
+   - 配置 QEMU `virt` GICv2（`GICD=0x08000000`, `GICC=0x08010000`）与虚拟通用定时器 `CNTV`（`A64_IRQ_CNTV_PPI = 27`，`A64_TICK_MS = 2`，SGI `A64_IRQ_SGI_RESCHED = 0`），并在时钟中断处理完成 `gicv2_eoi` 与时间片重装之后再触发上下文切换，防止跨核/跨任务阻塞后续中断。
+2. **每 CPU 独立 `TTBR0_EL1` 与 24 槽异步多 PID 调度器（`arch/arm64/hal/uart_mmu.xu`, `arch/arm64/hal/smp_arm64.xu`, `arch/arm64/proc/sched_arm64.xu`）**：
+   - `g_vmm_active_l0` 升级为每 CPU `[2]u64` 槽位，CPU0 与 CPU1 在开启 MMU 与 PSCI 从核上线后各自维护独立的 `TTBR0_EL1`、`A64ProcCtx`（`a64_cur_proc()`）及 `xkernel.SyscallSessionState`；
+   - `sched_arm64.xu` 维护 24 槽 `A64AsyncTask`（每任务 64 KiB PMM 独立 EL1 内核栈 + `on_cpu` SMP 释放保护），将异步 EL0 进程经 `a64_ap_cpu_init` / `a64_ap_sched_step` 接入 CPU0+CPU1 双核调度，并清除异步 `.xapp` 的 `XEX_CO_FLAG_SQPOLL` 标志以通过 SGI/定时器直接唤醒协作。
+3. **事件驱动阻塞唤醒与 `XU_SYS_PROC_*` 对等（`arch/arm64/proc/proc_arm64.xu`, `arch/arm64/proc/vfs_arm64.xu`）**：
+   - 异步多 PID 路径实现完整 `XU_SYS_PROC_SPAWN` / `XU_SYS_PROC_WAIT` / `XU_SYS_PROC_KILL`（含跨核 SGI 唤醒与 `proc_take_kill` 强杀重定向），并将 `XU_SYS_WAITSET_WAIT` 与 `XU_SYS_SLEEP_NS` 升级为基于 `xkernel.xtask_block_wait` 的事件驱动休眠，配合 `IrqSpinlock` 保护 VMAR 分配与串口/遥测输出。
+4. **双核 EL0 抢占验证与 4 大 Live `XuHerald` 集群对等（`arch/arm64/shell/diag_arm64.xu`, `arch/arm64/shell/diag_stub_arm64.xu`, `scripts/verify_arm64.py`）**：
+   - 新增 `arm64_run_smp_user_test()`（`[A64-SMP-USER]`，4 个独立 `TTBR0_EL1` EL0 worker 在 CPU0+CPU1 上并发抢占执行、检验双核抢占次数与零 PMM 泄漏）及 4 个 Live 守护进程集群自检（`CLUSTER` -> `[A64-SVCBUS]`、`COMP` -> `[A64-COMPTEST]` + VirtIO-GPU 像素/Z 序校验、`PKG` -> `[A64-PKGTEST]` + EL0 Data Abort `crash_vec=36` 归档、`NET` -> `[A64-NETDTEST]` + `XuXunpD`/`XuNetD` 跨 PID 重启与收发验证）；
+   - 通过 `diag_stub_arm64.xu` 与 `verify_arm64_release.py` / `verify_arm64_mobile.py` `forbidden_syms` 保持 release 裁剪零泄露，并在 `verify_arm64.py` 使用纯结构化 `must_parse_kv` / `must_match_regex` 校验维持 `audit_verify_literals.py --max-literal-hits 0`。
+
 
