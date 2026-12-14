@@ -147,7 +147,7 @@ pub fn netstack_resolve_arp(st $&NetStackState, tx_buf u64, rx_buf u64) bool {
     }
     netstack_drain_rx(rx_buf)
     $attempt := 0
-    while attempt < 3 {
+    while attempt < 5 {
         flen := wire_build_arp_req(tx_buf, &st.mac, NET_GUEST_IP, NET_GW_IP)
         if flen <= 0 {
             << false
@@ -158,7 +158,7 @@ pub fn netstack_resolve_arp(st $&NetStackState, tx_buf u64, rx_buf u64) bool {
             ->
         }
         $ticks := 0
-        while ticks < 250 {
+        while ticks < 60 {
             $spins := 0
             while spins < 128 {
                 n := rt_net_ctl_rx_frame(rx_buf, 1600)
@@ -183,24 +183,36 @@ pub fn netstack_icmp_ping(st $&NetStackState, tx_buf u64, rx_buf u64) bool {
         st.icmp_ok = true
         << true
     }
-    icmp_id := u16(0x584E)
-    seq := u16(int(st.ip_id) & 0xFFFF)
-    st.ip_id += u16(1)
-    flen := wire_build_icmp_echo(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, NET_GW_IP, icmp_id, seq)
-    if flen <= 0 || rt_net_ctl_tx_frame(tx_buf, flen) <= 0 { << false }
-    $ticks := 0
-    while ticks < 250 {
-        $spins := 0
-        while spins < 128 {
-            n := rt_net_ctl_rx_frame(rx_buf, 1600)
-            if n > 0 && wire_parse_icmp_reply(rx_buf, n, NET_GW_IP, NET_GUEST_IP, icmp_id, seq) {
-                st.icmp_ok = true
-                << true
-            }
-            spins += 1
+    netstack_drain_rx(rx_buf)
+    $attempt := 0
+    while attempt < 5 {
+        icmp_id := u16(0x584E)
+        seq := u16(int(st.ip_id) & 0xFFFF)
+        st.ip_id += u16(1)
+        flen := wire_build_icmp_echo(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, NET_GW_IP, icmp_id, seq)
+        if flen <= 0 {
+            << false
         }
-        rt_sleep_tick()
-        ticks += 1
+        if rt_net_ctl_tx_frame(tx_buf, flen) <= 0 {
+            rt_sleep_tick()
+            attempt += 1
+            ->
+        }
+        $ticks := 0
+        while ticks < 60 {
+            $spins := 0
+            while spins < 128 {
+                n := rt_net_ctl_rx_frame(rx_buf, 1600)
+                if n > 0 && wire_parse_icmp_reply(rx_buf, n, NET_GW_IP, NET_GUEST_IP, icmp_id, seq) {
+                    st.icmp_ok = true
+                    << true
+                }
+                spins += 1
+            }
+            rt_sleep_tick()
+            ticks += 1
+        }
+        attempt += 1
     }
     << false
 }
@@ -228,112 +240,121 @@ pub fn netstack_tcp_echo(st $&NetStackState, dst_ip u32, dst_port u16, tx_pay u6
         << true
     }
 
-    netstack_drain_rx(rx_buf)
-    now_clk := rt_clock_now()
-    st.port_seq += u16(1)
-    lport := u16(46000 + int((now_clk + u64(st.port_seq) * u64(37)) & u64(0x1FFF)))
-    $local_seq := u32(0x41230000) + u32(st.port_seq) * u32(65536) + u32(now_clk & u64(0xFFFF))
-    $peer_seq := u32(0)
-    $seg := TcpRxSeg{flags: u8(0), pad0: u8(0), src_port: u16(0), seq: u32(0), ack: u32(0), pay_off: 0, pay_len: 0}
+    $tcp_try := 0
+    while tcp_try < 2 {
+        netstack_drain_rx(rx_buf)
+        now_clk := rt_clock_now()
+        st.port_seq += u16(1)
+        lport := u16(46000 + int((now_clk + u64(st.port_seq) * u64(37)) & u64(0x1FFF)))
+        $local_seq := u32(0x41230000) + u32(st.port_seq) * u32(65536) + u32(now_clk & u64(0xFFFF))
+        $peer_seq := u32(0)
+        $seg := TcpRxSeg{flags: u8(0), pad0: u8(0), src_port: u16(0), seq: u32(0), ack: u32(0), pay_off: 0, pay_len: 0}
 
-    // 1. 3-way handshake SYN -> SYN|ACK -> ACK (with 2 SYN attempts)
-    $syn_ok := false
-    $syn_try := 0
-    while syn_try < 2 && !syn_ok {
-        syn_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
-                                        lport, dst_port, local_seq, u32(0), TCP_SYN,
-                                        st.ip_id, u64(0), 0)
-        st.ip_id += u16(1)
-        if syn_len <= 0 || rt_net_ctl_tx_frame(tx_buf, syn_len) <= 0 { << false }
-        $t := 0
-        while t < 300 && !syn_ok {
-            $sp := 0
-            while sp < 128 {
-                n := rt_net_ctl_rx_frame(rx_buf, 1600)
-                if n > 0 && wire_parse_tcp_frame(rx_buf, n, dst_ip, NET_GUEST_IP, dst_port, lport, $&seg) {
-                    if (seg.flags & TCP_RST) != u8(0) { << false }
-                    if (seg.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && seg.ack == local_seq + u32(1) {
-                        peer_seq = seg.seq + u32(1)
-                        syn_ok = true
-                        <-
+        // 1. 3-way handshake SYN -> SYN|ACK -> ACK (with 2 SYN attempts)
+        $syn_ok := false
+        $syn_rst := false
+        $syn_try := 0
+        while syn_try < 2 && !syn_ok && !syn_rst {
+            syn_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
+                                            lport, dst_port, local_seq, u32(0), TCP_SYN,
+                                            st.ip_id, u64(0), 0)
+            st.ip_id += u16(1)
+            if syn_len > 0 && rt_net_ctl_tx_frame(tx_buf, syn_len) > 0 {
+                $t := 0
+                while t < 100 && !syn_ok && !syn_rst {
+                    $sp := 0
+                    while sp < 128 {
+                        n := rt_net_ctl_rx_frame(rx_buf, 1600)
+                        if n > 0 && wire_parse_tcp_frame(rx_buf, n, dst_ip, NET_GUEST_IP, dst_port, lport, $&seg) {
+                            if (seg.flags & TCP_RST) != u8(0) {
+                                syn_rst = true
+                                <-
+                            }
+                            if (seg.flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && seg.ack == local_seq + u32(1) {
+                                peer_seq = seg.seq + u32(1)
+                                syn_ok = true
+                                <-
+                            }
+                        }
+                        sp += 1
                     }
+                    if !syn_ok && !syn_rst { rt_sleep_tick() }
+                    t += 1
                 }
-                sp += 1
             }
-            if !syn_ok { rt_sleep_tick() }
-            t += 1
+            syn_try += 1
         }
-        syn_try += 1
-    }
-    if !syn_ok { << false }
-
-    local_seq += u32(1)
-    ack_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
-                                    lport, dst_port, local_seq, peer_seq, TCP_ACK,
-                                    st.ip_id, u64(0), 0)
-    st.ip_id += u16(1)
-    if ack_len <= 0 || rt_net_ctl_tx_frame(tx_buf, ack_len) <= 0 { << false }
-
-    // 2. Transmit PSH|ACK carrying XUNP payload and collect echoed bytes
-    dat_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
-                                    lport, dst_port, local_seq, peer_seq, TCP_PSH | TCP_ACK,
-                                    st.ip_id, tx_pay, tx_len)
-    st.ip_id += u16(1)
-    local_seq += u32(tx_len)
-    if dat_len <= 0 || rt_net_ctl_tx_frame(tx_buf, dat_len) <= 0 { << false }
-
-    $got := 0
-    $wt := 0
-    while wt < 500 && got < tx_len {
-        $sp := 0
-        while sp < 128 && got < tx_len {
-            n := rt_net_ctl_rx_frame(rx_buf, 1600)
-            if n > 0 && wire_parse_tcp_frame(rx_buf, n, dst_ip, NET_GUEST_IP, dst_port, lport, $&seg) {
-                if seg.pay_len > 0 && seg.seq == peer_seq {
-                    $take := seg.pay_len
-                    if got + take > rx_cap { take = rx_cap - got }
-                    if take > 0 {
-                        wire_copy(rx_out + u64(got), rx_buf + u64(seg.pay_off), take)
-                        got += take
+        if syn_ok {
+            local_seq += u32(1)
+            ack_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
+                                            lport, dst_port, local_seq, peer_seq, TCP_ACK,
+                                            st.ip_id, u64(0), 0)
+            st.ip_id += u16(1)
+            if ack_len > 0 && rt_net_ctl_tx_frame(tx_buf, ack_len) > 0 {
+                // 2. Transmit PSH|ACK carrying XUNP payload and collect echoed bytes
+                dat_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
+                                                lport, dst_port, local_seq, peer_seq, TCP_PSH | TCP_ACK,
+                                                st.ip_id, tx_pay, tx_len)
+                st.ip_id += u16(1)
+                local_seq += u32(tx_len)
+                if dat_len > 0 && rt_net_ctl_tx_frame(tx_buf, dat_len) > 0 {
+                    $got := 0
+                    $wt := 0
+                    while wt < 200 && got < tx_len {
+                        $sp := 0
+                        while sp < 128 && got < tx_len {
+                            n := rt_net_ctl_rx_frame(rx_buf, 1600)
+                            if n > 0 && wire_parse_tcp_frame(rx_buf, n, dst_ip, NET_GUEST_IP, dst_port, lport, $&seg) {
+                                if seg.pay_len > 0 && seg.seq == peer_seq {
+                                    $take := seg.pay_len
+                                    if got + take > rx_cap { take = rx_cap - got }
+                                    if take > 0 {
+                                        wire_copy(rx_out + u64(got), rx_buf + u64(seg.pay_off), take)
+                                        got += take
+                                    }
+                                    peer_seq += u32(seg.pay_len)
+                                    dack := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
+                                                                 lport, dst_port, local_seq, peer_seq, TCP_ACK,
+                                                                 st.ip_id, u64(0), 0)
+                                    st.ip_id += u16(1)
+                                    _ := rt_net_ctl_tx_frame(tx_buf, dack)
+                                }
+                                if (seg.flags & TCP_FIN) != u8(0) {
+                                    peer_seq += u32(1)
+                                    <-
+                                }
+                            }
+                            sp += 1
+                        }
+                        if got < tx_len { rt_sleep_tick() }
+                        wt += 1
                     }
-                    peer_seq += u32(seg.pay_len)
-                    dack := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
-                                                 lport, dst_port, local_seq, peer_seq, TCP_ACK,
-                                                 st.ip_id, u64(0), 0)
+
+                    // 3. Clean FIN|ACK teardown
+                    fin_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
+                                                    lport, dst_port, local_seq, peer_seq, TCP_FIN | TCP_ACK,
+                                                    st.ip_id, u64(0), 0)
                     st.ip_id += u16(1)
-                    _ := rt_net_ctl_tx_frame(tx_buf, dack)
-                }
-                if (seg.flags & TCP_FIN) != u8(0) {
-                    peer_seq += u32(1)
-                    <-
+                    if fin_len > 0 {
+                        _ := rt_net_ctl_tx_frame(tx_buf, fin_len)
+                    }
+                    $ft := 0
+                    while ft < 20 {
+                        if rt_net_ctl_rx_frame(rx_buf, 1600) <= 0 {
+                            rt_sleep_tick()
+                        }
+                        ft += 1
+                    }
+
+                    *out_got = got
+                    if got == tx_len {
+                        st.tcp_ok_cnt += u32(1)
+                        << true
+                    }
                 }
             }
-            sp += 1
         }
-        if got < tx_len { rt_sleep_tick() }
-        wt += 1
-    }
-
-    // 3. Clean FIN|ACK teardown
-    fin_len := wire_build_tcp_frame(tx_buf, &st.mac, &st.gw_mac, NET_GUEST_IP, dst_ip,
-                                    lport, dst_port, local_seq, peer_seq, TCP_FIN | TCP_ACK,
-                                    st.ip_id, u64(0), 0)
-    st.ip_id += u16(1)
-    if fin_len > 0 {
-        _ := rt_net_ctl_tx_frame(tx_buf, fin_len)
-    }
-    $ft := 0
-    while ft < 20 {
-        if rt_net_ctl_rx_frame(rx_buf, 1600) <= 0 {
-            rt_sleep_tick()
-        }
-        ft += 1
-    }
-
-    *out_got = got
-    if got == tx_len {
-        st.tcp_ok_cnt += u32(1)
-        << true
+        tcp_try += 1
     }
     << false
 }
@@ -410,7 +431,7 @@ pub fn netd_rpc_call(op u8, seq u32, dst_ip u32, dst_port u16, tx_pay u64, tx_le
         _ := netd_msg_encode(&req, tptr)
         if rt_chan_send_bytes(ch, int(seq), tptr, NETD_MSG_BYTES, 0) == 0 {
             $t := 0
-            while t < 600 {
+            while t < 1500 {
                 $rtag := 0
                 $rcap := 0
                 $rlen := 0
@@ -436,7 +457,7 @@ fn netstack_dhcp_tx_wait(tx_buf u64, rx_buf u64, mac &[6]u8, msg_type u8, xid u3
                          ciaddr u32, req_ip u32, server_ip u32, expect_type u8,
                          ip_id u16, out $&DhcpLease) bool {
     $attempt := 0
-    while attempt < 3 {
+    while attempt < 5 {
         flen := wire_build_dhcp_pkt(tx_buf, mac, msg_type, xid, ciaddr, req_ip, server_ip, u16(int(ip_id) + attempt))
         if flen <= 0 { << false }
         if rt_net_ctl_tx_frame(tx_buf, flen) <= 0 {
@@ -445,7 +466,7 @@ fn netstack_dhcp_tx_wait(tx_buf u64, rx_buf u64, mac &[6]u8, msg_type u8, xid u3
             ->
         }
         $ticks := 0
-        while ticks < 250 {
+        while ticks < 60 {
             $sp := 0
             while sp < 128 {
                 n := rt_net_ctl_rx_frame(rx_buf, 1600)

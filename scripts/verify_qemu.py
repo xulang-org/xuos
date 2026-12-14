@@ -1519,8 +1519,8 @@ def main() -> int:
             must_pass(out_wdrv, "WINDRV", "windrvtest")
 
             out_sec = sess.send_cmd("sechardentest")
-            sec_passed = must_parse_int(out_sec, r"\[SECHARDEN\] checks=(\d+)/\d+", "sechardentest", eq_val=14)
-            sec_total = must_parse_int(out_sec, r"\[SECHARDEN\] checks=\d+/(\d+)", "sechardentest", eq_val=14)
+            sec_passed = must_parse_int(out_sec, r"\[SECHARDEN\] checks=(\d+)/\d+", "sechardentest", eq_val=15)
+            sec_total = must_parse_int(out_sec, r"\[SECHARDEN\] checks=\d+/(\d+)", "sechardentest", eq_val=15)
             if sec_passed != sec_total:
                 raise AssertionError(f"[sechardentest] checks mismatch: {sec_passed}/{sec_total}")
             must_parse_kv(
@@ -1529,6 +1529,12 @@ def main() -> int:
                 "sechardentest",
                 eq={"klow_nx": "OK", "ro_lock": "OK", "dma_pin": "OK", "aspace_iso": "OK"},
                 eq_ints={"leak": 0},
+            )
+            must_parse_kv(
+                out_sec,
+                "SECHARDEN-R2",
+                "sechardentest",
+                eq={"clamp": "OK", "deny": "OK", "ws_retain": "OK"},
             )
             must_pass(out_sec, "SECHARDEN", "sechardentest")
 

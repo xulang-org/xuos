@@ -148,7 +148,7 @@ pub const DRV_DMA_SYNC_FROM_DEVICE = u64(2)
 
 // "XUCORE01" in little-endian u64
 pub const XUCORE_INFO_MAGIC = 0x313045524F435558u64
-const CAP_DENY_SLOTS = 16
+const CAP_DENY_SLOTS = 32
 const CAP_DENY_LOG_CAP = 16
 pub const SYS_MAX_CPUS = 8
 pub const XAPP_SESSION_ACTIVE = u32(0x80000000)
@@ -202,8 +202,9 @@ struct CapDenyEvent {
 static $g_sys_sessions [SYS_MAX_CPUS]SyscallSessionState
 static $g_sys_calls sync.AtomicU64
 static $g_cap_deny_lock sync.IrqSpinlock
-static $g_cap_deny_slots [16]CapDenySlot
+static $g_cap_deny_slots [CAP_DENY_SLOTS]CapDenySlot
 static $g_cap_deny_count int = 0
+static $g_cap_deny_evict int = 0
 static $g_cap_deny_log [16]CapDenyEvent
 static $g_cap_deny_log_head int = 0
 static $g_last_ipc_reply [128]u8
@@ -213,6 +214,7 @@ static $g_sys_locale [16]u8 = [
     u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)
 ]
 static $g_sys_locale_len int = 5
+static $g_sys_misc_lock sync.IrqSpinlock
 
 fn own_sys_session() *raw SyscallSessionState {
     $c := hal_cpu_id()
@@ -306,19 +308,23 @@ fn syscall_record_cap_deny(bit u32) {
             }
             i += 1
         }
+        $idx := 0
         if g_cap_deny_count < CAP_DENY_SLOTS {
-            idx := g_cap_deny_count
+            idx = g_cap_deny_count
             g_cap_deny_count += 1
-            $j := 0
-            while j < aid_len && j < 47 {
-                g_cap_deny_slots[idx].id[j] = (*s).app_id[j]
-                j += 1
-            }
-            g_cap_deny_slots[idx].id[aid_len] = u8(0)
-            g_cap_deny_slots[idx].id_len = aid_len
-            g_cap_deny_slots[idx].denies = u32(1)
-            g_cap_deny_slots[idx].last_deny_bit = bit
+        } else {
+            idx = g_cap_deny_evict
+            g_cap_deny_evict = (g_cap_deny_evict + 1) % CAP_DENY_SLOTS
         }
+        $j := 0
+        while j < aid_len && j < 47 {
+            g_cap_deny_slots[idx].id[j] = (*s).app_id[j]
+            j += 1
+        }
+        g_cap_deny_slots[idx].id[j] = u8(0)
+        g_cap_deny_slots[idx].id_len = j
+        g_cap_deny_slots[idx].denies = u32(1)
+        g_cap_deny_slots[idx].last_deny_bit = bit
     }
 }
 
@@ -415,11 +421,13 @@ pub fn syscall_session_set_app_id(id_ptr *raw u8, id_len int) {
 pub fn syscall_session_get_app_id(out_buf *raw u8, out_len *raw int) {
     unsafe {
         s := cur_sys_session()
-        n := (*s).app_id_len
+        $n := (*s).app_id_len
+        if n < 0 { n = 0 }
+        if n > 47 { n = 47 }
         if (out_len as usize) != usize(0) { *out_len = n }
         if (out_buf as usize) != usize(0) {
             $i := 0
-            while i < n && i < 47 {
+            while i < n {
                 *(((out_buf as usize) + usize(i)) as *raw u8) = (*s).app_id[i]
                 i += 1
             }
@@ -442,7 +450,9 @@ pub fn syscall_subsystem_reset() {
         }
         g_sys_calls.store(u64(0))
         g_cap_deny_lock = sync.irq_spinlock_new()
+        g_sys_misc_lock = sync.irq_spinlock_new()
         g_cap_deny_count = 0
+        g_cap_deny_evict = 0
         g_cap_deny_log_head = 0
         g_last_ipc_reply_len = 0
     }
@@ -528,7 +538,10 @@ pub fn syscall_locale_get_raw(out_buf *raw u8, max_len int) int {
         << 0
     }
     unsafe {
+        _g := g_sys_misc_lock.acquire()
         $n := g_sys_locale_len
+        if n < 0 { n = 0 }
+        if n > 15 { n = 15 }
         if n > max_len { n = max_len }
         $i := 0
         while i < n {
@@ -544,6 +557,7 @@ pub fn syscall_locale_set_raw(buf *raw u8, len int) bool {
         << false
     }
     $n := len
+    $local := [16]u8{}
     unsafe {
         while n > 0 {
             c := *(((buf as usize) + usize(n - 1)) as *raw u8)
@@ -562,11 +576,13 @@ pub fn syscall_locale_set_raw(buf *raw u8, len int) bool {
             if !sys_is_locale_byte(c) {
                 << false
             }
+            local[i] = c
             i += 1
         }
+        _g := g_sys_misc_lock.acquire()
         $j := 0
         while j < n {
-            g_sys_locale[j] = *(((buf as usize) + usize(j)) as *raw u8)
+            g_sys_locale[j] = local[j]
             j += 1
         }
         g_sys_locale[n] = u8(0)
@@ -659,6 +675,19 @@ pub fn syscall_resolve_waitset(ws_h int, out_ws_id *raw u32) int {
     << ht.resolve(ws_h, OBJ_WAITSET, RIGHT_WAIT, out_ws_id)
 }
 
+/// Atomically resolves & retains a WaitSet handle with `RIGHT_WAIT`; caller must call `cap_release_object(OBJ_WAITSET, *out_ws_id)`.
+pub fn syscall_resolve_waitset_retain(ws_h int, out_ws_id *raw u32) int {
+    if (out_ws_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    ht_id := ensure_session_ht()
+    if ht_id == u32(0) {
+        << KERR_NO_MEM
+    }
+    ht := handle_table_ref(ht_id)
+    << ht.resolve_and_retain(ws_h, OBJ_WAITSET, RIGHT_WAIT, out_ws_id)
+}
+
 /// Inserts a retained `OBJ_DRVHOST` capability into the active Ring 3 session's HandleTable.
 pub fn syscall_insert_session_drvhost(host_id u32, rights u8) int {
     if host_id == u32(0) {
@@ -693,6 +722,19 @@ pub fn syscall_resolve_drvhost(drv_h int, req_rights u8, out_host_id *raw u32) i
     << ht.resolve(drv_h, OBJ_DRVHOST, req_rights, out_host_id)
 }
 
+/// Atomically resolves & retains an `OBJ_DRVHOST` capability; caller must call `cap_release_object(OBJ_DRVHOST, *out_host_id)`.
+pub fn syscall_resolve_drvhost_retain(drv_h int, req_rights u8, out_host_id *raw u32) int {
+    if (out_host_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    ht_id := ensure_session_ht()
+    if ht_id == u32(0) {
+        << KERR_NO_MEM
+    }
+    ht := handle_table_ref(ht_id)
+    << ht.resolve_and_retain(drv_h, OBJ_DRVHOST, req_rights, out_host_id)
+}
+
 /// Resolves an `OBJ_CHANNEL` capability handle against the active session HandleTable.
 pub fn syscall_resolve_channel(chan_h int, req_rights u8, out_ep_id *raw u32) int {
     if (out_ep_id as usize) == usize(0) {
@@ -719,6 +761,19 @@ pub fn syscall_resolve_waitset_write(ws_h int, out_ws_id *raw u32) int {
     << ht.resolve(ws_h, OBJ_WAITSET, RIGHT_WRITE, out_ws_id)
 }
 
+/// Atomically resolves & retains an `OBJ_WAITSET` handle with `RIGHT_WRITE`; caller must call `cap_release_object(OBJ_WAITSET, *out_ws_id)`.
+pub fn syscall_resolve_waitset_write_retain(ws_h int, out_ws_id *raw u32) int {
+    if (out_ws_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    ht_id := ensure_session_ht()
+    if ht_id == u32(0) {
+        << KERR_NO_MEM
+    }
+    ht := handle_table_ref(ht_id)
+    << ht.resolve_and_retain(ws_h, OBJ_WAITSET, RIGHT_WRITE, out_ws_id)
+}
+
 /// Resolves an `OBJ_PROC` capability handle against the active session HandleTable.
 pub fn syscall_resolve_proc(proc_h int, req_rights u8, out_pid *raw u32) int {
     if (out_pid as usize) == usize(0) {
@@ -730,6 +785,19 @@ pub fn syscall_resolve_proc(proc_h int, req_rights u8, out_pid *raw u32) int {
     }
     ht := handle_table_ref(ht_id)
     << ht.resolve(proc_h, OBJ_PROC, req_rights, out_pid)
+}
+
+/// Atomically resolves & retains an `OBJ_PROC` capability handle; caller must call `cap_release_object(OBJ_PROC, *out_pid)`.
+pub fn syscall_resolve_proc_retain(proc_h int, req_rights u8, out_pid *raw u32) int {
+    if (out_pid as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    ht_id := ensure_session_ht()
+    if ht_id == u32(0) {
+        << KERR_NO_MEM
+    }
+    ht := handle_table_ref(ht_id)
+    << ht.resolve_and_retain(proc_h, OBJ_PROC, req_rights, out_pid)
 }
 
 /// Inserts an `OBJ_PROC` capability into the active session HandleTable.
@@ -923,7 +991,10 @@ pub fn syscall_session_seed_xex_ipc(cap_mask u32, msg_ptr *raw u8, msg_len int, 
 
 pub fn syscall_drain_peer_reply(peer_ep u32) {
     unsafe {
-        g_last_ipc_reply_len = 0
+        if true {
+            _g := g_sys_misc_lock.acquire()
+            g_last_ipc_reply_len = 0
+        }
     }
     if peer_ep == u32(0) {
         <<
@@ -946,6 +1017,7 @@ pub fn syscall_drain_peer_reply(peer_ep u32) {
         }
         if rx_tag == u32(0x58524550) && rx_len > 0 && rx_len <= CHAN_INLINE_MAX {
             unsafe {
+                _g := g_sys_misc_lock.acquire()
                 $i := 0
                 while i < rx_len {
                     g_last_ipc_reply[i] = kbuf[i]
@@ -964,10 +1036,12 @@ pub fn syscall_last_ipc_reply_raw(out_buf *raw u8, cap int) int {
         << 0
     }
     unsafe {
+        _g := g_sys_misc_lock.acquire()
         $n := g_last_ipc_reply_len
         if n <= 0 {
             << 0
         }
+        if n > 128 { n = 128 }
         if n > cap {
             n = cap
         }
@@ -1508,11 +1582,22 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if cap <= 0 || cap > CHAN_INLINE_MAX || a0 == u64(0) {
             << kerr_u64(KERR_INVALID_ARG)
         }
+        $local := [128]u8{}
         $n := 0
         unsafe {
-            n = g_last_ipc_reply_len
-            if n > cap { n = cap }
-            if n > 0 && !hal_copy_to_user(a0, ($&g_last_ipc_reply[0]) as *raw u8, usize(n)) {
+            if true {
+                _g := g_sys_misc_lock.acquire()
+                n = g_last_ipc_reply_len
+                if n < 0 { n = 0 }
+                if n > 128 { n = 128 }
+                if n > cap { n = cap }
+                $li := 0
+                while li < n {
+                    local[li] = g_last_ipc_reply[li]
+                    li += 1
+                }
+            }
+            if n > 0 && !hal_copy_to_user(a0, ($&local[0]) as *raw u8, usize(n)) {
                 << kerr_u64(KERR_BAD_ADDRESS)
             }
         }

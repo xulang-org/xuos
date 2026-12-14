@@ -911,7 +911,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             out,
             "A64-SECHARDEN",
             "arm64_secharden",
-            eq={"konly_l2": "OK", "ro_lock": "OK", "dma_pin": "OK", "aspace_iso": "OK", "ubuf_pte": "OK"},
+            eq={"konly_l2": "OK", "ro_lock": "OK", "dma_pin": "OK", "aspace_iso": "OK", "ubuf_pte": "OK", "l3_batch_64": "OK"},
             eq_ints={"leak": 0},
         )
 

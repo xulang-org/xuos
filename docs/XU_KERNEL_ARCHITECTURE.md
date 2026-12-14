@@ -499,6 +499,11 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
 5. **回归测试与静态门禁闭环**：
    - x86_64 `sechardentest` 扩展至 14 项（输出 `[SECHARDEN-MM] klow_nx=OK ro_lock=OK dma_pin=OK aspace_iso=OK leak=0` 与 `[SECHARDEN] checks=14/14`）；ARM64 新增 `arm64_sec_harden_test()`（输出 `[A64-SECHARDEN] konly_l2=OK ro_lock=OK dma_pin=OK aspace_iso=OK ubuf_pte=OK leak=0`）；
    - `verify_qemu.py` 与 `verify_arm64.py` 使用纯结构化 `must_parse_kv` 校验，维持 `audit_verify_literals.py --max-literal-hits 0` 零字面量命中及 7 项全量门禁通过。
+6. **二轮 SMP 并发与边界检查加固（R2-01..R2-05）**：
+   - **ARM64 `L3` 批释放越界 panic 根因修复（`arch/arm64/hal/uart_mmu.xu`）**：新增 `vmm_destroy_push_free()` 在 `fcnt == 64` 时立即执行 `dsb sy + isb` 刷批释放，消除 `vmm_destroy_user_pml4()` 在 `L3` 边界 `fcnt == 63 -> 64` 处未刷批导致下一叶子页写入 `free_pas[64]` 触发 `_runtime_core_missing_index_panic (kind=1)` 的偶现内核崩溃；
+   - **阻塞与 DriverHost 系统调用句柄引用保留（`xkernel/syscall.xu`, `proc/user_syscall.xu`, `arch/arm64/proc/proc_arm64.xu`, `arch/arm64/proc/drvhost_arm64.xu`）**：新增 `syscall_resolve_{waitset,waitset_write,proc,drvhost}_retain`，确保 `XU_SYS_PROC_WAIT`、`XU_SYS_WAITSET_WAIT` 及全部 `drv_sys_*`/`a64_drv_sys_*` 在跨休眠与多返回路径全程持有强引用并在退出时成对 `cap_release_object`；
+   - **ARM64 调度回收/锁协议与边界保护（`arch/arm64/proc/{sched,proc,guest,vfs}_arm64.xu`, `proc/user_vfs_mm.xu`, `fs/xufs.xu`）**：`a64_sched_reap_user_by_pid` 与 `a64_sched_wait_user` 统一在 `g_a64_sched_lock` 内核实 `pid/owns_l0/done/on_cpu` 并原子摘除槽位，`g_vmar_lock` 升级为 `sync.IrqSpinlock`，`a64_demand_page_allowed`、`g_a64_app_cap_buf`、`g_xur_tmp_dirs`、`g_last_ipc_reply`/`g_sys_locale` 及 `XuFS` 元数据统计补齐关中断锁与 `47B`/`XUFS_MAX_NAME` 边界钳位；
+   - **`NET-LIVE` 重启瞬态容错与二轮回归验证（`netstack/runtime_xuos.xu`, `services/{netd,herald}/main.xu`）**：`netstack_icmp_ping` 补齐清空接收队列与 3 次重试、`NETD_OP_PING` 在 `arp_ok`/`icmp_ok` 未就绪时惰性重探、`herald_xunp_net_relay` 等待窗增至 `2500` tick；`arm64_sec_harden_test()` 新增跨两张 `L3` 表的 `63+2` 页 `l3_batch_64=OK` 确定性回归，`sechardentest` 增至 `checks=15/15`（检验 `48B+` `app_id` 钳位及 `WaitSet` `retain/close/release` 零泄漏）。
 
 
 
