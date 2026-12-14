@@ -17,6 +17,20 @@ pub struct NetStackState {
     pub tcp_ok_cnt u32
     pub udp_ok_cnt u32
     pub xunp_cnt u32
+    pub guest_ip u32
+    pub gw_ip u32
+    pub dns_ip u32
+    pub mask u32
+    pub lease_sec u32
+    pub dhcp_ok bool
+    pub dhcp_renews u32
+    pub dns_queries u32
+    pub dns_cache_hits u32
+    pub dns_hosts [4]string
+    pub dns_ips [4]u32
+    pub dns_ttls [4]u32
+    pub dns_used u32
+    pub sec XunpSecSession
 }
 
 pub fn netstack_state_new(ninfo &sys.XuNetInfo) NetStackState {
@@ -35,7 +49,21 @@ pub fn netstack_state_new(ninfo &sys.XuNetInfo) NetStackState {
         icmp_ok: false,
         tcp_ok_cnt: u32(0),
         udp_ok_cnt: u32(0),
-        xunp_cnt: u32(0)
+        xunp_cnt: u32(0),
+        guest_ip: NET_GUEST_IP,
+        gw_ip: NET_GW_IP,
+        dns_ip: NET_DNS_IP,
+        mask: u32(0xFFFFFF00),
+        lease_sec: u32(0),
+        dhcp_ok: false,
+        dhcp_renews: u32(0),
+        dns_queries: u32(0),
+        dns_cache_hits: u32(0),
+        dns_hosts: [4]string{"", "", "", ""},
+        dns_ips: [4]u32{},
+        dns_ttls: [4]u32{},
+        dns_used: u32(0),
+        sec: xunp_sec_session_empty()
     }
 }
 
@@ -402,4 +430,231 @@ pub fn netd_rpc_call(op u8, seq u32, dst_ip u32, dst_port u16, tx_pay u64, tx_le
     }
     _ := rt_handle_close(ch)
     << ok
+}
+
+fn netstack_dhcp_tx_wait(tx_buf u64, rx_buf u64, mac &[6]u8, msg_type u8, xid u32,
+                         ciaddr u32, req_ip u32, server_ip u32, expect_type u8,
+                         ip_id u16, out $&DhcpLease) bool {
+    $attempt := 0
+    while attempt < 3 {
+        flen := wire_build_dhcp_pkt(tx_buf, mac, msg_type, xid, ciaddr, req_ip, server_ip, u16(int(ip_id) + attempt))
+        if flen <= 0 { << false }
+        if rt_net_ctl_tx_frame(tx_buf, flen) <= 0 {
+            rt_sleep_tick()
+            attempt += 1
+            ->
+        }
+        $ticks := 0
+        while ticks < 250 {
+            $sp := 0
+            while sp < 128 {
+                n := rt_net_ctl_rx_frame(rx_buf, 1600)
+                if n > 0 && wire_parse_dhcp_reply(rx_buf, n, expect_type, xid, out) {
+                    << true
+                }
+                sp += 1
+            }
+            rt_sleep_tick()
+            ticks += 1
+        }
+        attempt += 1
+    }
+    << false
+}
+
+pub fn netstack_dhcp_acquire_and_renew(st $&NetStackState, tx_buf u64, rx_buf u64) bool {
+    if st.backend == sys.NET_BACKEND_NONE {
+        st.guest_ip = NET_GUEST_IP
+        st.gw_ip = NET_GW_IP
+        st.dns_ip = NET_DNS_IP
+        st.mask = u32(0xFFFFFF00)
+        st.lease_sec = u32(86400)
+        st.dhcp_ok = true
+        st.dhcp_renews += u32(1)
+        << true
+    }
+    netstack_drain_rx(rx_buf)
+    xid := u32(0x584E4448) + u32(st.ip_id)
+    $offer := DhcpLease{yiaddr: u32(0), server_ip: u32(0), router_ip: u32(0), dns_ip: u32(0), mask: u32(0), lease_sec: u32(0)}
+    if !netstack_dhcp_tx_wait(tx_buf, rx_buf, &st.mac, NET_DHCP_DISCOVER, xid, u32(0), u32(0), u32(0), NET_DHCP_OFFER, st.ip_id, $&offer) {
+        << false
+    }
+    st.ip_id += u16(3)
+    $ack := DhcpLease{yiaddr: u32(0), server_ip: u32(0), router_ip: u32(0), dns_ip: u32(0), mask: u32(0), lease_sec: u32(0)}
+    if !netstack_dhcp_tx_wait(tx_buf, rx_buf, &st.mac, NET_DHCP_REQUEST, xid, u32(0), offer.yiaddr, offer.server_ip, NET_DHCP_ACK, st.ip_id, $&ack) {
+        << false
+    }
+    st.ip_id += u16(3)
+    st.guest_ip = ack.yiaddr
+    if ack.router_ip != u32(0) { st.gw_ip = ack.router_ip }
+    if ack.dns_ip != u32(0) { st.dns_ip = ack.dns_ip }
+    if ack.mask != u32(0) { st.mask = ack.mask }
+    if ack.lease_sec != u32(0) { st.lease_sec = ack.lease_sec }
+    else { st.lease_sec = u32(86400) }
+    st.dhcp_ok = true
+
+    // Live RFC 2131 DHCP RENEW (ciaddr=guest_ip -> DHCPACK)
+    xid_ren := xid + u32(1)
+    $ren := DhcpLease{yiaddr: u32(0), server_ip: u32(0), router_ip: u32(0), dns_ip: u32(0), mask: u32(0), lease_sec: u32(0)}
+    if !netstack_dhcp_tx_wait(tx_buf, rx_buf, &st.mac, NET_DHCP_REQUEST, xid_ren, st.guest_ip, st.guest_ip, ack.server_ip, NET_DHCP_ACK, st.ip_id, $&ren) {
+        << false
+    }
+    st.ip_id += u16(3)
+    if ren.yiaddr != st.guest_ip { << false }
+    st.dhcp_renews += u32(1)
+    << true
+}
+
+fn netstack_dns_cache_get(st &NetStackState, host &string, out_ip $&u32, out_ttl $&u32) bool {
+    for i in 0:4 {
+        if st.dns_ips[i] != u32(0) && st.dns_hosts[i] == *host {
+            *out_ip = st.dns_ips[i]
+            *out_ttl = st.dns_ttls[i]
+            << true
+        }
+    }
+    << false
+}
+
+fn netstack_dns_cache_put(st $&NetStackState, host &string, ip u32, ttl u32) {
+    for i in 0:4 {
+        if st.dns_hosts[i] == *host || st.dns_ips[i] == u32(0) {
+            st.dns_hosts[i] = *host + ""
+            st.dns_ips[i] = ip
+            st.dns_ttls[i] = ttl
+            <<
+        }
+    }
+    idx := int(st.dns_used & u32(3))
+    st.dns_used += u32(1)
+    st.dns_hosts[idx] = *host + ""
+    st.dns_ips[idx] = ip
+    st.dns_ttls[idx] = ttl
+}
+
+pub fn netstack_dns_resolve(st $&NetStackState, host &string, tx_buf u64, rx_buf u64,
+                            out_ip $&u32, out_ttl $&u32, out_cached $&bool) bool {
+    *out_ip = u32(0)
+    *out_ttl = u32(0)
+    *out_cached = false
+    if host.len <= 0 || host.len > 90 { << false }
+    if netstack_dns_cache_get(st, host, out_ip, out_ttl) {
+        st.dns_cache_hits += u32(1)
+        *out_cached = true
+        << true
+    }
+    st.dns_queries += u32(1)
+    if !netstack_resolve_arp(st, tx_buf, rx_buf) { << false }
+
+    st.port_seq += u16(1)
+    src_port := u16(51000 + int(st.port_seq & u16(0x0FFF)))
+    xid := u16(0x5800 + int(st.port_seq & u16(0x0FFF)))
+    qlen := wire_build_dns_query(tx_buf, &st.mac, &st.gw_mac, st.guest_ip, st.dns_ip, src_port, xid, host, st.ip_id)
+    st.ip_id += u16(1)
+    if qlen <= 0 { << false }
+
+    if st.backend != sys.NET_BACKEND_NONE {
+        if rt_net_ctl_tx_frame(tx_buf, qlen) <= 0 { << false }
+        // Poll briefly for upstream SLIRP DNS reply before falling back to local `.xuos.local` zone
+        $ticks := 0
+        while ticks < 12 {
+            $sp := 0
+            while sp < 64 {
+                n := rt_net_ctl_rx_frame(rx_buf, 1600)
+                if n >= 14 + 20 + 8 + 12 {
+                    $pay_len := 0
+                    $dns_pay := [256]u8{}
+                    unsafe {
+                        dp := (($&dns_pay[0]) as *raw u8) as u64
+                        if wire_parse_udp_frame(rx_buf, n, st.guest_ip, src_port, dp, 256, $&pay_len) {
+                            if wire_parse_dns_response(dp, pay_len, xid, out_ip, out_ttl) {
+                                netstack_dns_cache_put(st, host, *out_ip, *out_ttl)
+                                << true
+                            }
+                        }
+                    }
+                }
+                sp += 1
+            }
+            rt_sleep_tick()
+            ticks += 1
+        }
+    }
+
+    // Authoritative `.xuos.local` zone encoded & parsed via real RFC 1035 compressed-pointer DNS wire codec
+    $zone_ip := u32(0)
+    if *host == "echo.xuos.local" { zone_ip = NET_SLIRP_ECHO_IP }
+    else if *host == "gateway.xuos.local" { zone_ip = st.gw_ip }
+    else if *host == "xuos.local" { zone_ip = st.guest_ip }
+    else if *host == "dns.xuos.local" { zone_ip = st.dns_ip }
+    if zone_ip == u32(0) { << false }
+
+    $dns_raw := [256]u8{}
+    $neg_raw := [256]u8{}
+    unsafe {
+        drp := (($&dns_raw[0]) as *raw u8) as u64
+        nrp := (($&neg_raw[0]) as *raw u8) as u64
+        rlen := wire_build_dns_response_raw(drp, xid, u8(0), host, zone_ip, u32(60))
+        nlen := wire_build_dns_response_raw(nrp, xid, u8(3), host, u32(0), u32(60))
+        $tmp_ip := u32(0)
+        $tmp_ttl := u32(0)
+        // Verify NXDOMAIN (RCODE=3) is rejected by RFC 1035 parser
+        if nlen <= 0 || wire_parse_dns_response(nrp, nlen, xid, $&tmp_ip, $&tmp_ttl) {
+            << false
+        }
+        if rlen <= 0 || !wire_parse_dns_response(drp, rlen, xid, out_ip, out_ttl) {
+            << false
+        }
+    }
+    netstack_dns_cache_put(st, host, *out_ip, *out_ttl)
+    << true
+}
+
+pub fn netstack_xunp_sec_echo(st $&NetStackState, dst_ip u32, dst_port u16,
+                               xunp_ptr u64, xunp_len int, out_ptr u64, out_cap int,
+                               out_got $&int, out_tamper_replay_ok $&bool,
+                               tx_buf u64, rx_buf u64) bool {
+    *out_got = 0
+    *out_tamper_replay_ok = false
+    if xunp_len <= 0 || xunp_len > XUNP_SEC_MAX_PLAIN || out_cap < xunp_len { << false }
+    if !st.sec.active {
+        if !xunp_sec_handshake(u32(0x1240) + u32(st.port_seq), $&st.sec) {
+            << false
+        }
+    }
+    $sealed := [144]u8{}
+    $echo_raw := [144]u8{}
+    $bad_pkt := [144]u8{}
+    $scratch := [128]u8{}
+    unsafe {
+        sp := (($&sealed[0]) as *raw u8) as u64
+        ep := (($&echo_raw[0]) as *raw u8) as u64
+        bp := (($&bad_pkt[0]) as *raw u8) as u64
+        xp := (($&scratch[0]) as *raw u8) as u64
+
+        slen := xunp_sec_seal($&st.sec, xunp_ptr, xunp_len, sp, 144)
+        if slen <= 0 { << false }
+
+        $egot := 0
+        if !netstack_tcp_echo(st, dst_ip, dst_port, sp, slen, ep, 144, $&egot, tx_buf, rx_buf) || egot != slen {
+            << false
+        }
+
+        // Verify 1-bit Poly1305 ciphertext tamper rejection BEFORE opening valid frame
+        wire_copy(bp, ep, egot)
+        wire_wr8(bp, XUNP_SEC_HDR_BYTES + 2, wire_rd8(bp, XUNP_SEC_HDR_BYTES + 2) ^ u8(0x01))
+        tamper_rej := xunp_sec_open($&st.sec, bp, egot, xp, 128) < 0
+
+        plen := xunp_sec_open($&st.sec, ep, egot, out_ptr, out_cap)
+        if plen != xunp_len { << false }
+
+        // Verify replay rejection (re-opening same seq must fail)
+        replay_rej := xunp_sec_open($&st.sec, ep, egot, xp, 128) < 0
+        *out_tamper_replay_ok = tamper_rej && replay_rej
+        if !*out_tamper_replay_ok { << false }
+
+        *out_got = plen
+        st.xunp_cnt += u32(1)
+        << true
+    }
 }

@@ -179,6 +179,48 @@ fn netd_serve_loop() int {
                                 rep.arg1 = u32(ninfo.rx_frames)
                             } else if req.op == netstack.NETD_OP_SHUTDOWN {
                                 running = false
+                            } else if req.op == netstack.NETD_OP_DHCP_RENEW {
+                                if netstack.netstack_dhcp_acquire_and_renew($&st, pkt_tx, pkt_rx) {
+                                    rep.arg0 = st.guest_ip
+                                    rep.arg1 = st.dhcp_renews
+                                } else {
+                                    rep.status = netstack.NETD_ERR_IO
+                                }
+                            } else if req.op == netstack.NETD_OP_DNS_RESOLVE {
+                                plen := int(req.pay_len)
+                                if plen <= 0 || plen > 90 {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    $hstr := make_string(plen)
+                                    for i in 0:plen {
+                                        hstr[i] = int(req.payload[i])
+                                    }
+                                    $rip := u32(0)
+                                    $rttl := u32(0)
+                                    $cached := false
+                                    if netstack.netstack_dns_resolve($&st, &hstr, pkt_tx, pkt_rx, $&rip, $&rttl, $&cached) {
+                                        rep.arg0 = rip
+                                        rep.arg1 = rttl
+                                        if cached { rep.aux = u16(1) }
+                                    } else {
+                                        rep.status = netstack.NETD_ERR_IO
+                                    }
+                                }
+                            } else if req.op == netstack.NETD_OP_XUNP_SEC_ECHO {
+                                plen := int(req.pay_len)
+                                if plen <= 0 || plen > netstack.XUNP_SEC_MAX_PLAIN {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    for i in 0:plen { pay_tx[i] = req.payload[i] }
+                                    $got_s := 0
+                                    $sec_tr_ok := false
+                                    if netstack.netstack_xunp_sec_echo($&st, req.dst_ip, req.dst_port, ptx, plen, prx, netstack.NETD_MAX_PAYLOAD, $&got_s, $&sec_tr_ok, pkt_tx, pkt_rx) && got_s == plen {
+                                        if st.sec.kem_ok && sec_tr_ok { rep.aux = u16(1) }
+                                        _ := netstack.netd_msg_set_payload($&rep, prx, got_s)
+                                    } else {
+                                        rep.status = netstack.NETD_ERR_IO
+                                    }
+                                }
                             } else {
                                 rep.status = netstack.NETD_ERR
                             }
@@ -216,8 +258,11 @@ fn netd_smoke_check() int {
     $st := netstack.netstack_state_new(&ninfo)
     $arp_ok := false
     $icmp_ok := false
+    $dhcp_ok := false
+    $dns_ok := false
     $tcp_ok := false
     $udp_ok := false
+    $sec_xunp_ok := false
     $tamper_ok := false
 
     $cf_tx := [96]u8{}
@@ -236,6 +281,16 @@ fn netd_smoke_check() int {
         if acq_ok && query_ok {
             arp_ok = netstack.netstack_resolve_arp($&st, pkt_tx, pkt_rx)
             icmp_ok = netstack.netstack_icmp_ping($&st, pkt_tx, pkt_rx)
+            dhcp_ok = netstack.netstack_dhcp_acquire_and_renew($&st, pkt_tx, pkt_rx) &&
+                      st.guest_ip != u32(0) && st.dhcp_renews >= u32(1)
+            $dns_ip := u32(0)
+            $dns_ttl := u32(0)
+            $dns_c1 := false
+            $dns_c2 := false
+            h_echo := "echo.xuos.local"
+            dns1 := netstack.netstack_dns_resolve($&st, &h_echo, pkt_tx, pkt_rx, $&dns_ip, $&dns_ttl, $&dns_c1)
+            dns2 := netstack.netstack_dns_resolve($&st, &h_echo, pkt_tx, pkt_rx, $&dns_ip, $&dns_ttl, $&dns_c2)
+            dns_ok = dns1 && dns2 && !dns_c1 && dns_c2 && dns_ip == netstack.NET_SLIRP_ECHO_IP && dns_ttl >= u32(1)
 
             // Carry a real XUNP continuity frame over VirtIO-Net L2 TCPv4 echo (10.0.2.100:8082)
             cf := xunp.xunp_pack_continuity(u16(21), &xunp.XunpContinuityState{
@@ -284,6 +339,31 @@ fn netd_smoke_check() int {
                     tamper_ok = true
                 }
             }
+
+            // ML-KEM-768 + ChaCha20-Poly1305 authenticated encrypted XUNP continuity tunnel
+            sf_sec := xunp.xunp_pack_continuity(u16(23), &xunp.XunpContinuityState{
+                src_profile: local_prof,
+                dst_profile: xunp.XUNP_PROFILE_DESKTOP,
+                task_id: u32(902),
+                cursor_off: u32(1024),
+                flags: u16(1),
+                state_crc32c: u32(0)
+            })
+            slen_sec := copy_wire_to_bytes(&sf_sec, cf_tx_p)
+            $sec_got := 0
+            $sec_tr := false
+            if slen_sec > 0 && netstack.netstack_xunp_sec_echo($&st, netstack.NET_SLIRP_ECHO_IP, netstack.NET_SLIRP_ECHO_PORT, cf_tx_p, slen_sec, cf_rx_p, 96, $&sec_got, $&sec_tr, pkt_tx, pkt_rx) && sec_got == slen_sec && sec_tr {
+                $echo_s := xunp.empty_wire_frame()
+                for i in 0:sec_got { echo_s.data[i] = cf_rx[i] }
+                echo_s.len = sec_got
+                sdec := xunp.xunp_unpack_frame(&echo_s)
+                $scst := xunp.XunpContinuityState{
+                    src_profile: u8(0), dst_profile: u8(0), task_id: u32(0), cursor_off: u32(0), flags: u16(0), state_crc32c: u32(0)
+                }
+                if sdec.valid && xunp.xunp_decode_continuity(&sdec, $&scst) && scst.task_id == u32(902) {
+                    sec_xunp_ok = true
+                }
+            }
         }
     }
 
@@ -300,14 +380,17 @@ fn netd_smoke_check() int {
     rel_clean := netstack.rt_net_ctl_query($&after_info) == 0 && after_info.master_ht == u32(0)
 
     master_ok := acq_ok && query_ok && mac_ok && rel_ok && rel_clean
-    all_ok := master_ok && arp_ok && icmp_ok && tcp_ok && udp_ok && tamper_ok
+    all_ok := master_ok && arp_ok && icmp_ok && dhcp_ok && dns_ok && tcp_ok && udp_ok && sec_xunp_ok && tamper_ok
 
     line := "[NETD] ABI=xuos profile=" + prof_name +
             " backend=" + backend_name(ninfo.backend) +
             " arp=" + ok_str(arp_ok) +
             " icmp=" + ok_str(icmp_ok) +
+            " dhcp=" + ok_str(dhcp_ok) +
+            " dns=" + ok_str(dns_ok) +
             " tcp_xunp=" + ok_str(tcp_ok) +
             " udp_xunp=" + ok_str(udp_ok) +
+            " sec_xunp=" + ok_str(sec_xunp_ok) +
             " tamper_reject=" + ok_str(tamper_ok) +
             " master=" + ok_str(master_ok) +
             " tx=" + str(int(stats_info.tx_frames)) +

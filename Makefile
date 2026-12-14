@@ -412,8 +412,8 @@ endif
 	$(XU) check --lib --target=xuos-x64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
 	$(XU) check --lib pkg/crypto.xu pkg/protocol.xu pkg/runtime_host.xu
 	$(XU) check --lib --target=xuos-x64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
-	$(XU) check --lib netstack/protocol.xu netstack/wire.xu netstack/runtime_host.xu
-	$(XU) check --lib --target=xuos-x64 netstack/protocol.xu netstack/wire.xu netstack/runtime_xuos.xu
+	$(XU) check --lib netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/runtime_host.xu
+	$(XU) check --lib --target=xuos-x64 netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/runtime_xuos.xu
 	$(XU) check --target=xuos-x64 services/xunpd
 	$(XU) check --target=xuos-x64 services/pkgd
 	$(XU) check --target=xuos-x64 services/netd
@@ -817,7 +817,7 @@ endif
 	$(XU) check --target=xuos-arm64 services/portald
 	$(XU) check --lib --target=xuos-arm64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
 	$(XU) check --lib --target=xuos-arm64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
-	$(XU) check --lib --target=xuos-arm64 netstack/protocol.xu netstack/wire.xu netstack/runtime_xuos.xu
+	$(XU) check --lib --target=xuos-arm64 netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/runtime_xuos.xu
 	$(XU) check --target=xuos-arm64 services/xunpd
 	$(XU) check --target=xuos-arm64 services/pkgd
 	$(XU) check --target=xuos-arm64 services/netd

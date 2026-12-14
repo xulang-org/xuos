@@ -113,6 +113,66 @@ fn xunpd_handle_net_relay(sess $&xunp.XunpFrontendSession, dec &xunp.XunpDecoded
         }
     }
 
+    // 6. Execute live DHCPv4 acquire + renew via XuNetD
+    $dhcp_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_DHCP_RENEW, u32(dec.seq) + u32(300), u32(0), u16(0), u64(0), 0, $&dhcp_rep) &&
+       dhcp_rep.status == netstack.NETD_OK && dhcp_rep.arg0 != u32(0) && dhcp_rep.arg1 >= u32(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_DHCP
+    }
+
+    // 7. Resolve RFC 1035 DNS (twice -> verify second call hits cache)
+    $dns_dst_ip := req.dst_ip
+    $host_buf := [24]u8{}
+    host_str := "echo.xuos.local"
+    for hi in 0:host_str.len { host_buf[hi] = u8(host_str[hi] & 255) }
+    $dns_rep1 := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $dns_rep2 := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $dns_rpc1 := false
+    $dns_rpc2 := false
+    unsafe {
+        hp := (($&host_buf[0]) as *raw u8) as u64
+        dns_rpc1 = netstack.netd_rpc_call(netstack.NETD_OP_DNS_RESOLVE, u32(dec.seq) + u32(310), u32(0), u16(0), hp, host_str.len, $&dns_rep1)
+        dns_rpc2 = netstack.netd_rpc_call(netstack.NETD_OP_DNS_RESOLVE, u32(dec.seq) + u32(311), u32(0), u16(0), hp, host_str.len, $&dns_rep2)
+    }
+    if dns_rpc1 && dns_rpc2 && dns_rep1.status == netstack.NETD_OK && dns_rep2.status == netstack.NETD_OK &&
+       dns_rep1.arg0 == netstack.NET_SLIRP_ECHO_IP && dns_rep2.arg0 == dns_rep1.arg0 &&
+       dns_rep2.aux == u16(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_DNS
+        dns_dst_ip = dns_rep2.arg0
+    }
+
+    // 8. Carry encrypted XUNP frame (ML-KEM-768 + ChaCha20-Poly1305) to DNS-resolved IP
+    scf := xunp.xunp_pack_continuity(dec.seq + u16(2), &xunp.XunpContinuityState{
+        src_profile: sess.local_profile,
+        dst_profile: xunp.XUNP_PROFILE_DESKTOP,
+        task_id: req.task_id + u32(10),
+        cursor_off: u32(1024),
+        flags: u16(1),
+        state_crc32c: u32(0)
+    })
+    $sec_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $pay_scf := [96]u8{}
+    for si in 0:scf.len { pay_scf[si] = scf.data[si] }
+    $sec_rpc_ok := false
+    unsafe {
+        p_scf := (($&pay_scf[0]) as *raw u8) as u64
+        sec_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_XUNP_SEC_ECHO, u32(dec.seq) + u32(320), dns_dst_ip, req.dst_port, p_scf, scf.len, $&sec_rep)
+    }
+    if sec_rpc_ok && sec_rep.status == netstack.NETD_OK && sec_rep.aux == u16(1) && int(sec_rep.pay_len) == scf.len {
+        $echo_sc := xunp.empty_wire_frame()
+        $eq_sc := true
+        for k in 0:scf.len {
+            echo_sc.data[k] = sec_rep.payload[k]
+            if echo_sc.data[k] != scf.data[k] { eq_sc = false }
+        }
+        echo_sc.len = scf.len
+        srep := xunp.xunp_handle_frame(sess, &echo_sc)
+        sdec := xunp.xunp_unpack_frame(&srep)
+        if eq_sc && sdec.valid && sdec.flags == u16(xunp.XUNP_OK) {
+            checks = checks | xunp.XUNP_RELAY_BIT_SEC_XUNP
+        }
+    }
+
     rresp := xunp.XunpNetRelayResp{
         checks_mask: checks,
         netd_pid: netd_pid,
