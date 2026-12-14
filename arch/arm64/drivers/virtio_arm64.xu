@@ -46,7 +46,11 @@ pub const KMOD_CMD   = 8
 const EV_RING_SIZE     = 256
 const MAX_VINP_DEVS    = 4
 const VINP_Q_SIZE      = 64
-const MAX_A64_BLK_DEVS = 4
+const MAX_A64_BLK_DEVS = 8
+
+pub const A64_BLK_KIND_MMIO       = u8(1)
+pub const A64_BLK_KIND_VIRTIO_PCI = u8(2)
+pub const A64_BLK_KIND_NVME_PCI   = u8(3)
 
 @repr("C")
 pub struct InputEventRec {
@@ -66,6 +70,9 @@ struct VirtioInputEvent {
 struct Arm64BlkSlot {
     ready int
     ver int
+    kind u8
+    bus_type u8
+    pad0 u16
     mmio_base u64
     q_size u32
     avail_idx u16
@@ -76,7 +83,11 @@ struct Arm64BlkSlot {
     req_pa u64
     status_pa u64
     data_pa u64
+    notify_addr u64
+    nvme_idx int
     capacity_sectors u64
+    name [24]u8
+    name_len int
 }
 
 struct Arm64GpuDev {
@@ -310,6 +321,66 @@ fn vmmio_finish_init(base u64, ver int) {
 
 // ===== 1. Multi-Device VirtIO-Blk Driver (Primary `XuFS` + External FAT32/ext2 Auto-Mount) =====
 
+fn a64_blk_set_name(idx int, lit &string, num int) {
+    unsafe {
+        if idx < 0 || idx >= MAX_A64_BLK_DEVS { << }
+        $i := 0
+        while i < lit.len && i < 20 {
+            g_a64_blks[idx].name[i] = u8(lit[i] & 255)
+            i += 1
+        }
+        g_a64_blks[idx].name[i] = u8(48 + (num % 10))
+        i += 1
+        if g_a64_blks[idx].kind == A64_BLK_KIND_NVME_PCI && i + 2 < 23 {
+            g_a64_blks[idx].name[i] = u8(110) // 'n'
+            g_a64_blks[idx].name[i + 1] = u8(49) // '1'
+            i += 2
+        }
+        g_a64_blks[idx].name[i] = u8(0)
+        g_a64_blks[idx].name_len = i
+    }
+}
+
+pub fn a64_register_pcie_blk_slot(kind u8, bus_type u8, isr_base u64, qsz u32, dma_pa u64, avail_pa u64, used_pa u64, notify_addr u64, nvme_idx int, cap_secs u64) int {
+    unsafe {
+        if g_a64_blk_count >= MAX_A64_BLK_DEVS || cap_secs == u64(0) {
+            << -1
+        }
+        idx := g_a64_blk_count
+        g_a64_blks[idx] = Arm64BlkSlot{
+            ready: 1,
+            ver: 2,
+            kind: kind,
+            bus_type: bus_type,
+            pad0: u16(0),
+            mmio_base: isr_base,
+            q_size: qsz,
+            avail_idx: u16(0),
+            last_used: u16(0),
+            desc_pa: dma_pa,
+            avail_pa: avail_pa,
+            used_pa: used_pa,
+            req_pa: dma_pa + u64(0x2000),
+            status_pa: dma_pa + u64(0x2100),
+            data_pa: dma_pa + u64(0x3000),
+            notify_addr: notify_addr,
+            nvme_idx: nvme_idx,
+            capacity_sectors: cap_secs,
+            name: [24]u8{},
+            name_len: 0
+        }
+        $n_num := idx
+        $lbl := "virtio-pci"
+        if kind == A64_BLK_KIND_NVME_PCI {
+            lbl = "nvme"
+            n_num = nvme_idx
+        }
+        a64_blk_set_name(idx, &lbl, n_num)
+        g_a64_blk_count = idx + 1
+        << idx
+    }
+}
+
 fn blk_init_one(mmio_base u64) bool {
     unsafe {
         if g_a64_blk_count >= MAX_A64_BLK_DEVS {
@@ -340,6 +411,9 @@ fn blk_init_one(mmio_base u64) bool {
         g_a64_blks[idx] = Arm64BlkSlot{
             ready: 1,
             ver: ver,
+            kind: A64_BLK_KIND_MMIO,
+            bus_type: u8(1),
+            pad0: u16(0),
             mmio_base: mmio_base,
             q_size: q,
             avail_idx: u16(0),
@@ -350,8 +424,14 @@ fn blk_init_one(mmio_base u64) bool {
             req_pa: dma_pa + u64(0x2000),
             status_pa: dma_pa + u64(0x2100),
             data_pa: dma_pa + u64(0x3000),
-            capacity_sectors: cap_lo | (cap_hi << u64(32))
+            notify_addr: u64(0),
+            nvme_idx: -1,
+            capacity_sectors: cap_lo | (cap_hi << u64(32)),
+            name: [24]u8{},
+            name_len: 0
         }
+        lbl := "virtio-mmio"
+        a64_blk_set_name(idx, &lbl, idx)
         g_a64_blk_count = idx + 1
         if g_a64_primary_blk < 0 {
             g_a64_primary_blk = idx
@@ -363,6 +443,11 @@ fn blk_init_one(mmio_base u64) bool {
 fn blk_submit_chunk_idx(idx int, sector u64, count int, buf *raw u8, is_write bool) bool {
     if count <= 0 || count > 64 || (buf as usize) == usize(0) || idx < 0 || idx >= MAX_A64_BLK_DEVS {
         << false
+    }
+    unsafe {
+        if idx < g_a64_blk_count && g_a64_blks[idx].kind == A64_BLK_KIND_NVME_PCI {
+            << a64_nvme_rw_blocks(g_a64_blks[idx].nvme_idx, sector, count, buf, is_write)
+        }
     }
     nbytes := count * 512
     unsafe {
@@ -409,7 +494,11 @@ fn blk_submit_chunk_idx(idx int, sector u64, count int, buf *raw u8, is_write bo
         volatile_write(usize(avail_pa + u64(2)) as *raw u16, next_av)
         arch.mb()
 
-        vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+        if g_a64_blks[idx].kind == A64_BLK_KIND_VIRTIO_PCI {
+            volatile_write(usize(g_a64_blks[idx].notify_addr) as *raw u16, u16(0))
+        } else {
+            vmmio_w32(mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+        }
 
         used_idx_p := usize(used_pa + u64(2)) as *raw u16
         $spins := 0
@@ -423,7 +512,13 @@ fn blk_submit_chunk_idx(idx int, sector u64, count int, buf *raw u8, is_write bo
             arch.pause()
             spins += 1
         }
-        vmmio_ack_irq(mmio_base)
+        if g_a64_blks[idx].kind == A64_BLK_KIND_VIRTIO_PCI {
+            if mmio_base != u64(0) {
+                _ := volatile_read(usize(mmio_base) as *raw u8)
+            }
+        } else {
+            vmmio_ack_irq(mmio_base)
+        }
         if cur_used == g_a64_blks[idx].last_used {
             << false
         }
@@ -442,6 +537,11 @@ fn blk_submit_chunk_idx(idx int, sector u64, count int, buf *raw u8, is_write bo
 fn blk_read_sectors_idx(idx int, sector u64, count int, buf *raw u8) bool {
     if count <= 0 || (buf as usize) == usize(0) {
         << false
+    }
+    unsafe {
+        if idx >= 0 && idx < g_a64_blk_count && g_a64_blks[idx].kind == A64_BLK_KIND_NVME_PCI {
+            << a64_nvme_rw_blocks(g_a64_blks[idx].nvme_idx, sector, count, buf, false)
+        }
     }
     $done := 0
     while done < count {
@@ -463,6 +563,11 @@ fn blk_read_sectors_idx(idx int, sector u64, count int, buf *raw u8) bool {
 fn blk_write_sectors_idx(idx int, sector u64, count int, buf *raw u8) bool {
     if count <= 0 || (buf as usize) == usize(0) {
         << false
+    }
+    unsafe {
+        if idx >= 0 && idx < g_a64_blk_count && g_a64_blks[idx].kind == A64_BLK_KIND_NVME_PCI {
+            << a64_nvme_rw_blocks(g_a64_blks[idx].nvme_idx, sector, count, buf, true)
+        }
     }
     $done := 0
     while done < count {
@@ -514,14 +619,51 @@ fn blk_slot_is_xufs_root(idx int) bool {
 
 fn blk_select_primary_root_disk() {
     unsafe {
+        g_a64_root_part_lba = u64(0)
+        g_a64_root_part_sectors = u64(0)
         if g_a64_blk_count <= 0 {
             g_a64_primary_blk = -1
             <<
         }
+        // Pass 1: Prefer a GPT partition typed XUOS_ROOT across VirtIO-MMIO disks
         $i := 0
+        while i < g_a64_blk_count {
+            if g_a64_blks[i].ready != 0 {
+                ops := arm64_blk_dev_ops_at(i)
+                $pe := xkernel.GptPartitionEntry{
+                    index: u32(0), part_type: u8(0), pad0: u8(0), name_len: u16(0),
+                    first_lba: u64(0), last_lba: u64(0), attrs: u64(0), name: [36]u8{}
+                }
+                if xkernel.gpt_find_partition_by_type(xkernel.BLKFS_SLOT_TEST_F32, ops, xkernel.GPT_PART_TYPE_XUOS_ROOT, ($&pe) as *raw xkernel.GptPartitionEntry) {
+                    $sbuf := [512]u8{}
+                    sp := ($&sbuf[0]) as *raw u8
+                    sp4 := ((sp as usize) + usize(4)) as *raw u8
+                    if blk_submit_chunk_idx(i, pe.first_lba + u64(3), 1, sp, false) &&
+                       blk_has_magic4(sp, u8(48), u8(51), u8(48), u8(48)) &&
+                       blk_has_magic4(sp4, u8(88), u8(85), u8(70), u8(83)) {
+                        g_a64_primary_blk = i
+                        g_a64_root_part_lba = pe.first_lba
+                        g_a64_root_part_sectors = pe.last_lba - pe.first_lba + u64(1)
+                        <<
+                    }
+                    if blk_submit_chunk_idx(i, pe.first_lba + u64(4), 1, sp, false) &&
+                       blk_has_magic4(sp, u8(48), u8(51), u8(48), u8(48)) &&
+                       blk_has_magic4(sp4, u8(88), u8(85), u8(70), u8(83)) {
+                        g_a64_primary_blk = i
+                        g_a64_root_part_lba = pe.first_lba
+                        g_a64_root_part_sectors = pe.last_lba - pe.first_lba + u64(1)
+                        <<
+                    }
+                }
+            }
+            i += 1
+        }
+        // Pass 2: Raw LBA-0 XuFS root
+        i = 0
         while i < g_a64_blk_count {
             if blk_slot_is_xufs_root(i) {
                 g_a64_primary_blk = i
+                g_a64_root_part_sectors = g_a64_blks[i].capacity_sectors
                 <<
             }
             i += 1
@@ -537,6 +679,7 @@ fn blk_select_primary_root_disk() {
             k += 1
         }
         g_a64_primary_blk = best
+        g_a64_root_part_sectors = best_cap
     }
 }
 
@@ -656,35 +799,37 @@ fn a64_mnt_reg(pfx &string, backend u8, flags u32, tgt &string) {
 pub fn arm64_mount_external_volumes() int {
     xkernel.vfs_set_host_arch(xkernel.VFS_ARCH_ARM64)
     xkernel.vfs_mount_table_init_defaults()
-    unsafe {
-        $idx := 0
-        while idx < g_a64_blk_count {
-            if idx != g_a64_primary_blk && g_a64_blks[idx].ready != 0 {
-                ops := xkernel.BlkDevOps{
-                    dev_id: u32(idx),
-                    sector_bytes: u32(512),
-                    total_sectors: g_a64_blks[idx].capacity_sectors,
-                    read_sectors: a64_ext_blk_read_cb,
-                    write_sectors: a64_ext_blk_write_cb
-                }
-                $mounted_this := false
-                if !xkernel.vfs_is_fat32_mounted() {
-                    if xkernel.vfs_mount_fat32(ops) {
-                        mounted_this = true
+    if !blk_is_ramdisk() {
+        unsafe {
+            $idx := 0
+            while idx < g_a64_blk_count {
+                if idx != g_a64_primary_blk && g_a64_blks[idx].ready != 0 {
+                    ops := xkernel.BlkDevOps{
+                        dev_id: u32(idx),
+                        sector_bytes: u32(512),
+                        total_sectors: g_a64_blks[idx].capacity_sectors,
+                        read_sectors: a64_ext_blk_read_cb,
+                        write_sectors: a64_ext_blk_write_cb
+                    }
+                    $mounted_this := false
+                    if !xkernel.vfs_is_fat32_mounted() {
+                        if xkernel.vfs_mount_fat32(ops) {
+                            mounted_this = true
+                        }
+                    }
+                    if !mounted_this && !xkernel.vfs_is_ext2_mounted() {
+                        $gpt := xkernel.GptPartInfo{valid: u8(0), basic_data_guid: u8(0), pad0: u16(0), entry_count: u32(0), first_lba: u64(0), last_lba: u64(0), hdr_crc32: u32(0), entries_crc32: u32(0)}
+                        $part_start := u64(0)
+                        if xkernel.gpt_parse_first_partition(xkernel.BLKFS_SLOT_EXT2, ops, ($&gpt) as *raw xkernel.GptPartInfo) {
+                            part_start = gpt.first_lba
+                        }
+                        if xkernel.vfs_mount_ext2(ops, part_start) {
+                            mounted_this = true
+                        }
                     }
                 }
-                if !mounted_this && !xkernel.vfs_is_ext2_mounted() {
-                    $gpt := xkernel.GptPartInfo{valid: u8(0), basic_data_guid: u8(0), pad0: u16(0), entry_count: u32(0), first_lba: u64(0), last_lba: u64(0), hdr_crc32: u32(0), entries_crc32: u32(0)}
-                    $part_start := u64(0)
-                    if xkernel.gpt_parse_first_partition(xkernel.BLKFS_SLOT_EXT2, ops, ($&gpt) as *raw xkernel.GptPartInfo) {
-                        part_start = gpt.first_lba
-                    }
-                    if xkernel.vfs_mount_ext2(ops, part_start) {
-                        mounted_this = true
-                    }
-                }
+                idx += 1
             }
-            idx += 1
         }
     }
     p_wc := "/windows/arm64/c"
@@ -1506,13 +1651,18 @@ pub fn blk_reclaim_mmio_kernel(mmio_base u64) bool {
                 cap_lo := u64(vmmio_r32(mmio_base, virtio.VIRTIO_MMIO_CONFIG))
                 cap_hi := u64(vmmio_r32(mmio_base, virtio.VIRTIO_MMIO_CONFIG + 4))
                 g_a64_blks[idx] = Arm64BlkSlot{
-                    ready: 1, ver: ver, mmio_base: mmio_base, q_size: q,
+                    ready: 1, ver: ver, kind: A64_BLK_KIND_MMIO, bus_type: u8(1), pad0: u16(0),
+                    mmio_base: mmio_base, q_size: q,
                     avail_idx: u16(0), last_used: u16(0),
                     desc_pa: dma_pa, avail_pa: avail_pa, used_pa: used_pa,
                     req_pa: dma_pa + u64(0x2000), status_pa: dma_pa + u64(0x2100),
                     data_pa: dma_pa + u64(0x3000),
-                    capacity_sectors: cap_lo | (cap_hi << u64(32))
+                    notify_addr: u64(0), nvme_idx: -1,
+                    capacity_sectors: cap_lo | (cap_hi << u64(32)),
+                    name: [24]u8{}, name_len: 0
                 }
+                lbl_rs := "virtio-mmio"
+                a64_blk_set_name(idx, &lbl_rs, idx)
                 << true
             }
         }
@@ -2191,15 +2341,94 @@ pub fn arm64_init_hardware_drivers() {
     }
 
     _ := drivers.global_devmgr_probe_all()
-    blk_select_primary_root_disk()
+    a64_pcie_probe_storage()
+    tok_rgpt := "root=gpt"
+    root_gpt := a64hal.arm64_bootargs_has(&tok_rgpt)
     unsafe {
-        if g_a64_primary_blk < 0 && a64hal.efi_ramdisk_pa() != u64(0) && a64hal.efi_ramdisk_size() >= u64(512) {
+        if a64hal.efi_ramdisk_pa() != u64(0) && a64hal.efi_ramdisk_size() >= u64(512) && !root_gpt {
+            g_a64_primary_blk = -1
             g_a64_ramdisk_base = a64hal.efi_ramdisk_pa()
             g_a64_ramdisk_sectors = a64hal.efi_ramdisk_size() / u64(512)
+            g_a64_root_part_lba = u64(0)
+            g_a64_root_part_sectors = g_a64_ramdisk_sectors
+        } else {
+            blk_select_primary_root_disk()
+            if g_a64_primary_blk < 0 && a64hal.efi_ramdisk_pa() != u64(0) && a64hal.efi_ramdisk_size() >= u64(512) {
+                g_a64_ramdisk_base = a64hal.efi_ramdisk_pa()
+                g_a64_ramdisk_sectors = a64hal.efi_ramdisk_size() / u64(512)
+                g_a64_root_part_lba = u64(0)
+                g_a64_root_part_sectors = g_a64_ramdisk_sectors
+            }
         }
     }
     if !fb_is_ready() && a64hal.efi_fb_addr() != u64(0) {
         _ := a64_fb_init_gop()
+    }
+}
+
+static $g_a64_root_part_lba u64 = u64(0)
+static $g_a64_root_part_sectors u64 = u64(0)
+
+pub fn arm64_primary_blk_idx() int {
+    unsafe { << g_a64_primary_blk }
+}
+
+pub fn arm64_root_part_lba() u64 {
+    unsafe { << g_a64_root_part_lba }
+}
+
+pub fn arm64_root_part_sectors() u64 {
+    unsafe { << g_a64_root_part_sectors }
+}
+
+pub fn arm64_blk_capacity_at(idx int) u64 {
+    unsafe {
+        if idx < 0 || idx >= g_a64_blk_count || g_a64_blks[idx].ready == 0 {
+            << u64(0)
+        }
+        << g_a64_blks[idx].capacity_sectors
+    }
+}
+
+pub fn arm64_blk_bus_type_at(idx int) u8 {
+    unsafe {
+        if idx < 0 || idx >= g_a64_blk_count || g_a64_blks[idx].ready == 0 {
+            << u8(1)
+        }
+        << g_a64_blks[idx].bus_type
+    }
+}
+
+pub fn arm64_blk_copy_name_at(idx int, dst *raw u8, max_len int) int {
+    unsafe {
+        if idx < 0 || idx >= g_a64_blk_count || g_a64_blks[idx].ready == 0 || (dst as usize) == usize(0) || max_len <= 1 {
+            << 0
+        }
+        $n := g_a64_blks[idx].name_len
+        if n > max_len - 1 { n = max_len - 1 }
+        $i := 0
+        while i < n {
+            *(((dst as usize) + usize(i)) as *raw u8) = g_a64_blks[idx].name[i]
+            i += 1
+        }
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+        << n
+    }
+}
+
+pub fn arm64_blk_dev_ops_at(idx int) xkernel.BlkDevOps {
+    unsafe {
+        $cap := u64(0)
+        if idx >= 0 && idx < g_a64_blk_count && g_a64_blks[idx].ready != 0 {
+            cap = g_a64_blks[idx].capacity_sectors
+        }
+        << xkernel.BlkDevOps{
+            dev_id: u32(idx),
+            sector_bytes: u32(512),
+            total_sectors: cap,
+            read_sectors: a64_ext_blk_read_cb,
+            write_sectors: a64_ext_blk_write_cb
+        }
     }
 }
 
@@ -2215,16 +2444,6 @@ pub fn arm64_root_blk_dev_ops_value() xkernel.BlkDevOps {
                 write_sectors: a64_ramdisk_write_cb
             }
         }
-        $secs := u64(131072)
-        if pidx >= 0 && pidx < g_a64_blk_count {
-            secs = g_a64_blks[pidx].capacity_sectors
-        }
-        << xkernel.BlkDevOps{
-            dev_id: u32(pidx),
-            sector_bytes: u32(512),
-            total_sectors: secs,
-            read_sectors: a64_ext_blk_read_cb,
-            write_sectors: a64_ext_blk_write_cb
-        }
+        << arm64_blk_dev_ops_at(pidx)
     }
 }

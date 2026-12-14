@@ -128,6 +128,10 @@ fn x64_arch_kworker_spawn() i64 {
 
 static $g_ramdisk_base u64 = u64(0)
 static $g_ramdisk_sectors u64 = u64(0)
+static $g_x64_is_ramdisk bool = false
+static $g_x64_root_bus u8 = u8(0)
+static $g_x64_root_lba u64 = u64(0)
+static $g_x64_root_secs u64 = u64(0)
 
 fn x64_ramdisk_read_cb(dev_id u32, lba u64, count int, dst *raw u8) int {
     _ := dev_id
@@ -161,6 +165,107 @@ fn x64_xufs_write_cb(dev_id u32, lba u64, count int, src *raw u8) int {
     _ := dev_id
     if storage.blk_write_sectors(lba, count, src) { << 1 }
     << 0
+}
+
+fn x64_try_mount_xufs_ops(ops xkernel.BlkDevOps, bus_kind u8, check_gpt bool, check_raw bool) bool {
+    if check_gpt {
+        $pe := xkernel.GptPartitionEntry{
+            index: u32(0), part_type: u8(0), pad0: u8(0), name_len: u16(0),
+            first_lba: u64(0), last_lba: u64(0), attrs: u64(0), name: [36]u8{}
+        }
+        unsafe {
+            if xkernel.gpt_find_partition_by_type(xkernel.BLKFS_SLOT_TEST_F32, ops, xkernel.GPT_PART_TYPE_XUOS_ROOT, ($&pe) as *raw xkernel.GptPartitionEntry) &&
+               fs.fs_probe_xufs_partition(ops, pe.first_lba) {
+                psecs := pe.last_lba - pe.first_lba + u64(1)
+                fs.fs_bind_block_dev_partition(ops, pe.first_lba, psecs)
+                if fs.fs_mount() {
+                    g_x64_root_bus = bus_kind
+                    g_x64_root_lba = pe.first_lba
+                    g_x64_root_secs = psecs
+                    x64.serial_puts("[BOOT] XuFS mounted on GPT partition (lba=")
+                    x64.serial_put_dec(int(pe.first_lba))
+                    x64.serial_puts(", ")
+                    x64.serial_put_dec(fs.fs_file_count())
+                    x64.serial_puts(" files, ")
+                    x64.serial_put_dec(int(psecs / u64(2048)))
+                    x64.serial_puts(" MiB).\n")
+                    kproc.user_load_locale_conf()
+                    << true
+                }
+            }
+        }
+    }
+    if check_raw && fs.fs_probe_xufs_partition(ops, u64(0)) {
+        fs.fs_bind_block_dev(ops)
+        if fs.fs_mount() {
+            unsafe {
+                g_x64_root_bus = bus_kind
+                g_x64_root_lba = u64(0)
+                g_x64_root_secs = ops.total_sectors
+            }
+            x64.serial_puts("[BOOT] XuFS mounted on VirtIO-Blk (")
+            x64.serial_put_dec(fs.fs_file_count())
+            x64.serial_puts(" files).\n")
+            kproc.user_load_locale_conf()
+            << true
+        }
+    }
+    << false
+}
+
+fn x64_make_install_disk(idx int, bus u8, is_live u8, ops xkernel.BlkDevOps, label &string) fs.InstallDiskInfo {
+    $d := fs.InstallDiskInfo{
+        index: idx,
+        bus_type: bus,
+        is_live_root: is_live,
+        pad0: u16(0),
+        ops: ops,
+        name: [32]u8{},
+        name_len: 0
+    }
+    unsafe {
+        $i := 0
+        while i < label.len && i < 31 {
+            d.name[i] = u8(label[i] & 255)
+            i += 1
+        }
+        d.name_len = i
+    }
+    << d
+}
+
+fn x64_enum_physical_disks(out *raw fs.InstallDiskInfo, max_cnt int) int {
+    if max_cnt <= 0 || (out as usize) == usize(0) { << 0 }
+    $cnt := 0
+    l_vblk := "virtio-blk"
+    l_nvme := "nvme0n1"
+    l_ahci := "ahci0"
+    unsafe {
+        is_rd := g_x64_is_ramdisk
+        rbus := g_x64_root_bus
+        if cnt < max_cnt && storage.blk_capacity_sectors() > u64(0) {
+            $lr := u8(0)
+            if !is_rd && rbus == fs.DISK_BUS_VIRTIO_BLK { lr = u8(1) }
+            dp := ((out as usize) + usize(cnt * sizeof(fs.InstallDiskInfo))) as *raw fs.InstallDiskInfo
+            *dp = x64_make_install_disk(cnt, fs.DISK_BUS_VIRTIO_BLK, lr, storage.blk_blk_ops(), &l_vblk)
+            cnt += 1
+        }
+        if cnt < max_cnt && storage.nvme_has_controller() && storage.nvme_init() {
+            $lr := u8(0)
+            if !is_rd && rbus == fs.DISK_BUS_NVME { lr = u8(1) }
+            dp := ((out as usize) + usize(cnt * sizeof(fs.InstallDiskInfo))) as *raw fs.InstallDiskInfo
+            *dp = x64_make_install_disk(cnt, fs.DISK_BUS_NVME, lr, storage.nvme_blk_ops(), &l_nvme)
+            cnt += 1
+        }
+        if cnt < max_cnt && storage.ahci_has_controller() && storage.ahci_init() {
+            $lr := u8(0)
+            if !is_rd && rbus == fs.DISK_BUS_AHCI { lr = u8(1) }
+            dp := ((out as usize) + usize(cnt * sizeof(fs.InstallDiskInfo))) as *raw fs.InstallDiskInfo
+            *dp = x64_make_install_disk(cnt, fs.DISK_BUS_AHCI, lr, storage.ahci_blk_ops(), &l_ahci)
+            cnt += 1
+        }
+    }
+    << cnt
 }
 
 fn x64_arch_vfs_has_volumes() bool {
@@ -427,50 +532,82 @@ fn main() int {
             x64.serial_puts(" [Modern 1.0 MMIO]")
         }
         x64.serial_puts(".\n")
+    }
+
+    mod_start := x64.boot_mod_start()
+    mod_end := x64.boot_mod_end()
+    mod_bytes := x64.boot_mod_size()
+    $root_mounted := false
+    if mod_start != u64(0) && mod_bytes >= u64(512) && !x64.boot_root_gpt() && x64.vmm_ensure_identity_range(mod_start, mod_end) {
+        unsafe {
+            g_ramdisk_base = mod_start
+            g_ramdisk_sectors = mod_bytes / u64(512)
+        }
         fs.fs_bind_block_dev(xkernel.BlkDevOps{
-            dev_id: u32(0),
+            dev_id: u32(1),
             sector_bytes: u32(512),
-            total_sectors: storage.blk_capacity_sectors(),
-            read_sectors: x64_xufs_read_cb,
-            write_sectors: x64_xufs_write_cb
+            total_sectors: mod_bytes / u64(512),
+            read_sectors: x64_ramdisk_read_cb,
+            write_sectors: x64_ramdisk_write_cb
         })
         if fs.fs_mount() {
-            x64.serial_puts("[BOOT] XuFS mounted on VirtIO-Blk (")
+            root_mounted = true
+            unsafe {
+                g_x64_is_ramdisk = true
+                g_x64_root_bus = u8(0)
+                g_x64_root_lba = u64(0)
+                g_x64_root_secs = g_ramdisk_sectors
+            }
+            x64.serial_puts("[BOOT] XuFS mounted on Multiboot RAM-disk (")
             x64.serial_put_dec(fs.fs_file_count())
-            x64.serial_puts(" files).\n")
+            x64.serial_puts(" files, ")
+            x64.serial_put_dec(int(mod_bytes / u64(512)))
+            x64.serial_puts(" sectors).\n")
             kproc.user_load_locale_conf()
         } else {
-            x64.serial_puts("[BOOT] WARNING: XuFS mount failed.\n")
+            x64.serial_puts("[BOOT] WARNING: XuFS mount on Multiboot RAM-disk failed.\n")
         }
-    } else {
-        mod_start := x64.boot_mod_start()
-        mod_end := x64.boot_mod_end()
-        mod_bytes := x64.boot_mod_size()
-        if mod_start != u64(0) && mod_bytes >= u64(512) && x64.vmm_ensure_identity_range(mod_start, mod_end) {
-            unsafe {
-                g_ramdisk_base = mod_start
-                g_ramdisk_sectors = mod_bytes / u64(512)
-            }
+    }
+
+    if !root_mounted {
+        if bids.blk_ok {
+            root_mounted = x64_try_mount_xufs_ops(storage.blk_blk_ops(), fs.DISK_BUS_VIRTIO_BLK, true, true)
+        }
+        if !root_mounted && storage.nvme_has_controller() && storage.nvme_init() {
+            root_mounted = x64_try_mount_xufs_ops(storage.nvme_blk_ops(), fs.DISK_BUS_NVME, true, true)
+        }
+        if !root_mounted && storage.ahci_has_controller() && storage.ahci_init() {
+            root_mounted = x64_try_mount_xufs_ops(storage.ahci_blk_ops(), fs.DISK_BUS_AHCI, true, true)
+        }
+        if !root_mounted && bids.blk_ok {
             fs.fs_bind_block_dev(xkernel.BlkDevOps{
-                dev_id: u32(1),
+                dev_id: u32(0),
                 sector_bytes: u32(512),
-                total_sectors: mod_bytes / u64(512),
-                read_sectors: x64_ramdisk_read_cb,
-                write_sectors: x64_ramdisk_write_cb
+                total_sectors: storage.blk_capacity_sectors(),
+                read_sectors: x64_xufs_read_cb,
+                write_sectors: x64_xufs_write_cb
             })
             if fs.fs_mount() {
-                x64.serial_puts("[BOOT] XuFS mounted on Multiboot RAM-disk (")
+                root_mounted = true
+                unsafe {
+                    g_x64_root_bus = fs.DISK_BUS_VIRTIO_BLK
+                    g_x64_root_lba = u64(0)
+                    g_x64_root_secs = storage.blk_capacity_sectors()
+                }
+                x64.serial_puts("[BOOT] XuFS mounted on VirtIO-Blk (")
                 x64.serial_put_dec(fs.fs_file_count())
-                x64.serial_puts(" files, ")
-                x64.serial_put_dec(int(mod_bytes / u64(512)))
-                x64.serial_puts(" sectors).\n")
+                x64.serial_puts(" files).\n")
                 kproc.user_load_locale_conf()
             } else {
-                x64.serial_puts("[BOOT] WARNING: XuFS mount on Multiboot RAM-disk failed.\n")
+                x64.serial_puts("[BOOT] WARNING: XuFS mount failed.\n")
             }
-        } else {
+        } else if !root_mounted {
             x64.serial_puts("[BOOT] VirtIO-Blk PCI device not attached.\n")
         }
+    }
+
+    unsafe {
+        fs.installer_register_platform(x64_enum_physical_disks, false, g_x64_is_ramdisk, g_x64_root_lba, g_x64_root_secs)
     }
 
     if bids.net_ok {

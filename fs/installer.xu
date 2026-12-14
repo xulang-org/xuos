@@ -1,0 +1,894 @@
+@xuos/fs
+$freestanding
+
+#core/mem
+#xuos/hal
+#xuos/hal/pmm
+#xuos/xkernel
+
+// Cross-Architecture OS Installer, GPT Partitioner & Disk Formatter (`lsblk` / `diskpart` / `mkfs.xufs` / `mkfs.fat32` / `xuinstall`).
+// Shared across x86_64 Long Mode and AArch64 EL1/EL0 substrates inside `@xuos/fs` (Layer 6).
+
+pub const DISK_BUS_VIRTIO_BLK = u8(1)
+pub const DISK_BUS_NVME       = u8(2)
+pub const DISK_BUS_AHCI       = u8(3)
+
+pub const INSTALL_BOOT_DESKTOP = 0
+pub const INSTALL_BOOT_CONSOLE = 1
+
+pub struct InstallDiskInfo {
+    pub index int
+    pub bus_type u8
+    pub is_live_root u8
+    pub pad0 u16
+    pub ops xkernel.BlkDevOps
+    pub name [32]u8
+    pub name_len int
+}
+
+struct InstEnumHook {
+    ready bool
+    enum_disks fn(*raw InstallDiskInfo, int) int
+}
+
+static $g_inst_hook InstEnumHook
+static $g_inst_is_arm64 bool = false
+static $g_inst_is_live_ramdisk bool = false
+static $g_inst_root_lba u64 = u64(0)
+static $g_inst_root_secs u64 = u64(0)
+static $g_inst_status xkernel.XuInstallStatus
+
+pub fn installer_register_platform(enum_cb fn(*raw InstallDiskInfo, int) int, is_arm64 bool, is_live_ramdisk bool, root_lba u64, root_secs u64) {
+    unsafe {
+        g_inst_hook = InstEnumHook{ready: true, enum_disks: enum_cb}
+        g_inst_is_arm64 = is_arm64
+        g_inst_is_live_ramdisk = is_live_ramdisk
+        g_inst_root_lba = root_lba
+        g_inst_root_secs = root_secs
+    }
+}
+
+pub fn installer_enum_disks(out *raw InstallDiskInfo, max_cnt int) int {
+    if max_cnt <= 0 || (out as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        if !g_inst_hook.ready {
+            << 0
+        }
+        cb := g_inst_hook.enum_disks
+        << cb(out, max_cnt)
+    }
+}
+
+pub fn installer_lookup_disk(idx int, out *raw InstallDiskInfo) bool {
+    if idx < 0 || idx >= 8 || (out as usize) == usize(0) {
+        << false
+    }
+    page := pmm.pmm_alloc_frame()
+    if page == u64(0) {
+        << false
+    }
+    unsafe {
+        arr := usize(page) as *raw InstallDiskInfo
+        cnt := installer_enum_disks(arr, 8)
+        $i := 0
+        while i < cnt {
+            cur := (usize(page) + usize(i * sizeof(InstallDiskInfo))) as *raw InstallDiskInfo
+            if (*cur).index == idx {
+                *out = *cur
+                pmm.pmm_free_frame(page)
+                << true
+            }
+            i += 1
+        }
+    }
+    pmm.pmm_free_frame(page)
+    << false
+}
+
+pub fn installer_is_arm64() bool {
+    unsafe { << g_inst_is_arm64 }
+}
+
+pub fn installer_is_live_ramdisk() bool {
+    unsafe { << g_inst_is_live_ramdisk }
+}
+
+pub fn installer_root_part_lba() u64 {
+    unsafe { << g_inst_root_lba }
+}
+
+pub fn installer_root_part_sectors() u64 {
+    unsafe { << g_inst_root_secs }
+}
+
+fn inst_payload_exists(lit &string) bool {
+    $p := [48]u8{}
+    unsafe {
+        pp := ($&p[0]) as *raw u8
+        plen := inst_copy_lit(pp, lit)
+        << fs_is_mounted() && fs_file_size(pp, plen) > 0
+    }
+}
+
+pub fn installer_has_payload() bool {
+    unsafe {
+        if g_inst_is_arm64 {
+            << inst_payload_exists(&("/install/ARM64.IMG"))
+        }
+    }
+    << inst_payload_exists(&("/install/OS.ELF"))
+}
+
+pub fn installer_has_bios_payload() bool {
+    unsafe {
+        if g_inst_is_arm64 {
+            << false
+        }
+    }
+    << inst_payload_exists(&("/install/BIOS_MBR.BIN")) && inst_payload_exists(&("/install/BIOS_ST2.BIN"))
+}
+
+pub fn installer_get_status(out *raw xkernel.XuInstallStatus) {
+    if (out as usize) == usize(0) {
+        <<
+    }
+    unsafe {
+        *out = g_inst_status
+    }
+}
+
+pub fn installer_probe_part_fs(ops xkernel.BlkDevOps, part *raw xkernel.GptPartitionEntry) u8 {
+    if (part as usize) == usize(0) || ops.sector_bytes != u32(512) {
+        << xkernel.INSTALL_FS_UNKNOWN
+    }
+    unsafe {
+        flba := (*part).first_lba
+        if fs_probe_xufs_partition(ops, flba) {
+            << xkernel.INSTALL_FS_XUFS
+        }
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        rf := ops.read_sectors
+        if rf(ops.dev_id, flba, 1, sp) != 0 {
+            s0 := *(((sp as usize) + usize(510)) as *raw u8)
+            s1 := *(((sp as usize) + usize(511)) as *raw u8)
+            f0 := *(((sp as usize) + usize(82)) as *raw u8)
+            f1 := *(((sp as usize) + usize(83)) as *raw u8)
+            f2 := *(((sp as usize) + usize(84)) as *raw u8)
+            f3 := *(((sp as usize) + usize(85)) as *raw u8)
+            f4 := *(((sp as usize) + usize(86)) as *raw u8)
+            if s0 == u8(0x55) && s1 == u8(0xAA) &&
+               f0 == u8(70) && f1 == u8(65) && f2 == u8(84) && f3 == u8(51) && f4 == u8(50) {
+                << xkernel.INSTALL_FS_FAT32
+            }
+        }
+    }
+    << xkernel.INSTALL_FS_UNKNOWN
+}
+
+fn inst_put_str_buf(p *raw u8, n int) {
+    if n > 0 && (p as usize) != usize(0) {
+        hal.arch_serial_put_buf(p, n)
+    }
+}
+
+fn inst_copy_lit(dst *raw u8, lit &string) int {
+    unsafe {
+        $i := 0
+        while i < lit.len {
+            *(((dst as usize) + usize(i)) as *raw u8) = u8(lit[i] & 255)
+            i += 1
+        }
+        *(((dst as usize) + usize(lit.len)) as *raw u8) = u8(0)
+    }
+    << lit.len
+}
+
+fn inst_starts_with_lit(buf *raw u8, len int, lit &string) bool {
+    if len < lit.len || (buf as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < lit.len {
+            if int(*(((buf as usize) + usize(i)) as *raw u8)) != (lit[i] & 255) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn inst_find_last_slash(buf *raw u8, len int) int {
+    $last := -1
+    unsafe {
+        $i := 0
+        while i < len {
+            if *(((buf as usize) + usize(i)) as *raw u8) == u8(47) {
+                last = i
+            }
+            i += 1
+        }
+    }
+    << last
+}
+
+fn inst_put_part_type(pt u8) {
+    if pt == xkernel.GPT_PART_TYPE_ESP {
+        hal.arch_serial_puts("EFI_SYSTEM ")
+    } else if pt == xkernel.GPT_PART_TYPE_XUOS_ROOT {
+        hal.arch_serial_puts("XUOS_ROOT  ")
+    } else if pt == xkernel.GPT_PART_TYPE_BIOS_BOOT {
+        hal.arch_serial_puts("BIOS_BOOT  ")
+    } else if pt == xkernel.GPT_PART_TYPE_BASIC_DATA {
+        hal.arch_serial_puts("BASIC_DATA ")
+    } else {
+        hal.arch_serial_puts("OTHER      ")
+    }
+}
+
+pub fn installer_print_disks(disks *raw InstallDiskInfo, count int) {
+    hal.arch_serial_puts("DISK  BUS         SECTORS   SIZE_MIB  NAME              GPT\n")
+    if count <= 0 || (disks as usize) == usize(0) {
+        hal.arch_serial_puts("(no physical disks detected)\n")
+        <<
+    }
+    unsafe {
+        $i := 0
+        while i < count {
+            d := ((disks as usize) + usize(i * sizeof(InstallDiskInfo))) as *raw InstallDiskInfo
+            hal.arch_serial_put_dec((*d).index)
+            hal.arch_serial_puts("     ")
+            if (*d).bus_type == DISK_BUS_NVME {
+                hal.arch_serial_puts("nvme       ")
+            } else if (*d).bus_type == DISK_BUS_AHCI {
+                hal.arch_serial_puts("sata-ahci  ")
+            } else {
+                hal.arch_serial_puts("virtio-blk ")
+            }
+            secs := (*d).ops.total_sectors
+            mib := int(secs / u64(2048))
+            hal.arch_serial_put_dec(int(secs))
+            hal.arch_serial_puts("  ")
+            hal.arch_serial_put_dec(mib)
+            hal.arch_serial_puts(" MiB   ")
+            inst_put_str_buf(((d as usize) + usize(offsetof(InstallDiskInfo, name))) as *raw u8, (*d).name_len)
+            if (*d).is_live_root != u8(0) {
+                hal.arch_serial_puts(" [ROOT]")
+            }
+            $parts := [16]xkernel.GptPartitionEntry{}
+            pcnt := xkernel.gpt_list_partitions(xkernel.BLKFS_SLOT_TEST_F32, (*d).ops, ($&parts[0]) as *raw xkernel.GptPartitionEntry, 16)
+            if pcnt >= 0 {
+                hal.arch_serial_puts("  gpt=")
+                hal.arch_serial_put_dec(pcnt)
+            } else {
+                hal.arch_serial_puts("  raw")
+            }
+            hal.arch_serial_puts("\n")
+            i += 1
+        }
+    }
+}
+
+pub fn installer_print_gpt(ops xkernel.BlkDevOps, disk_idx int) {
+    $parts := [16]xkernel.GptPartitionEntry{}
+    unsafe {
+        pcnt := xkernel.gpt_list_partitions(xkernel.BLKFS_SLOT_TEST_F32, ops, ($&parts[0]) as *raw xkernel.GptPartitionEntry, 16)
+        hal.arch_serial_puts("[GPT] disk=")
+        hal.arch_serial_put_dec(disk_idx)
+        hal.arch_serial_puts(" total_sectors=")
+        hal.arch_serial_put_dec(int(ops.total_sectors))
+        if pcnt < 0 {
+            hal.arch_serial_puts(" status=NO_GPT\n")
+            <<
+        }
+        hal.arch_serial_puts(" partitions=")
+        hal.arch_serial_put_dec(pcnt)
+        hal.arch_serial_puts("\n")
+        $i := 0
+        while i < pcnt {
+            p := parts[i]
+            secs := p.last_lba - p.first_lba + u64(1)
+            mib := int(secs / u64(2048))
+            hal.arch_serial_puts("  p")
+            hal.arch_serial_put_dec(i + 1)
+            hal.arch_serial_puts(": type=")
+            inst_put_part_type(p.part_type)
+            hal.arch_serial_puts(" first_lba=")
+            hal.arch_serial_put_dec(int(p.first_lba))
+            hal.arch_serial_puts(" last_lba=")
+            hal.arch_serial_put_dec(int(p.last_lba))
+            hal.arch_serial_puts(" sectors=")
+            hal.arch_serial_put_dec(int(secs))
+            hal.arch_serial_puts(" size_mib=")
+            hal.arch_serial_put_dec(mib)
+            hal.arch_serial_puts(" name=")
+            p_ent_ptr := ($&parts[i]) as *raw xkernel.GptPartitionEntry
+            inst_put_str_buf(((p_ent_ptr as usize) + usize(offsetof(xkernel.GptPartitionEntry, name))) as *raw u8, int(p.name_len))
+            hal.arch_serial_puts("\n")
+            i += 1
+        }
+    }
+}
+
+fn inst_make_gpt_entry(idx u32, ptype u8, first_lba u64, last_lba u64, label &string) xkernel.GptPartitionEntry {
+    $ent := xkernel.GptPartitionEntry{
+        index: idx,
+        part_type: ptype,
+        pad0: u8(0),
+        name_len: u16(label.len),
+        first_lba: first_lba,
+        last_lba: last_lba,
+        attrs: u64(0),
+        name: [36]u8{}
+    }
+    $lim := label.len
+    if lim > 35 { lim = 35 }
+    $i := 0
+    while i < lim {
+        ent.name[i] = u8(label[i] & 255)
+        i += 1
+    }
+    ent.name_len = u16(lim)
+    << ent
+}
+
+pub fn installer_partition_layout(ops xkernel.BlkDevOps, esp_mib u64, root_mib u64, include_bios_boot bool) bool {
+    if ops.sector_bytes != u32(512) || ops.total_sectors < u64(143360) {
+        hal.arch_serial_puts("[DISKPART] ERROR: disk too small (minimum 70 MiB required)\n")
+        << false
+    }
+    $eff_esp := esp_mib
+    if eff_esp < u64(36) { eff_esp = u64(36) }
+    esp_first := u64(2048)
+    esp_secs := eff_esp * u64(2048)
+    esp_last := esp_first + esp_secs - u64(1)
+    root_first := ((esp_last + u64(1) + u64(2047)) / u64(2048)) * u64(2048)
+    max_usable := ops.total_sectors - u64(34)
+    if root_first + u64(65536) > max_usable {
+        hal.arch_serial_puts("[DISKPART] ERROR: insufficient space for XUOS root partition\n")
+        << false
+    }
+
+    $parts := [3]xkernel.GptPartitionEntry{}
+    $pcnt := 2
+    lbl_esp := "XUOS_ESP"
+    lbl_root := "XUOS_ROOT"
+    lbl_data := "XUOS_DATA"
+    lbl_bios := "BIOS_BOOT"
+    parts[0] = inst_make_gpt_entry(u32(0), xkernel.GPT_PART_TYPE_ESP, esp_first, esp_last, &lbl_esp)
+
+    $root_last := max_usable
+    if root_mib > u64(0) {
+        req_root_last := root_first + root_mib * u64(2048) - u64(1)
+        if req_root_last < max_usable {
+            root_last = req_root_last
+            data_first := ((root_last + u64(1) + u64(2047)) / u64(2048)) * u64(2048)
+            if data_first + u64(32768) <= max_usable {
+                parts[2] = inst_make_gpt_entry(u32(2), xkernel.GPT_PART_TYPE_BASIC_DATA, data_first, max_usable, &lbl_data)
+                pcnt = 3
+            }
+        }
+    } else if include_bios_boot {
+        parts[2] = inst_make_gpt_entry(u32(2), xkernel.GPT_PART_TYPE_BIOS_BOOT, u64(34), u64(2047), &lbl_bios)
+        pcnt = 3
+    }
+    parts[1] = inst_make_gpt_entry(u32(1), xkernel.GPT_PART_TYPE_XUOS_ROOT, root_first, root_last, &lbl_root)
+
+    unsafe {
+        if !xkernel.gpt_write_table(xkernel.BLKFS_SLOT_TEST_F32, ops, ($&parts[0]) as *raw xkernel.GptPartitionEntry, pcnt) {
+            hal.arch_serial_puts("[DISKPART] ERROR: failed writing GPT tables\n")
+            << false
+        }
+    }
+    hal.arch_serial_puts("[DISKPART] disk_sectors=")
+    hal.arch_serial_put_dec(int(ops.total_sectors))
+    hal.arch_serial_puts(" parts=")
+    hal.arch_serial_put_dec(pcnt)
+    hal.arch_serial_puts(" p1_lba=")
+    hal.arch_serial_put_dec(int(esp_first))
+    hal.arch_serial_puts(" p1_sectors=")
+    hal.arch_serial_put_dec(int(esp_secs))
+    hal.arch_serial_puts(" p2_lba=")
+    hal.arch_serial_put_dec(int(root_first))
+    hal.arch_serial_puts(" p2_sectors=")
+    hal.arch_serial_put_dec(int(root_last - root_first + u64(1)))
+    hal.arch_serial_puts(" status=OK\n")
+    << true
+}
+
+pub fn installer_partition_custom(ops xkernel.BlkDevOps, esp_mib u64, root_mib u64) bool {
+    << installer_partition_layout(ops, esp_mib, root_mib, false)
+}
+
+pub fn installer_partition_auto(ops xkernel.BlkDevOps, esp_mib u64) bool {
+    << installer_partition_layout(ops, esp_mib, u64(0), false)
+}
+
+fn inst_lookup_gpt_part(ops xkernel.BlkDevOps, part_num int, out_part *raw xkernel.GptPartitionEntry) bool {
+    if part_num <= 0 || part_num > 16 || (out_part as usize) == usize(0) {
+        << false
+    }
+    $parts := [16]xkernel.GptPartitionEntry{}
+    unsafe {
+        cnt := xkernel.gpt_list_partitions(xkernel.BLKFS_SLOT_TEST_F32, ops, ($&parts[0]) as *raw xkernel.GptPartitionEntry, 16)
+        if cnt < part_num {
+            << false
+        }
+        *out_part = parts[part_num - 1]
+    }
+    << true
+}
+
+pub fn installer_mkfs_xufs(ops xkernel.BlkDevOps, part_num int) bool {
+    $pe := inst_make_gpt_entry(u32(0), xkernel.GPT_PART_TYPE_EMPTY, u64(0), u64(0), &("empty"))
+    unsafe {
+        if !inst_lookup_gpt_part(ops, part_num, ($&pe) as *raw xkernel.GptPartitionEntry) {
+            hal.arch_serial_puts("[MKFS.XUFS] ERROR: invalid or missing GPT partition\n")
+            << false
+        }
+        psecs := pe.last_lba - pe.first_lba + u64(1)
+        if !fs_format_xufs_partition(ops, pe.first_lba, psecs, true) {
+            hal.arch_serial_puts("[MKFS.XUFS] ERROR: formatting partition failed\n")
+            << false
+        }
+        $sbuf := [512]u8{}
+        sp := ($&sbuf[0]) as *raw u8
+        rf := ops.read_sectors
+        if rf(ops.dev_id, pe.first_lba + u64(XUFS_SUPER_SECTOR_B), 1, sp) == 0 || !fs_validate_super_buf(sp) {
+            hal.arch_serial_puts("[MKFS.XUFS] ERROR: read-back superblock check failed\n")
+            << false
+        }
+        sup := sp as *raw XuFsSuper
+        hal.arch_serial_puts("[MKFS.XUFS] part=")
+        hal.arch_serial_put_dec(part_num)
+        hal.arch_serial_puts(" lba=")
+        hal.arch_serial_put_dec(int(pe.first_lba))
+        hal.arch_serial_puts(" total_sectors=")
+        hal.arch_serial_put_dec(int((*sup).total_sectors))
+        hal.arch_serial_puts(" bitmap_sectors=")
+        hal.arch_serial_put_dec(int((*sup).bitmap_sectors))
+        hal.arch_serial_puts(" inode_sectors=")
+        hal.arch_serial_put_dec(int((*sup).inode_sectors))
+        hal.arch_serial_puts(" max_inodes=")
+        hal.arch_serial_put_dec(int((*sup).inode_sectors) * XUFS_INODES_PER_SECTOR)
+        hal.arch_serial_puts(" verify=OK\n")
+    }
+    << true
+}
+
+pub fn installer_mkfs_fat32(ops xkernel.BlkDevOps, part_num int) bool {
+    $pe := inst_make_gpt_entry(u32(0), xkernel.GPT_PART_TYPE_EMPTY, u64(0), u64(0), &("empty"))
+    unsafe {
+        if !inst_lookup_gpt_part(ops, part_num, ($&pe) as *raw xkernel.GptPartitionEntry) {
+            hal.arch_serial_puts("[MKFS.FAT32] ERROR: invalid or missing GPT partition\n")
+            << false
+        }
+        psecs := pe.last_lba - pe.first_lba + u64(1)
+        lbl := "XUOS_ESP   "
+        $lbuf := [12]u8{}
+        lp := ($&lbuf[0]) as *raw u8
+        _ := inst_copy_lit(lp, &lbl)
+        if !xkernel.fat32_format_partition(xkernel.BLKFS_SLOT_TEST_F32, ops, pe.first_lba, psecs, lp, 11) {
+            hal.arch_serial_puts("[MKFS.FAT32] ERROR: formatting partition failed\n")
+            << false
+        }
+        $vol := xkernel.Fat32Volume{
+            mounted: u8(0), has_gpt: u8(0), num_fats: u8(0), sec_per_clus: u8(0),
+            bytes_per_sec: u16(0), reserved_secs: u16(0), fsinfo_sec: u16(0), pad0: u16(0),
+            ops_slot: u32(0), fat_size_secs: u32(0), root_cluster: u32(0), total_clusters: u32(0),
+            free_clusters: u32(0), alloc_hint: u32(0), part_start_lba: u64(0),
+            part_last_lba: u64(0), fat_start_lba: u64(0), data_start_lba: u64(0)
+        }
+        $ok := xkernel.fat32_mount_partition_slot(xkernel.BLKFS_SLOT_TEST_F32, ops, pe.first_lba, pe.last_lba, u8(1), ($&vol) as *raw xkernel.Fat32Volume)
+        if !ok {
+            hal.arch_serial_puts("[MKFS.FAT32] ERROR: mount verification failed\n")
+            << false
+        }
+        hal.arch_serial_puts("[MKFS.FAT32] part=")
+        hal.arch_serial_put_dec(part_num)
+        hal.arch_serial_puts(" lba=")
+        hal.arch_serial_put_dec(int(pe.first_lba))
+        hal.arch_serial_puts(" sectors=")
+        hal.arch_serial_put_dec(int(psecs))
+        hal.arch_serial_puts(" clusters=")
+        hal.arch_serial_put_dec(int(vol.total_clusters))
+        hal.arch_serial_puts(" verify=OK\n")
+    }
+    << true
+}
+
+fn inst_copy_xufs_file_to_esp(vol *raw xkernel.Fat32Volume, src_lit &string, dst_lit &string, required bool) bool {
+    $spath := [104]u8{}
+    $dpath := [104]u8{}
+    unsafe {
+        sp := ($&spath[0]) as *raw u8
+        dp := ($&dpath[0]) as *raw u8
+        slen := inst_copy_lit(sp, src_lit)
+        dlen := inst_copy_lit(dp, dst_lit)
+        fsz_i := fs_file_size(sp, slen)
+        if fsz_i <= 0 {
+            if required {
+                hal.arch_serial_puts("[INSTALL] ERROR: missing installer payload file ")
+                inst_put_str_buf(sp, slen)
+                hal.arch_serial_puts("\n")
+                << false
+            }
+            << true
+        }
+        fsize := u32(fsz_i)
+        if fsize > u32(16777216) {
+            << false
+        }
+        pages := (int(fsize) + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+        buf_pa := pmm.pmm_alloc_contiguous(pages)
+        if buf_pa == u64(0) {
+            hal.arch_serial_puts("[INSTALL] ERROR: out of PMM memory staging payload\n")
+            << false
+        }
+        got := fs_read(sp, slen, usize(buf_pa) as *raw u8, int(fsize))
+        $ok := false
+        if got == int(fsize) {
+            ok = xkernel.fat32_write_file_bulk(vol, dp, dlen, usize(buf_pa) as *raw u8, int(fsize))
+        }
+        pmm.pmm_free_contiguous(buf_pa, pages)
+        if !ok {
+            hal.arch_serial_puts("[INSTALL] ERROR: failed writing ESP file ")
+            inst_put_str_buf(dp, dlen)
+            hal.arch_serial_puts("\n")
+        }
+        << ok
+    }
+}
+
+fn inst_write_lit_to_esp(vol *raw xkernel.Fat32Volume, dst_lit &string, content &string) bool {
+    $dpath := [64]u8{}
+    $cbuf := [256]u8{}
+    unsafe {
+        dp := ($&dpath[0]) as *raw u8
+        cp := ($&cbuf[0]) as *raw u8
+        dlen := inst_copy_lit(dp, dst_lit)
+        clen := inst_copy_lit(cp, content)
+        << xkernel.fat32_write_file_bulk(vol, dp, dlen, cp, clen)
+    }
+}
+
+fn inst_writer_add_file_lit(w *raw XuFsTargetWriter, dst_lit &string, content &string, flags u32) bool {
+    $dpath := [104]u8{}
+    $cbuf := [128]u8{}
+    unsafe {
+        dp := ($&dpath[0]) as *raw u8
+        cp := ($&cbuf[0]) as *raw u8
+        dlen := inst_copy_lit(dp, dst_lit)
+        clen := inst_copy_lit(cp, content)
+        << xufs_writer_add_file(w, dp, dlen, cp, u32(clen), flags)
+    }
+}
+
+fn inst_writer_add_dir_lit(w *raw XuFsTargetWriter, dir_lit &string) bool {
+    $dpath := [104]u8{}
+    unsafe {
+        dp := ($&dpath[0]) as *raw u8
+        dlen := inst_copy_lit(dp, dir_lit)
+        << xufs_writer_add_dir(w, dp, dlen)
+    }
+}
+
+fn inst_install_legacy_bios(ops xkernel.BlkDevOps) bool {
+    $p_mbr := [32]u8{}
+    $p_st2 := [32]u8{}
+    unsafe {
+        pmbr := ($&p_mbr[0]) as *raw u8
+        pst2 := ($&p_st2[0]) as *raw u8
+        ml := inst_copy_lit(pmbr, &("/install/BIOS_MBR.BIN"))
+        sl := inst_copy_lit(pst2, &("/install/BIOS_ST2.BIN"))
+        mbr_sz := fs_file_size(pmbr, ml)
+        st2_sz := fs_file_size(pst2, sl)
+        if mbr_sz <= 0 || mbr_sz > 440 || st2_sz <= 0 || st2_sz > (2014 * 512) {
+            << false
+        }
+        st2_secs := (st2_sz + 511) / 512
+        st2_pages := (st2_secs * 512 + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+        st2_pa := pmm.pmm_alloc_contiguous(st2_pages)
+        if st2_pa == u64(0) {
+            << false
+        }
+        mem.memset(usize(st2_pa) as *raw u8, u8(0), st2_secs * 512)
+        got_st2 := fs_read(pst2, sl, usize(st2_pa) as *raw u8, st2_sz)
+        wf := ops.write_sectors
+        $ok := (got_st2 == st2_sz) && (wf(ops.dev_id, u64(34), st2_secs, usize(st2_pa) as *raw u8) != 0)
+        pmm.pmm_free_contiguous(st2_pa, st2_pages)
+        if !ok {
+            << false
+        }
+        $mbuf := [448]u8{}
+        mp := ($&mbuf[0]) as *raw u8
+        mem.memset(mp, u8(0), 440)
+        if fs_read(pmbr, ml, mp, mbr_sz) != mbr_sz {
+            << false
+        }
+        if !xkernel.gpt_write_mbr_bootcode(xkernel.BLKFS_SLOT_TEST_F32, ops, mp, mbr_sz) {
+            << false
+        }
+        _ := xkernel.blkfs_cache_sync_all()
+        hal.arch_serial_puts("[INSTALL] Installed Legacy BIOS MBR + GPT BIOS_BOOT Stage2 (lba=34, st2_bytes=")
+        hal.arch_serial_put_dec(st2_sz)
+        hal.arch_serial_puts(")\n")
+        << true
+    }
+}
+
+fn inst_status_reset(disk_mib u32) {
+    unsafe {
+        mem.memset((($&g_inst_status) as *raw xkernel.XuInstallStatus) as *raw u8, u8(0), sizeof(xkernel.XuInstallStatus))
+        g_inst_status.disk_mib = disk_mib
+    }
+}
+
+pub fn installer_run_full_cfg(ops xkernel.BlkDevOps, is_arm64 bool, boot_mode int, esp_mib u64) bool {
+    inst_status_reset(u32(ops.total_sectors / u64(2048)))
+    if !fs_is_mounted() {
+        unsafe { g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND) }
+        hal.arch_serial_puts("[INSTALL] ERROR: Live XuFS root is not mounted\n")
+        << false
+    }
+    if ops.sector_bytes != u32(512) || ops.total_sectors < u64(212992) {
+        unsafe { g_inst_status.error_code = i32(xkernel.KERR_INVALID_ARG) }
+        hal.arch_serial_puts("[INSTALL] ERROR: target disk too small (minimum 104 MiB required)\n")
+        << false
+    }
+
+    $eff_esp := esp_mib
+    if eff_esp < u64(36) { eff_esp = u64(36) }
+    unsafe { g_inst_status.stage = u32(1) }
+    hal.arch_serial_puts("[INSTALL 1/5] Writing GPT partition table (ESP + XUOS_ROOT)...\n")
+    if !installer_partition_layout(ops, eff_esp, u64(0), !is_arm64) {
+        unsafe { g_inst_status.error_code = i32(xkernel.KERR_INVALID_ARG) }
+        << false
+    }
+
+    $esp_part := inst_make_gpt_entry(u32(0), xkernel.GPT_PART_TYPE_EMPTY, u64(0), u64(0), &("empty"))
+    $root_part := inst_make_gpt_entry(u32(0), xkernel.GPT_PART_TYPE_EMPTY, u64(0), u64(0), &("empty"))
+    unsafe {
+        if !xkernel.gpt_find_partition_by_type(xkernel.BLKFS_SLOT_TEST_F32, ops, xkernel.GPT_PART_TYPE_ESP, ($&esp_part) as *raw xkernel.GptPartitionEntry) ||
+           !xkernel.gpt_find_partition_by_type(xkernel.BLKFS_SLOT_TEST_F32, ops, xkernel.GPT_PART_TYPE_XUOS_ROOT, ($&root_part) as *raw xkernel.GptPartitionEntry) {
+            g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND)
+            hal.arch_serial_puts("[INSTALL] ERROR: GPT partitions not found after write\n")
+            << false
+        }
+        g_inst_status.esp_lba = u32(esp_part.first_lba)
+        g_inst_status.root_lba = u32(root_part.first_lba)
+        g_inst_status.root_mib = u32((root_part.last_lba - root_part.first_lba + u64(1)) / u64(2048))
+        g_inst_status.stage = u32(2)
+    }
+
+    esp_secs := esp_part.last_lba - esp_part.first_lba + u64(1)
+    root_secs := root_part.last_lba - root_part.first_lba + u64(1)
+
+    hal.arch_serial_puts("[INSTALL 2/5] Formatting EFI System Partition (FAT32)...\n")
+    $lbl := [12]u8{}
+    unsafe {
+        _ := inst_copy_lit(($&lbl[0]) as *raw u8, &("XUOS_ESP   "))
+        if !xkernel.fat32_format_partition(xkernel.BLKFS_SLOT_TEST_F32, ops, esp_part.first_lba, esp_secs, ($&lbl[0]) as *raw u8, 11) {
+            g_inst_status.error_code = i32(xkernel.KERR_INVALID_ARG)
+            hal.arch_serial_puts("[INSTALL] ERROR: FAT32 ESP format failed\n")
+            << false
+        }
+    }
+
+    $vol := xkernel.Fat32Volume{
+        mounted: u8(0), has_gpt: u8(0), num_fats: u8(0), sec_per_clus: u8(0),
+        bytes_per_sec: u16(0), reserved_secs: u16(0), fsinfo_sec: u16(0), pad0: u16(0),
+        ops_slot: u32(0), fat_size_secs: u32(0), root_cluster: u32(0), total_clusters: u32(0),
+        free_clusters: u32(0), alloc_hint: u32(0), part_start_lba: u64(0),
+        part_last_lba: u64(0), fat_start_lba: u64(0), data_start_lba: u64(0)
+    }
+    unsafe {
+        vp := ($&vol) as *raw xkernel.Fat32Volume
+        if !xkernel.fat32_mount_partition_slot(xkernel.BLKFS_SLOT_TEST_F32, ops, esp_part.first_lba, esp_part.last_lba, u8(1), vp) {
+            g_inst_status.error_code = i32(xkernel.KERR_INVALID_ARG)
+            hal.arch_serial_puts("[INSTALL] ERROR: failed mounting formatted ESP\n")
+            << false
+        }
+
+        g_inst_status.stage = u32(3)
+        hal.arch_serial_puts("[INSTALL 3/5] Installing UEFI bootloader, kernel & BOOT.CFG to ESP...\n")
+        $d_efi := [8]u8{}
+        $d_eb := [12]u8{}
+        $d_boot := [8]u8{}
+        _ := inst_copy_lit(($&d_efi[0]) as *raw u8, &("EFI"))
+        _ := inst_copy_lit(($&d_eb[0]) as *raw u8, &("EFI/BOOT"))
+        _ := inst_copy_lit(($&d_boot[0]) as *raw u8, &("boot"))
+        if !xkernel.fat32_mkdir_path(vp, ($&d_efi[0]) as *raw u8, 3) ||
+           !xkernel.fat32_mkdir_path(vp, ($&d_eb[0]) as *raw u8, 8) ||
+           !xkernel.fat32_mkdir_path(vp, ($&d_boot[0]) as *raw u8, 4) {
+            g_inst_status.error_code = i32(xkernel.KERR_INVALID_ARG)
+            hal.arch_serial_puts("[INSTALL] ERROR: failed creating ESP directories\n")
+            << false
+        }
+
+        if is_arm64 {
+            if !inst_copy_xufs_file_to_esp(vp, &("/install/BOOTAA64.EFI"), &("EFI/BOOT/BOOTAA64.EFI"), true) {
+                g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND)
+                << false
+            }
+            if !inst_copy_xufs_file_to_esp(vp, &("/install/ARM64.IMG"), &("boot/ARM64.IMG"), true) {
+                g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND)
+                << false
+            }
+            _ := inst_copy_xufs_file_to_esp(vp, &("/install/RELEASE.IMG"), &("boot/RELEASE.IMG"), false)
+            if boot_mode == INSTALL_BOOT_CONSOLE {
+                if !inst_write_lit_to_esp(vp, &("boot/BOOT.CFG"), &("mode=installed\nkernel=\\boot\\ARM64.IMG\nbootargs=shell root=gpt\n")) { << false }
+            } else {
+                if !inst_write_lit_to_esp(vp, &("boot/BOOT.CFG"), &("mode=installed\nkernel=\\boot\\ARM64.IMG\nbootargs=ui root=gpt\n")) { << false }
+            }
+        } else {
+            if !inst_copy_xufs_file_to_esp(vp, &("/install/BOOTX64.EFI"), &("EFI/BOOT/BOOTX64.EFI"), true) {
+                g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND)
+                << false
+            }
+            if !inst_copy_xufs_file_to_esp(vp, &("/install/OS.ELF"), &("boot/OS.ELF"), true) {
+                g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND)
+                << false
+            }
+            _ := inst_copy_xufs_file_to_esp(vp, &("/install/OS_REL.ELF"), &("boot/OS_REL.ELF"), false)
+            if boot_mode == INSTALL_BOOT_CONSOLE {
+                if !inst_write_lit_to_esp(vp, &("boot/BOOT.CFG"), &("mode=installed\nkernel=\\boot\\OS.ELF\nbootargs=root=gpt\n")) { << false }
+            } else {
+                if !inst_write_lit_to_esp(vp, &("boot/BOOT.CFG"), &("mode=installed\nkernel=\\boot\\OS.ELF\nbootargs=ui root=gpt\n")) { << false }
+            }
+        }
+        _ := xkernel.blkfs_cache_sync_slot(xkernel.BLKFS_SLOT_TEST_F32)
+
+        $vcheck := [32]u8{}
+        $vsz := u64(0)
+        $vmode := u32(0)
+        $vino := u64(0)
+        vcp := ($&vcheck[0]) as *raw u8
+        s_cfg := "boot/BOOT.CFG"
+        cl_cfg := inst_copy_lit(vcp, &s_cfg)
+        if !xkernel.fat32_stat_path(&vol, vcp, cl_cfg, ($&vsz) as *raw u64, ($&vmode) as *raw u32, ($&vino) as *raw u64) || vsz == u64(0) {
+            g_inst_status.error_code = i32(xkernel.KERR_NOT_FOUND)
+            hal.arch_serial_puts("[INSTALL] ERROR: BOOT.CFG verification failed on ESP\n")
+            << false
+        }
+        if !is_arm64 {
+            if inst_install_legacy_bios(ops) {
+                g_inst_status.bios_installed = u32(1)
+            }
+        }
+        g_inst_status.stage = u32(4)
+    }
+
+    hal.arch_serial_puts("[INSTALL 4/5] Formatting & cloning system files to persistent XuFS root...\n")
+    $w := xufs_writer_empty(ops)
+    $copied_files := 0
+    $has_tmp_dir := false
+    $has_hostname := false
+    $has_installed := false
+    unsafe {
+        wp := ($&w) as *raw XuFsTargetWriter
+        if !xufs_writer_begin(wp, ops, root_part.first_lba, root_secs) {
+            hal.arch_serial_puts("[INSTALL] ERROR: failed initializing target XuFS writer\n")
+            << false
+        }
+
+        max_ino := fs_max_inodes()
+        $name_buf := [104]u8{}
+        $sz := u32(0)
+        $fl := u32(0)
+        $idx := 0
+        while idx < max_ino {
+            nlen := fs_inode_meta(idx, ($&name_buf[0]) as *raw u8, 104, ($&sz) as *raw u32, ($&fl) as *raw u32)
+            if nlen > 0 {
+                np := ($&name_buf[0]) as *raw u8
+                if inst_starts_with_lit(np, nlen, &("/install/")) || inst_starts_with_lit(np, nlen, &("/tmp/")) {
+                    idx += 1
+                    ->
+                }
+                if nlen == 4 && inst_starts_with_lit(np, nlen, &("/tmp")) { has_tmp_dir = true }
+                if nlen == 13 && inst_starts_with_lit(np, nlen, &("/etc/hostname")) { has_hostname = true }
+                if nlen == 14 && inst_starts_with_lit(np, nlen, &("/etc/installed")) { has_installed = true }
+
+                if (fl & XUFS_FLAG_DIR) != u32(0) {
+                    if !xufs_writer_add_dir(wp, np, nlen) {
+                        xufs_writer_abort(wp)
+                        hal.arch_serial_puts("[INSTALL] ERROR: failed copying dir to target XuFS\n")
+                        << false
+                    }
+                    copied_files += 1
+                } else {
+                    $alloc_bytes := int(sz)
+                    if alloc_bytes <= 0 { alloc_bytes = 1 }
+                    pages := (alloc_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+                    fpa := pmm.pmm_alloc_contiguous(pages)
+                    if fpa == u64(0) {
+                        xufs_writer_abort(wp)
+                        hal.arch_serial_puts("[INSTALL] ERROR: PMM out of memory copying file\n")
+                        << false
+                    }
+                    $read_ok := true
+                    $got := 0
+                    if sz > u32(0) {
+                        got = fs_read(np, nlen, usize(fpa) as *raw u8, int(sz))
+                        if got != int(sz) { read_ok = false }
+                    }
+                    $wr_ok := false
+                    if read_ok {
+                        wr_ok = xufs_writer_add_file(wp, np, nlen, usize(fpa) as *raw u8, sz, fl)
+                    }
+                    pmm.pmm_free_contiguous(fpa, pages)
+                    if !wr_ok {
+                        xufs_writer_abort(wp)
+                        hal.arch_serial_puts("[INSTALL] ERROR: failed writing target XuFS file\n")
+                        << false
+                    }
+                    copied_files += 1
+                }
+            }
+            idx += 1
+        }
+
+        if !has_tmp_dir {
+            if !inst_writer_add_dir_lit(wp, &("/tmp")) {
+                xufs_writer_abort(wp)
+                << false
+            }
+            copied_files += 1
+        }
+        if !has_hostname {
+            if !inst_writer_add_file_lit(wp, &("/etc/hostname"), &("xuos\n"), XUFS_FLAG_FILE) {
+                xufs_writer_abort(wp)
+                << false
+            }
+            copied_files += 1
+        }
+        if !has_installed {
+            if !inst_writer_add_file_lit(wp, &("/etc/installed"), &("xuos-gpt-installed\n"), XUFS_FLAG_FILE) {
+                xufs_writer_abort(wp)
+                << false
+            }
+            copied_files += 1
+        }
+
+        if !xufs_writer_finish(wp) {
+            hal.arch_serial_puts("[INSTALL] ERROR: failed committing target XuFS metadata\n")
+            << false
+        }
+    }
+
+    unsafe { g_inst_status.stage = u32(5) }
+    hal.arch_serial_puts("[INSTALL 5/5] Verifying GPT + ESP + persistent XuFS integrity...\n")
+    _ := xkernel.blkfs_cache_sync_all()
+    if !fs_probe_xufs_partition(ops, root_part.first_lba) {
+        unsafe { g_inst_status.error_code = i32(xkernel.KERR_INVALID_ARG) }
+        hal.arch_serial_puts("[INSTALL] ERROR: post-install XuFS probe failed\n")
+        << false
+    }
+
+    unsafe {
+        g_inst_status.files_copied = u32(copied_files)
+        g_inst_status.done = u32(1)
+        g_inst_status.error_code = i32(0)
+    }
+
+    hal.arch_serial_puts("[INSTALL] COMPLETE disk_mib=")
+    hal.arch_serial_put_dec(int(ops.total_sectors / u64(2048)))
+    hal.arch_serial_puts(" esp_lba=")
+    hal.arch_serial_put_dec(int(esp_part.first_lba))
+    hal.arch_serial_puts(" root_lba=")
+    hal.arch_serial_put_dec(int(root_part.first_lba))
+    hal.arch_serial_puts(" root_mib=")
+    hal.arch_serial_put_dec(int(root_secs / u64(2048)))
+    hal.arch_serial_puts(" files=")
+    hal.arch_serial_put_dec(copied_files)
+    hal.arch_serial_puts(" verify=OK\n")
+    << true
+}
+
+pub fn installer_run_full(ops xkernel.BlkDevOps, is_arm64 bool, boot_mode int) bool {
+    << installer_run_full_cfg(ops, is_arm64, boot_mode, u64(36))
+}

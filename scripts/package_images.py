@@ -291,41 +291,186 @@ menuentry "XUOS Release Serial Console (Production)" {
 """
 
 
+_XUFS_MAGIC = 0x5346555830303330
+_XUFS_SUPER_A = 3
+_XUFS_SUPER_B = 4
+_XUFS_SUPER_PREFIX_FMT = "<QQIIIIIIIIIII"
+_XUFS_SUPER_FMT = "<QQIIIIIIIIIIII"
+_XUFS_INODE_HDR_FMT = "<IIIIIIII104s"
+_XUFS_EXTENT_FMT = "<II"
+_XUFS_INODE_SIZE = 256
+_CRC32C_NIB = (
+    0x00000000, 0x105EC76F, 0x20BD8EDE, 0x30E349B1,
+    0x417B1DBC, 0x5125DAD3, 0x61C69362, 0x7198540D,
+    0x82F63B78, 0x92A8FC17, 0xA24BB5A6, 0xB21572C9,
+    0xC38D26C4, 0xD3D3E1AB, 0xE330A81A, 0xF36E6F75,
+)
+
+
+def _xufs_crc32c(data: bytes | bytearray | memoryview) -> int:
+    if len(data) == 0:
+        return 0
+    crc = 0xFFFFFFFF
+    tbl = _CRC32C_NIB
+    for b in data:
+        crc = (crc >> 4) ^ tbl[(crc ^ (b & 0x0F)) & 0x0F]
+        crc = (crc >> 4) ^ tbl[(crc ^ ((b >> 4) & 0x0F)) & 0x0F]
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF
+
+
+def inject_xufs_files(disk_bytes: bytes, extras: list[tuple[str, bytes, int]]) -> bytes:
+    """Return a copy of a XuFS v3 disk image with extra payload files appended into free space."""
+    buf = bytearray(disk_bytes)
+    best_gen = -1
+    best_sup = None
+    for slot in (_XUFS_SUPER_A, _XUFS_SUPER_B):
+        off = slot * 512
+        tup = struct.unpack_from(_XUFS_SUPER_FMT, buf, off)
+        if tup[0] == _XUFS_MAGIC and tup[2] == 3 and _xufs_crc32c(buf[off : off + 60]) == tup[13]:
+            if tup[1] >= best_gen:
+                best_gen = tup[1]
+                best_sup = tup
+    if best_sup is None:
+        raise ValueError("invalid XuFS v3 superblock when injecting installer payloads")
+
+    (
+        _magic, gen, _ver, total_secs, bm_start, bm_secs,
+        in_start, in_secs, d_start, d_secs, fcnt, next_sec, free_secs, _crc,
+    ) = best_sup
+    max_inodes = in_secs * 2
+    bm_off = bm_start * 512
+    in_off = in_start * 512
+
+    for guest_path, data, flags in extras:
+        path_b = guest_path.encode("ascii")
+        if not (0 < len(path_b) <= 103):
+            raise ValueError(f"XuFS guest path length invalid: {guest_path}")
+        sec_cnt = max(1, (len(data) + 511) // 512)
+        if free_secs < sec_cnt or next_sec + sec_cnt > total_secs:
+            raise ValueError(f"Insufficient free space in XuFS image for {guest_path} ({sec_cnt} > {free_secs})")
+
+        free_idx = -1
+        for idx in range(max_inodes):
+            used = struct.unpack_from("<I", buf, in_off + idx * _XUFS_INODE_SIZE)[0]
+            if used == 0:
+                free_idx = idx
+                break
+        if free_idx < 0:
+            raise ValueError(f"No free XuFS inodes left (max={max_inodes})")
+
+        buf[next_sec * 512 : next_sec * 512 + len(data)] = data
+        if len(data) % 512 != 0:
+            pad_start = next_sec * 512 + len(data)
+            pad_len = 512 - (len(data) % 512)
+            buf[pad_start : pad_start + pad_len] = b"\x00" * pad_len
+        for sec in range(next_sec, next_sec + sec_cnt):
+            buf[bm_off + (sec >> 3)] |= 1 << (sec & 7)
+
+        ibase = in_off + free_idx * _XUFS_INODE_SIZE
+        name_padded = path_b + b"\x00" * (104 - len(path_b))
+        file_crc = _xufs_crc32c(data)
+        struct.pack_into(
+            _XUFS_INODE_HDR_FMT,
+            buf,
+            ibase,
+            1,
+            len(data),
+            next_sec,
+            sec_cnt,
+            flags,
+            file_crc,
+            1,
+            0,
+            name_padded,
+        )
+        struct.pack_into(_XUFS_EXTENT_FMT, buf, ibase + 136, next_sec, sec_cnt)
+        fcnt += 1
+        next_sec += sec_cnt
+        free_secs -= sec_cnt
+
+    for step, slot in ((1, _XUFS_SUPER_A), (2, _XUFS_SUPER_B)):
+        prefix = struct.pack(
+            _XUFS_SUPER_PREFIX_FMT,
+            _XUFS_MAGIC,
+            gen + step,
+            3,
+            total_secs,
+            bm_start,
+            bm_secs,
+            in_start,
+            in_secs,
+            d_start,
+            d_secs,
+            fcnt,
+            next_sec,
+            free_secs,
+        )
+        raw_sb = prefix + struct.pack("<I", _xufs_crc32c(prefix))
+        off = slot * 512
+        buf[off : off + 64] = raw_sb
+    return bytes(buf)
+
+
 def build_x86_64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> int:
     _ = commit
     os_elf = build_dir / "os.elf"
     os_rel = build_dir / "os_release.elf"
+    efi_bin = build_dir / "BOOTX64.EFI"
+    bios_mbr = build_dir / "BIOS_MBR.BIN"
+    bios_st2 = build_dir / "BIOS_ST2.BIN"
     disk_img = build_dir / "disk.img"
-    for req in (os_elf, os_rel, disk_img):
+    for req in (os_elf, os_rel, efi_bin, bios_mbr, bios_st2, disk_img):
         if not req.is_file() or req.stat().st_size <= 0:
             raise FileNotFoundError(f"missing or empty required build artifact: {req}")
 
-    grub_mkrescue = shutil.which("grub-mkrescue")
-    if not grub_mkrescue:
-        raise RuntimeError(
-            "grub-mkrescue not found (install grub-pc-bin grub-efi-amd64-bin xorriso mtools)"
-        )
+    os_bytes = os_elf.read_bytes()
+    rel_bytes = os_rel.read_bytes()
+    efi_bytes = efi_bin.read_bytes()
+    mbr_bytes = bios_mbr.read_bytes()
+    st2_bytes = bios_st2.read_bytes()
+    installer_disk = inject_xufs_files(
+        disk_img.read_bytes(),
+        [
+            ("/install/BOOTX64.EFI", efi_bytes, 1),
+            ("/install/OS.ELF", os_bytes, 1),
+            ("/install/OS_REL.ELF", rel_bytes, 1),
+            ("/install/BIOS_MBR.BIN", mbr_bytes, 1),
+            ("/install/BIOS_ST2.BIN", st2_bytes, 1),
+        ],
+    )
 
     iso_path = out_dir / f"xuos-{ver}-x86_64.iso"
-    with tempfile.TemporaryDirectory(prefix="xuos-iso-") as tmp:
-        stage = Path(tmp) / "iso_root"
-        boot_dir = stage / "boot"
-        grub_dir = boot_dir / "grub"
-        grub_dir.mkdir(parents=True, exist_ok=True)
+    grub_mkrescue = shutil.which("grub-mkrescue")
+    if grub_mkrescue:
+        with tempfile.TemporaryDirectory(prefix="xuos-iso-") as tmp:
+            stage = Path(tmp) / "iso_root"
+            boot_dir = stage / "boot"
+            grub_dir = boot_dir / "grub"
+            grub_dir.mkdir(parents=True, exist_ok=True)
 
-        shutil.copy2(os_elf, boot_dir / "os.elf")
-        shutil.copy2(os_rel, boot_dir / "os_release.elf")
-        with disk_img.open("rb") as src_f, gzip.open(
-            boot_dir / "disk.img.gz", "wb", compresslevel=6
-        ) as dst_f:
-            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+            shutil.copy2(os_elf, boot_dir / "os.elf")
+            shutil.copy2(os_rel, boot_dir / "os_release.elf")
+            with gzip.open(boot_dir / "disk.img.gz", "wb", compresslevel=6) as dst_f:
+                dst_f.write(installer_disk)
 
-        (grub_dir / "grub.cfg").write_text(render_grub_cfg(), encoding="utf-8")
+            (grub_dir / "grub.cfg").write_text(render_grub_cfg(), encoding="utf-8")
 
-        subprocess.run(
-            [grub_mkrescue, "-o", str(iso_path), "-V", "XUOS", str(stage)],
-            check=True,
+            subprocess.run(
+                [grub_mkrescue, "-o", str(iso_path), "-V", "XUOS", str(stage)],
+                check=True,
+            )
+    else:
+        disk_xus = encode_sparse_xus(installer_disk)
+        esp_bytes = build_fat32_esp_files(
+            "BOOTX64.EFI",
+            efi_bytes,
+            [
+                ("OS.ELF", os_bytes),
+                ("OS_REL.ELF", rel_bytes),
+                ("DISK.XUS", disk_xus),
+            ],
         )
+        write_pure_uefi_iso(esp_bytes, iso_path, vol_label="XUOS")
 
     size = iso_path.stat().st_size
     if size <= 1024 * 1024:
@@ -388,20 +533,14 @@ def _fat_name83(filename: str) -> bytes:
     return (stem.upper().ljust(8) + ext.upper().ljust(3)).encode("ascii")
 
 
-def build_fat32_esp(
+def build_fat32_esp_files(
+    efi_boot_name: str,
     efi_boot_bytes: bytes,
-    arm64_img: bytes,
-    release_img: bytes,
-    mobile_img: bytes,
-    disk_xus: bytes,
+    boot_files: list[tuple[str, bytes]],
 ) -> bytes:
-    payloads = [
-        ("BOOTAA64.EFI", efi_boot_bytes, "efiboot"),
-        ("ARM64.IMG", arm64_img, "boot"),
-        ("RELEASE.IMG", release_img, "boot"),
-        ("MOBILE.IMG", mobile_img, "boot"),
-        ("DISK.XUS", disk_xus, "boot"),
-    ]
+    payloads: list[tuple[str, bytes, str]] = [(efi_boot_name, efi_boot_bytes, "efiboot")]
+    for fname, fdata in boot_files:
+        payloads.append((fname, fdata, "boot"))
     data_file_clusters = sum((len(data) + 511) // 512 for _, data, _ in payloads if len(data) > 0)
     min_clus = max(66560, 4 + data_file_clusters + 512)
     rsvd_secs = 32
@@ -528,7 +667,7 @@ def _iso_dir_rec(lba: int, size: int, flags: int, ident: bytes) -> bytes:
     return bytes(out)
 
 
-def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path) -> None:
+def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path, vol_label: str = "XUOS ARM64") -> None:
     if len(esp_bytes) % 2048 != 0:
         esp_bytes = esp_bytes + (b"\x00" * (2048 - (len(esp_bytes) % 2048)))
     esp_secs = len(esp_bytes) // 2048
@@ -542,8 +681,10 @@ def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path) -> None:
     pvd[0] = 1
     pvd[1:6] = b"CD001"
     pvd[6] = 1
-    pvd[8:40] = b"XUOS ARM64".ljust(32)
-    pvd[40:72] = b"XUOS_ARM64".ljust(32)
+    sys_b = vol_label.encode("ascii")[:32].ljust(32)
+    vol_b = vol_label.replace(" ", "_").encode("ascii")[:32].ljust(32)
+    pvd[8:40] = sys_b
+    pvd[40:72] = vol_b
     pvd[80:88] = _both32(total_secs)
     pvd[120:124] = _both16(1)
     pvd[124:128] = _both16(1)
@@ -617,13 +758,27 @@ def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> in
         if not req.is_file() or req.stat().st_size <= 0:
             raise FileNotFoundError(f"missing or empty required build artifact: {req}")
 
-    disk_xus = encode_sparse_xus(disk_img.read_bytes())
-    esp_bytes = build_fat32_esp(
-        efi_bin.read_bytes(),
-        arm64_img.read_bytes(),
-        rel_img.read_bytes(),
-        mob_img.read_bytes(),
-        disk_xus,
+    efi_bytes = efi_bin.read_bytes()
+    arm64_bytes = arm64_img.read_bytes()
+    rel_bytes = rel_img.read_bytes()
+    installer_disk = inject_xufs_files(
+        disk_img.read_bytes(),
+        [
+            ("/install/BOOTAA64.EFI", efi_bytes, 1),
+            ("/install/ARM64.IMG", arm64_bytes, 1),
+            ("/install/RELEASE.IMG", rel_bytes, 1),
+        ],
+    )
+    disk_xus = encode_sparse_xus(installer_disk)
+    esp_bytes = build_fat32_esp_files(
+        "BOOTAA64.EFI",
+        efi_bytes,
+        [
+            ("ARM64.IMG", arm64_bytes),
+            ("RELEASE.IMG", rel_bytes),
+            ("MOBILE.IMG", mob_img.read_bytes()),
+            ("DISK.XUS", disk_xus),
+        ],
     )
 
     iso_path = out_dir / f"xuos-{ver}-arm64.iso"
@@ -659,7 +814,7 @@ def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> in
                 check=True,
             )
     else:
-        write_pure_uefi_iso(esp_bytes, iso_path)
+        write_pure_uefi_iso(esp_bytes, iso_path, vol_label="XUOS ARM64")
 
     size = iso_path.stat().st_size
     if size <= 1024 * 1024:

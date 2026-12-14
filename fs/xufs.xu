@@ -19,6 +19,9 @@ pub const XUFS_INODE_START = 37              // 5 + 32
 pub const XUFS_INODE_SECTORS = 128           // 128 * 512 = 65536 B = 256 * 256 B inodes
 pub const XUFS_INODES_PER_SECTOR = 2
 pub const XUFS_MAX_INODES = 256
+pub const XUFS_MAX_INODES_CAP = 1024
+pub const XUFS_MAX_BITMAP_SECTORS = 2048
+pub const XUFS_MAX_TOTAL_SECTORS = 8388608
 pub const XUFS_DATA_START = 165              // 37 + 128
 pub const XUFS_TOTAL_SECTORS = 131072
 pub const XUFS_MAX_NAME = 103
@@ -28,8 +31,8 @@ pub const XUFS_FLAG_FILE = u32(1)
 pub const XUFS_FLAG_EXEC = u32(2)
 pub const XUFS_FLAG_DIR  = u32(4)
 
-const XUFS_HASH_SLOTS = 512
-const XUFS_HASH_MASK  = 511
+const XUFS_HASH_SLOTS = 2048
+const XUFS_HASH_MASK  = 2047
 const XUFS_HASH_EMPTY = i16(-1)
 const XUFS_HASH_TOMB  = i16(-2)
 
@@ -105,9 +108,13 @@ pub struct FsState {
 static $g_fs_state FsState
 
 static $g_fs_inodes_base u64 = u64(0)
+static $g_fs_inodes_pages int = 0
 static $g_fs_bitmap_base u64 = u64(0)
+static $g_fs_bitmap_pages int = 0
 static $g_xufs_blk xkernel.BlkDevOps
 static $g_xufs_blk_bound u8 = u8(0)
+static $g_xufs_part_start_lba u64 = u64(0)
+static $g_xufs_part_sectors u64 = u64(0)
 
 fn fs_bitmap_ptr(off int) *raw u8 {
     unsafe {
@@ -131,11 +138,31 @@ fn fs_default_blk_write(dev_id u32, lba u64, count int, src *raw u8) int {
     << 0
 }
 
-pub fn fs_bind_block_dev(ops xkernel.BlkDevOps) {
+pub fn fs_bind_block_dev_partition(ops xkernel.BlkDevOps, part_start_lba u64, part_sectors u64) {
     unsafe {
         g_xufs_blk = ops
         g_xufs_blk_bound = u8(1)
+        g_xufs_part_start_lba = part_start_lba
+        if part_sectors > u64(0) {
+            g_xufs_part_sectors = part_sectors
+        } else if ops.total_sectors > part_start_lba {
+            g_xufs_part_sectors = ops.total_sectors - part_start_lba
+        } else {
+            g_xufs_part_sectors = u64(0)
+        }
     }
+}
+
+pub fn fs_bind_block_dev(ops xkernel.BlkDevOps) {
+    fs_bind_block_dev_partition(ops, u64(0), ops.total_sectors)
+}
+
+pub fn fs_part_start_lba() u64 {
+    unsafe { << g_xufs_part_start_lba }
+}
+
+pub fn fs_part_sectors() u64 {
+    unsafe { << g_xufs_part_sectors }
 }
 
 pub fn fs_blk_is_bound() bool {
@@ -145,23 +172,30 @@ pub fn fs_blk_is_bound() bool {
 pub fn fs_blk_capacity_sectors() u64 {
     unsafe {
         if g_xufs_blk_bound == u8(0) { << u64(0) }
+        if g_xufs_part_sectors > u64(0) { << g_xufs_part_sectors }
         << g_xufs_blk.total_sectors
     }
 }
 
 pub fn fs_blk_read_sectors(lba u64, count int, dst *raw u8) bool {
     unsafe {
-        if g_xufs_blk_bound == u8(0) { << false }
+        if g_xufs_blk_bound == u8(0) || count <= 0 { << false }
+        if g_xufs_part_sectors > u64(0) && (lba > g_xufs_part_sectors || u64(count) > g_xufs_part_sectors - lba) {
+            << false
+        }
         f := g_xufs_blk.read_sectors
-        << f(g_xufs_blk.dev_id, lba, count, dst) != 0
+        << f(g_xufs_blk.dev_id, g_xufs_part_start_lba + lba, count, dst) != 0
     }
 }
 
 pub fn fs_blk_write_sectors(lba u64, count int, src *raw u8) bool {
     unsafe {
-        if g_xufs_blk_bound == u8(0) { << false }
+        if g_xufs_blk_bound == u8(0) || count <= 0 { << false }
+        if g_xufs_part_sectors > u64(0) && (lba > g_xufs_part_sectors || u64(count) > g_xufs_part_sectors - lba) {
+            << false
+        }
         f := g_xufs_blk.write_sectors
-        << f(g_xufs_blk.dev_id, lba, count, src) != 0
+        << f(g_xufs_blk.dev_id, g_xufs_part_start_lba + lba, count, src) != 0
     }
 }
 
@@ -175,6 +209,8 @@ fn fs_ensure_blk_bound() {
                 read_sectors: fs_default_blk_read,
                 write_sectors: fs_default_blk_write
             }
+            g_xufs_part_start_lba = u64(0)
+            g_xufs_part_sectors = u64(XUFS_TOTAL_SECTORS)
             g_xufs_blk_bound = u8(1)
         }
     }
@@ -183,16 +219,49 @@ fn fs_ensure_blk_bound() {
 fn fs_dev_read_sectors(lba u64, count int, dst *raw u8) bool {
     fs_ensure_blk_bound()
     unsafe {
+        if count <= 0 { << false }
+        if g_xufs_part_sectors > u64(0) && (lba > g_xufs_part_sectors || u64(count) > g_xufs_part_sectors - lba) {
+            << false
+        }
         rf := g_xufs_blk.read_sectors
-        << rf(g_xufs_blk.dev_id, lba, count, dst) > 0
+        << rf(g_xufs_blk.dev_id, g_xufs_part_start_lba + lba, count, dst) > 0
     }
 }
 
 fn fs_dev_write_sectors(lba u64, count int, src *raw u8) bool {
     fs_ensure_blk_bound()
     unsafe {
+        if count <= 0 { << false }
+        if g_xufs_part_sectors > u64(0) && (lba > g_xufs_part_sectors || u64(count) > g_xufs_part_sectors - lba) {
+            << false
+        }
         wf := g_xufs_blk.write_sectors
-        << wf(g_xufs_blk.dev_id, lba, count, src) > 0
+        << wf(g_xufs_blk.dev_id, g_xufs_part_start_lba + lba, count, src) > 0
+    }
+}
+
+pub fn fs_max_inodes() int {
+    unsafe {
+        cnt := int(g_fs_state.super.inode_sectors) * XUFS_INODES_PER_SECTOR
+        if cnt <= 0 { << XUFS_MAX_INODES }
+        if cnt > XUFS_MAX_INODES_CAP { << XUFS_MAX_INODES_CAP }
+        << cnt
+    }
+}
+
+fn fs_cur_total_sectors() u32 {
+    unsafe {
+        tot := g_fs_state.super.total_sectors
+        if tot == u32(0) { << u32(XUFS_TOTAL_SECTORS) }
+        << tot
+    }
+}
+
+fn fs_cur_data_start() u32 {
+    unsafe {
+        ds := g_fs_state.super.data_start
+        if ds == u32(0) { << u32(XUFS_DATA_START) }
+        << ds
     }
 }
 
@@ -319,7 +388,7 @@ fn fs_hash_clear() {
 }
 
 fn fs_hash_insert_idx(idx int) {
-    if idx < 0 || idx >= XUFS_MAX_INODES {
+    if idx < 0 || idx >= fs_max_inodes() {
         <<
     }
     ino := fs_inode_at(idx)
@@ -366,9 +435,10 @@ fn fs_hash_insert_idx(idx int) {
 
 fn fs_hash_rebuild() {
     fs_hash_clear()
+    max_ino := fs_max_inodes()
     $i := 0
     unsafe {
-        while i < XUFS_MAX_INODES {
+        while i < max_ino {
             if (*fs_inode_at(i)).used != u32(0) {
                 fs_hash_insert_idx(i)
             }
@@ -416,7 +486,7 @@ fn fs_find_inode(path *raw u8, path_len int) int {
             if cur == XUFS_HASH_EMPTY {
                 << -1
             }
-            if cur >= i16(0) && int(cur) < XUFS_MAX_INODES {
+            if cur >= i16(0) && int(cur) < fs_max_inodes() {
                 ino := fs_inode_at(int(cur))
                 if (*ino).used != u32(0) && fs_name_matches(ino, path, path_len) {
                     << int(cur)
@@ -448,7 +518,7 @@ fn fs_pcache_invalidate_all() {
 }
 
 fn fs_pcache_invalidate_inode(idx int) {
-    if idx < 0 || idx >= XUFS_MAX_INODES {
+    if idx < 0 || idx >= fs_max_inodes() {
         <<
     }
     u_idx := u16(idx)
@@ -466,7 +536,8 @@ fn fs_pcache_invalidate_inode(idx int) {
 // ===== Persistent Sector Bitmap & Multi-Extent Allocator =====
 
 fn fs_bmap_get(sec u32) bool {
-    if sec >= u32(XUFS_TOTAL_SECTORS) {
+    tot := fs_cur_total_sectors()
+    if sec >= tot {
         << true
     }
     unsafe {
@@ -480,7 +551,8 @@ fn fs_bmap_get(sec u32) bool {
 }
 
 fn fs_bmap_set(sec u32, used bool) {
-    if sec >= u32(XUFS_TOTAL_SECTORS) {
+    tot := fs_cur_total_sectors()
+    if sec >= tot {
         <<
     }
     unsafe {
@@ -499,27 +571,30 @@ fn fs_bmap_set(sec u32, used bool) {
 }
 
 fn fs_flush_bitmap_range(start_sec u32, count u32) bool {
-    if count == u32(0) || start_sec >= u32(XUFS_TOTAL_SECTORS) {
+    tot := fs_cur_total_sectors()
+    if count == u32(0) || start_sec >= tot {
         << true
     }
-    $last_sec := u32(XUFS_TOTAL_SECTORS - 1)
-    max_cnt := u32(XUFS_TOTAL_SECTORS) - start_sec
+    $last_sec := tot - u32(1)
+    max_cnt := tot - start_sec
     if count <= max_cnt {
         last_sec = start_sec + count - u32(1)
     }
     first_bsec := int(start_sec >> u32(12))
     last_bsec := int(last_sec >> u32(12))
     span := last_bsec - first_bsec + 1
-    if first_bsec < 0 || last_bsec >= XUFS_BITMAP_SECTORS || span <= 0 {
-        << false
-    }
     unsafe {
+        bm_secs := int(g_fs_state.super.bitmap_sectors)
+        bm_start := int(g_fs_state.super.bitmap_start)
+        if first_bsec < 0 || last_bsec >= bm_secs || span <= 0 {
+            << false
+        }
         if g_fs_bitmap_base == u64(0) {
             << false
         }
         boff := first_bsec * 512
         src := fs_bitmap_ptr(boff)
-        << fs_dev_write_sectors(u64(XUFS_BITMAP_START + first_bsec), span, src)
+        << fs_dev_write_sectors(u64(bm_start + first_bsec), span, src)
     }
 }
 
@@ -790,8 +865,10 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
         $ei := 0
         while ei < ecnt {
             elen := (*ino).extents[ei].sector_count
+            tot := fs_cur_total_sectors()
+            dstart := fs_cur_data_start()
             if elen > u32(0) {
-                if elen > u32(XUFS_TOTAL_SECTORS) || cur_log > u32(XUFS_TOTAL_SECTORS) - elen {
+                if elen > tot || cur_log > tot - elen {
                     << u32(0)
                 }
                 if logical_sec >= cur_log && logical_sec - cur_log < elen {
@@ -801,7 +878,7 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
                         avail = max_secs
                     }
                     st_sec := (*ino).extents[ei].start_sector
-                    if st_sec < u32(XUFS_DATA_START) || st_sec >= u32(XUFS_TOTAL_SECTORS) || off_in_ext >= (u32(XUFS_TOTAL_SECTORS) - st_sec) {
+                    if st_sec < dstart || st_sec >= tot || off_in_ext >= (tot - st_sec) {
                         << u32(0)
                     }
                     *out_phys = st_sec + off_in_ext
@@ -819,8 +896,8 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
 
 fn fs_flush_inode(idx int) bool {
     sec_off := idx / XUFS_INODES_PER_SECTOR
-    sec_num := u64(XUFS_INODE_START + sec_off)
     unsafe {
+        sec_num := u64(g_fs_state.super.inode_start + u32(sec_off))
         sbuf := ($&fs_sec_buf[0]) as *raw u8
         base_idx := sec_off * XUFS_INODES_PER_SECTOR
         mem.memcpy(sbuf, fs_inode_at(base_idx) as *raw u8, 512)
@@ -834,9 +911,16 @@ fn fs_validate_super_buf(sbuf *raw u8) bool {
         if (*sp).magic != XUFS_MAGIC || (*sp).version != u32(XUFS_VERSION) {
             << false
         }
-        if (*sp).bitmap_start != u32(XUFS_BITMAP_START) || (*sp).bitmap_sectors != u32(XUFS_BITMAP_SECTORS) ||
-           (*sp).inode_start != u32(XUFS_INODE_START) || (*sp).inode_sectors != u32(XUFS_INODE_SECTORS) ||
-           (*sp).data_start != u32(XUFS_DATA_START) || (*sp).total_sectors > u32(XUFS_TOTAL_SECTORS) {
+        if (*sp).bitmap_start != u32(XUFS_BITMAP_START) ||
+           (*sp).bitmap_sectors == u32(0) || (*sp).bitmap_sectors > u32(XUFS_MAX_BITMAP_SECTORS) ||
+           (*sp).inode_start != (*sp).bitmap_start + (*sp).bitmap_sectors ||
+           (*sp).inode_sectors < u32(16) || (*sp).inode_sectors > u32(512) ||
+           (*sp).data_start != (*sp).inode_start + (*sp).inode_sectors ||
+           (*sp).total_sectors <= (*sp).data_start ||
+           (*sp).total_sectors > u32(XUFS_MAX_TOTAL_SECTORS) ||
+           (*sp).total_sectors > (*sp).bitmap_sectors * u32(4096) ||
+           (*sp).data_sectors != (*sp).total_sectors - (*sp).data_start ||
+           (*sp).free_sectors > (*sp).data_sectors {
             << false
         }
         << fs_crc32c(sbuf, usize(60)) == (*sp).super_crc32c
@@ -870,24 +954,6 @@ pub fn fs_mount_dev(ops xkernel.BlkDevOps) bool {
 
 pub fn fs_mount() bool {
     unsafe {
-        if g_fs_inodes_base == u64(0) {
-            pages := (sizeof([XUFS_MAX_INODES]XuFsInode) + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
-            pa := pmm.pmm_alloc_contiguous(pages)
-            if pa == u64(0) {
-                << false
-            }
-            mem.memset(pa as *raw u8, u8(0), sizeof([XUFS_MAX_INODES]XuFsInode))
-            g_fs_inodes_base = pa
-        }
-        if g_fs_bitmap_base == u64(0) {
-            bpages := (XUFS_BITMAP_BYTES + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
-            bpa := pmm.pmm_alloc_contiguous(bpages)
-            if bpa == u64(0) {
-                << false
-            }
-            mem.memset(bpa as *raw u8, u8(0), XUFS_BITMAP_BYTES)
-            g_fs_bitmap_base = bpa
-        }
         st := fs_state()
         guard := (*st).lock.acquire()
         _ := guard
@@ -920,22 +986,68 @@ pub fn fs_mount() bool {
         mem.memcpy((&(*st).super) as *raw u8, chosen_buf, sizeof(XuFsSuper))
         (*st).active_super_slot = chosen_slot
 
-        if !fs_dev_read_sectors(u64(XUFS_BITMAP_START), XUFS_BITMAP_SECTORS, fs_bitmap_ptr(0)) {
-            << false
+        inode_bytes := int((*st).super.inode_sectors) * 512
+        need_ipages := (inode_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+        if g_fs_inodes_base != u64(0) && g_fs_inodes_pages < need_ipages {
+            pmm.pmm_free_contiguous(g_fs_inodes_base, g_fs_inodes_pages)
+            g_fs_inodes_base = u64(0)
+            g_fs_inodes_pages = 0
         }
-        if !fs_dev_read_sectors(u64(XUFS_INODE_START), 64, fs_inode_at(0) as *raw u8) {
-            << false
+        if g_fs_inodes_base == u64(0) {
+            pa := pmm.pmm_alloc_contiguous(need_ipages)
+            if pa == u64(0) { << false }
+            g_fs_inodes_base = pa
+            g_fs_inodes_pages = need_ipages
         }
-        if !fs_dev_read_sectors(u64(XUFS_INODE_START + 64), 64, fs_inode_at(128) as *raw u8) {
-            << false
+        mem.memset(g_fs_inodes_base as *raw u8, u8(0), inode_bytes)
+
+        bm_bytes := int((*st).super.bitmap_sectors) * 512
+        need_bpages := (bm_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+        if g_fs_bitmap_base != u64(0) && g_fs_bitmap_pages < need_bpages {
+            pmm.pmm_free_contiguous(g_fs_bitmap_base, g_fs_bitmap_pages)
+            g_fs_bitmap_base = u64(0)
+            g_fs_bitmap_pages = 0
+        }
+        if g_fs_bitmap_base == u64(0) {
+            bpa := pmm.pmm_alloc_contiguous(need_bpages)
+            if bpa == u64(0) { << false }
+            g_fs_bitmap_base = bpa
+            g_fs_bitmap_pages = need_bpages
+        }
+        mem.memset(g_fs_bitmap_base as *raw u8, u8(0), bm_bytes)
+
+        bm_start := u64((*st).super.bitmap_start)
+        bm_secs := int((*st).super.bitmap_sectors)
+        $bdone := 0
+        while bdone < bm_secs {
+            $batch := bm_secs - bdone
+            if batch > 64 { batch = 64 }
+            if !fs_dev_read_sectors(bm_start + u64(bdone), batch, fs_bitmap_ptr(bdone * 512)) {
+                << false
+            }
+            bdone += batch
+        }
+
+        in_start := u64((*st).super.inode_start)
+        in_secs := int((*st).super.inode_sectors)
+        $idone := 0
+        while idone < in_secs {
+            $batch := in_secs - idone
+            if batch > 64 { batch = 64 }
+            dst := (usize(g_fs_inodes_base) + usize(idone * 512)) as *raw u8
+            if !fs_dev_read_sectors(in_start + u64(idone), batch, dst) {
+                << false
+            }
+            idone += batch
         }
 
         // Validate on-disk inode extent tables strictly before enabling mount
         dstart := (*st).super.data_start
         tot := (*st).super.total_sectors
+        max_ino := fs_max_inodes()
         $vi := 0
         $quarantined := u32(0)
-        while vi < XUFS_MAX_INODES {
+        while vi < max_ino {
             ino := fs_inode_at(vi)
             if (*ino).used != u32(0) && ((*ino).flags & XUFS_FLAG_DIR) == u32(0) {
                 ecnt := int((*ino).extent_count)
@@ -1054,7 +1166,7 @@ pub fn fs_active_super_slot() u32 {
 }
 
 pub fn fs_inode_summary_ex(idx int, include_dirs bool, out_size *raw u32, out_secs *raw u32, out_flags *raw u32, out_name *raw u8, max_name int) bool {
-    if idx < 0 || idx >= XUFS_MAX_INODES || max_name <= 0 {
+    if idx < 0 || idx >= fs_max_inodes() || max_name <= 0 {
         << false
     }
     unsafe {
@@ -1098,7 +1210,8 @@ pub fn fs_list() {
         }
         hal.arch_serial_puts("SIZE     SECS  EXTS  CRC32C      PATH\n")
         $i := 0
-        while i < XUFS_MAX_INODES {
+        max_ino := fs_max_inodes()
+        while i < max_ino {
             ino := fs_inode_at(i)
             if (*ino).used != u32(0) {
                 sz := int((*ino).size)
@@ -1487,8 +1600,9 @@ fn fs_trim_inode_extents_locked(st *raw FsState, ino *raw XuFsInode, keep_secs u
 
 fn fs_find_free_inode_slot() int {
     $i := 0
+    max_ino := fs_max_inodes()
     unsafe {
-        while i < XUFS_MAX_INODES {
+        while i < max_ino {
             if (*fs_inode_at(i)).used == u32(0) {
                 << i
             }
@@ -1965,8 +2079,9 @@ pub fn fs_is_builtin_dir(path *raw u8, plen int) bool {
 
 fn fs_has_children_locked(dir_path *raw u8, dlen int) bool {
     $i := 0
+    max_ino := fs_max_inodes()
     unsafe {
-        while i < XUFS_MAX_INODES {
+        while i < max_ino {
             ino := fs_inode_at(i)
             if (*ino).used != u32(0) {
                 np := fs_inode_name_ptr(ino)
@@ -2165,7 +2280,8 @@ pub fn fs_rename(old_path *raw u8, old_len int, new_path *raw u8, new_len int) b
 
         // Pre-validate all child path lengths before mutating any inode
         $i := 0
-        while i < XUFS_MAX_INODES {
+        max_ino := fs_max_inodes()
+        while i < max_ino {
             ino := fs_inode_at(i)
             if (*ino).used != u32(0) {
                 np := fs_inode_name_ptr(ino)
@@ -2194,7 +2310,7 @@ pub fn fs_rename(old_path *raw u8, old_len int, new_path *raw u8, new_len int) b
 
         $tmp_name := [104]u8{}
         i = 0
-        while i < XUFS_MAX_INODES {
+        while i < max_ino {
             ino := fs_inode_at(i)
             if (*ino).used != u32(0) && i != src_idx {
                 np := fs_inode_name_ptr(ino)
@@ -2308,7 +2424,8 @@ pub fn fs_listdir_buf(path *raw u8, path_len int, dst *raw u8, max_len int) int 
             out_len = fs_listdir_emit_lit(dst, max_len, out_len, &d_dev)
             out_len = fs_listdir_emit_lit(dst, max_len, out_len, &d_proc)
             $i := 0
-            while i < XUFS_MAX_INODES {
+            max_ino := fs_max_inodes()
+            while i < max_ino {
                 ino := fs_inode_at(i)
                 if (*ino).used != u32(0) {
                     np := fs_inode_name_ptr(ino)
@@ -2336,7 +2453,8 @@ pub fn fs_listdir_buf(path *raw u8, path_len int, dst *raw u8, max_len int) int 
             matched_dir = true
         }
         $i := 0
-        while i < XUFS_MAX_INODES {
+        max_ino := fs_max_inodes()
+        while i < max_ino {
             ino := fs_inode_at(i)
             if (*ino).used != u32(0) {
                 np := fs_inode_name_ptr(ino)
@@ -2605,4 +2723,401 @@ pub fn fs_integrity_self_test() bool {
         hal.arch_serial_puts(" extents=OK dual_sb=OK pcache=OK rename=OK mkdir=OK\n")
     }
     << ok
+}
+
+pub fn fs_is_mounted() bool {
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        << (*st).mounted != u32(0)
+    }
+}
+
+pub fn fs_inode_meta(idx int, out_name *raw u8, max_name int, out_size *raw u32, out_flags *raw u32) int {
+    if idx < 0 || max_name <= 1 || (out_name as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() {
+            << 0
+        }
+        ino := fs_inode_at(idx)
+        if (*ino).used == u32(0) {
+            << 0
+        }
+        np := fs_inode_name_ptr(ino)
+        nlen := fs_inode_name_len(ino)
+        if nlen <= 0 || nlen >= max_name {
+            << 0
+        }
+        mem.memcpy(out_name, np, nlen)
+        *(((out_name as usize) + usize(nlen)) as *raw u8) = u8(0)
+        if (out_size as usize) != usize(0) { *out_size = (*ino).size }
+        if (out_flags as usize) != usize(0) { *out_flags = (*ino).flags }
+        << nlen
+    }
+}
+
+pub fn fs_probe_xufs_partition(ops xkernel.BlkDevOps, part_start_lba u64) bool {
+    if ops.sector_bytes != u32(512) || part_start_lba + u64(XUFS_DATA_START) > ops.total_sectors {
+        << false
+    }
+    $sbuf := [512]u8{}
+    unsafe {
+        sp := ($&sbuf[0]) as *raw u8
+        rf := ops.read_sectors
+        if rf(ops.dev_id, part_start_lba + u64(XUFS_SUPER_SECTOR_A), 1, sp) != 0 && fs_validate_super_buf(sp) {
+            << true
+        }
+        if rf(ops.dev_id, part_start_lba + u64(XUFS_SUPER_SECTOR_B), 1, sp) != 0 && fs_validate_super_buf(sp) {
+            << true
+        }
+    }
+    << false
+}
+
+// ===== Stateless Off-Mount XuFS Partition Formatter & Target Writer =====
+
+pub struct XuFsTargetWriter {
+    pub ops xkernel.BlkDevOps
+    pub part_start_lba u64
+    pub part_sectors u64
+    pub super XuFsSuper
+    pub bitmap_pa u64
+    pub inodes_pa u64
+    pub bitmap_pages int
+    pub inodes_pages int
+    pub max_inodes int
+    pub next_inode int
+}
+
+fn xw_bmap_set_range(w *raw XuFsTargetWriter, start_sec u32, cnt u32) {
+    unsafe {
+        bp := (*w).bitmap_pa as *raw u8
+        tot := (*w).super.total_sectors
+        $i := u32(0)
+        while i < cnt {
+            sec := start_sec + i
+            if sec < tot {
+                byte_idx := int(sec >> u32(3))
+                bit_mask := u8(u32(1) << (sec & u32(7)))
+                p := ((bp as usize) + usize(byte_idx)) as *raw u8
+                *p = *p | bit_mask
+            }
+            i += u32(1)
+        }
+    }
+}
+
+pub fn xufs_writer_abort(w *raw XuFsTargetWriter) {
+    if (w as usize) == usize(0) { << }
+    unsafe {
+        if (*w).bitmap_pa != u64(0) && (*w).bitmap_pages > 0 {
+            pmm.pmm_free_contiguous((*w).bitmap_pa, (*w).bitmap_pages)
+            (*w).bitmap_pa = u64(0)
+            (*w).bitmap_pages = 0
+        }
+        if (*w).inodes_pa != u64(0) && (*w).inodes_pages > 0 {
+            pmm.pmm_free_contiguous((*w).inodes_pa, (*w).inodes_pages)
+            (*w).inodes_pa = u64(0)
+            (*w).inodes_pages = 0
+        }
+    }
+}
+
+pub fn xufs_writer_begin(w *raw XuFsTargetWriter, ops xkernel.BlkDevOps, part_start_lba u64, part_sectors u64) bool {
+    if (w as usize) == usize(0) || ops.sector_bytes != u32(512) ||
+       part_sectors < u64(2048) || part_start_lba + part_sectors > ops.total_sectors {
+        << false
+    }
+    $eff_secs := part_sectors
+    if eff_secs > u64(XUFS_MAX_TOTAL_SECTORS) {
+        eff_secs = u64(XUFS_MAX_TOTAL_SECTORS)
+    }
+    bm_secs := u32((eff_secs + u64(4095)) / u64(4096))
+    if bm_secs == u32(0) || bm_secs > u32(XUFS_MAX_BITMAP_SECTORS) {
+        << false
+    }
+    $in_secs := u32(128)
+    if eff_secs > u64(1048576) {
+        in_secs = u32(512)
+    } else if eff_secs > u64(131072) {
+        in_secs = u32(256)
+    }
+    bm_start := u32(XUFS_BITMAP_START)
+    in_start := bm_start + bm_secs
+    d_start := in_start + in_secs
+    if u64(d_start) >= eff_secs {
+        << false
+    }
+    d_secs := u32(eff_secs) - d_start
+    max_ino := int(in_secs) * XUFS_INODES_PER_SECTOR
+    bm_bytes := int(bm_secs) * 512
+    in_bytes := int(in_secs) * 512
+    bm_pages := (bm_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+    in_pages := (in_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+    bm_pa := pmm.pmm_alloc_contiguous(bm_pages)
+    if bm_pa == u64(0) { << false }
+    in_pa := pmm.pmm_alloc_contiguous(in_pages)
+    if in_pa == u64(0) {
+        pmm.pmm_free_contiguous(bm_pa, bm_pages)
+        << false
+    }
+    unsafe {
+        mem.memset(usize(bm_pa) as *raw u8, u8(0), bm_pages * pmm.PAGE_SIZE)
+        mem.memset(usize(in_pa) as *raw u8, u8(0), in_pages * pmm.PAGE_SIZE)
+        mem.memset(w as *raw u8, u8(0), sizeof(XuFsTargetWriter))
+        (*w).ops = ops
+        (*w).part_start_lba = part_start_lba
+        (*w).part_sectors = eff_secs
+        (*w).bitmap_pa = bm_pa
+        (*w).inodes_pa = in_pa
+        (*w).bitmap_pages = bm_pages
+        (*w).inodes_pages = in_pages
+        (*w).max_inodes = max_ino
+        (*w).next_inode = 0
+        (*w).super = XuFsSuper{
+            magic: XUFS_MAGIC,
+            generation: u64(1),
+            version: u32(XUFS_VERSION),
+            total_sectors: u32(eff_secs),
+            bitmap_start: bm_start,
+            bitmap_sectors: bm_secs,
+            inode_start: in_start,
+            inode_sectors: in_secs,
+            data_start: d_start,
+            data_sectors: d_secs,
+            file_count: u32(0),
+            next_free_sector: d_start,
+            free_sectors: d_secs,
+            super_crc32c: u32(0)
+        }
+        xw_bmap_set_range(w, u32(0), d_start)
+    }
+    << true
+}
+
+pub fn xufs_writer_add_dir(w *raw XuFsTargetWriter, name *raw u8, name_len int) bool {
+    if (w as usize) == usize(0) || (name as usize) == usize(0) || name_len <= 0 || name_len > XUFS_MAX_NAME {
+        << false
+    }
+    unsafe {
+        if (*w).next_inode >= (*w).max_inodes || (*w).inodes_pa == u64(0) {
+            << false
+        }
+        idx := (*w).next_inode
+        ino := (usize((*w).inodes_pa) + usize(idx * sizeof(XuFsInode))) as *raw XuFsInode
+        mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
+        (*ino).used = u32(1)
+        (*ino).flags = XUFS_FLAG_DIR
+        mem.memcpy(fs_inode_name_ptr(ino), name, name_len)
+        (*w).next_inode += 1
+        (*w).super.file_count += u32(1)
+    }
+    << true
+}
+
+pub fn xufs_writer_add_file(w *raw XuFsTargetWriter, name *raw u8, name_len int, data *raw u8, size u32, flags u32) bool {
+    if (w as usize) == usize(0) || (name as usize) == usize(0) || name_len <= 0 || name_len > XUFS_MAX_NAME {
+        << false
+    }
+    if size > u32(0) && (data as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        if (*w).next_inode >= (*w).max_inodes || (*w).inodes_pa == u64(0) {
+            << false
+        }
+        $sec_cnt := u32(1)
+        if size > u32(0) {
+            sec_cnt = (size + u32(511)) / u32(512)
+        }
+        if (*w).super.free_sectors < sec_cnt ||
+           (*w).super.next_free_sector + sec_cnt > (*w).super.total_sectors {
+            << false
+        }
+        start_sec := (*w).super.next_free_sector
+        lba_base := (*w).part_start_lba + u64(start_sec)
+        wf := (*w).ops.write_sectors
+
+        full_secs := int(size / u32(512))
+        tail_bytes := int(size - u32(full_secs) * u32(512))
+        $done_secs := 0
+        while done_secs < full_secs {
+            $batch := full_secs - done_secs
+            if batch > 64 { batch = 64 }
+            p := ((data as usize) + usize(done_secs * 512)) as *raw u8
+            if wf((*w).ops.dev_id, lba_base + u64(done_secs), batch, p) == 0 {
+                << false
+            }
+            done_secs += batch
+        }
+        if tail_bytes > 0 || size == u32(0) {
+            $tbuf := [512]u8{}
+            tp := ($&tbuf[0]) as *raw u8
+            mem.memset(tp, u8(0), 512)
+            if tail_bytes > 0 {
+                mem.memcpy(tp, ((data as usize) + usize(full_secs * 512)) as *raw u8, tail_bytes)
+            }
+            if wf((*w).ops.dev_id, lba_base + u64(full_secs), 1, tp) == 0 {
+                << false
+            }
+        }
+
+        crc := fs_crc32c(data, usize(size))
+        idx := (*w).next_inode
+        ino := (usize((*w).inodes_pa) + usize(idx * sizeof(XuFsInode))) as *raw XuFsInode
+        mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
+        (*ino).used = u32(1)
+        (*ino).size = size
+        (*ino).start_sector = start_sec
+        (*ino).sector_count = sec_cnt
+        (*ino).flags = flags | XUFS_FLAG_FILE
+        (*ino).data_crc32c = crc
+        (*ino).extent_count = u32(1)
+        mem.memcpy(fs_inode_name_ptr(ino), name, name_len)
+        (*ino).extents[0].start_sector = start_sec
+        (*ino).extents[0].sector_count = sec_cnt
+
+        xw_bmap_set_range(w, start_sec, sec_cnt)
+        (*w).next_inode += 1
+        (*w).super.file_count += u32(1)
+        (*w).super.next_free_sector = start_sec + sec_cnt
+        (*w).super.free_sectors -= sec_cnt
+    }
+    << true
+}
+
+pub fn xufs_writer_finish(w *raw XuFsTargetWriter) bool {
+    if (w as usize) == usize(0) { << false }
+    unsafe {
+        if (*w).bitmap_pa == u64(0) || (*w).inodes_pa == u64(0) {
+            xufs_writer_abort(w)
+            << false
+        }
+        wf := (*w).ops.write_sectors
+        did := (*w).ops.dev_id
+        pbase := (*w).part_start_lba
+
+        // Sector 0 seed + zero sectors 1..2
+        $sbuf := [512]u8{}
+        sp := ($&sbuf[0]) as *raw u8
+        mem.memset(sp, u8(0), 512)
+        seed := "XU-HOST-SEED-SECTOR0"
+        _ := fs_copy_lit(sp, &seed)
+        if wf(did, pbase, 1, sp) == 0 {
+            xufs_writer_abort(w)
+            << false
+        }
+        mem.memset(sp, u8(0), 512)
+        _ := wf(did, pbase + u64(1), 1, sp)
+        _ := wf(did, pbase + u64(2), 1, sp)
+
+        // Flush bitmap sectors in <= 64 sector chunks
+        bm_start := u64((*w).super.bitmap_start)
+        bm_secs := int((*w).super.bitmap_sectors)
+        $bd := 0
+        while bd < bm_secs {
+            $batch := bm_secs - bd
+            if batch > 64 { batch = 64 }
+            p := (usize((*w).bitmap_pa) + usize(bd * 512)) as *raw u8
+            if wf(did, pbase + bm_start + u64(bd), batch, p) == 0 {
+                xufs_writer_abort(w)
+                << false
+            }
+            bd += batch
+        }
+
+        // Flush inode sectors in <= 64 sector chunks
+        in_start := u64((*w).super.inode_start)
+        in_secs := int((*w).super.inode_sectors)
+        $idn := 0
+        while idn < in_secs {
+            $batch := in_secs - idn
+            if batch > 64 { batch = 64 }
+            p := (usize((*w).inodes_pa) + usize(idn * 512)) as *raw u8
+            if wf(did, pbase + in_start + u64(idn), batch, p) == 0 {
+                xufs_writer_abort(w)
+                << false
+            }
+            idn += batch
+        }
+
+        // Write Ping-Pong Superblock A (gen=1) and B (gen=2)
+        (*w).super.generation = u64(1)
+        (*w).super.super_crc32c = fs_crc32c((&(*w).super) as *raw u8, usize(60))
+        mem.memset(sp, u8(0), 512)
+        mem.memcpy(sp, (&(*w).super) as *raw u8, sizeof(XuFsSuper))
+        if wf(did, pbase + u64(XUFS_SUPER_SECTOR_A), 1, sp) == 0 {
+            xufs_writer_abort(w)
+            << false
+        }
+
+        (*w).super.generation = u64(2)
+        (*w).super.super_crc32c = fs_crc32c((&(*w).super) as *raw u8, usize(60))
+        mem.memset(sp, u8(0), 512)
+        mem.memcpy(sp, (&(*w).super) as *raw u8, sizeof(XuFsSuper))
+        if wf(did, pbase + u64(XUFS_SUPER_SECTOR_B), 1, sp) == 0 {
+            xufs_writer_abort(w)
+            << false
+        }
+
+        ops_snap := (*w).ops
+        xufs_writer_abort(w)
+        << fs_probe_xufs_partition(ops_snap, pbase)
+    }
+}
+
+pub fn xufs_writer_empty(ops xkernel.BlkDevOps) XuFsTargetWriter {
+    << XuFsTargetWriter{
+        ops: ops,
+        part_start_lba: u64(0),
+        part_sectors: u64(0),
+        super: XuFsSuper{
+            magic: u64(0), generation: u64(0), version: u32(0), total_sectors: u32(0),
+            bitmap_start: u32(0), bitmap_sectors: u32(0), inode_start: u32(0), inode_sectors: u32(0),
+            data_start: u32(0), data_sectors: u32(0), file_count: u32(0), next_free_sector: u32(0),
+            free_sectors: u32(0), super_crc32c: u32(0)
+        },
+        bitmap_pa: u64(0),
+        inodes_pa: u64(0),
+        bitmap_pages: 0,
+        inodes_pages: 0,
+        max_inodes: 0,
+        next_inode: 0
+    }
+}
+
+pub fn fs_format_xufs_partition(ops xkernel.BlkDevOps, part_start_lba u64, part_sectors u64, create_base_dirs bool) bool {
+    $w := xufs_writer_empty(ops)
+    unsafe {
+        wp := ($&w) as *raw XuFsTargetWriter
+        if !xufs_writer_begin(wp, ops, part_start_lba, part_sectors) {
+            << false
+        }
+        if create_base_dirs {
+            d_tmp := "/tmp"
+            $tb := [8]u8{}
+            for i in 0:d_tmp.len { tb[i] = u8(d_tmp[i] & 255) }
+            if !xufs_writer_add_dir(wp, ($&tb[0]) as *raw u8, d_tmp.len) {
+                xufs_writer_abort(wp)
+                << false
+            }
+            p_motd := "/etc/motd"
+            c_motd := "Welcome to Xu OS (XuFS v3)!\n"
+            $mb := [16]u8{}
+            $cb := [40]u8{}
+            for i in 0:p_motd.len { mb[i] = u8(p_motd[i] & 255) }
+            for i in 0:c_motd.len { cb[i] = u8(c_motd[i] & 255) }
+            if !xufs_writer_add_file(wp, ($&mb[0]) as *raw u8, p_motd.len, ($&cb[0]) as *raw u8, u32(c_motd.len), XUFS_FLAG_FILE) {
+                xufs_writer_abort(wp)
+                << false
+            }
+        }
+        << xufs_writer_finish(wp)
+    }
 }

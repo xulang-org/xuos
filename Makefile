@@ -40,7 +40,7 @@ KERNEL_DRV_AUDIO   := drivers/audio/audio.xu
 KERNEL_DRV_ENTROPY := drivers/entropy/rng.xu
 KERNEL_DRV_FS      := drivers/fs/v9p.xu
 KERNEL_DRV_SRCS    := $(KERNEL_DRV_BUS) $(KERNEL_DRV_BOARD) $(KERNEL_DRV_STORAGE) $(KERNEL_DRV_DISPLAY) $(KERNEL_DRV_INPUT) $(KERNEL_DRV_AUDIO) $(KERNEL_DRV_ENTROPY) $(KERNEL_DRV_FS)
-KERNEL_FS_SRCS     := fs/xufs.xu
+KERNEL_FS_SRCS     := fs/xufs.xu fs/installer.xu
 KERNEL_NET_SRCS    := net/dhcp_dns.xu net/http_client.xu net/socket.xu
 KERNEL_XUCORE_SRCS := xucore/xucore_vfs.xu xucore/xucore_sys.xu
 KERNEL_PROC_SRCS   := proc/core_user.xu proc/sched.xu proc/ipc.xu proc/exec_vfs.xu proc/personality.xu proc/proc_ctx.xu proc/user_vfs_mm.xu proc/user_syscall.xu proc/user_loader.xu proc/user_xapp.xu
@@ -108,9 +108,10 @@ PROMPT_SRCS := apps/prompt/main.xu apps/prompt/i18n.xu apps/prompt/xu.xun $(SYS_
 FOLIO_SRCS := apps/folio/main.xu apps/folio/i18n.xu apps/folio/xu.xun $(SYS_PKG_SRCS)
 ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
 HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS)
+INSTALLER_SRCS := apps/installer/main.xu apps/installer/xu.xun $(SYS_PKG_SRCS)
 CPU_FLAGS := max
 
-.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf iso iso-arm64 verify-initrd
+.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf iso iso-arm64 verify-initrd verify-installer
 
 all: build/os.elf build/disk.img build/nvme.img build/sata.img build/libxudf.a
 
@@ -263,6 +264,9 @@ build/xuatelier.xex: $(ATELIER_SRCS) | build
 build/xuhallmark.xex: $(HALLMARK_SRCS) | build
 	$(XU) build --target=xuos-x64 apps/hallmark -o build/xuhallmark.xex
 
+build/xuinstaller.xex: $(INSTALLER_SRCS) | build
+	$(XU) build --target=xuos-x64 apps/installer -o build/xuinstaller.xex
+
 build/xudisplayd.xex: $(DISPLAYD_SRCS) | build
 	$(XU) build --target=xuos-x64 services/displayd -o build/xudisplayd.xex
 
@@ -314,7 +318,7 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/virtio_drvhost.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xudesktop.xex build/xudisplayd.xex build/xuherald.xex build/xulifecycled.xex build/xupowerd.xex build/xuportald.xex build/xuxunpd.xex build/xupkgd.xex build/xunetd.xex build/xuaudiod.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/virtio_drvhost.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xuinstaller.xex build/xudesktop.xex build/xudisplayd.xex build/xuherald.xex build/xulifecycled.xex build/xupowerd.xex build/xuportald.xex build/xuxunpd.xex build/xupkgd.xex build/xunetd.xex build/xuaudiod.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -343,6 +347,8 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/apps/XuAtelier.xapp/bin/main-x64.xex=build/xuatelier.xex \
 		/apps/XuHallmark.xapp/manifest.xun=apps/hallmark/manifest.xun \
 		/apps/XuHallmark.xapp/bin/main-x64.xex=build/xuhallmark.xex \
+		/apps/XuInstaller.xapp/manifest.xun=apps/installer/manifest.xun \
+		/apps/XuInstaller.xapp/bin/main-x64.xex=build/xuinstaller.xex \
 		/apps/XuDesktop.xapp/manifest.xun=apps/desktop/manifest.xun \
 		/apps/XuDesktop.xapp/bin/main-x64.xex=build/xudesktop.xex \
 		/apps/XuDisplayD.xapp/manifest.xun=services/displayd/manifest.xun \
@@ -407,6 +413,7 @@ endif
 	$(XU) check --target=xuos-x64 apps/folio
 	$(XU) check --target=xuos-x64 apps/atelier
 	$(XU) check --target=xuos-x64 apps/hallmark
+	$(XU) check --target=xuos-x64 apps/installer
 	$(XU) check --lib compositor/protocol.xu compositor/layout.xu compositor/displayd_host.xu
 	$(XU) check --lib --target=xuos-x64 compositor/protocol.xu compositor/layout.xu compositor/displayd_xuos.xu
 	$(XU) check --target=xuos-x64 services/displayd
@@ -450,8 +457,48 @@ verify-release: build/os_release.elf build/disk.img build/nvme.img build/sata.im
 verify-initrd: build/os.elf build/os_release.elf build/disk.img
 	$(PYTHON) scripts/verify_iso.py --mode initrd
 
-iso: build/os.elf build/os_release.elf build/disk.img
+EFI_X64_CFLAGS := -ffreestanding -fno-stack-protector -fPIE -mno-red-zone -mno-sse -mno-mmx -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra -Werror
+
+build/crt0_efi_x64.o: arch/x86_64/efi/crt0_efi.S | build
+	$(CROSS_CC) $(EFI_X64_CFLAGS) -c $< -o $@
+
+build/bootx64.o: arch/x86_64/efi/bootx64.c | build
+	$(CROSS_CC) $(EFI_X64_CFLAGS) -c $< -o $@
+
+build/bootx64.so: arch/x86_64/efi/efi.lds build/crt0_efi_x64.o build/bootx64.o | build
+	$(CROSS_LD) -T arch/x86_64/efi/efi.lds -shared -Bsymbolic --no-undefined -nostdlib -znocombreloc build/crt0_efi_x64.o build/bootx64.o -o $@
+
+build/BOOTX64.EFI: build/bootx64.so | build
+	$(CROSS_OBJCOPY) -O binary $< $@
+
+BIOS_X86_CFLAGS := -m32 -ffreestanding -nostdinc -fno-pie -fno-stack-protector -mno-sse -mno-mmx -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra -Werror
+
+build/bios_mbr.o: arch/x86_64/bios/mbr.S | build
+	$(CROSS_AS) --32 $< -o $@
+
+build/BIOS_MBR.BIN: build/bios_mbr.o | build
+	$(CROSS_LD) -m elf_i386 -Ttext 0x7C00 --oformat binary $< -o $@
+	@$(PYTHON) -c 'import os,sys; sz=os.path.getsize("$@"); assert 0 < sz <= 440, f"BIOS_MBR.BIN size {sz} exceeds 440 bytes"'
+
+build/bios_stage2_entry.o: arch/x86_64/bios/stage2_entry.S | build
+	$(CROSS_AS) --32 $< -o $@
+
+build/bios_stage2.o: arch/x86_64/bios/stage2.c | build
+	$(CROSS_CC) $(BIOS_X86_CFLAGS) -c $< -o $@
+
+build/bios_stage2.elf: arch/x86_64/bios/stage2.lds build/bios_stage2_entry.o build/bios_stage2.o | build
+	$(CROSS_LD) -m elf_i386 -T arch/x86_64/bios/stage2.lds -nostdlib build/bios_stage2_entry.o build/bios_stage2.o -o $@
+
+build/BIOS_ST2.BIN: build/bios_stage2.elf | build
+	$(CROSS_OBJCOPY) -O binary $< $@
+	@$(PYTHON) -c 'import os,sys; sz=os.path.getsize("$@"); assert 0 < sz <= 24576, f"BIOS_ST2.BIN size {sz} exceeds 24576 bytes"'
+
+iso: build/os.elf build/os_release.elf build/BOOTX64.EFI build/BIOS_MBR.BIN build/BIOS_ST2.BIN build/disk.img
 	$(PYTHON) scripts/package_images.py --arch x86_64-iso --version "v$$(python3 -c 'import re; print(re.search(r"^version:\s*!ver\s+(\S+)", open("xu.xun", encoding="utf-8").read(), re.M).group(1))')" --out-dir dist
+
+verify-installer: iso iso-arm64
+	$(PYTHON) scripts/verify_installer.py --arch x86_64 --iso "dist/xuos-v$$(python3 -c 'import re; print(re.search(r"^version:\s*!ver\s+(\S+)", open("xu.xun", encoding="utf-8").read(), re.M).group(1))')-x86_64.iso"
+	$(PYTHON) scripts/verify_installer.py --arch arm64 --iso "dist/xuos-v$$(python3 -c 'import re; print(re.search(r"^version:\s*!ver\s+(\S+)", open("xu.xun", encoding="utf-8").read(), re.M).group(1))')-arm64.iso"
 
 clean:
 	rm -rf build
@@ -681,6 +728,9 @@ build/arm64/xuatelier_arm64.xex: $(ATELIER_SRCS) $(wildcard $(XU)) | build/arm64
 build/arm64/xuhallmark_arm64.xex: $(HALLMARK_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 apps/hallmark -o $@
 
+build/arm64/xuinstaller_arm64.xex: $(INSTALLER_SRCS) $(wildcard $(XU)) | build/arm64
+	$(XU) build --target=xuos-arm64 apps/installer -o $@
+
 build/arm64/xudisplayd_arm64.xex: $(DISPLAYD_SRCS) $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=xuos-arm64 services/displayd -o $@
 
@@ -725,9 +775,9 @@ build/arm64/windows_arm64_app.exe: userprog/guest_cli.xu $(wildcard $(XU)) | bui
 
 ARM64_GUEST_BINS := build/arm64/linux_arm64_app build/arm64/macos_arm64_app build/arm64/windows_arm64_app.exe
 
-ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex build/arm64/xudisplayd_arm64.xex build/arm64/xuherald_arm64.xex build/arm64/xulifecycled_arm64.xex build/arm64/xupowerd_arm64.xex build/arm64/xuportald_arm64.xex build/arm64/xuxunpd_arm64.xex build/arm64/xupkgd_arm64.xex build/arm64/xunetd_arm64.xex build/arm64/xuaudiod_arm64.xex build/arm64/xumobile_arm64.xex build/arm64/xuembedded_arm64.xex
+ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex build/arm64/xuinstaller_arm64.xex build/arm64/xudisplayd_arm64.xex build/arm64/xuherald_arm64.xex build/arm64/xulifecycled_arm64.xex build/arm64/xupowerd_arm64.xex build/arm64/xuportald_arm64.xex build/arm64/xuxunpd_arm64.xex build/arm64/xupkgd_arm64.xex build/arm64/xunetd_arm64.xex build/arm64/xuaudiod_arm64.xex build/arm64/xumobile_arm64.xex build/arm64/xuembedded_arm64.xex
 
-build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_drvhost_arm64.elf apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_drvhost_arm64.elf apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
 	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
 		/bin/virtio_drvhost_arm64.elf=build/arm64/virtio_drvhost_arm64.elf \
 		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
@@ -751,6 +801,8 @@ build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_d
 		/apps/XuAtelier.xapp/bin/main-arm64.xex=build/arm64/xuatelier_arm64.xex \
 		/apps/XuHallmark.xapp/manifest.xun=apps/hallmark/manifest.xun \
 		/apps/XuHallmark.xapp/bin/main-arm64.xex=build/arm64/xuhallmark_arm64.xex \
+		/apps/XuInstaller.xapp/manifest.xun=apps/installer/manifest.xun \
+		/apps/XuInstaller.xapp/bin/main-arm64.xex=build/arm64/xuinstaller_arm64.xex \
 		/apps/XuDesktop.xapp/manifest.xun=apps/desktop/manifest.xun \
 		/apps/XuDesktop.xapp/bin/main-arm64.xex=build/arm64/xudesktop_arm64.xex \
 		/apps/XuDisplayD.xapp/manifest.xun=services/displayd/manifest.xun \
@@ -787,7 +839,7 @@ ARM64_COMMON_SHARED_SRCS := $(KERNEL_SHARED_HAL_SRCS) $(KERNEL_DRV_NET) $(KERNEL
 ARM64_RELEASE_DEPS := $(KERNEL_KCONFIG_SRCS) $(ARM64_COMMON_SHARED_SRCS) $(KERNEL_CORE_PKG_SRCS)
 ARM64_SHARED_DEPS := $(ARM64_RELEASE_DEPS) $(SURFACE_PKG_SRCS)
 ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu
-ARM64_PKG_CORE_SRCS := arch/arm64/hal/uart_mmu.xu arch/arm64/hal/smp_arm64.xu arch/arm64/drivers/virtio_arm64.xu arch/arm64/proc/proc_arm64.xu arch/arm64/proc/sched_arm64.xu arch/arm64/proc/drvhost_arm64.xu arch/arm64/proc/vfs_arm64.xu arch/arm64/proc/guest_arm64.xu arch/arm64/shell/shell_arm64.xu
+ARM64_PKG_CORE_SRCS := arch/arm64/hal/uart_mmu.xu arch/arm64/hal/smp_arm64.xu arch/arm64/drivers/virtio_arm64.xu arch/arm64/drivers/pcie_blk_arm64.xu arch/arm64/proc/proc_arm64.xu arch/arm64/proc/sched_arm64.xu arch/arm64/proc/drvhost_arm64.xu arch/arm64/proc/vfs_arm64.xu arch/arm64/proc/guest_arm64.xu arch/arm64/shell/shell_arm64.xu
 ARM64_PKG_MOBILE_CORE_SRCS := $(filter-out arch/arm64/proc/guest_arm64.xu,$(ARM64_PKG_CORE_SRCS)) arch/arm64/proc/guest_stub_arm64.xu
 ARM64_PKG_DIAG_SRCS := arch/arm64/shell/diag_arm64.xu arch/arm64/shell/xex_arm64.xu
 ARM64_PKG_STUB_SRCS := arch/arm64/shell/diag_stub_arm64.xu
@@ -812,7 +864,7 @@ build/arm64/arm64_mobile_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_PKG_MOBIL
 build/arm64/arm64_mobile_release.img: build/arm64/arm64_mobile_release.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64_mobile_release.elf $@
 
-EFI_A64_CFLAGS := -ffreestanding -fno-stack-protector -fPIE -mno-outline-atomics -mgeneral-regs-only -O2 -Wall -Wextra -Werror
+EFI_A64_CFLAGS := -ffreestanding -fno-stack-protector -fPIE -mno-outline-atomics -mgeneral-regs-only -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra -Werror
 
 build/arm64/crt0_efi.o: arch/arm64/efi/crt0_efi.S | build/arm64
 	$(AARCH64_CC) $(EFI_A64_CFLAGS) -c $< -o $@
@@ -847,6 +899,7 @@ endif
 	$(XU) check --target=xuos-arm64 apps/folio
 	$(XU) check --target=xuos-arm64 apps/atelier
 	$(XU) check --target=xuos-arm64 apps/hallmark
+	$(XU) check --target=xuos-arm64 apps/installer
 	$(XU) check --lib --target=xuos-arm64 compositor/protocol.xu compositor/layout.xu compositor/displayd_xuos.xu
 	$(XU) check --target=xuos-arm64 services/displayd
 	$(XU) check --lib --target=xuos-arm64 sysd/protocol.xu sysd/policy.xu sysd/runtime_xuos.xu

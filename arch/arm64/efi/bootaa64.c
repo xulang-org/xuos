@@ -254,15 +254,25 @@ extern void a64_efi_handoff(
     uint64_t bootinfo_src
 );
 
-static void mem_zero(void *dst, size_t n) {
+__attribute__((used)) void *memset(void *dst, int c, size_t n) {
     uint8_t *p = (uint8_t *)dst;
-    for (size_t i = 0; i < n; i++) p[i] = 0;
+    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)c;
+    return dst;
 }
 
-static void mem_copy(void *dst, const void *src, size_t n) {
+__attribute__((used)) void *memcpy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     for (size_t i = 0; i < n; i++) d[i] = s[i];
+    return dst;
+}
+
+static void mem_zero(void *dst, size_t n) {
+    memset(dst, 0, n);
+}
+
+static void mem_copy(void *dst, const void *src, size_t n) {
+    memcpy(dst, src, n);
 }
 
 static int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
@@ -421,6 +431,78 @@ static uint64_t alloc_ramdisk_region(EFI_BOOT_SERVICES *bs, UINTN pages) {
     return 0;
 }
 
+static int file_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
+    EFI_FILE_PROTOCOL *fh = NULL;
+    if (EFI_ERROR(root->Open(root, &fh, path, EFI_FILE_MODE_READ, 0)) || !fh) {
+        return 0;
+    }
+    fh->Close(fh);
+    return 1;
+}
+
+static int str_starts(const char *s, const char *pfx) {
+    for (int i = 0; pfx[i]; i++) {
+        if (s[i] != pfx[i]) return 0;
+    }
+    return 1;
+}
+
+static int str_eq(const char *a, const char *b) {
+    int i = 0;
+    while (a[i] && b[i]) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return a[i] == 0 && b[i] == 0;
+}
+
+static void ascii_to_char16_path(const char *src, CHAR16 *dst, int max_chars) {
+    int i = 0;
+    for (; src[i] && i + 1 < max_chars; i++) {
+        char c = src[i];
+        dst[i] = (c == '/') ? u'\\' : (CHAR16)(uint8_t)c;
+    }
+    dst[i] = 0;
+}
+
+static int parse_boot_cfg(
+    EFI_BOOT_SERVICES *bs,
+    EFI_FILE_PROTOCOL *root,
+    int *out_installed,
+    CHAR16 *out_kernel,
+    int max_kernel,
+    char *out_bootargs,
+    int max_args
+) {
+    uint64_t cfg_pa = 0, cfg_sz = 0;
+    if (EFI_ERROR(load_file_high(bs, root, u"\\boot\\BOOT.CFG", 0, 0, &cfg_pa, &cfg_sz)) || cfg_sz == 0) {
+        return 0;
+    }
+    const char *p = (const char *)(uintptr_t)cfg_pa;
+    UINTN pos = 0;
+    while (pos < (UINTN)cfg_sz) {
+        char line[160];
+        int l = 0;
+        while (pos < (UINTN)cfg_sz && p[pos] != '\n' && p[pos] != '\r') {
+            if (l + 1 < (int)sizeof(line)) line[l++] = p[pos];
+            pos++;
+        }
+        while (pos < (UINTN)cfg_sz && (p[pos] == '\n' || p[pos] == '\r')) pos++;
+        line[l] = 0;
+        if (str_starts(line, "mode=") && str_eq(line + 5, "installed")) {
+            *out_installed = 1;
+        } else if (str_starts(line, "kernel=") && line[7]) {
+            ascii_to_char16_path(line + 7, out_kernel, max_kernel);
+        } else if (str_starts(line, "bootargs=")) {
+            int i = 0;
+            for (; line[9 + i] && i + 1 < max_args; i++) out_bootargs[i] = line[9 + i];
+            out_bootargs[i] = 0;
+        }
+    }
+    bs->FreePages(cfg_pa, (UINTN)((cfg_sz + 4095ULL) / 4096ULL));
+    return 1;
+}
+
 typedef struct {
     const char *label;
     const CHAR16 *kernel_path;
@@ -430,55 +512,6 @@ typedef struct {
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
     EFI_BOOT_SERVICES *bs = SystemTable->BootServices;
     bs->SetWatchdogTimer(0, 0, 0, NULL);
-
-    static const BootEntry entries[4] = {
-        {"1. XUOS Desktop (Graphical 1280x800)", u"\\boot\\ARM64.IMG", "ui"},
-        {"2. XUOS Serial Console (Shell)", u"\\boot\\ARM64.IMG", "shell"},
-        {"3. XUOS Release Console (Production)", u"\\boot\\RELEASE.IMG", "shell"},
-        {"4. XUOS Mobile Shell (Production)", u"\\boot\\MOBILE.IMG", "ui"},
-    };
-
-    con_puts(SystemTable, "\n====================================================\n");
-    con_puts(SystemTable, "  XUOS AArch64 UEFI Bootloader (BOOTAA64.EFI)\n");
-    con_puts(SystemTable, "====================================================\n");
-    for (int i = 0; i < 4; i++) {
-        con_puts(SystemTable, "  ");
-        con_puts(SystemTable, entries[i].label);
-        con_puts(SystemTable, "\n");
-    }
-    con_puts(SystemTable, "\nPress 1-4 (or Enter for default [1] in 5s): ");
-
-    int choice = 0;
-    if (SystemTable->ConIn) {
-        EFI_INPUT_KEY dummy;
-        while (!EFI_ERROR(SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &dummy))) {}
-        for (int tick = 0; tick < 50; tick++) {
-            EFI_INPUT_KEY key;
-            if (!EFI_ERROR(SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &key))) {
-                if (key.UnicodeChar >= u'1' && key.UnicodeChar <= u'4') {
-                    choice = (int)(key.UnicodeChar - u'1');
-                    char chs[3] = {(char)key.UnicodeChar, '\n', 0};
-                    con_puts(SystemTable, chs);
-                    break;
-                }
-                if (key.UnicodeChar == u'\r' || key.UnicodeChar == u'\n') {
-                    con_puts(SystemTable, "1\n");
-                    choice = 0;
-                    break;
-                }
-                if (key.ScanCode == 0x02 && choice < 3) {
-                    choice++;
-                } else if (key.ScanCode == 0x01 && choice > 0) {
-                    choice--;
-                }
-            }
-            bs->Stall(100000);
-        }
-    }
-
-    con_puts(SystemTable, "\n[UEFI] Selected: ");
-    con_puts(SystemTable, entries[choice].label);
-    con_puts(SystemTable, "\n");
 
     EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
     EFI_STATUS st = bs->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (void **)&loaded);
@@ -499,6 +532,75 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         return st;
     }
 
+    int cfg_installed = 0;
+    CHAR16 cfg_kernel[64] = u"\\boot\\ARM64.IMG";
+    char cfg_bootargs[128] = "ui root=gpt";
+    parse_boot_cfg(bs, root, &cfg_installed, cfg_kernel, 64, cfg_bootargs, 128);
+    int has_ramdisk_file = file_exists(root, u"\\boot\\DISK.XUS");
+    int installed_mode = cfg_installed || !has_ramdisk_file;
+
+    static BootEntry live_entries[4] = {
+        {"1. XUOS Desktop (Graphical 1280x800)", u"\\boot\\ARM64.IMG", "ui"},
+        {"2. XUOS Serial Console (Shell)", u"\\boot\\ARM64.IMG", "shell"},
+        {"3. XUOS Release Console (Production)", u"\\boot\\RELEASE.IMG", "shell"},
+        {"4. XUOS Mobile Shell (Production)", u"\\boot\\MOBILE.IMG", "ui"},
+    };
+    static BootEntry inst_entries[2] = {
+        {"1. XUOS Installed (Persistent GPT XuFS)", u"\\boot\\ARM64.IMG", "ui root=gpt"},
+        {"2. XUOS Installed Console (Shell)", u"\\boot\\ARM64.IMG", "shell root=gpt"},
+    };
+    inst_entries[0].kernel_path = cfg_kernel;
+    inst_entries[0].bootargs = cfg_bootargs;
+    inst_entries[1].kernel_path = cfg_kernel;
+
+    BootEntry *entries = installed_mode ? inst_entries : live_entries;
+    int entry_count = installed_mode ? 2 : 4;
+    int timeout_ticks = installed_mode ? 20 : 50;
+
+    con_puts(SystemTable, "\n====================================================\n");
+    con_puts(SystemTable, "  XUOS AArch64 UEFI Bootloader (BOOTAA64.EFI)\n");
+    con_puts(SystemTable, "====================================================\n");
+    for (int i = 0; i < entry_count; i++) {
+        con_puts(SystemTable, "  ");
+        con_puts(SystemTable, entries[i].label);
+        con_puts(SystemTable, "\n");
+    }
+    con_puts(SystemTable, installed_mode
+        ? "\nPress 1-2 (or Enter for default [1] in 2s): "
+        : "\nPress 1-4 (or Enter for default [1] in 5s): ");
+
+    int choice = 0;
+    if (SystemTable->ConIn) {
+        EFI_INPUT_KEY dummy;
+        while (!EFI_ERROR(SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &dummy))) {}
+        for (int tick = 0; tick < timeout_ticks; tick++) {
+            EFI_INPUT_KEY key;
+            if (!EFI_ERROR(SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &key))) {
+                if (key.UnicodeChar >= u'1' && key.UnicodeChar < (CHAR16)(u'1' + entry_count)) {
+                    choice = (int)(key.UnicodeChar - u'1');
+                    char chs[3] = {(char)key.UnicodeChar, '\n', 0};
+                    con_puts(SystemTable, chs);
+                    break;
+                }
+                if (key.UnicodeChar == u'\r' || key.UnicodeChar == u'\n') {
+                    con_puts(SystemTable, "1\n");
+                    choice = 0;
+                    break;
+                }
+                if (key.ScanCode == 0x02 && choice + 1 < entry_count) {
+                    choice++;
+                } else if (key.ScanCode == 0x01 && choice > 0) {
+                    choice--;
+                }
+            }
+            bs->Stall(100000);
+        }
+    }
+
+    con_puts(SystemTable, "\n[UEFI] Selected: ");
+    con_puts(SystemTable, entries[choice].label);
+    con_puts(SystemTable, "\n");
+
     /* Load chosen kernel Image (0x40080000 preferred, or above 0x40800000 for trampoline copy). */
     uint64_t kern_pa = 0, kern_sz = 0;
     st = load_file_high(bs, root, entries[choice].kernel_path, 0x40800000ULL, 0x40080000ULL, &kern_pa, &kern_sz);
@@ -515,11 +617,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_put_dec(SystemTable, kern_sz);
     con_puts(SystemTable, " B\n");
 
-    /* Load & expand sparse XuFS RAM-disk (/boot/DISK.XUS) if present. */
+    /* Load & expand sparse XuFS RAM-disk (/boot/DISK.XUS) when booting Live/Installer ISO. */
     uint64_t ramdisk_pa = 0, ramdisk_sz = 0;
-    uint64_t sparse_pa = 0, sparse_sz = 0;
-    if (!EFI_ERROR(load_file_high(bs, root, u"\\boot\\DISK.XUS", 0x40800000ULL, 0, &sparse_pa, &sparse_sz)) &&
-        sparse_sz >= sizeof(XuSparseHdr)) {
+    if (!installed_mode && has_ramdisk_file) {
+        uint64_t sparse_pa = 0, sparse_sz = 0;
+        if (!EFI_ERROR(load_file_high(bs, root, u"\\boot\\DISK.XUS", 0x40800000ULL, 0, &sparse_pa, &sparse_sz)) &&
+            sparse_sz >= sizeof(XuSparseHdr)) {
         const XuSparseHdr *hdr = (const XuSparseHdr *)(uintptr_t)sparse_pa;
         if (hdr->magic[0] == 'X' && hdr->magic[1] == 'U' && hdr->magic[2] == 'S' && hdr->magic[3] == 'P' &&
             hdr->magic[4] == 'A' && hdr->magic[5] == 'R' && hdr->magic[6] == 'S' && hdr->magic[7] == 'E' &&
@@ -549,7 +652,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 con_puts(SystemTable, " non-zero blocks)\n");
             }
         }
-        bs->FreePages(sparse_pa, (UINTN)((sparse_sz + 4095ULL) / 4096ULL));
+            bs->FreePages(sparse_pa, (UINTN)((sparse_sz + 4095ULL) / 4096ULL));
+        }
     }
     root->Close(root);
 

@@ -20,6 +20,12 @@ multiboot_header:
     .long 800                      /* height */
     .long 32                       /* depth */
 
+.align 8
+.globl xuos_efi64_hdr
+xuos_efi64_hdr:
+    .ascii "XU64EFI\0"
+    .quad _boot64_efi
+
 .section .text.boot, "ax"
 .code32
 .globl _boot32
@@ -91,6 +97,55 @@ _boot32:
     ljmp $0x08, $_boot64
 
 .code64
+.globl _boot64_efi
+_boot64_efi:
+    cli
+    cld
+    movl %edi, saved_mb_magic(%rip)
+    movl %esi, saved_mb_info(%rip)
+
+    leaq boot_pml4(%rip), %rdi
+    xorl %eax, %eax
+    movl $6144, %ecx
+    rep stosl
+
+    leaq boot_pdpt(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pml4(%rip)
+
+    leaq boot_pd0(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pdpt(%rip)
+    leaq boot_pd1(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pdpt+8(%rip)
+    leaq boot_pd2(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pdpt+16(%rip)
+    leaq boot_pd3(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pdpt+24(%rip)
+
+    xorl %ecx, %ecx
+    movl $0x83, %eax
+    leaq boot_pd0(%rip), %rdi
+.Lmap_pd_efi:
+    movq %rax, (%rdi,%rcx,8)
+    addq $0x200000, %rax
+    incl %ecx
+    cmpl $2048, %ecx
+    jl .Lmap_pd_efi
+
+    leaq boot_pml4(%rip), %rax
+    movq %rax, %cr3
+
+    lgdt gdt64_ptr(%rip)
+    leaq _boot_stack_top(%rip), %rsp
+    pushq $0x08
+    leaq _boot64(%rip), %rax
+    pushq %rax
+    lretq
+
 _boot64:
     mov $0x10, %ax
     mov %ax, %ds
@@ -130,6 +185,7 @@ _boot64:
     /* Extract mem_upper_kb from Multiboot1 info if valid. */
     mov $130048, %rcx              /* fallback: 127 MiB upper (128 MiB total) */
     movq $0, os_boot_auto_ui(%rip)
+    movq $0, os_boot_root_gpt(%rip)
     movq $0, os_boot_mmap_addr(%rip)
     movq $0, os_boot_mmap_len(%rip)
     movq $0, os_boot_mod_start(%rip)
@@ -160,7 +216,7 @@ _boot64:
 .Lcmd_scan:
     mov (%rsi), %ah
     test %ah, %ah
-    jz .Lmb_chk_mmap
+    jz .Lmb_chk_root_gpt
     cmp $0x20, %al
     jne .Lcmd_next
     cmp $0x75, %ah                 /* 'u' */
@@ -174,11 +230,50 @@ _boot64:
     jne .Lcmd_next
 .Lcmd_found_ui:
     movq $1, os_boot_auto_ui(%rip)
-    jmp .Lmb_chk_mmap
+    jmp .Lmb_chk_root_gpt
 .Lcmd_next:
     mov %ah, %al
     inc %rsi
     jmp .Lcmd_scan
+.Lmb_chk_root_gpt:
+    mov 16(%rdi), %esi
+    test %rsi, %rsi
+    jz .Lmb_chk_mmap
+    mov $0x20, %al
+.Lgpt_scan:
+    mov (%rsi), %ah
+    test %ah, %ah
+    jz .Lmb_chk_mmap
+    cmp $0x20, %al
+    jne .Lgpt_next
+    cmpb $0x72, (%rsi)             /* 'r' */
+    jne .Lgpt_next
+    cmpb $0x6F, 1(%rsi)            /* 'o' */
+    jne .Lgpt_next
+    cmpb $0x6F, 2(%rsi)            /* 'o' */
+    jne .Lgpt_next
+    cmpb $0x74, 3(%rsi)            /* 't' */
+    jne .Lgpt_next
+    cmpb $0x3D, 4(%rsi)            /* '=' */
+    jne .Lgpt_next
+    cmpb $0x67, 5(%rsi)            /* 'g' */
+    jne .Lgpt_next
+    cmpb $0x70, 6(%rsi)            /* 'p' */
+    jne .Lgpt_next
+    cmpb $0x74, 7(%rsi)            /* 't' */
+    jne .Lgpt_next
+    movb 8(%rsi), %dl
+    test %dl, %dl
+    jz .Lgpt_found
+    cmp $0x20, %dl
+    jne .Lgpt_next
+.Lgpt_found:
+    movq $1, os_boot_root_gpt(%rip)
+    jmp .Lmb_chk_mmap
+.Lgpt_next:
+    mov %ah, %al
+    inc %rsi
+    jmp .Lgpt_scan
 .Lmb_chk_mmap:
     testl $0x40, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MEM_MAP */
     jz .Lmb_chk_mods
@@ -1097,6 +1192,9 @@ os_boot_info:
     .skip 64
 .globl os_boot_auto_ui
 os_boot_auto_ui:
+    .skip 8
+.globl os_boot_root_gpt
+os_boot_root_gpt:
     .skip 8
 .globl os_boot_mmap_addr
 os_boot_mmap_addr:

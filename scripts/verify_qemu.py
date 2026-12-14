@@ -242,6 +242,7 @@ def main() -> int:
     xufolio_xex = os.path.join(build_dir, "xufolio.xex")
     xuatelier_xex = os.path.join(build_dir, "xuatelier.xex")
     xuhallmark_xex = os.path.join(build_dir, "xuhallmark.xex")
+    xuinstaller_xex = os.path.join(build_dir, "xuinstaller.xex")
     xudesktop_xex = os.path.join(build_dir, "xudesktop.xex")
     xudisplayd_xex = os.path.join(build_dir, "xudisplayd.xex")
     xuherald_xex = os.path.join(build_dir, "xuherald.xex")
@@ -264,6 +265,7 @@ def main() -> int:
     xufolio_manifest = os.path.join(root_dir, "apps", "folio", "manifest.xun")
     xuatelier_manifest = os.path.join(root_dir, "apps", "atelier", "manifest.xun")
     xuhallmark_manifest = os.path.join(root_dir, "apps", "hallmark", "manifest.xun")
+    xuinstaller_manifest = os.path.join(root_dir, "apps", "installer", "manifest.xun")
     xudesktop_manifest = os.path.join(root_dir, "apps", "desktop", "manifest.xun")
     xudisplayd_manifest = os.path.join(root_dir, "services", "displayd", "manifest.xun")
     xuherald_manifest = os.path.join(root_dir, "services", "herald", "manifest.xun")
@@ -307,6 +309,7 @@ def main() -> int:
         xufolio_xex,
         xuatelier_xex,
         xuhallmark_xex,
+        xuinstaller_xex,
         xudesktop_xex,
         xudisplayd_xex,
         xuherald_xex,
@@ -327,6 +330,7 @@ def main() -> int:
         xufolio_manifest,
         xuatelier_manifest,
         xuhallmark_manifest,
+        xuinstaller_manifest,
         xudesktop_manifest,
         xudisplayd_manifest,
         xuherald_manifest,
@@ -390,6 +394,8 @@ def main() -> int:
             f"/apps/XuAtelier.xapp/bin/main-x64.xex={xuatelier_xex}",
             f"/apps/XuHallmark.xapp/manifest.xun={xuhallmark_manifest}",
             f"/apps/XuHallmark.xapp/bin/main-x64.xex={xuhallmark_xex}",
+            f"/apps/XuInstaller.xapp/manifest.xun={xuinstaller_manifest}",
+            f"/apps/XuInstaller.xapp/bin/main-x64.xex={xuinstaller_xex}",
             f"/apps/XuDesktop.xapp/manifest.xun={xudesktop_manifest}",
             f"/apps/XuDesktop.xapp/bin/main-x64.xex={xudesktop_xex}",
             f"/apps/XuDisplayD.xapp/manifest.xun={xudisplayd_manifest}",
@@ -712,7 +718,7 @@ def main() -> int:
                 raise AssertionError(f"[uitest] Expected [UI-DESKTOP] ABIs ['xuos', 'linux', 'macos'], got {ui_abis}:\n{out_ui}")
             if not re.search(r"\[UI-DESKTOP\] ABI=xuos xdf_bytes=\d+ h1=\d+ h2=\d+ zcfb=1 ninp=1 nspawn=1 nloc=1 npwr=1 nxlist=1 nnet=1 ntel=1 OK", out_ui):
                 raise AssertionError(f"[uitest] Missing xuos desktop capability vector:\n{out_ui}")
-            ui_tags = ["XUSCOPE", "XUFORGE", "XUPROMPT", "XUFOLIO", "XUATELIER", "XUHALLMARK"]
+            ui_tags = ["XUSCOPE", "XUFORGE", "XUPROMPT", "XUFOLIO", "XUATELIER", "XUHALLMARK", "XUINSTALLER"]
             if with_horizon:
                 ui_tags.insert(0, "XUBROWSER")
             else:
@@ -720,7 +726,9 @@ def main() -> int:
             for ui_tag in ui_tags:
                 expected_eq = {"ABI": "xuos"}
                 expected_ints = {"zcfb": 1, "ninp": 1, "nloc": 1, "npwr": 1, "nnet": 1, "ntel": 1, "nipc": 1}
-                if ui_tag in ("XUBROWSER", "XUSCOPE", "XUFOLIO", "XUATELIER", "XUHALLMARK"):
+                if ui_tag == "XUINSTALLER":
+                    expected_ints = {"zcfb": 1, "ninp": 1, "nnet": 1, "nvfs": 1, "nipc": 1}
+                elif ui_tag in ("XUBROWSER", "XUSCOPE", "XUFOLIO", "XUATELIER", "XUHALLMARK"):
                     expected_ints["nvfs"] = 1
                 must_parse_kv(out_ui, ui_tag, f"uitest:{ui_tag}", eq=expected_eq, eq_ints=expected_ints, min_ints={"h1": 1})
             must_parse_kv(out_ui, "DESKTOP-COMP", "uitest:desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
