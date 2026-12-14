@@ -223,7 +223,7 @@ pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
                 is_x := (pflags & u32(elf.PF_X)) != u32(0)
 
                 if is_native {
-                    if seg_start < USER_VA_BASE || seg_start >= USER_VA_LIMIT || seg_memsz > (USER_VA_LIMIT - seg_start) {
+                    if seg_start < USER_VA_BASE || seg_start >= USER_TLS_VA || seg_memsz > (USER_TLS_VA - seg_start) {
                         << false
                     }
                     if is_w && is_x {
@@ -257,13 +257,26 @@ pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
                 dyn_off = (*ph).p_offset
                 dyn_sz = (*ph).p_filesz
             } else if ptype == u32(ELF_PT_GNU_RELRO) {
+                $win_lo := USER_LINUX_BASE
+                $win_hi := USER_LINUX_LIMIT
+                if is_native {
+                    win_lo = USER_VA_BASE
+                    win_hi = USER_TLS_VA
+                } else if is_pie {
+                    win_lo = USER_PIE_BASE
+                    win_hi = USER_PIE_LIMIT
+                }
+                r_va := load_bias + (*ph).p_vaddr
+                if r_va < load_bias || r_va < win_lo || r_va >= win_hi || (*ph).p_memsz > (win_hi - r_va) {
+                    << false
+                }
                 if (*ph).p_memsz > u64(0) {
                     has_relro = true
-                    relro_va = load_bias + (*ph).p_vaddr
+                    relro_va = r_va
                     relro_memsz = (*ph).p_memsz
                 } else {
                     has_relro_zero = true
-                    relro_zero_va = load_bias + (*ph).p_vaddr
+                    relro_zero_va = r_va
                 }
             }
         }
@@ -286,7 +299,7 @@ pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
             else if dtag == i64(ELF_DT_RELAENT) && dval > u64(0) { rela_ent = dval }
             di += u64(16)
         }
-        if rela_va >= USER_PIE_BASE && rela_va < USER_PIE_LIMIT && rela_sz >= rela_ent {
+        if rela_ent == u64(24) && rela_va >= USER_PIE_BASE && rela_va < USER_PIE_LIMIT && rela_sz >= rela_ent {
             $ri := u64(0)
             while ri + u64(24) <= rela_sz {
                 r_va := rela_va + ri
@@ -294,17 +307,20 @@ pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
                     <-
                 }
                 r_pa := x64.vmm_translate(user_pml4, r_va)
-                if r_pa != u64(0) {
+                if r_pa != u64(0) && (r_va & u64(0xFFF)) <= u64(4072) {
                     rp := r_pa as *raw u8
                     r_off := load_bias + rd_u64(rp, usize(0))
                     r_info := rd_u64(rp, usize(8))
                     r_addend := rd_i64(rp, usize(16))
-                    if (r_info & u64(0xFFFFFFFF)) == u64(ELF_R_X86_64_RELATIVE) && r_off >= USER_PIE_BASE && r_off < USER_PIE_LIMIT {
-                        t_pa := x64.vmm_translate(user_pml4, r_off)
-                        if t_pa != u64(0) {
-                            unsafe {
-                                *(t_pa as *raw u64) = u64(i64(load_bias) + r_addend)
-                                g_last_elf_reloc_count += u64(1)
+                    if (r_info & u64(0xFFFFFFFF)) == u64(ELF_R_X86_64_RELATIVE) && r_off >= USER_PIE_BASE && r_off <= USER_PIE_LIMIT - u64(8) && (r_off & u64(0xFFF)) <= u64(4088) {
+                        t_pte := x64.vmm_get_pte(user_pml4, r_off)
+                        if (t_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
+                            t_pa := x64.vmm_translate(user_pml4, r_off)
+                            if t_pa != u64(0) {
+                                unsafe {
+                                    *(t_pa as *raw u64) = u64(i64(load_bias) + r_addend)
+                                    g_last_elf_reloc_count += u64(1)
+                                }
                             }
                         }
                     }
@@ -408,22 +424,21 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
             initprot := rd_u32(cmd_ptr, usize(60))
             seg_flags := rd_u32(cmd_ptr, usize(68))
 
-            if segname_eq(sname_ptr, &s_text) {
-                text_vmaddr = vmaddr
-            } else if segname_eq(sname_ptr, &s_data_const) {
-                data_const_vmaddr = vmaddr
-                data_const_vmsize = vmsize
-                data_const_flags = seg_flags
-            } else if segname_eq(sname_ptr, &s_data) {
-                data_vmaddr = vmaddr
-            }
-
             if vmsize > u64(0) && initprot != u32(0) && !segname_eq(sname_ptr, &s_dwarf) {
                 if vmaddr < USER_MACHO_BASE || vmaddr >= USER_MACHO_LIMIT || vmsize > (USER_MACHO_LIMIT - vmaddr) {
                     << false
                 }
                 if filesz_bad(fileoff, filesize, u64(bin_size)) {
                     << false
+                }
+                if segname_eq(sname_ptr, &s_text) {
+                    text_vmaddr = vmaddr
+                } else if segname_eq(sname_ptr, &s_data_const) {
+                    data_const_vmaddr = vmaddr
+                    data_const_vmsize = vmsize
+                    data_const_flags = seg_flags
+                } else if segname_eq(sname_ptr, &s_data) {
+                    data_vmaddr = vmaddr
                 }
                 is_w := (initprot & u32(2)) != u32(0)
                 is_x := (initprot & u32(4)) != u32(0)
@@ -480,11 +495,14 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
     if data_const_vmaddr != u64(0) {
         got_vmaddr = data_const_vmaddr
     }
-    if got_vmaddr != u64(0) {
-        got_pa := x64.vmm_translate(user_pml4, got_vmaddr)
-        if got_pa != u64(0) {
-            unsafe {
-                *(got_pa as *raw u64) = USER_MACHO_TRAMP_VA
+    if got_vmaddr >= USER_MACHO_BASE && got_vmaddr <= USER_MACHO_LIMIT - u64(8) && (got_vmaddr & u64(0xFFF)) <= u64(4088) {
+        got_pte := x64.vmm_get_pte(user_pml4, got_vmaddr)
+        if (got_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
+            got_pa := x64.vmm_translate(user_pml4, got_vmaddr)
+            if got_pa != u64(0) {
+                unsafe {
+                    *(got_pa as *raw u64) = USER_MACHO_TRAMP_VA
+                }
             }
         }
     }

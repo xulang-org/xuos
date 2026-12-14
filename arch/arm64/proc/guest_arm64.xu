@@ -133,7 +133,10 @@ fn ga_rd_i64(p *raw u8, off usize) i64 {
     unsafe { << *(((p as usize) + off) as *raw i64) }
 }
 
-fn ga_cstr_eq(p *raw u8, lit &string) bool {
+fn ga_cstr_eq(p *raw u8, max_len int, lit &string) bool {
+    if (p as usize) == usize(0) || max_len <= lit.len {
+        << false
+    }
     unsafe {
         for i in 0:lit.len {
             if int(*(((p as usize) + usize(i)) as *raw u8)) != (lit[i] & 255) {
@@ -779,6 +782,11 @@ fn ga_load_elf_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *ra
                 if seg_start < a64hal.USER_GUEST_VA_MIN || seg_start >= a64hal.USER_PIE_LIMIT || seg_memsz > (a64hal.USER_PIE_LIMIT - seg_start) {
                     << false
                 }
+                // Never overlap fixed XuCore stack/TLS/trampoline/mmap partition
+                seg_end_va := seg_start + seg_memsz
+                if seg_end_va > a64hal.USER_TLS_VA && seg_start < a64hal.USER_MMAP_LIMIT {
+                    << false
+                }
                 if (*ph).p_offset <= phoff && phoff < (*ph).p_offset + (*ph).p_filesz {
                     phdr_va = seg_start + (phoff - (*ph).p_offset)
                 }
@@ -792,9 +800,13 @@ fn ga_load_elf_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *ra
                 dyn_off = (*ph).p_offset
                 dyn_sz = (*ph).p_filesz
             } else if ptype == u32(elf.PT_GNU_RELRO) {
+                r_va := load_bias + (*ph).p_vaddr
+                if r_va < load_bias || r_va < a64hal.USER_GUEST_VA_MIN || r_va >= a64hal.USER_PIE_LIMIT || (*ph).p_memsz > (a64hal.USER_PIE_LIMIT - r_va) {
+                    << false
+                }
                 if (*ph).p_memsz > u64(0) {
                     has_relro = true
-                    relro_va = load_bias + (*ph).p_vaddr
+                    relro_va = r_va
                     relro_memsz = (*ph).p_memsz
                 }
             }
@@ -817,19 +829,26 @@ fn ga_load_elf_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *ra
             else if dtag == i64(elf.DT_RELAENT) && dval > u64(0) { rela_ent = dval }
             di += u64(16)
         }
-        if rela_va >= a64hal.USER_PIE_BASE && rela_va < a64hal.USER_PIE_LIMIT && rela_sz >= rela_ent {
+        if rela_ent == u64(24) && rela_va >= a64hal.USER_PIE_BASE && rela_va < a64hal.USER_PIE_LIMIT && rela_sz >= rela_ent {
             $ri := u64(0)
             while ri + u64(24) <= rela_sz {
-                r_pa := a64hal.vmm_translate(user_l0, rela_va + ri)
+                r_va := rela_va + ri
+                if r_va < a64hal.USER_PIE_BASE || r_va > a64hal.USER_PIE_LIMIT - u64(24) || (r_va & u64(0xFFF)) > u64(4072) {
+                    <-
+                }
+                r_pa := a64hal.vmm_translate(user_l0, r_va)
                 if r_pa != u64(0) {
                     rp := usize(r_pa) as *raw u8
                     r_off := load_bias + ga_rd_u64(rp, usize(0))
                     r_info := ga_rd_u64(rp, usize(8))
                     r_add := ga_rd_i64(rp, usize(16))
-                    if (r_info & u64(0xFFFFFFFF)) == u64(elf.R_AARCH64_RELATIVE) && r_off >= a64hal.USER_PIE_BASE && r_off < a64hal.USER_PIE_LIMIT {
-                        t_pa := a64hal.vmm_translate(user_l0, r_off)
-                        if t_pa != u64(0) {
-                            unsafe { *(usize(t_pa) as *raw u64) = u64(i64(load_bias) + r_add) }
+                    if (r_info & u64(0xFFFFFFFF)) == u64(elf.R_AARCH64_RELATIVE) && r_off >= a64hal.USER_PIE_BASE && r_off <= a64hal.USER_PIE_LIMIT - u64(8) && (r_off & u64(0xFFF)) <= u64(4088) {
+                        t_pte := a64hal.vmm_get_pte(user_l0, r_off)
+                        if (t_pte & (u64(3) | a64hal.PTE_AP_EL0_RO)) == (a64hal.PTE_PAGE | a64hal.PTE_AP_EL0_RW) {
+                            t_pa := a64hal.vmm_translate(user_l0, r_off)
+                            if t_pa != u64(0) {
+                                unsafe { *(usize(t_pa) as *raw u64) = u64(i64(load_bias) + r_add) }
+                            }
                         }
                     }
                 }
@@ -910,21 +929,20 @@ fn ga_load_macho_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *
             initprot := ga_rd_u32(cmd_ptr, usize(60))
             seg_flags := ga_rd_u32(cmd_ptr, usize(68))
 
-            if ga_segname_eq(sname, &s_text) {
-                text_vmaddr = vmaddr
-            } else if ga_segname_eq(sname, &s_data_const) {
-                data_const_va = vmaddr
-                data_const_sz = vmsize
-                data_const_flags = seg_flags
-            } else if ga_segname_eq(sname, &s_data) {
-                data_va = vmaddr
-            }
-
             if vmsize > u64(0) && initprot != u32(0) && !ga_segname_eq(sname, &s_dwarf) && !ga_segname_eq(sname, &s_pz) {
                 if vmaddr < a64hal.USER_MACHO_BASE || vmaddr >= a64hal.USER_MACHO_LIMIT || vmsize > (a64hal.USER_MACHO_LIMIT - vmaddr) {
                     << false
                 }
                 if fileoff > u64(bin_size) || filesz > (u64(bin_size) - fileoff) { << false }
+                if ga_segname_eq(sname, &s_text) {
+                    text_vmaddr = vmaddr
+                } else if ga_segname_eq(sname, &s_data_const) {
+                    data_const_va = vmaddr
+                    data_const_sz = vmsize
+                    data_const_flags = seg_flags
+                } else if ga_segname_eq(sname, &s_data) {
+                    data_va = vmaddr
+                }
                 is_w := (initprot & u32(2)) != u32(0)
                 is_x := (initprot & u32(4)) != u32(0)
                 if is_w && is_x { << false }
@@ -974,19 +992,22 @@ fn ga_load_macho_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *
     // Bind __DATA_CONST.__got using LC_DYLD_CHAINED_FIXUPS import ordinals (if present) or slot 0 fallback
     $got_va := data_va
     if data_const_va != u64(0) { got_va = data_const_va }
-    if got_va != u64(0) {
+    if got_va >= a64hal.USER_MACHO_BASE && got_va <= a64hal.USER_MACHO_LIMIT - u64(8) {
         $patched := false
-        if cf_off > u64(0) && cf_sz >= u64(32) && cf_off + cf_sz <= u64(bin_size) {
+        if cf_off > u64(0) && cf_sz >= u64(32) && cf_off <= u64(bin_size) && cf_sz <= u64(bin_size) - cf_off {
             cfp := ((bin_buf as usize) + usize(cf_off)) as *raw u8
             imp_off := u64(ga_rd_u32(cfp, usize(8)))
             sym_off := u64(ga_rd_u32(cfp, usize(12)))
             imp_cnt := int(ga_rd_u32(cfp, usize(16)))
             imp_fmt := ga_rd_u32(cfp, usize(20))
             if imp_fmt == u32(1) && imp_cnt > 0 && imp_cnt <= 32 &&
-               imp_off + u64(imp_cnt * 4) <= cf_sz && sym_off < cf_sz {
+               imp_off <= cf_sz && u64(imp_cnt * 4) <= cf_sz - imp_off && sym_off < cf_sz {
                 s_clk := "_clock_gettime"
                 for gi in 0:imp_cnt {
                     slot_va := got_va + u64(gi * 8)
+                    if slot_va > a64hal.USER_MACHO_LIMIT - u64(8) || (slot_va & u64(0xFFF)) > u64(4088) { <- }
+                    slot_pte := a64hal.vmm_get_pte(user_l0, slot_va)
+                    if (slot_pte & (u64(3) | a64hal.PTE_AP_EL0_RO)) != (a64hal.PTE_PAGE | a64hal.PTE_AP_EL0_RW) { <- }
                     slot_pa := a64hal.vmm_translate(user_l0, slot_va)
                     if slot_pa != u64(0) {
                         $raw_q := u64(0)
@@ -996,9 +1017,10 @@ fn ga_load_macho_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *
                         if ord >= 0 && ord < imp_cnt {
                             imp_word := ga_rd_u32(cfp, usize(imp_off + u64(ord * 4)))
                             name_off := u64(imp_word >> u32(9))
-                            if sym_off + name_off < cf_sz {
+                            if name_off < cf_sz - sym_off {
+                                rem_sym := int(cf_sz - (sym_off + name_off))
                                 sym_p := ((cfp as usize) + usize(sym_off + name_off)) as *raw u8
-                                if ga_cstr_eq(sym_p, &s_clk) {
+                                if ga_cstr_eq(sym_p, rem_sym, &s_clk) {
                                     tgt = a64hal.USER_MACHO_TRAMP_VA
                                 }
                             }
@@ -1009,10 +1031,13 @@ fn ga_load_macho_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *
                 }
             }
         }
-        if !patched {
-            gpa := a64hal.vmm_translate(user_l0, got_va)
-            if gpa != u64(0) {
-                unsafe { *(usize(gpa) as *raw u64) = a64hal.USER_MACHO_TRAMP_VA }
+        if !patched && (got_va & u64(0xFFF)) <= u64(4088) {
+            g_pte := a64hal.vmm_get_pte(user_l0, got_va)
+            if (g_pte & (u64(3) | a64hal.PTE_AP_EL0_RO)) == (a64hal.PTE_PAGE | a64hal.PTE_AP_EL0_RW) {
+                gpa := a64hal.vmm_translate(user_l0, got_va)
+                if gpa != u64(0) {
+                    unsafe { *(usize(gpa) as *raw u64) = a64hal.USER_MACHO_TRAMP_VA }
+                }
             }
         }
     }
@@ -1040,7 +1065,7 @@ fn ga_load_macho_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *
 
 // ===== 3. Windows ARM64 PE32+ (COFF-ARM64 0xAA64) Loader =====
 
-fn ga_win_resolve_import_id(name_ptr *raw u8) int {
+fn ga_win_resolve_import_id(name_ptr *raw u8, max_len int) int {
     s_exit := "ExitProcess"
     s_stdh := "GetStdHandle"
     s_wf := "WriteFile"
@@ -1074,57 +1099,58 @@ fn ga_win_resolve_import_id(name_ptr *raw u8) int {
     s_fes := "FreeEnvironmentStringsA"
     s_sle := "SetLastError"
 
-    if ga_cstr_eq(name_ptr, &s_exit) { << WIN_FN_EXIT_PROCESS }
-    if ga_cstr_eq(name_ptr, &s_stdh) { << WIN_FN_GET_STD_HANDLE }
-    if ga_cstr_eq(name_ptr, &s_wf) { << WIN_FN_WRITE_FILE }
-    if ga_cstr_eq(name_ptr, &s_rf) { << WIN_FN_READ_FILE }
-    if ga_cstr_eq(name_ptr, &s_va) { << WIN_FN_VIRTUAL_ALLOC }
-    if ga_cstr_eq(name_ptr, &s_vf) { << WIN_FN_VIRTUAL_FREE }
-    if ga_cstr_eq(name_ptr, &s_err) { << WIN_FN_GET_LAST_ERROR }
-    if ga_cstr_eq(name_ptr, &s_cmd) { << WIN_FN_GET_CMD_LINE_A }
-    if ga_cstr_eq(name_ptr, &s_env) { << WIN_FN_GET_ENV_STRS_A }
-    if ga_cstr_eq(name_ptr, &s_cf) { << WIN_FN_CREATE_FILE_A }
-    if ga_cstr_eq(name_ptr, &s_ch) { << WIN_FN_CLOSE_HANDLE }
-    if ga_cstr_eq(name_ptr, &s_sfp) { << WIN_FN_SET_FILE_PTR_EX }
-    if ga_cstr_eq(name_ptr, &s_gfs) { << WIN_FN_GET_FILE_SIZE_EX }
-    if ga_cstr_eq(name_ptr, &s_qpc) { << WIN_FN_QPC }
-    if ga_cstr_eq(name_ptr, &s_qpf) { << WIN_FN_QPF }
-    if ga_cstr_eq(name_ptr, &s_gst) { << WIN_FN_GET_SYS_TIME_FT }
-    if ga_cstr_eq(name_ptr, &s_slp) { << WIN_FN_SLEEP }
-    if ga_cstr_eq(name_ptr, &s_pid) { << WIN_FN_GET_CUR_PID }
-    if ga_cstr_eq(name_ptr, &s_gft) { << WIN_FN_GET_FILE_TYPE }
-    if ga_cstr_eq(name_ptr, &s_ipf) { << WIN_FN_IS_PROC_FEAT }
-    if ga_cstr_eq(name_ptr, &s_cfw) { << WIN_FN_CREATE_FILE_W }
-    if ga_cstr_eq(name_ptr, &s_gcd) { << WIN_FN_GET_CUR_DIR_A }
-    if ga_cstr_eq(name_ptr, &s_scd) { << WIN_FN_SET_CUR_DIR_A }
-    if ga_cstr_eq(name_ptr, &s_gfa) { << WIN_FN_GET_FILE_ATTR_A }
-    if ga_cstr_eq(name_ptr, &s_gfae) { << WIN_FN_GET_FILE_ATTR_EX_A }
-    if ga_cstr_eq(name_ptr, &s_cda) { << WIN_FN_CREATE_DIR_A }
-    if ga_cstr_eq(name_ptr, &s_rda) { << WIN_FN_REMOVE_DIR_A }
-    if ga_cstr_eq(name_ptr, &s_dfa) { << WIN_FN_DELETE_FILE_A }
-    if ga_cstr_eq(name_ptr, &s_mfe) { << WIN_FN_MOVE_FILE_EX_A }
-    if ga_cstr_eq(name_ptr, &s_gfp) { << WIN_FN_GET_FULL_PATH_A }
-    if ga_cstr_eq(name_ptr, &s_fes) { << WIN_FN_FREE_ENV_STRS_A }
-    if ga_cstr_eq(name_ptr, &s_sle) { << WIN_FN_SET_LAST_ERROR }
+    if ga_cstr_eq(name_ptr, max_len, &s_exit) { << WIN_FN_EXIT_PROCESS }
+    if ga_cstr_eq(name_ptr, max_len, &s_stdh) { << WIN_FN_GET_STD_HANDLE }
+    if ga_cstr_eq(name_ptr, max_len, &s_wf) { << WIN_FN_WRITE_FILE }
+    if ga_cstr_eq(name_ptr, max_len, &s_rf) { << WIN_FN_READ_FILE }
+    if ga_cstr_eq(name_ptr, max_len, &s_va) { << WIN_FN_VIRTUAL_ALLOC }
+    if ga_cstr_eq(name_ptr, max_len, &s_vf) { << WIN_FN_VIRTUAL_FREE }
+    if ga_cstr_eq(name_ptr, max_len, &s_err) { << WIN_FN_GET_LAST_ERROR }
+    if ga_cstr_eq(name_ptr, max_len, &s_cmd) { << WIN_FN_GET_CMD_LINE_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_env) { << WIN_FN_GET_ENV_STRS_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_cf) { << WIN_FN_CREATE_FILE_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_ch) { << WIN_FN_CLOSE_HANDLE }
+    if ga_cstr_eq(name_ptr, max_len, &s_sfp) { << WIN_FN_SET_FILE_PTR_EX }
+    if ga_cstr_eq(name_ptr, max_len, &s_gfs) { << WIN_FN_GET_FILE_SIZE_EX }
+    if ga_cstr_eq(name_ptr, max_len, &s_qpc) { << WIN_FN_QPC }
+    if ga_cstr_eq(name_ptr, max_len, &s_qpf) { << WIN_FN_QPF }
+    if ga_cstr_eq(name_ptr, max_len, &s_gst) { << WIN_FN_GET_SYS_TIME_FT }
+    if ga_cstr_eq(name_ptr, max_len, &s_slp) { << WIN_FN_SLEEP }
+    if ga_cstr_eq(name_ptr, max_len, &s_pid) { << WIN_FN_GET_CUR_PID }
+    if ga_cstr_eq(name_ptr, max_len, &s_gft) { << WIN_FN_GET_FILE_TYPE }
+    if ga_cstr_eq(name_ptr, max_len, &s_ipf) { << WIN_FN_IS_PROC_FEAT }
+    if ga_cstr_eq(name_ptr, max_len, &s_cfw) { << WIN_FN_CREATE_FILE_W }
+    if ga_cstr_eq(name_ptr, max_len, &s_gcd) { << WIN_FN_GET_CUR_DIR_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_scd) { << WIN_FN_SET_CUR_DIR_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_gfa) { << WIN_FN_GET_FILE_ATTR_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_gfae) { << WIN_FN_GET_FILE_ATTR_EX_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_cda) { << WIN_FN_CREATE_DIR_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_rda) { << WIN_FN_REMOVE_DIR_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_dfa) { << WIN_FN_DELETE_FILE_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_mfe) { << WIN_FN_MOVE_FILE_EX_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_gfp) { << WIN_FN_GET_FULL_PATH_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_fes) { << WIN_FN_FREE_ENV_STRS_A }
+    if ga_cstr_eq(name_ptr, max_len, &s_sle) { << WIN_FN_SET_LAST_ERROR }
     << WIN_FN_STUB
 }
 
 fn ga_pe_rva_to_off(bin_buf *raw u8, sec_off int, nsec int, rva u32, bin_size int) int {
+    rva_u := u64(rva)
     for i in 0:nsec {
         sh := ((bin_buf as usize) + usize(sec_off + i * 40)) as *raw u8
-        vsz := ga_rd_u32(sh, usize(8))
-        va := ga_rd_u32(sh, usize(12))
-        rsz := ga_rd_u32(sh, usize(16))
-        rptr := ga_rd_u32(sh, usize(20))
+        vsz := u64(ga_rd_u32(sh, usize(8)))
+        va := u64(ga_rd_u32(sh, usize(12)))
+        rsz := u64(ga_rd_u32(sh, usize(16)))
+        rptr := u64(ga_rd_u32(sh, usize(20)))
         $span := vsz
         if rsz > span { span = rsz }
-        if rva >= va && rva < va + span {
-            off := int(rptr + (rva - va))
-            if off >= 0 && off < bin_size { << off }
+        if rva_u >= va && rva_u - va < span {
+            off := rptr + (rva_u - va)
+            if off < u64(bin_size) { << int(off) }
             << -1
         }
     }
-    if int(rva) < bin_size { << int(rva) }
+    if rva_u < u64(bin_size) { << int(rva_u) }
     << -1
 }
 
@@ -1250,10 +1276,13 @@ fn ga_load_pe_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *raw
                     roff := u64(rec & u16(0x0FFF))
                     if rtype == PE_REL_BASED_DIR64 {
                         t_va := load_base + u64(page_rva) + roff
-                        if t_va >= a64hal.USER_PE_BASE && t_va <= a64hal.USER_PE_LIMIT - u64(8) {
-                            t_pa := a64hal.vmm_translate(user_l0, t_va)
-                            if t_pa != u64(0) {
-                                unsafe { *(usize(t_pa) as *raw u64) = *(usize(t_pa) as *raw u64) + delta }
+                        if t_va >= a64hal.USER_PE_BASE && t_va <= a64hal.USER_PE_LIMIT - u64(8) && (t_va & u64(0xFFF)) <= u64(4088) {
+                            t_pte := a64hal.vmm_get_pte(user_l0, t_va)
+                            if (t_pte & (u64(3) | a64hal.PTE_AP_EL0_RO)) == (a64hal.PTE_PAGE | a64hal.PTE_AP_EL0_RW) {
+                                t_pa := a64hal.vmm_translate(user_l0, t_va)
+                                if t_pa != u64(0) {
+                                    unsafe { *(usize(t_pa) as *raw u64) = *(usize(t_pa) as *raw u64) + delta }
+                                }
                             }
                         }
                     }
@@ -1286,13 +1315,20 @@ fn ga_load_pe_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *raw
                     if (ent & 0x8000000000000000u64) == u64(0) {
                         hint_off := ga_pe_rva_to_off(bin_buf, sec_off, nsec, u32(ent & 0xFFFFFFFFu64), bin_size)
                         if hint_off >= 0 && hint_off + 3 < bin_size {
-                            fid = ga_win_resolve_import_id(((bin_buf as usize) + usize(hint_off + 2)) as *raw u8)
+                            fid = ga_win_resolve_import_id(((bin_buf as usize) + usize(hint_off + 2)) as *raw u8, bin_size - (hint_off + 2))
                         }
                     }
                     iat_va := load_base + u64(iat_rva) + u64(idx * 8)
-                    iat_pa := a64hal.vmm_translate(user_l0, iat_va)
-                    if iat_pa != u64(0) {
-                        unsafe { *(usize(iat_pa) as *raw u64) = a64hal.USER_WIN_TRAMP_VA + u64(fid * 16) }
+                    if iat_va >= a64hal.USER_PE_BASE && iat_va <= a64hal.USER_PE_LIMIT - u64(8) && (iat_va & u64(0xFFF)) <= u64(4088) {
+                        i_pte := a64hal.vmm_get_pte(user_l0, iat_va)
+                        if (i_pte & (u64(3) | a64hal.PTE_AP_EL0_RW)) == (a64hal.PTE_PAGE | a64hal.PTE_AP_EL0_RW) &&
+                           (i_pte & a64hal.PTE_UXN) == a64hal.PTE_UXN &&
+                           (i_pte & a64hal.PTE_SW_MMIO_BORROWED) == u64(0) {
+                            iat_pa := a64hal.vmm_translate(user_l0, iat_va)
+                            if iat_pa != u64(0) {
+                                unsafe { *(usize(iat_pa) as *raw u64) = a64hal.USER_WIN_TRAMP_VA + u64(fid * 16) }
+                            }
+                        }
                     }
                     idx += 1
                 }

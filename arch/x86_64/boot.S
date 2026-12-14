@@ -294,6 +294,10 @@ isr_common:
     mov %rsp, %rbx
     and $-16, %rsp
     cld
+    cmpq $0, g_boot_smap_enabled(%rip)
+    jz .Lisr_no_clac
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lisr_no_clac:
 
     call xu_trap_handler
     test %rax, %rax
@@ -441,11 +445,21 @@ syscall_entry_asm:
     popq %rbx
     popq %rbp
     popq %r11
+    andq $0x00240ED5, %r11
+    orq  $0x202, %r11
     popq %rcx
+    pushq %r8
+    movq %rcx, %r8
+    shrq $47, %r8
+    testq %r8, %r8
+    popq %r8
+    jnz .Lsys_bad_rip
     popq %rsp
     swapgs
     sysretq
 
+.Lsys_bad_rip:
+    movq $-11, %rax
 .Lsys_exit:
     movq $0, %gs:200
     movq $0, %gs:208
@@ -1003,8 +1017,18 @@ isr_stub_table:
     .quad isr_stub_40, isr_stub_41, isr_stub_42, isr_stub_43
     .quad isr_stub_44, isr_stub_45, isr_stub_46, isr_stub_47
 
+.section .text
+.globl os_set_smap_enabled
+/* void os_set_smap_enabled(u64 enabled) */
+os_set_smap_enabled:
+    movq %rdi, g_boot_smap_enabled(%rip)
+    ret
+
 .section .data.boot, "aw"
 .align 8
+.globl g_boot_smap_enabled
+g_boot_smap_enabled:
+    .quad 0
 saved_mb_magic:
     .long 0
 saved_mb_info:

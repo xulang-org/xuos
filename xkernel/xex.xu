@@ -225,16 +225,20 @@ pub fn xex_parse_and_validate_abi(buf *raw u8, buf_len int, expect_arch u16, exp
     if seg_count == u16(0) || int(seg_count) > XEX_MAX_SEGS {
         << false
     }
-    if int(seg_off) < XEX_HEADER_SIZE || int(seg_off) + int(seg_count) * XEX_SEG_DESC_SIZE > buf_len {
+    seg_bytes := u64(seg_count) * u64(XEX_SEG_DESC_SIZE)
+    if u64(seg_off) < u64(XEX_HEADER_SIZE) || u64(seg_off) > u64(buf_len) || seg_bytes > u64(buf_len) - u64(seg_off) {
         << false
     }
-    if int(cap_count) > 16 || int(cap_off) + int(cap_count) * XEX_CAP_DESC_SIZE > buf_len {
+    cap_bytes := u64(cap_count) * u64(XEX_CAP_DESC_SIZE)
+    if int(cap_count) > 16 || u64(cap_off) > u64(buf_len) || cap_bytes > u64(buf_len) - u64(cap_off) {
         << false
     }
-    if reloc_count > u32(65536) || int(reloc_off) + int(reloc_count) * XEX_RELOC_SIZE > buf_len {
+    reloc_bytes := u64(reloc_count) * u64(XEX_RELOC_SIZE)
+    if reloc_count > u32(65536) || u64(reloc_off) > u64(buf_len) || reloc_bytes > u64(buf_len) - u64(reloc_off) {
         << false
     }
-    if hash_page_count > u32(4096) || int(hash_off) + int(hash_page_count) * 32 > buf_len {
+    hash_bytes := u64(hash_page_count) * u64(32)
+    if hash_page_count > u32(4096) || u64(hash_off) > u64(buf_len) || hash_bytes > u64(buf_len) - u64(hash_off) {
         << false
     }
 
@@ -269,23 +273,24 @@ pub fn xex_parse_and_validate_abi(buf *raw u8, buf_len int, expect_arch u16, exp
         if seg.memsz == u64(0) || seg.memsz > u64(67108864) {
             << false
         }
-        if seg.file_off + seg.filesz > u64(buf_len) {
+        if seg.file_off > u64(buf_len) || seg.filesz > u64(buf_len) - seg.file_off {
             << false
         }
-        // Require non-overlapping monotonically increasing segments.
+        // Require non-overlapping monotonically increasing segments bounded within 256 MiB.
         if seg.vaddr_rva < prev_end {
             << false
         }
         seg_mem_pages := (seg.memsz + u64(4095)) / u64(4096)
-        seg_end := seg.vaddr_rva + seg_mem_pages * u64(4096)
-        if seg_end <= seg.vaddr_rva {
+        seg_span := seg_mem_pages * u64(4096)
+        if seg_span == u64(0) || seg.vaddr_rva > u64(268435456) || seg_span > u64(268435456) - seg.vaddr_rva {
             << false
         }
+        seg_end := seg.vaddr_rva + seg_span
         prev_end = seg_end
         if seg_end > max_va {
             max_va = seg_end
         }
-        if (seg.flags & XEX_PERM_X) != u32(0) && entry_rva >= seg.vaddr_rva && entry_rva < seg.vaddr_rva + seg.memsz {
+        if (seg.flags & XEX_PERM_X) != u32(0) && entry_rva >= seg.vaddr_rva && entry_rva - seg.vaddr_rva < seg.memsz {
             entry_in_exec = true
         }
         $seg_file_pages := (seg.filesz + u64(4095)) / u64(4096)
@@ -301,6 +306,45 @@ pub fn xex_parse_and_validate_abi(buf *raw u8, buf_len int, expect_arch u16, exp
     }
     if (flags & XEX_FLAG_SIGNED) != u32(0) && hash_page_count != total_hash_pages {
         << false
+    }
+
+    // Validate all relocations lie within writable non-executable segments without page-boundary crossing.
+    rel_width := u64(8)
+    $rel_w32 := arch == XEX_ARCH_RISCV32 || arch == XEX_ARCH_ARM32
+    $rw_bytes := rel_width
+    if rel_w32 {
+        rw_bytes = u64(4)
+    }
+    $rvi := 0
+    while rvi < int(reloc_count) {
+        $rel := XexReloc{rva: u64(0), addend: u64(0)}
+        unsafe {
+            xex_read_reloc(buf, reloc_off, rvi, ($&rel) as *raw XexReloc)
+        }
+        if max_va < rw_bytes || rel.rva < u64(4096) || rel.rva > max_va - rw_bytes || (rel.rva & u64(4095)) > (u64(4096) - rw_bytes) {
+            << false
+        }
+        $in_writable := false
+        $sji := 0
+        while sji < int(seg_count) {
+            $s2 := XexSegment{
+                kind: u32(0), flags: u32(0), vaddr_rva: u64(0),
+                memsz: u64(0), file_off: u64(0), filesz: u64(0), align: u64(0)
+            }
+            unsafe {
+                xex_read_segment(buf, seg_off, sji, ($&s2) as *raw XexSegment)
+            }
+            is_rw_seg := (s2.flags & XEX_PERM_X) == u32(0) && ((s2.flags & XEX_PERM_W) != u32(0) || s2.kind == XEX_SEG_RELRO)
+            if is_rw_seg && s2.memsz >= rw_bytes && rel.rva >= s2.vaddr_rva && rel.rva - s2.vaddr_rva <= s2.memsz - rw_bytes {
+                in_writable = true
+                <-
+            }
+            sji += 1
+        }
+        if !in_writable {
+            << false
+        }
+        rvi += 1
     }
 
     unsafe {
@@ -605,7 +649,10 @@ pub fn xex_stage_arena(buf *raw u8, buf_len int, expect_arch u16, arena_base usi
         unsafe {
             xex_read_reloc(buf, reloc_off, ri, ($&rel) as *raw XexReloc)
         }
-        if rel.rva < u64(4096) || rel.rva + rel_width > max_rva {
+        if rel.rva < u64(4096) || rel_width > max_rva || rel.rva > max_rva - rel_width || (rel.rva & u64(4095)) > (u64(4096) - rel_width) {
+            << false
+        }
+        if rel.addend > max_rva {
             << false
         }
         target_va := u64(arena_base) + rel.addend
