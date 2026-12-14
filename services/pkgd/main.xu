@@ -1,0 +1,394 @@
+@main
+
+#strings
+#xuos/sys
+#xuos/sysd
+#xuos/pkg
+
+static $g_pkg_bin_buf [65536]u8
+
+fn pkg_has_dotdot(s &string) bool {
+    $i := 0
+    while i + 1 < s.len {
+        if s[i] == 46 && s[i + 1] == 46 {
+            << true
+        }
+        i += 1
+    }
+    << false
+}
+
+fn pkgd_read_bin_into_buf(path &string, out_sz $&int) bool {
+    *out_sz = 0
+    vh := pkg.rt_vnode_open(path, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+    if vh <= 0 { << false }
+    $sz := u64(0)
+    $mode := u32(0)
+    $ino := u64(0)
+    if !pkg.rt_vnode_stat(vh, $&sz, $&mode, $&ino) || sz < u64(128) || sz > u64(65536) {
+        _ := pkg.rt_handle_close(vh)
+        << false
+    }
+    $got := 0
+    unsafe {
+        got = pkg.rt_vnode_read_bytes(vh, u64(0), (($&g_pkg_bin_buf[0]) as *raw u8) as u64, int(sz))
+    }
+    _ := pkg.rt_handle_close(vh)
+    if got != int(sz) { << false }
+    *out_sz = got
+    << true
+}
+
+fn pkgd_write_buf_to_vnode(path &string, sz int) bool {
+    if sz <= 0 || sz > 65536 { << false }
+    vh := pkg.rt_vnode_open(path, sys.VNODE_OPEN_WRITE | sys.VNODE_OPEN_CREATE | sys.VNODE_OPEN_TRUNC, sys.RIGHT_WRITE)
+    if vh <= 0 { << false }
+    $wrote := 0
+    unsafe {
+        wrote = pkg.rt_vnode_write_bytes(vh, u64(0), (($&g_pkg_bin_buf[0]) as *raw u8) as u64, sz)
+    }
+    _ := pkg.rt_handle_close(vh)
+    << wrote == sz
+}
+
+fn pkgd_handle_install(desc_name &string, installed_cnt $&int, out_sz $&u64, out_crc $&u64) u8 {
+    *out_sz = u64(0)
+    *out_crc = u64(0)
+    if desc_name.len <= 0 || pkg_has_dotdot(desc_name) { << pkg.PKG_STATUS_ERR }
+    desc_path := "/tmp/" + desc_name
+    doc := pkg.rt_vnode_read_text(&desc_path)
+    if doc.len <= 0 { << pkg.PKG_STATUS_ERR }
+
+    k_id := "id"
+    k_bundle := "bundle"
+    k_ver := "version"
+    k_entry := "entry"
+    k_src := "src_bin"
+    k_sha := "sha256"
+    k_sig := "sig"
+    id := pkg.pkg_find_kv(&doc, &k_id)
+    bundle := pkg.pkg_find_kv(&doc, &k_bundle)
+    version := pkg.pkg_find_kv(&doc, &k_ver)
+    entry := pkg.pkg_find_kv(&doc, &k_entry)
+    src_bin := pkg.pkg_find_kv(&doc, &k_src)
+    exp_sha := pkg.pkg_find_kv(&doc, &k_sha)
+    exp_sig := pkg.pkg_find_kv(&doc, &k_sig)
+
+    if id.len <= 0 || bundle.len < 6 || version.len <= 0 || entry.len <= 0 || src_bin.len <= 0 || exp_sha.len != 64 || exp_sig.len != 64 {
+        << pkg.PKG_STATUS_ERR
+    }
+    if pkg_has_dotdot(&bundle) || pkg_has_dotdot(&entry) || pkg_has_dotdot(&src_bin) {
+        << pkg.PKG_STATUS_ERR
+    }
+
+    $bin_sz := 0
+    if !pkgd_read_bin_into_buf(&src_bin, $&bin_sz) {
+        << pkg.PKG_STATUS_ERR
+    }
+    $bin_ptr := u64(0)
+    unsafe {
+        bin_ptr = (($&g_pkg_bin_buf[0]) as *raw u8) as u64
+    }
+    $xarch := 0
+    if !pkg.pkg_validate_xex_header(bin_ptr, bin_sz, $&xarch) {
+        << pkg.PKG_STATUS_BAD_SIG
+    }
+    if !pkg.pkg_verify_bundle_sig(&id, &version, &entry, bin_ptr, bin_sz, &exp_sha, &exp_sig) {
+        << pkg.PKG_STATUS_BAD_SIG
+    }
+
+    dst_bin := "/apps/" + bundle + "/" + entry
+    dst_man := "/apps/" + bundle + "/manifest.xun"
+    $entry_key := "entry_x64"
+    if xarch == int(pkg.XEX_ARCH_ARM64_U16) {
+        entry_key = "entry_arm64"
+    }
+    man_body := "id = \"" + id + "\"\n" +
+                "name = \"" + bundle + "\"\n" +
+                "locales = [\"en-US\"]\n" +
+                "surfaces = [\"embedded\", \"mobile\", \"desktop\"]\n" +
+                "kind = \"cli\"\n" +
+                "version = \"" + version + "\"\n" +
+                entry_key + " = \"" + entry + "\"\n" +
+                "caps = [\"xuos.vfs.ro\", \"xuos.vfs.appdata\"]\n" +
+                "bg_policy = \"none\"\n" +
+                "min_ram_kib = 1024\n" +
+                "mem_budget_kib = 4096\n"
+
+    if !pkgd_write_buf_to_vnode(&dst_bin, bin_sz) {
+        << pkg.PKG_STATUS_DENIED
+    }
+    if !pkg.rt_vnode_write_text(&dst_man, &man_body) {
+        _ := pkg.rt_vnode_unlink(&dst_bin)
+        << pkg.PKG_STATUS_DENIED
+    }
+    _ := pkg.rt_vfs_sync()
+    *installed_cnt += 1
+    *out_sz = u64(bin_sz)
+    *out_crc = u64(pkg.pkg_crc32c_bytes(bin_ptr, bin_sz))
+    << pkg.PKG_STATUS_OK
+}
+
+fn pkgd_handle_verify(desc_name &string, out_sz $&u64) u8 {
+    *out_sz = u64(0)
+    if desc_name.len <= 0 || pkg_has_dotdot(desc_name) { << pkg.PKG_STATUS_ERR }
+    desc_path := "/tmp/" + desc_name
+    doc := pkg.rt_vnode_read_text(&desc_path)
+    if doc.len <= 0 { << pkg.PKG_STATUS_ERR }
+    k_id := "id"
+    k_bundle := "bundle"
+    k_ver := "version"
+    k_entry := "entry"
+    k_sha := "sha256"
+    k_sig := "sig"
+    id := pkg.pkg_find_kv(&doc, &k_id)
+    bundle := pkg.pkg_find_kv(&doc, &k_bundle)
+    version := pkg.pkg_find_kv(&doc, &k_ver)
+    entry := pkg.pkg_find_kv(&doc, &k_entry)
+    exp_sha := pkg.pkg_find_kv(&doc, &k_sha)
+    exp_sig := pkg.pkg_find_kv(&doc, &k_sig)
+    if id.len <= 0 || bundle.len < 6 || version.len <= 0 || entry.len <= 0 { << pkg.PKG_STATUS_ERR }
+
+    dst_bin := "/apps/" + bundle + "/" + entry
+    $bin_sz := 0
+    if !pkgd_read_bin_into_buf(&dst_bin, $&bin_sz) {
+        << pkg.PKG_STATUS_ERR
+    }
+    $bin_ptr := u64(0)
+    unsafe {
+        bin_ptr = (($&g_pkg_bin_buf[0]) as *raw u8) as u64
+    }
+    if !pkg.pkg_verify_bundle_sig(&id, &version, &entry, bin_ptr, bin_sz, &exp_sha, &exp_sig) {
+        << pkg.PKG_STATUS_BAD_SIG
+    }
+    *out_sz = u64(bin_sz)
+    << pkg.PKG_STATUS_OK
+}
+
+fn pkgd_handle_record_crash(pid_arg u64, out_vec $&u64, out_addr $&u64) u8 {
+    *out_vec = u64(0)
+    *out_addr = u64(0)
+    $rec := sys.XuCrashRecord{
+        seq: u64(0), ticks: u64(0), pid: u32(0), fault_vec: u32(0),
+        ip: u64(0), addr: u64(0), err_code: u64(0), exit_code: i64(0),
+        arch: u8(0), app_id_len: u8(0), pad0: u16(0), syscalls: u32(0),
+        app_id: [48]u8{}, reserved: [16]u8{}
+    }
+    $rc := -5
+    if pid_arg != u64(0) {
+        rc = pkg.rt_crash_read_by_pid(u32(pid_arg), $&rec)
+    } else {
+        rc = pkg.rt_crash_read_latest($&rec)
+    }
+    if rc != 0 {
+        << pkg.PKG_STATUS_ERR
+    }
+    report := pkg.pkg_format_crash_report(&rec)
+    crash_path := "/var/crash/pkgd-last.crash"
+    if !pkg.rt_vnode_write_text(&crash_path, &report) {
+        << pkg.PKG_STATUS_DENIED
+    }
+    _ := pkg.rt_vfs_sync()
+    *out_vec = u64(rec.fault_vec)
+    *out_addr = rec.addr
+    << pkg.PKG_STATUS_OK
+}
+
+fn pkgd_handle_remove(desc_name &string, installed_cnt $&int) u8 {
+    if desc_name.len <= 0 || pkg_has_dotdot(desc_name) { << pkg.PKG_STATUS_ERR }
+    desc_path := "/tmp/" + desc_name
+    doc := pkg.rt_vnode_read_text(&desc_path)
+    if doc.len <= 0 { << pkg.PKG_STATUS_ERR }
+    k_bundle := "bundle"
+    k_entry := "entry"
+    bundle := pkg.pkg_find_kv(&doc, &k_bundle)
+    entry := pkg.pkg_find_kv(&doc, &k_entry)
+    if bundle.len < 6 || entry.len <= 0 || pkg_has_dotdot(&bundle) || pkg_has_dotdot(&entry) {
+        << pkg.PKG_STATUS_ERR
+    }
+    dst_bin := "/apps/" + bundle + "/" + entry
+    dst_man := "/apps/" + bundle + "/manifest.xun"
+    crash_path := "/var/crash/pkgd-last.crash"
+    ok_man := pkg.rt_vnode_unlink(&dst_man) == 0
+    ok_bin := pkg.rt_vnode_unlink(&dst_bin) == 0
+    _ := pkg.rt_vnode_unlink(&crash_path)
+    _ := pkg.rt_vfs_sync()
+    if !ok_man || !ok_bin {
+        << pkg.PKG_STATUS_ERR
+    }
+    if *installed_cnt > 0 {
+        *installed_cnt -= 1
+    }
+    << pkg.PKG_STATUS_OK
+}
+
+fn pkgd_serve_loop() int {
+    svc_name := pkg.PKG_SVC_NAME
+    acc_h := pkg.rt_svc_register(&svc_name, sys.XAPP_SURF_ALL, sys.XAPP_CAP_SVC_ADMIN)
+    if acc_h <= 0 { << 10 }
+    ws_h := sysd.rt_waitset_create()
+    if ws_h <= 0 {
+        _ := pkg.rt_svc_unregister(&svc_name)
+        _ := pkg.rt_handle_close(acc_h)
+        << 11
+    }
+    _ := sysd.rt_waitset_bind(ws_h, acc_h, sys.SIG_READABLE, u64(1))
+
+    $own_pid := u32(0)
+    $qinfo := sys.XuSvcInfo{
+        owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    if sysd.rt_svc_query(&svc_name, $&qinfo) == 0 {
+        own_pid = qinfo.owner_pid
+    }
+
+    $installed_cnt := 0
+    $running := true
+    while running {
+        $bt := u64(0)
+        bcmd := sysd.rt_bootstrap_recv($&bt)
+        if bcmd == "STOP" { <- }
+
+        $ev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+        wrc := sysd.rt_waitset_wait(ws_h, $&ev, u64(5))
+        if wrc == sys.KERR_CANCELED { <- }
+        if wrc > 0 {
+            $ctag := 0
+            $cli_h := 0
+            $cid := ""
+            if sysd.rt_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
+                $rx_buf := [64]u8{}
+                $tx_buf := [64]u8{}
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                $got_msg := false
+                $t := 0
+                unsafe {
+                    rptr := (($&rx_buf[0]) as *raw u8) as u64
+                    while t < 200 {
+                        crc := pkg.rt_chan_recv_bytes(cli_h, $&rtag, $&rcap, rptr, 64, $&rlen)
+                        if crc == 0 {
+                            if rcap > 0 { _ := pkg.rt_handle_close(rcap) }
+                            got_msg = true
+                            <-
+                        }
+                        if crc != sys.KERR_WOULD_BLOCK { <- }
+                        pkg.rt_sleep_tick()
+                        t += 1
+                    }
+                    if got_msg {
+                        $req := pkg.pkg_msg_init(u8(0), u8(0), u32(0), u64(0), u64(0))
+                        if pkg.pkg_decode_msg(rptr, rlen, $&req) {
+                            $rep := pkg.pkg_msg_init(req.op, pkg.PKG_STATUS_OK, req.seq, u64(own_pid), u64(installed_cnt))
+                            if req.op == pkg.PKG_OP_PING {
+                                rep.status = pkg.PKG_STATUS_OK
+                            } else if req.op == pkg.PKG_OP_INSTALL {
+                                dname := pkg.pkg_msg_get_name(&req)
+                                $osz := u64(0)
+                                $ocrc := u64(0)
+                                rep.status = pkgd_handle_install(&dname, $&installed_cnt, $&osz, $&ocrc)
+                                rep.arg0 = osz
+                                rep.arg1 = ocrc
+                            } else if req.op == pkg.PKG_OP_VERIFY {
+                                dname := pkg.pkg_msg_get_name(&req)
+                                $osz := u64(0)
+                                rep.status = pkgd_handle_verify(&dname, $&osz)
+                                rep.arg0 = osz
+                            } else if req.op == pkg.PKG_OP_RECORD_CRASH {
+                                $ovec := u64(0)
+                                $oaddr := u64(0)
+                                rep.status = pkgd_handle_record_crash(req.arg0, $&ovec, $&oaddr)
+                                rep.arg0 = ovec
+                                rep.arg1 = oaddr
+                            } else if req.op == pkg.PKG_OP_REMOVE {
+                                dname := pkg.pkg_msg_get_name(&req)
+                                rep.status = pkgd_handle_remove(&dname, $&installed_cnt)
+                                rep.arg0 = u64(installed_cnt)
+                            } else if req.op == pkg.PKG_OP_QUERY {
+                                rep.arg0 = u64(pkg.rt_crash_count())
+                                rep.arg1 = u64(installed_cnt)
+                            } else if req.op == pkg.PKG_OP_SHUTDOWN {
+                                rep.status = pkg.PKG_STATUS_OK
+                                running = false
+                            } else {
+                                rep.status = pkg.PKG_STATUS_ERR
+                            }
+                            tptr := (($&tx_buf[0]) as *raw u8) as u64
+                            _ := pkg.pkg_encode_msg(&rep, tptr)
+                            _ := pkg.rt_chan_send_bytes(cli_h, rtag, tptr, 64, 0)
+                        }
+                    }
+                }
+                _ := pkg.rt_handle_close(cli_h)
+            }
+        }
+    }
+
+    _ := pkg.rt_svc_unregister(&svc_name)
+    _ := pkg.rt_handle_close(acc_h)
+    _ := pkg.rt_handle_close(ws_h)
+    << 0
+}
+
+fn pkgd_smoke_check() int {
+    // 1. Verify FIPS 180-4 SHA-256 test vector ("abc") & CRC-32C
+    vec := "abc"
+    sha_abc := pkg.pkg_sha256_str_hex(&vec)
+    sha_ok := sha_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    // 2. Verify signed .xex reference payload (24 KiB XuNative) + keyed bundle signature
+    $bin_path := "/apps/XuNative.xapp/bin/main-x64.xex"
+    $bin_sz := 0
+    if !pkgd_read_bin_into_buf(&bin_path, $&bin_sz) {
+        bin_path = "/apps/XuNative.xapp/bin/main-arm64.xex"
+        _ := pkgd_read_bin_into_buf(&bin_path, $&bin_sz)
+    }
+    $sig_ok := false
+    if bin_sz >= 128 {
+        $bin_ptr := u64(0)
+        unsafe { bin_ptr = (($&g_pkg_bin_buf[0]) as *raw u8) as u64 }
+        crc := pkg.pkg_crc32c_bytes(bin_ptr, bin_sz)
+        bsha := pkg.pkg_sha256_hex(bin_ptr, bin_sz)
+        id := "org.xulang.pkgd"
+        ver := "0.1.0"
+        ent := "bin/main.xex"
+        sig := pkg.pkg_compute_bundle_sig_hex(&id, &ver, &ent, &bsha)
+        sig_ok = crc != u32(0) && pkg.pkg_verify_bundle_sig(&id, &ver, &ent, bin_ptr, bin_sz, &bsha, &sig)
+    }
+
+    // 3. Enforce least-privilege VFS: PkgD lacks xuos.vfs.rw:/tmp -> write must fail
+    tmp_probe := "/tmp/pkgd_smoke_deny.txt"
+    vh_deny := pkg.rt_vnode_open(&tmp_probe, sys.VNODE_OPEN_WRITE | sys.VNODE_OPEN_CREATE, sys.RIGHT_WRITE)
+    vfs_cap_ok := vh_deny == sys.KERR_ACCESS_DENIED
+    if vh_deny > 0 { _ := pkg.rt_handle_close(vh_deny) }
+
+    // 4. Crash telemetry syscall readable with xuos.sys.crash cap
+    crash_ok := pkg.rt_crash_count() >= i64(0)
+
+    $s_sha := "fail"
+    if sha_ok { s_sha = "ok" }
+    $s_sig := "fail"
+    if sig_ok { s_sig = "ok" }
+    $s_vfs := "fail"
+    if vfs_cap_ok { s_vfs = "ok" }
+    $s_cr := "fail"
+    if crash_ok { s_cr = "ok" }
+    println("[PKGD] id=org.xulang.pkgd sha256=" + s_sha + " sig=" + s_sig + " vfs_cap=" + s_vfs + " crash_cap=" + s_cr)
+
+    if !sha_ok || !sig_ok || !vfs_cap_ok || !crash_ok {
+        << 1
+    }
+    << 0
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := sysd.rt_bootstrap_recv($&btag)
+    if bmsg == "SERVE" {
+        << pkgd_serve_loop()
+    }
+    _ := bmsg
+    << pkgd_smoke_check()
+}

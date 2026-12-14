@@ -1,0 +1,645 @@
+@xuos/drivers
+
+$freestanding
+$!cfg(release)
+
+// ===== v0.56.0 Pillar 4A: VirtIO 1.3/1.4 Real-Time Clock (VIRTIO_ID_CLOCK = 17) =====
+// Freestanding, zero-heap, zero-HAL, architecture-independent OASIS VirtIO 1.3/1.4 RTC
+// (requestq = 0, alarmq = 1) hardware timekeeping & cross-timestamp controller:
+//   - 4 VirtIO-RTC device instances x 5 standard clock classes (UTC, TAI, MONOTONIC,
+//     UTC_SMEARED, UTC_MAYBE_SMEARED),
+//   - Leap-second smearing state machine (UNSPECIFIED, NOON_LINEAR, UTC_SLS),
+//   - Hardware counter cross-timestamping (ARM_VCT = 0, X86_TSC = 1) via M_CROSS_CAP / M_READ_CROSS,
+//   - VIRTIO_RTC_F_ALARM negotiation, future-only alarm arming (M_READ_ALARM / M_SET_ALARM /
+//     M_SET_ALARM_ENABLED) and VIORTC_ALARMQ M_ALARM expiration delivery,
+//   - Fail-closed S_EINVAL / S_ENODEV / S_EOPNOTSUPP guards and inflight hot-detach protection.
+
+pub const VIRTIO_ID_CLOCK = u16(17)
+pub const VIRTIO_RTC_MAX_INSTANCES = 4
+pub const VIRTIO_RTC_MAX_CLOCKS = 5
+
+pub const VIORTC_REQUESTQ = u16(0)
+pub const VIORTC_ALARMQ = u16(1)
+
+pub const VIRTIO_RTC_F_ALARM = u32(1)
+
+pub const VIRTIO_RTC_M_READ = u16(0x0001)
+pub const VIRTIO_RTC_M_READ_CROSS = u16(0x0002)
+pub const VIRTIO_RTC_M_CFG = u16(0x1000)
+pub const VIRTIO_RTC_M_CLOCK_CAP = u16(0x1001)
+pub const VIRTIO_RTC_M_CROSS_CAP = u16(0x1002)
+pub const VIRTIO_RTC_M_READ_ALARM = u16(0x1003)
+pub const VIRTIO_RTC_M_SET_ALARM = u16(0x1004)
+pub const VIRTIO_RTC_M_SET_ALARM_ENABLED = u16(0x1005)
+pub const VIRTIO_RTC_M_ALARM = u16(0x2000)
+
+pub const VIRTIO_RTC_S_OK = u8(0)
+pub const VIRTIO_RTC_S_EOPNOTSUPP = u8(2)
+pub const VIRTIO_RTC_S_ENODEV = u8(3)
+pub const VIRTIO_RTC_S_EINVAL = u8(4)
+pub const VIRTIO_RTC_S_EIO = u8(5)
+
+pub const VIRTIO_RTC_CLOCK_UTC = u8(0)
+pub const VIRTIO_RTC_CLOCK_TAI = u8(1)
+pub const VIRTIO_RTC_CLOCK_MONOTONIC = u8(2)
+pub const VIRTIO_RTC_CLOCK_UTC_SMEARED = u8(3)
+pub const VIRTIO_RTC_CLOCK_UTC_MAYBE_SMEARED = u8(4)
+
+pub const VIRTIO_RTC_SMEAR_UNSPECIFIED = u8(0)
+pub const VIRTIO_RTC_SMEAR_NOON_LINEAR = u8(1)
+pub const VIRTIO_RTC_SMEAR_UTC_SLS = u8(2)
+
+pub const VIRTIO_RTC_COUNTER_ARM_VCT = u8(0)
+pub const VIRTIO_RTC_COUNTER_X86_TSC = u8(1)
+pub const VIRTIO_RTC_COUNTER_INVALID = u8(0xff)
+
+pub const VIRTIO_RTC_FLAG_ALARM_CAP = u8(1)
+pub const VIRTIO_RTC_FLAG_CROSS_ARM_VCT = u8(2)
+pub const VIRTIO_RTC_FLAG_CROSS_X86_TSC = u8(4)
+
+const VIRTIO_RTC_DEFAULT_UTC_NS = u64(1797024000000000000)
+const VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS = u64(37000000000)
+const VIRTIO_RTC_DEFAULT_MONO_NS = u64(4096000000000)
+
+pub struct VirtioRtcClockSlot {
+    pub present bool
+    pub clock_type u8
+    pub leap_smearing u8
+    pub cap_flags u8
+    pub alarm_enabled bool
+    pub alarm_pending bool
+    pub pad0 u16
+    pub alarm_time_ns u64
+}
+
+pub struct VirtioRtcInstance {
+    pub active bool
+    pub smear_mode u8
+    pub smear_sign_neg bool
+    pub in_flight_req u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub vq_depth u16
+    pub num_clocks u16
+    pub features u32
+    pub smear_adjust_ns u32
+    pub utc_ns u64
+    pub tai_offset_ns u64
+    pub mono_ns u64
+    pub read_ok u32
+    pub cross_ok u32
+    pub alarms_fired u32
+    pub err_rejects u32
+    pub detach_rejects u32
+    pub clocks [5]VirtioRtcClockSlot
+}
+
+pub struct VirtioRtcTable {
+    pub instances [4]VirtioRtcInstance
+    pub active_count int
+}
+
+static $g_vrtc_table VirtioRtcTable
+static $g_vrtc_inited bool = false
+
+fn vrtc_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+fn vrtc_clock_slot_init(slot $&VirtioRtcClockSlot, present bool, clock_type u8, smear u8, cap_flags u8) {
+    slot.present = present
+    slot.clock_type = clock_type
+    slot.leap_smearing = smear
+    slot.cap_flags = cap_flags
+    slot.alarm_enabled = false
+    slot.alarm_pending = false
+    slot.pad0 = u16(0)
+    slot.alarm_time_ns = u64(0)
+}
+
+fn vrtc_inst_init(inst $&VirtioRtcInstance, active bool, drv_id u16, vq_depth u16, features u32, base_utc_ns u64, tai_offset_ns u64) {
+    inst.active = active
+    inst.smear_mode = VIRTIO_RTC_SMEAR_NOON_LINEAR
+    inst.smear_sign_neg = false
+    inst.in_flight_req = u8(0)
+    inst.drv_id = drv_id
+    inst.virtio_dev_id = VIRTIO_ID_CLOCK
+    inst.vq_depth = vq_depth
+    inst.num_clocks = u16(VIRTIO_RTC_MAX_CLOCKS)
+    inst.features = features
+    inst.smear_adjust_ns = u32(0)
+    inst.utc_ns = base_utc_ns
+    inst.tai_offset_ns = tai_offset_ns
+    inst.mono_ns = VIRTIO_RTC_DEFAULT_MONO_NS
+    inst.read_ok = u32(0)
+    inst.cross_ok = u32(0)
+    inst.alarms_fired = u32(0)
+    inst.err_rejects = u32(0)
+    inst.detach_rejects = u32(0)
+
+    $alarm_flag := u8(0)
+    if (features & VIRTIO_RTC_F_ALARM) != u32(0) {
+        alarm_flag = VIRTIO_RTC_FLAG_ALARM_CAP
+    }
+    cross_both := VIRTIO_RTC_FLAG_CROSS_ARM_VCT | VIRTIO_RTC_FLAG_CROSS_X86_TSC
+
+    vrtc_clock_slot_init($&inst.clocks[0], active, VIRTIO_RTC_CLOCK_UTC, VIRTIO_RTC_SMEAR_UNSPECIFIED, alarm_flag | cross_both)
+    vrtc_clock_slot_init($&inst.clocks[1], active, VIRTIO_RTC_CLOCK_TAI, VIRTIO_RTC_SMEAR_UNSPECIFIED, alarm_flag | cross_both)
+    vrtc_clock_slot_init($&inst.clocks[2], active, VIRTIO_RTC_CLOCK_MONOTONIC, VIRTIO_RTC_SMEAR_UNSPECIFIED, cross_both)
+    vrtc_clock_slot_init($&inst.clocks[3], active, VIRTIO_RTC_CLOCK_UTC_SMEARED, VIRTIO_RTC_SMEAR_NOON_LINEAR, u8(0))
+    vrtc_clock_slot_init($&inst.clocks[4], active, VIRTIO_RTC_CLOCK_UTC_MAYBE_SMEARED, VIRTIO_RTC_SMEAR_UTC_SLS, u8(0))
+}
+
+pub fn virtio_rtc_table_init(tbl $&VirtioRtcTable) {
+    tbl.active_count = 0
+    for i in 0:VIRTIO_RTC_MAX_INSTANCES {
+        vrtc_inst_init($&tbl.instances[i], false, u16(0), u16(0), u32(0), u64(0), u64(0))
+    }
+}
+
+pub fn virtio_rtc_register(tbl $&VirtioRtcTable, drv_id u16, vq_depth u16, features u32, base_utc_ns u64, tai_offset_ns u64) int {
+    if drv_id == u16(0) || !vrtc_valid_vq_depth(vq_depth) || (features & (u32(0xffffffff) ^ VIRTIO_RTC_F_ALARM)) != u32(0) {
+        << -1
+    }
+    for k in 0:VIRTIO_RTC_MAX_INSTANCES {
+        if tbl.instances[k].active && tbl.instances[k].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_RTC_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            vrtc_inst_init($&tbl.instances[i], true, drv_id, vq_depth, features, base_utc_ns, tai_offset_ns)
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+fn vrtc_compute_clock_ns(inst &VirtioRtcInstance, cid int) u64 {
+    if cid == 0 {
+        << inst.utc_ns
+    }
+    if cid == 1 {
+        << inst.utc_ns + inst.tai_offset_ns
+    }
+    if cid == 2 {
+        << inst.mono_ns
+    }
+    adj := u64(inst.smear_adjust_ns)
+    if inst.smear_mode == VIRTIO_RTC_SMEAR_UNSPECIFIED || adj == u64(0) {
+        << inst.utc_ns
+    }
+    if inst.smear_sign_neg {
+        if inst.utc_ns >= adj {
+            << inst.utc_ns - adj
+        }
+        << u64(0)
+    }
+    << inst.utc_ns + adj
+}
+
+pub fn virtio_rtc_cfg(tbl $&VirtioRtcTable, idx int, out_num_clocks $&u16) u8 {
+    *out_num_clocks = u16(0)
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    *out_num_clocks = tbl.instances[idx].num_clocks
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_clock_cap(tbl $&VirtioRtcTable, idx int, clock_id u16, out_type $&u8, out_smear $&u8, out_flags $&u8) u8 {
+    *out_type = u8(0)
+    *out_smear = u8(0)
+    *out_flags = u8(0)
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    *out_type = tbl.instances[idx].clocks[cid].clock_type
+    *out_smear = tbl.instances[idx].clocks[cid].leap_smearing
+    *out_flags = tbl.instances[idx].clocks[cid].cap_flags
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_cross_cap(tbl $&VirtioRtcTable, idx int, clock_id u16, hw_counter u8, out_supported $&bool) u8 {
+    *out_supported = false
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    if hw_counter != VIRTIO_RTC_COUNTER_ARM_VCT && hw_counter != VIRTIO_RTC_COUNTER_X86_TSC {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EINVAL
+    }
+    flags := tbl.instances[idx].clocks[cid].cap_flags
+    if hw_counter == VIRTIO_RTC_COUNTER_ARM_VCT {
+        *out_supported = (flags & VIRTIO_RTC_FLAG_CROSS_ARM_VCT) != u8(0)
+    } else {
+        *out_supported = (flags & VIRTIO_RTC_FLAG_CROSS_X86_TSC) != u8(0)
+    }
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_set_smearing(tbl $&VirtioRtcTable, idx int, smear_mode u8, slew_ms i32) u8 {
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    if smear_mode > VIRTIO_RTC_SMEAR_UTC_SLS || slew_ms < i32(-1000) || slew_ms > i32(1000) {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EINVAL
+    }
+    tbl.instances[idx].smear_mode = smear_mode
+    tbl.instances[idx].clocks[3].leap_smearing = smear_mode
+    tbl.instances[idx].clocks[4].leap_smearing = smear_mode
+    if smear_mode == VIRTIO_RTC_SMEAR_UNSPECIFIED || slew_ms == i32(0) {
+        tbl.instances[idx].smear_sign_neg = false
+        tbl.instances[idx].smear_adjust_ns = u32(0)
+        << VIRTIO_RTC_S_OK
+    }
+    $abs_ms := slew_ms
+    if abs_ms < i32(0) {
+        abs_ms = i32(0) - abs_ms
+        tbl.instances[idx].smear_sign_neg = true
+    } else {
+        tbl.instances[idx].smear_sign_neg = false
+    }
+    // NOON_LINEAR applies half-window midpoint slew; UTC_SLS applies full 1000s linear window slew
+    if smear_mode == VIRTIO_RTC_SMEAR_NOON_LINEAR {
+        tbl.instances[idx].smear_adjust_ns = u32(abs_ms) * u32(500000)
+    } else {
+        tbl.instances[idx].smear_adjust_ns = u32(abs_ms) * u32(1000000)
+    }
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_read(tbl $&VirtioRtcTable, idx int, clock_id u16, out_reading_ns $&u64) u8 {
+    *out_reading_ns = u64(0)
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    *out_reading_ns = vrtc_compute_clock_ns(&tbl.instances[idx], cid)
+    tbl.instances[idx].read_ok = tbl.instances[idx].read_ok + u32(1)
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_read_cross(tbl $&VirtioRtcTable, idx int, clock_id u16, hw_counter u8, hw_cycles u64, out_reading_ns $&u64, out_counter_cycles $&u64) u8 {
+    *out_reading_ns = u64(0)
+    *out_counter_cycles = u64(0)
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    if hw_counter != VIRTIO_RTC_COUNTER_ARM_VCT && hw_counter != VIRTIO_RTC_COUNTER_X86_TSC {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EINVAL
+    }
+    if hw_cycles == u64(0) {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EINVAL
+    }
+    flags := tbl.instances[idx].clocks[cid].cap_flags
+    $sup := false
+    if hw_counter == VIRTIO_RTC_COUNTER_ARM_VCT {
+        sup = (flags & VIRTIO_RTC_FLAG_CROSS_ARM_VCT) != u8(0)
+    } else {
+        sup = (flags & VIRTIO_RTC_FLAG_CROSS_X86_TSC) != u8(0)
+    }
+    if !sup {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EOPNOTSUPP
+    }
+    *out_reading_ns = vrtc_compute_clock_ns(&tbl.instances[idx], cid)
+    *out_counter_cycles = hw_cycles
+    tbl.instances[idx].cross_ok = tbl.instances[idx].cross_ok + u32(1)
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_set_alarm(tbl $&VirtioRtcTable, idx int, clock_id u16, alarm_time_ns u64, enabled bool) u8 {
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    if (tbl.instances[idx].features & VIRTIO_RTC_F_ALARM) == u32(0) ||
+       (tbl.instances[idx].clocks[cid].cap_flags & VIRTIO_RTC_FLAG_ALARM_CAP) == u8(0) {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EOPNOTSUPP
+    }
+    now_ns := vrtc_compute_clock_ns(&tbl.instances[idx], cid)
+    if alarm_time_ns <= now_ns {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EINVAL
+    }
+    tbl.instances[idx].clocks[cid].alarm_time_ns = alarm_time_ns
+    tbl.instances[idx].clocks[cid].alarm_enabled = enabled
+    tbl.instances[idx].clocks[cid].alarm_pending = false
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_read_alarm(tbl $&VirtioRtcTable, idx int, clock_id u16, out_alarm_ns $&u64, out_enabled $&bool) u8 {
+    *out_alarm_ns = u64(0)
+    *out_enabled = false
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    if (tbl.instances[idx].features & VIRTIO_RTC_F_ALARM) == u32(0) ||
+       (tbl.instances[idx].clocks[cid].cap_flags & VIRTIO_RTC_FLAG_ALARM_CAP) == u8(0) {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EOPNOTSUPP
+    }
+    *out_alarm_ns = tbl.instances[idx].clocks[cid].alarm_time_ns
+    *out_enabled = tbl.instances[idx].clocks[cid].alarm_enabled
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_set_alarm_enabled(tbl $&VirtioRtcTable, idx int, clock_id u16, enabled bool) u8 {
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_RTC_S_ENODEV
+    }
+    cid := int(clock_id)
+    if cid < 0 || cid >= VIRTIO_RTC_MAX_CLOCKS || !tbl.instances[idx].clocks[cid].present {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_ENODEV
+    }
+    if (tbl.instances[idx].features & VIRTIO_RTC_F_ALARM) == u32(0) ||
+       (tbl.instances[idx].clocks[cid].cap_flags & VIRTIO_RTC_FLAG_ALARM_CAP) == u8(0) {
+        tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+        << VIRTIO_RTC_S_EOPNOTSUPP
+    }
+    if enabled {
+        now_ns := vrtc_compute_clock_ns(&tbl.instances[idx], cid)
+        if tbl.instances[idx].clocks[cid].alarm_time_ns <= now_ns {
+            tbl.instances[idx].err_rejects = tbl.instances[idx].err_rejects + u32(1)
+            << VIRTIO_RTC_S_EINVAL
+        }
+    }
+    tbl.instances[idx].clocks[cid].alarm_enabled = enabled
+    << VIRTIO_RTC_S_OK
+}
+
+pub fn virtio_rtc_advance_ns(tbl $&VirtioRtcTable, idx int, delta_ns u64) bool {
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active || delta_ns == u64(0) {
+        << false
+    }
+    tbl.instances[idx].utc_ns = tbl.instances[idx].utc_ns + delta_ns
+    tbl.instances[idx].mono_ns = tbl.instances[idx].mono_ns + delta_ns
+    for cid in 0:VIRTIO_RTC_MAX_CLOCKS {
+        if tbl.instances[idx].clocks[cid].present && tbl.instances[idx].clocks[cid].alarm_enabled {
+            cur_ns := vrtc_compute_clock_ns(&tbl.instances[idx], cid)
+            if cur_ns >= tbl.instances[idx].clocks[cid].alarm_time_ns {
+                tbl.instances[idx].clocks[cid].alarm_enabled = false
+                tbl.instances[idx].clocks[cid].alarm_pending = true
+            }
+        }
+    }
+    << true
+}
+
+pub fn virtio_rtc_poll_alarmq(tbl $&VirtioRtcTable, idx int, out_clock_id $&u16) bool {
+    *out_clock_id = u16(0xffff)
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if (tbl.instances[idx].features & VIRTIO_RTC_F_ALARM) == u32(0) {
+        << false
+    }
+    for cid in 0:VIRTIO_RTC_MAX_CLOCKS {
+        if tbl.instances[idx].clocks[cid].present && tbl.instances[idx].clocks[cid].alarm_pending {
+            tbl.instances[idx].clocks[cid].alarm_pending = false
+            tbl.instances[idx].alarms_fired = tbl.instances[idx].alarms_fired + u32(1)
+            *out_clock_id = u16(cid)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn virtio_rtc_set_inflight(tbl $&VirtioRtcTable, idx int, inflight u8) bool {
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if u16(inflight) > tbl.instances[idx].vq_depth {
+        << false
+    }
+    tbl.instances[idx].in_flight_req = inflight
+    << true
+}
+
+pub fn virtio_rtc_detach(tbl $&VirtioRtcTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_RTC_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].in_flight_req != u8(0) {
+        tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].active = false
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_rtc() {
+    unsafe {
+        if !g_vrtc_inited {
+            virtio_rtc_table_init($&g_vrtc_table)
+            g_vrtc_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_rtc_reset() {
+    unsafe {
+        virtio_rtc_table_init($&g_vrtc_table)
+        g_vrtc_inited = true
+    }
+}
+
+pub fn global_virtio_rtc_register(drv_id u16, vq_depth u16, features u32) int {
+    ensure_global_virtio_rtc()
+    $idx := -1
+    unsafe {
+        idx = virtio_rtc_register($&g_vrtc_table, drv_id, vq_depth, features, VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS)
+    }
+    << idx
+}
+
+pub fn global_virtio_rtc_seed_clocks(idx int) bool {
+    ensure_global_virtio_rtc()
+    $ok := false
+    unsafe {
+        $nclk := u16(0)
+        $utc_ns := u64(0)
+        $tai_ns := u64(0)
+        if virtio_rtc_cfg($&g_vrtc_table, idx, $&nclk) == VIRTIO_RTC_S_OK &&
+           nclk == u16(5) &&
+           virtio_rtc_set_smearing($&g_vrtc_table, idx, VIRTIO_RTC_SMEAR_NOON_LINEAR, i32(200)) == VIRTIO_RTC_S_OK &&
+           virtio_rtc_read($&g_vrtc_table, idx, u16(VIRTIO_RTC_CLOCK_UTC), $&utc_ns) == VIRTIO_RTC_S_OK &&
+           virtio_rtc_read($&g_vrtc_table, idx, u16(VIRTIO_RTC_CLOCK_TAI), $&tai_ns) == VIRTIO_RTC_S_OK &&
+           tai_ns == utc_ns + VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS {
+            ok = true
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_rtc_active_instances() int {
+    ensure_global_virtio_rtc()
+    $n := 0
+    unsafe {
+        n = g_vrtc_table.active_count
+    }
+    << n
+}
+
+pub fn global_virtio_rtc_total_reads() u32 {
+    ensure_global_virtio_rtc()
+    $tot := u32(0)
+    unsafe {
+        for i in 0:VIRTIO_RTC_MAX_INSTANCES {
+            if g_vrtc_table.instances[i].active {
+                tot = tot + g_vrtc_table.instances[i].read_ok + g_vrtc_table.instances[i].cross_ok
+            }
+        }
+    }
+    << tot
+}
+
+static_assert(sizeof(VirtioRtcTable) <= 8192, "VirtioRtcTable exceeds shared selftest scratch")
+
+pub fn virtio_rtc_self_test() bool {
+    $ok := false
+    unsafe {
+        st := drv_virtio_st_scratch() as *raw VirtioRtcTable
+        virtio_rtc_table_init(st as $&VirtioRtcTable)
+        ok = virtio_rtc_self_test_on(st as $&VirtioRtcTable)
+    }
+    << ok
+}
+
+fn virtio_rtc_self_test_on(tbl $&VirtioRtcTable) bool {
+    // 1. Registration guards: zero drv_id, non-power-of-two vq_depth, unknown feature bit, duplicate drv_id
+    if virtio_rtc_register(tbl, u16(0), u16(64), VIRTIO_RTC_F_ALARM, VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS) >= 0 ||
+       virtio_rtc_register(tbl, u16(97), u16(24), VIRTIO_RTC_F_ALARM, VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS) >= 0 ||
+       virtio_rtc_register(tbl, u16(97), u16(64), u32(2), VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS) >= 0 {
+        << false
+    }
+    r0 := virtio_rtc_register(tbl, u16(97), u16(64), VIRTIO_RTC_F_ALARM, VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS)
+    r1 := virtio_rtc_register(tbl, u16(98), u16(32), u32(0), VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS)
+    if r0 != 0 || r1 != 1 ||
+       virtio_rtc_register(tbl, u16(97), u16(32), u32(0), VIRTIO_RTC_DEFAULT_UTC_NS, VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS) >= 0 {
+        << false
+    }
+
+    // 2. M_CFG & M_CLOCK_CAP across all 5 clocks + ENODEV guard on clock_id = 5
+    $nclk := u16(0)
+    $ctype := u8(0)
+    $csmear := u8(0)
+    $cflags := u8(0)
+    if virtio_rtc_cfg(tbl, r0, $&nclk) != VIRTIO_RTC_S_OK || nclk != u16(5) ||
+       virtio_rtc_clock_cap(tbl, r0, u16(5), $&ctype, $&csmear, $&cflags) != VIRTIO_RTC_S_ENODEV ||
+       virtio_rtc_clock_cap(tbl, r0, u16(0), $&ctype, $&csmear, $&cflags) != VIRTIO_RTC_S_OK ||
+       ctype != VIRTIO_RTC_CLOCK_UTC || (cflags & VIRTIO_RTC_FLAG_ALARM_CAP) == u8(0) ||
+       virtio_rtc_clock_cap(tbl, r1, u16(0), $&ctype, $&csmear, $&cflags) != VIRTIO_RTC_S_OK ||
+       (cflags & VIRTIO_RTC_FLAG_ALARM_CAP) != u8(0) {
+        << false
+    }
+
+    // 3. M_READ across UTC, TAI (+37s), MONOTONIC, and NOON_LINEAR / UTC_SLS smearing
+    $utc0 := u64(0)
+    $tai0 := u64(0)
+    $mono0 := u64(0)
+    $smear0 := u64(0)
+    if virtio_rtc_read(tbl, r0, u16(0), $&utc0) != VIRTIO_RTC_S_OK ||
+       virtio_rtc_read(tbl, r0, u16(1), $&tai0) != VIRTIO_RTC_S_OK ||
+       virtio_rtc_read(tbl, r0, u16(2), $&mono0) != VIRTIO_RTC_S_OK ||
+       tai0 != utc0 + VIRTIO_RTC_DEFAULT_TAI_OFFSET_NS ||
+       mono0 != VIRTIO_RTC_DEFAULT_MONO_NS {
+        << false
+    }
+    if virtio_rtc_set_smearing(tbl, r0, u8(9), i32(100)) != VIRTIO_RTC_S_EINVAL ||
+       virtio_rtc_set_smearing(tbl, r0, VIRTIO_RTC_SMEAR_NOON_LINEAR, i32(2000)) != VIRTIO_RTC_S_EINVAL ||
+       virtio_rtc_set_smearing(tbl, r0, VIRTIO_RTC_SMEAR_NOON_LINEAR, i32(-400)) != VIRTIO_RTC_S_OK ||
+       virtio_rtc_read(tbl, r0, u16(3), $&smear0) != VIRTIO_RTC_S_OK ||
+       smear0 != utc0 - u64(200000000) ||
+       virtio_rtc_set_smearing(tbl, r0, VIRTIO_RTC_SMEAR_UTC_SLS, i32(500)) != VIRTIO_RTC_S_OK ||
+       virtio_rtc_read(tbl, r0, u16(4), $&smear0) != VIRTIO_RTC_S_OK ||
+       smear0 != utc0 + u64(500000000) {
+        << false
+    }
+
+    // 4. M_CROSS_CAP & M_READ_CROSS hardware counter synchronization (ARM_VCT & X86_TSC + fail-closed guards)
+    $csup := false
+    $xns := u64(0)
+    $xcyc := u64(0)
+    if virtio_rtc_cross_cap(tbl, r0, u16(1), VIRTIO_RTC_COUNTER_INVALID, $&csup) != VIRTIO_RTC_S_EINVAL ||
+       virtio_rtc_cross_cap(tbl, r0, u16(1), VIRTIO_RTC_COUNTER_ARM_VCT, $&csup) != VIRTIO_RTC_S_OK || !csup ||
+       virtio_rtc_cross_cap(tbl, r0, u16(3), VIRTIO_RTC_COUNTER_X86_TSC, $&csup) != VIRTIO_RTC_S_OK || csup ||
+       virtio_rtc_read_cross(tbl, r0, u16(3), VIRTIO_RTC_COUNTER_X86_TSC, u64(900000), $&xns, $&xcyc) != VIRTIO_RTC_S_EOPNOTSUPP ||
+       virtio_rtc_read_cross(tbl, r0, u16(1), VIRTIO_RTC_COUNTER_X86_TSC, u64(0), $&xns, $&xcyc) != VIRTIO_RTC_S_EINVAL ||
+       virtio_rtc_read_cross(tbl, r0, u16(1), VIRTIO_RTC_COUNTER_X86_TSC, u64(4800000000), $&xns, $&xcyc) != VIRTIO_RTC_S_OK ||
+       xns != tai0 || xcyc != u64(4800000000) {
+        << false
+    }
+
+    // 5. Alarm negotiation, future-only arming, readback, and VIORTC_ALARMQ M_ALARM expiration
+    $rd_al := u64(0)
+    $rd_en := false
+    $fired_cid := u16(0)
+    // r1 did not negotiate VIRTIO_RTC_F_ALARM -> EOPNOTSUPP; MONOTONIC clock has no alarm cap -> EOPNOTSUPP; past alarm -> EINVAL
+    if virtio_rtc_set_alarm(tbl, r1, u16(0), utc0 + u64(5000000000), true) != VIRTIO_RTC_S_EOPNOTSUPP ||
+       virtio_rtc_set_alarm(tbl, r0, u16(2), mono0 + u64(5000000000), true) != VIRTIO_RTC_S_EOPNOTSUPP ||
+       virtio_rtc_set_alarm(tbl, r0, u16(0), utc0, true) != VIRTIO_RTC_S_EINVAL ||
+       virtio_rtc_set_alarm_enabled(tbl, r0, u16(0), true) != VIRTIO_RTC_S_EINVAL ||
+       virtio_rtc_set_alarm(tbl, r0, u16(0), utc0 + u64(10000000000), false) != VIRTIO_RTC_S_OK ||
+       virtio_rtc_set_alarm_enabled(tbl, r0, u16(0), true) != VIRTIO_RTC_S_OK ||
+       virtio_rtc_read_alarm(tbl, r0, u16(0), $&rd_al, $&rd_en) != VIRTIO_RTC_S_OK ||
+       rd_al != utc0 + u64(10000000000) || !rd_en ||
+       virtio_rtc_poll_alarmq(tbl, r0, $&fired_cid) {
+        << false
+    }
+    if !virtio_rtc_advance_ns(tbl, r0, u64(10000000000)) ||
+       !virtio_rtc_poll_alarmq(tbl, r0, $&fired_cid) ||
+       fired_cid != u16(0) ||
+       tbl.instances[r0].alarms_fired != u32(1) ||
+       virtio_rtc_poll_alarmq(tbl, r0, $&fired_cid) {
+        << false
+    }
+
+    // 6. Hot-detach inflight guard
+    if !virtio_rtc_set_inflight(tbl, r0, u8(1)) ||
+       virtio_rtc_detach(tbl, r0) ||
+       tbl.instances[r0].detach_rejects != u32(1) ||
+       !virtio_rtc_set_inflight(tbl, r0, u8(0)) ||
+       !virtio_rtc_detach(tbl, r0) ||
+       tbl.active_count != 1 {
+        << false
+    }
+    << true
+}

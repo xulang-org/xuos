@@ -1,0 +1,384 @@
+@main
+
+#xuos/sys
+#xuos/xunp
+#xuos/netstack
+
+fn ok_str(v bool) string {
+    if v { << "OK" }
+    << "FAIL"
+}
+
+fn xunpd_handle_net_relay(sess $&xunp.XunpFrontendSession, dec &xunp.XunpDecoded) xunp.WireFrame256 {
+    $req := xunp.XunpNetRelayReq{mode: u8(0), dst_port: u16(0), dst_ip: u32(0), task_id: u32(0)}
+    if !xunp.xunp_decode_net_relay_req(dec, $&req) {
+        << xunp.xunp_pack_resp(dec.op, dec.seq, xunp.XUNP_ERR_INVAL)
+    }
+
+    $checks := u32(0)
+    $netd_pid := u32(0)
+    $tx_frames := u32(0)
+    $rx_frames := u32(0)
+
+    // 1. Direct kernel TCP bypass must be denied while XuNetD holds exclusive Net Master
+    if netstack.rt_net_tcp_handle_direct() == sys.KERR_ACCESS_DENIED {
+        checks = checks | xunp.XUNP_RELAY_BIT_BYPASS_DENY
+    }
+
+    // 2. Direct raw NIC L2 plane must be denied (XuXunpD lacks xuos.net.admin)
+    $dummy_frame := [42]u8{}
+    $raw_tx_rc := 0
+    unsafe {
+        raw_tx_rc = netstack.rt_net_ctl_tx_frame((($&dummy_frame[0]) as *raw u8) as u64, 42)
+    }
+    if netstack.rt_net_ctl_acquire() == sys.KERR_ACCESS_DENIED && raw_tx_rc == sys.KERR_ACCESS_DENIED {
+        checks = checks | xunp.XUNP_RELAY_BIT_RAW_DENY
+    }
+
+    // 3. Query live XuNetD daemon status (ARP/ICMP + PID)
+    $ping_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_PING, u32(dec.seq), u32(0), u16(0), u64(0), 0, $&ping_rep) &&
+       ping_rep.status == netstack.NETD_OK && ping_rep.arg0 != u32(0) {
+        netd_pid = ping_rep.arg0
+        if (ping_rep.arg1 & u32(3)) == u32(3) {
+            checks = checks | xunp.XUNP_RELAY_BIT_ARP_ICMP
+        }
+    }
+
+    // 4. Carry real XUNP continuity frame through XuNetD -> VirtIO-Net L2 TCPv4 echo
+    cf := xunp.xunp_pack_continuity(dec.seq, &xunp.XunpContinuityState{
+        src_profile: sess.local_profile,
+        dst_profile: xunp.XUNP_PROFILE_EMBEDDED,
+        task_id: req.task_id,
+        cursor_off: u32(512),
+        flags: u16(1),
+        state_crc32c: u32(0)
+    })
+    $tcp_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $pay_cf := [96]u8{}
+    for i in 0:cf.len { pay_cf[i] = cf.data[i] }
+    $tcp_rpc_ok := false
+    unsafe {
+        p_cf := (($&pay_cf[0]) as *raw u8) as u64
+        tcp_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_TCP_XUNP_ECHO, u32(dec.seq) + u32(100), req.dst_ip, req.dst_port, p_cf, cf.len, $&tcp_rep)
+    }
+    if tcp_rpc_ok && tcp_rep.status == netstack.NETD_OK && int(tcp_rep.pay_len) == cf.len {
+        tx_frames = tcp_rep.arg0
+        rx_frames = tcp_rep.arg1
+        $echo_cf := xunp.empty_wire_frame()
+        $eq_cf := true
+        for i in 0:cf.len {
+            echo_cf.data[i] = tcp_rep.payload[i]
+            if echo_cf.data[i] != cf.data[i] { eq_cf = false }
+        }
+        echo_cf.len = cf.len
+        hrep := xunp.xunp_handle_frame(sess, &echo_cf)
+        hdec := xunp.xunp_unpack_frame(&hrep)
+        if eq_cf && hdec.valid && hdec.flags == u16(xunp.XUNP_OK) {
+            checks = checks | xunp.XUNP_RELAY_BIT_TCP_XUNP
+        }
+    }
+
+    // 5. Carry real XUNP strip frame over UDPv4 + verify RFC 768 & XUNP tamper rejection
+    if req.mode == u8(0) {
+        sf := xunp.xunp_pack_disp_strip(dec.seq + u16(1), &xunp.XunpStripHdr{
+            y0: u16(0), rows: u16(32), width: u16(480), bpp: u8(16), fmt: u8(1), byte_len: u32(30720), crc32c: u32(0)
+        })
+        $udp_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+        $pay_sf := [96]u8{}
+        for i in 0:sf.len { pay_sf[i] = sf.data[i] }
+        $udp_rpc_ok := false
+        unsafe {
+            p_sf := (($&pay_sf[0]) as *raw u8) as u64
+            udp_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_UDP_XUNP_LOOP, u32(dec.seq) + u32(200), req.dst_ip, netstack.NET_XUNP_UDP_PORT, p_sf, sf.len, $&udp_rep)
+        }
+        if udp_rpc_ok && udp_rep.status == netstack.NETD_OK && int(udp_rep.pay_len) == sf.len {
+            tx_frames = udp_rep.arg0
+            rx_frames = udp_rep.arg1
+            $echo_sf := xunp.empty_wire_frame()
+            $eq_sf := true
+            for i in 0:sf.len {
+                echo_sf.data[i] = udp_rep.payload[i]
+                if echo_sf.data[i] != sf.data[i] { eq_sf = false }
+            }
+            echo_sf.len = sf.len
+            urep := xunp.xunp_handle_frame(sess, &echo_sf)
+            udec := xunp.xunp_unpack_frame(&urep)
+            if eq_sf && udec.valid && udec.flags == u16(xunp.XUNP_OK) {
+                checks = checks | xunp.XUNP_RELAY_BIT_UDP_XUNP
+            }
+            if udp_rep.aux == u16(1) {
+                checks = checks | xunp.XUNP_RELAY_BIT_TAMPER
+            }
+        }
+    }
+
+    // 6. Execute live DHCPv4 acquire + renew via XuNetD
+    $dhcp_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_DHCP_RENEW, u32(dec.seq) + u32(300), u32(0), u16(0), u64(0), 0, $&dhcp_rep) &&
+       dhcp_rep.status == netstack.NETD_OK && dhcp_rep.arg0 != u32(0) && dhcp_rep.arg1 >= u32(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_DHCP
+    }
+
+    // 7. Resolve RFC 1035 DNS (twice -> verify second call hits cache)
+    $dns_dst_ip := req.dst_ip
+    $host_buf := [24]u8{}
+    host_str := "echo.xuos.local"
+    for hi in 0:host_str.len { host_buf[hi] = u8(host_str[hi] & 255) }
+    $dns_rep1 := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $dns_rep2 := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $dns_rpc1 := false
+    $dns_rpc2 := false
+    unsafe {
+        hp := (($&host_buf[0]) as *raw u8) as u64
+        dns_rpc1 = netstack.netd_rpc_call(netstack.NETD_OP_DNS_RESOLVE, u32(dec.seq) + u32(310), u32(0), u16(0), hp, host_str.len, $&dns_rep1)
+        dns_rpc2 = netstack.netd_rpc_call(netstack.NETD_OP_DNS_RESOLVE, u32(dec.seq) + u32(311), u32(0), u16(0), hp, host_str.len, $&dns_rep2)
+    }
+    if dns_rpc1 && dns_rpc2 && dns_rep1.status == netstack.NETD_OK && dns_rep2.status == netstack.NETD_OK &&
+       dns_rep1.arg0 == netstack.NET_SLIRP_ECHO_IP && dns_rep2.arg0 == dns_rep1.arg0 &&
+       dns_rep2.aux == u16(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_DNS
+        dns_dst_ip = dns_rep2.arg0
+    }
+
+    // 8. Carry encrypted XUNP frame (ML-KEM-768 + ChaCha20-Poly1305) to DNS-resolved IP
+    scf := xunp.xunp_pack_continuity(dec.seq + u16(2), &xunp.XunpContinuityState{
+        src_profile: sess.local_profile,
+        dst_profile: xunp.XUNP_PROFILE_DESKTOP,
+        task_id: req.task_id + u32(10),
+        cursor_off: u32(1024),
+        flags: u16(1),
+        state_crc32c: u32(0)
+    })
+    $sec_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $pay_scf := [96]u8{}
+    for si in 0:scf.len { pay_scf[si] = scf.data[si] }
+    $sec_rpc_ok := false
+    unsafe {
+        p_scf := (($&pay_scf[0]) as *raw u8) as u64
+        sec_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_XUNP_SEC_ECHO, u32(dec.seq) + u32(320), dns_dst_ip, req.dst_port, p_scf, scf.len, $&sec_rep)
+    }
+    if sec_rpc_ok && sec_rep.status == netstack.NETD_OK && sec_rep.aux == u16(1) && int(sec_rep.pay_len) == scf.len {
+        $echo_sc := xunp.empty_wire_frame()
+        $eq_sc := true
+        for k in 0:scf.len {
+            echo_sc.data[k] = sec_rep.payload[k]
+            if echo_sc.data[k] != scf.data[k] { eq_sc = false }
+        }
+        echo_sc.len = scf.len
+        srep := xunp.xunp_handle_frame(sess, &echo_sc)
+        sdec := xunp.xunp_unpack_frame(&srep)
+        if eq_sc && sdec.valid && sdec.flags == u16(xunp.XUNP_OK) {
+            checks = checks | xunp.XUNP_RELAY_BIT_SEC_XUNP
+        }
+    }
+
+    rresp := xunp.XunpNetRelayResp{
+        checks_mask: checks,
+        netd_pid: netd_pid,
+        tx_frames: tx_frames,
+        rx_frames: rx_frames
+    }
+    << xunp.xunp_pack_net_relay_resp(dec.seq, xunp.XUNP_OK, &rresp)
+}
+
+fn xunpd_serve_loop() int {
+    prof_name := xunp.xunp_detect_profile()
+    local_prof := xunp.xunp_profile_from_str(&prof_name)
+    $sess := xunp.xunp_session_new(local_prof)
+
+    svc_name := "org.xulang.xunpd"
+    acc_h := xunp.xunp_svc_register(&svc_name, sys.XAPP_SURF_ALL, u32(0))
+    if acc_h <= 0 { << 10 }
+    ws_h := xunp.xunp_waitset_create()
+    if ws_h <= 0 {
+        _ := xunp.xunp_svc_unregister(&svc_name)
+        xunp.xunp_chan_close(acc_h)
+        << 11
+    }
+    _ := xunp.xunp_waitset_bind_read(ws_h, acc_h, u64(1))
+
+    while true {
+        $bt := u64(0)
+        bcmd := xunp.xunp_bootstrap_recv($&bt)
+        if bcmd == "STOP" { <- }
+
+        $ev_key := u64(0)
+        wrc := xunp.xunp_waitset_wait(ws_h, $&ev_key, u64(5))
+        if wrc == sys.KERR_CANCELED {
+            while true {}
+        }
+        if wrc > 0 {
+            $ctag := 0
+            $cli_h := 0
+            $cid := ""
+            if xunp.xunp_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
+                $rx_req := xunp.empty_wire_frame()
+                if xunp.xunp_chan_recv_frame_wait(cli_h, $&rx_req, 100) {
+                    $pdec := xunp.xunp_unpack_frame(&rx_req)
+                    if pdec.valid && pdec.op == xunp.XUNP_OP_NET_RELAY {
+                        rresp := xunpd_handle_net_relay($&sess, &pdec)
+                        _ := xunp.xunp_chan_send_frame(cli_h, &rresp)
+                    } else {
+                        resp := xunp.xunp_handle_frame($&sess, &rx_req)
+                        _ := xunp.xunp_chan_send_frame(cli_h, &resp)
+                    }
+                }
+                xunp.xunp_chan_close(cli_h)
+            }
+        }
+    }
+
+    _ := xunp.xunp_svc_unregister(&svc_name)
+    xunp.xunp_chan_close(acc_h)
+    xunp.xunp_chan_close(ws_h)
+    << 0
+}
+
+fn roundtrip(ep_cli int, ep_srv int, sess $&xunp.XunpFrontendSession, req &xunp.WireFrame256, out_flags $&u16) bool {
+    if !xunp.xunp_chan_send_frame(ep_cli, req) { << false }
+    $rx_req := xunp.empty_wire_frame()
+    if !xunp.xunp_chan_recv_frame(ep_srv, $&rx_req) { << false }
+    resp := xunp.xunp_handle_frame(sess, &rx_req)
+    if !xunp.xunp_chan_send_frame(ep_srv, &resp) { << false }
+    $rx_resp := xunp.empty_wire_frame()
+    if !xunp.xunp_chan_recv_frame(ep_cli, $&rx_resp) { << false }
+    dec := xunp.xunp_unpack_frame(&rx_resp)
+    if !dec.valid { << false }
+    *out_flags = dec.flags
+    << true
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := xunp.xunp_bootstrap_recv($&btag)
+    if bmsg == "SERVE" {
+        << xunpd_serve_loop()
+    }
+    prof_name := xunp.xunp_detect_profile()
+    local_prof := xunp.xunp_profile_from_str(&prof_name)
+    $sess := xunp.xunp_session_new(local_prof)
+
+    $ep_cli := 0
+    $ep_srv := 0
+    $chan_ok := xunp.xunp_chan_pair($&ep_cli, $&ep_srv)
+
+    $wire_ok := false
+    $tamper_ok := false
+    $deny_blk_ok := false
+    $net_ok := false
+    $input_ok := false
+    $strip_ok := false
+    $strip_cap_ok := false
+    $cont_ok := false
+    $fl := u16(0)
+
+    if chan_ok {
+        // 1. Discover ESP32-P4 embedded peer + verify wire CRC-16 tamper rejection
+        disc := xunp.xunp_pack_discover(u16(1), &xunp.XunpDiscoverInfo{
+            peer_profile: xunp.XUNP_PROFILE_EMBEDDED,
+            class_mask: u32(0x0E),
+            strip_rows_cap: u16(32),
+            mtu: u16(1500)
+        })
+        $bad_f := disc
+        bad_f.data[xunp.XUNP_HDR_BYTES] = bad_f.data[xunp.XUNP_HDR_BYTES] ^ u8(0xAA)
+        $fl_bad := u16(0)
+        if roundtrip(ep_cli, ep_srv, $&sess, &disc, $&fl) && fl == u16(xunp.XUNP_OK) {
+            wire_ok = true
+        }
+        if roundtrip(ep_cli, ep_srv, $&sess, &bad_f, $&fl_bad) && fl_bad == u16(xunp.XUNP_ERR_BAD_FRAME) {
+            tamper_ok = true
+        }
+
+        // 2. Attach Net + Input + Display (Strip-DMA), deny ungranted raw Storage write
+        at_net := xunp.xunp_pack_attach(u16(2), &xunp.XunpAttachReq{
+            dev_class: xunp.XUNP_DEV_NET, peer_profile: xunp.XUNP_PROFILE_EMBEDDED,
+            rights: u16(1), strip_rows: u16(0), strip_bytes: u32(0)
+        })
+        at_inp := xunp.xunp_pack_attach(u16(3), &xunp.XunpAttachReq{
+            dev_class: xunp.XUNP_DEV_INPUT, peer_profile: xunp.XUNP_PROFILE_EMBEDDED,
+            rights: u16(1), strip_rows: u16(0), strip_bytes: u32(0)
+        })
+        at_disp := xunp.xunp_pack_attach(u16(4), &xunp.XunpAttachReq{
+            dev_class: xunp.XUNP_DEV_DISPLAY, peer_profile: xunp.XUNP_PROFILE_EMBEDDED,
+            rights: u16(1), strip_rows: u16(32), strip_bytes: u32(30720)
+        })
+        at_blk := xunp.xunp_pack_attach(u16(5), &xunp.XunpAttachReq{
+            dev_class: xunp.XUNP_DEV_STORAGE, peer_profile: xunp.XUNP_PROFILE_EMBEDDED,
+            rights: u16(2), strip_rows: u16(0), strip_bytes: u32(0)
+        })
+        $fl_n := u16(0)
+        $fl_i := u16(0)
+        $fl_d := u16(0)
+        $fl_b := u16(0)
+        if roundtrip(ep_cli, ep_srv, $&sess, &at_net, $&fl_n) && fl_n == u16(xunp.XUNP_OK) &&
+           roundtrip(ep_cli, ep_srv, $&sess, &at_inp, $&fl_i) && fl_i == u16(xunp.XUNP_OK) &&
+           roundtrip(ep_cli, ep_srv, $&sess, &at_disp, $&fl_d) && fl_d == u16(xunp.XUNP_OK) &&
+           roundtrip(ep_cli, ep_srv, $&sess, &at_blk, $&fl_b) && fl_b == u16(xunp.XUNP_ERR_DENIED) {
+            deny_blk_ok = sess.storage_denies == 1
+        }
+
+        // 3. Net frame offload + Input event forward
+        nf := xunp.xunp_pack_net_frame(u16(6), u16(0x0800), 64)
+        ie := xunp.xunp_pack_input_evt(u16(7), u8(1), u16(240), u16(160), u32(1))
+        $fl_nf := u16(0)
+        $fl_ie := u16(0)
+        if roundtrip(ep_cli, ep_srv, $&sess, &nf, $&fl_nf) && fl_nf == u16(xunp.XUNP_OK) && sess.net_frames == 1 {
+            net_ok = true
+        }
+        if roundtrip(ep_cli, ep_srv, $&sess, &ie, $&fl_ie) && fl_ie == u16(xunp.XUNP_OK) && sess.input_events == 1 {
+            input_ok = true
+        }
+
+        // 4. Display Strip-DMA (480x32 RGB565 OK vs 480x64 budget reject)
+        st_ok := xunp.xunp_pack_disp_strip(u16(8), &xunp.XunpStripHdr{
+            y0: u16(0), rows: u16(32), width: u16(480), bpp: u8(16), fmt: u8(1), byte_len: u32(30720), crc32c: u32(0)
+        })
+        st_big := xunp.xunp_pack_disp_strip(u16(9), &xunp.XunpStripHdr{
+            y0: u16(32), rows: u16(64), width: u16(480), bpp: u8(16), fmt: u8(1), byte_len: u32(61440), crc32c: u32(0)
+        })
+        $fl_s1 := u16(0)
+        $fl_s2 := u16(0)
+        if roundtrip(ep_cli, ep_srv, $&sess, &st_ok, $&fl_s1) && fl_s1 == u16(xunp.XUNP_OK) && sess.disp_strips == 1 {
+            strip_ok = true
+        }
+        if roundtrip(ep_cli, ep_srv, $&sess, &st_big, $&fl_s2) && fl_s2 == u16(xunp.XUNP_ERR_BUDGET) && sess.strip_budget_rejects == 1 {
+            strip_cap_ok = true
+        }
+
+        // 5. Cross-profile Continuity handoff
+        cf := xunp.xunp_pack_continuity(u16(10), &xunp.XunpContinuityState{
+            src_profile: local_prof,
+            dst_profile: xunp.XUNP_PROFILE_EMBEDDED,
+            task_id: u32(104),
+            cursor_off: u32(512),
+            flags: u16(1),
+            state_crc32c: u32(0)
+        })
+        $fl_cf := u16(0)
+        if roundtrip(ep_cli, ep_srv, $&sess, &cf, $&fl_cf) && fl_cf == u16(xunp.XUNP_OK) && sess.continuity_hops == 1 {
+            cont_ok = true
+        }
+
+        xunp.xunp_chan_close(ep_cli)
+        xunp.xunp_chan_close(ep_srv)
+    }
+
+    all_ok := wire_ok && tamper_ok && sess.attached_count == 3 && deny_blk_ok &&
+              net_ok && input_ok && strip_ok && strip_cap_ok && cont_ok
+    line := "[XUNPD] ABI=xuos profile=" + prof_name +
+            " proto=1 wire_crc16=" + ok_str(wire_ok) +
+            " tamper_reject=" + ok_str(tamper_ok) +
+            " attached=" + str(sess.attached_count) +
+            " deny_raw_blk=" + ok_str(deny_blk_ok) +
+            " net_offload=" + ok_str(net_ok) +
+            " input_fwd=" + ok_str(input_ok) +
+            " strip_dma=" + ok_str(strip_ok) +
+            " strip_cap_reject=" + ok_str(strip_cap_ok) +
+            " continuity=" + ok_str(cont_ok)
+    println(line)
+    xunp.xunp_send_reply(&line)
+    if all_ok { << 0 }
+    << 1
+}

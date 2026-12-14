@@ -9,7 +9,7 @@ PHDRS
 
 SECTIONS
 {
-    . = 0x00100000;
+    . = 0x01200000;
 
     .text : ALIGN(4096)
     {
@@ -27,6 +27,10 @@ SECTIONS
         _rodata_start = .;
         *(.rodata.boot)
         *(.rodata .rodata.*)
+        . = ALIGN(8);
+        _extable_start = .;
+        KEEP(*(.ex_table))
+        _extable_end = .;
         . = ALIGN(4096);
         _rodata_end = .;
     } :rodata
@@ -49,7 +53,7 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x00400000, "Kernel image exceeds 4 MiB Linux base region")
+    ASSERT(_kernel_end <= 0x02000000, "Kernel image exceeds 14 MiB kernel window [0x01200000, 0x02000000)")
 
     /DISCARD/ :
     {

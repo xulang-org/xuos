@@ -1,0 +1,269 @@
+@xuos/embedded
+$freestanding
+
+#core/mem
+#core/sync
+#xuos/xkernel
+
+pub const PREEMPT_MAX_CPUS = 2
+pub const PREEMPT_MAX_TASKS = 16
+
+@repr("C")
+struct PreemptSlot {
+    active u8
+    is_idle u8
+    idle_cpu u8
+    pad u8
+    tid u32
+    saved_sp usize
+}
+
+static $g_psched_lock sync.IrqSpinlock
+static $g_pslots [PREEMPT_MAX_TASKS]PreemptSlot
+static $g_cur_slot [PREEMPT_MAX_CPUS]int
+static $g_idle_slot [PREEMPT_MAX_CPUS]int
+
+pub fn preempt_reset() {
+    unsafe {
+        g_psched_lock = sync.irq_spinlock_new()
+        mem.memset((($&g_pslots[0]) as *raw PreemptSlot) as *raw u8, u8(0), sizeof([PREEMPT_MAX_TASKS]PreemptSlot))
+        $c := 0
+        while c < PREEMPT_MAX_CPUS {
+            g_cur_slot[c] = -1
+            g_idle_slot[c] = -1
+            c += 1
+        }
+    }
+}
+
+fn preempt_find_tid_locked(tid u32) int {
+    if tid == u32(0) { << -1 }
+    unsafe {
+        $i := 0
+        while i < PREEMPT_MAX_TASKS {
+            if g_pslots[i].active != u8(0) && g_pslots[i].is_idle == u8(0) && g_pslots[i].tid == tid {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn preempt_pick_slot_locked(cpu_id u8) int {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << -1 }
+    tid := xkernel.xtask_pick_next(cpu_id)
+    if tid != u32(0) {
+        slot := preempt_find_tid_locked(tid)
+        if slot >= 0 { << slot }
+        // Task is registered in xkernel without a trap frame; fall back to idle.
+        _ := xkernel.xtask_requeue_running(tid)
+    }
+    unsafe {
+        << g_idle_slot[cid]
+    }
+}
+
+pub fn preempt_register_task(tid u32, initial_sp usize, is_idle bool, cpu_id u8) bool {
+    if initial_sp == usize(0) { << false }
+    if is_idle {
+        if int(cpu_id) >= PREEMPT_MAX_CPUS { << false }
+    } else if tid == u32(0) {
+        << false
+    }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        $i := 0
+        while i < PREEMPT_MAX_TASKS {
+            if g_pslots[i].active == u8(0) {
+                g_pslots[i].active = u8(1)
+                if is_idle {
+                    g_pslots[i].is_idle = u8(1)
+                    g_pslots[i].idle_cpu = cpu_id
+                    g_pslots[i].tid = u32(0)
+                    g_idle_slot[int(cpu_id)] = i
+                } else {
+                    g_pslots[i].is_idle = u8(0)
+                    g_pslots[i].idle_cpu = u8(0)
+                    g_pslots[i].tid = tid
+                }
+                g_pslots[i].saved_sp = initial_sp
+                << true
+            }
+            i += 1
+        }
+    }
+    << false
+}
+
+pub fn preempt_spawn_pinned(pid u32, prio u8, prio_sub u8, cpu_id u8,
+                            entry u64, stack_top u64, initial_sp usize,
+                            out_tid *raw u32) bool {
+    if initial_sp == usize(0) || int(cpu_id) >= PREEMPT_MAX_CPUS { << false }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        $slot := -1
+        $i := 0
+        while i < PREEMPT_MAX_TASKS {
+            if g_pslots[i].active == u8(0) {
+                slot = i
+                <-
+            }
+            i += 1
+        }
+        if slot < 0 { << false }
+        $tid := u32(0)
+        if xkernel.xtask_spawn_pinned(pid, prio, prio_sub, cpu_id, false, entry, stack_top, ($&tid) as *raw u32) != xkernel.KERR_OK || tid == u32(0) {
+            << false
+        }
+        g_pslots[slot].active = u8(1)
+        g_pslots[slot].is_idle = u8(0)
+        g_pslots[slot].idle_cpu = u8(0)
+        g_pslots[slot].tid = tid
+        g_pslots[slot].saved_sp = initial_sp
+        if (out_tid as usize) != usize(0) {
+            *out_tid = tid
+        }
+    }
+    << true
+}
+
+pub fn preempt_current_tid(cpu_id u8) u32 {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << u32(0) }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        slot := g_cur_slot[cid]
+        if slot < 0 || g_pslots[slot].active == u8(0) || g_pslots[slot].is_idle != u8(0) {
+            << u32(0)
+        }
+        << g_pslots[slot].tid
+    }
+}
+
+pub fn preempt_start_cpu(cpu_id u8) usize {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << usize(0) }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        slot := preempt_pick_slot_locked(cpu_id)
+        if slot < 0 { << usize(0) }
+        g_cur_slot[cid] = slot
+        << g_pslots[slot].saved_sp
+    }
+}
+
+pub fn preempt_on_tick(cpu_id u8, cur_sp usize, now_tick u64) usize {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << cur_sp }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        cur_slot := g_cur_slot[cid]
+        $cur_tid := u32(0)
+        if cur_slot >= 0 {
+            g_pslots[cur_slot].saved_sp = cur_sp
+            if g_pslots[cur_slot].is_idle == u8(0) {
+                cur_tid = g_pslots[cur_slot].tid
+            }
+        }
+        if !xkernel.xtask_tick_preempt(cpu_id, now_tick, cur_tid) {
+            << cur_sp
+        }
+        if cur_tid != u32(0) {
+            _ := xkernel.xtask_requeue_running(cur_tid)
+        }
+        next_slot := preempt_pick_slot_locked(cpu_id)
+        if next_slot < 0 { << cur_sp }
+        g_cur_slot[cid] = next_slot
+        << g_pslots[next_slot].saved_sp
+    }
+}
+
+pub fn preempt_on_ipi(cpu_id u8, cur_sp usize) usize {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << cur_sp }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        cur_slot := g_cur_slot[cid]
+        $cur_tid := u32(0)
+        if cur_slot >= 0 {
+            g_pslots[cur_slot].saved_sp = cur_sp
+            if g_pslots[cur_slot].is_idle == u8(0) {
+                cur_tid = g_pslots[cur_slot].tid
+            }
+        }
+        if !xkernel.xtask_has_higher_ready(cpu_id, cur_tid) {
+            << cur_sp
+        }
+        if cur_tid != u32(0) {
+            _ := xkernel.xtask_requeue_running(cur_tid)
+        }
+        next_slot := preempt_pick_slot_locked(cpu_id)
+        if next_slot < 0 { << cur_sp }
+        g_cur_slot[cid] = next_slot
+        << g_pslots[next_slot].saved_sp
+    }
+}
+
+pub fn preempt_on_yield(cpu_id u8, cur_sp usize) usize {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << cur_sp }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        cur_slot := g_cur_slot[cid]
+        if cur_slot >= 0 {
+            g_pslots[cur_slot].saved_sp = cur_sp
+            if g_pslots[cur_slot].is_idle == u8(0) && g_pslots[cur_slot].tid != u32(0) {
+                _ := xkernel.xtask_requeue_running(g_pslots[cur_slot].tid)
+            }
+        }
+        next_slot := preempt_pick_slot_locked(cpu_id)
+        if next_slot < 0 { << cur_sp }
+        g_cur_slot[cid] = next_slot
+        << g_pslots[next_slot].saved_sp
+    }
+}
+
+pub fn preempt_on_sleep(cpu_id u8, cur_sp usize, wake_tick u64) usize {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << cur_sp }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        cur_slot := g_cur_slot[cid]
+        if cur_slot >= 0 {
+            g_pslots[cur_slot].saved_sp = cur_sp
+            if g_pslots[cur_slot].is_idle == u8(0) && g_pslots[cur_slot].tid != u32(0) {
+                _ := xkernel.xtask_sleep_until(g_pslots[cur_slot].tid, wake_tick)
+            }
+        }
+        next_slot := preempt_pick_slot_locked(cpu_id)
+        if next_slot < 0 { << cur_sp }
+        g_cur_slot[cid] = next_slot
+        << g_pslots[next_slot].saved_sp
+    }
+}
+
+pub fn preempt_on_exit(cpu_id u8) usize {
+    cid := int(cpu_id)
+    if cid < 0 || cid >= PREEMPT_MAX_CPUS { << usize(0) }
+    unsafe {
+        _g := g_psched_lock.acquire()
+        cur_slot := g_cur_slot[cid]
+        if cur_slot >= 0 && g_pslots[cur_slot].is_idle == u8(0) {
+            if g_pslots[cur_slot].tid != u32(0) {
+                _ := xkernel.xtask_exit(g_pslots[cur_slot].tid)
+            }
+            g_pslots[cur_slot].active = u8(0)
+            g_pslots[cur_slot].tid = u32(0)
+            g_pslots[cur_slot].saved_sp = usize(0)
+        }
+        next_slot := preempt_pick_slot_locked(cpu_id)
+        if next_slot < 0 {
+            g_cur_slot[cid] = -1
+            << usize(0)
+        }
+        g_cur_slot[cid] = next_slot
+        << g_pslots[next_slot].saved_sp
+    }
+}

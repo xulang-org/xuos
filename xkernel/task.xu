@@ -1,0 +1,1119 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Unified Task & Priority Scheduler (XuTask):
+// 4-band priority scheduler (Interactive > Normal > Utility > Background) accelerated by:
+// - O(1) 4-bit ready priority bitmap (`g_ready_prio_mask`) to skip empty bands without scanning
+// - Tickless / deadline-cached sleep tracking (`g_next_wake_tick`) so timer ticks with no
+//   expired deadlines exit in O(1) without scanning all 64 task slots
+// - Native XuChannel & event-driven WaitSet blocking/wakeup for Ring 0 & Ring 3 tasks.
+
+#core/mem
+#core/sync
+
+pub const XTASK_MAX = 64
+pub const XTASK_NO_DEADLINE = 0xFFFFFFFFFFFFFFFFu64
+
+// Task lifecycle states
+pub const XTASK_UNUSED = u8(0)
+pub const XTASK_READY = u8(1)
+pub const XTASK_RUNNING = u8(2)
+pub const XTASK_BLOCKED_CHAN = u8(3)
+pub const XTASK_BLOCKED_SLEEP = u8(4)
+pub const XTASK_EXITED = u8(5)
+pub const XTASK_BLOCKED_WAIT = u8(6)
+pub const XTASK_SUSPENDED = u8(7)
+
+pub const CORE_ANY = u8(0xFF)
+
+// 4-band native scheduling priority (also serves as target for macOS GCD QoS bridge)
+pub const PRIO_BACKGROUND = u8(0)
+pub const PRIO_UTILITY = u8(1)
+pub const PRIO_NORMAL = u8(2)
+pub const PRIO_INTERACTIVE = u8(3)
+
+pub const XTASK_DEFAULT_QUANTUM = u16(10)
+pub const XTASK_USER_QUANTUM = u16(3)
+
+@repr("C")
+struct XuTaskSlot {
+    state u8
+    priority u8
+    is_user u8
+    cpu_id u8
+    quantum_rem u16
+    core_affinity u8
+    prio_sub u8
+    tid u32
+    pid u32
+    wait_chan_ep u32
+    on_cpu_flag u32
+    wake_tick u64
+    entry_rip u64
+    stack_rsp u64
+    ticks u64
+    switches u64
+}
+
+static_assert(sizeof(XuTaskSlot) == 64, "XuTaskSlot layout mismatch")
+static_assert(sizeof([XTASK_MAX]XuTaskSlot) == 4096, "XuTaskSlot table must fit in 1 page")
+
+static $g_xtask_lock sync.IrqSpinlock
+static $g_xtasks [XTASK_MAX]XuTaskSlot
+static $g_next_tid u32 = u32(1)
+static $g_rr_cursor [4]int
+static $g_xtask_active_count u32 = u32(0)
+static $g_xtask_total_wakes u64 = u64(0)
+static $g_ready_prio_mask u8 = u8(0)
+static $g_next_wake_tick u64 = XTASK_NO_DEADLINE
+static $g_xtask_selftest_pause u8 = u8(0)
+static $g_xtask_saved_active u8 = u8(0)
+static $g_xtask_saved_pa u64 = u64(0)
+static $g_xtask_saved_next_tid u32 = u32(1)
+static $g_xtask_saved_rr [4]int
+static $g_xtask_saved_count u32 = u32(0)
+static $g_xtask_saved_wakes u64 = u64(0)
+static $g_xtask_saved_mask u8 = u8(0)
+static $g_xtask_saved_wake_tick u64 = XTASK_NO_DEADLINE
+
+fn mark_prio_ready_locked(prio u8) {
+    if prio <= PRIO_INTERACTIVE {
+        unsafe {
+            g_ready_prio_mask = g_ready_prio_mask | (u8(1) << prio)
+        }
+    }
+}
+
+fn refresh_prio_band_locked(prio u8) {
+    if prio > PRIO_INTERACTIVE {
+        <<
+    }
+    unsafe {
+        $i := 0
+        while i < XTASK_MAX {
+            if g_xtasks[i].state == XTASK_READY && g_xtasks[i].priority == prio {
+                g_ready_prio_mask = g_ready_prio_mask | (u8(1) << prio)
+                <<
+            }
+            i += 1
+        }
+        g_ready_prio_mask = g_ready_prio_mask & ((u8(1) << prio) ^ u8(0xFF))
+    }
+}
+
+fn note_deadline_locked(wake_tick u64) {
+    if wake_tick != u64(0) {
+        unsafe {
+            if wake_tick < g_next_wake_tick {
+                g_next_wake_tick = wake_tick
+            }
+        }
+    }
+}
+
+fn recompute_next_deadline_locked() {
+    $min_tick := XTASK_NO_DEADLINE
+    unsafe {
+        $i := 0
+        while i < XTASK_MAX {
+            st := g_xtasks[i].state
+            wt := g_xtasks[i].wake_tick
+            if st == XTASK_BLOCKED_SLEEP {
+                if wt < min_tick {
+                    min_tick = wt
+                }
+            } else if st == XTASK_BLOCKED_WAIT && wt != u64(0) {
+                if wt < min_tick {
+                    min_tick = wt
+                }
+            }
+            i += 1
+        }
+        g_next_wake_tick = min_tick
+    }
+}
+
+pub fn task_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_xtasks[0]) as *raw XuTaskSlot) as *raw u8, u8(0), sizeof([XTASK_MAX]XuTaskSlot))
+        g_xtask_lock = sync.irq_spinlock_new()
+        g_next_tid = u32(1)
+        g_rr_cursor[0] = 0
+        g_rr_cursor[1] = 0
+        g_rr_cursor[2] = 0
+        g_rr_cursor[3] = 0
+        g_xtask_active_count = u32(0)
+        g_xtask_total_wakes = u64(0)
+        g_ready_prio_mask = u8(0)
+        g_next_wake_tick = XTASK_NO_DEADLINE
+    }
+}
+
+pub fn xtask_active_count() u32 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        << g_xtask_active_count
+    }
+}
+
+pub fn xtask_total_wakes() u64 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        << g_xtask_total_wakes
+    }
+}
+
+/// Returns the earliest pending sleep/wait deadline tick (`XTASK_NO_DEADLINE` if none),
+/// enabling tickless one-shot hardware timer programming (LAPIC TSC-Deadline / RISC-V mtimecmp).
+pub fn xtask_next_wake_tick() u64 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        << g_next_wake_tick
+    }
+}
+
+pub fn xtask_ready_prio_mask() u8 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        << g_ready_prio_mask
+    }
+}
+
+fn xtask_find_slot_locked(tid u32) int {
+    if tid == u32(0) {
+        << -1
+    }
+    unsafe {
+        $i := 0
+        while i < XTASK_MAX {
+            if g_xtasks[i].state != XTASK_UNUSED && g_xtasks[i].tid == tid {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+/// Spawns a new XuTask bound to `pid` (pid=0 for kernel task) with explicit priority band,
+/// sub-priority (`0..255`), and core affinity (`CORE_ANY` or CPU id).
+pub fn xtask_spawn_pinned(pid u32, priority u8, prio_sub u8, core_affinity u8, is_user bool,
+                          entry_rip u64, stack_rsp u64, out_tid *raw u32) int {
+    if (out_tid as usize) == usize(0) || priority > PRIO_INTERACTIVE {
+        << KERR_INVALID_ARG
+    }
+    if pid != u32(0) {
+        if !proc_inc_tasks(pid) {
+            << KERR_NOT_FOUND
+        }
+    }
+    $assigned := u32(0)
+    $slot := -1
+    unsafe {
+        if true {
+            _g := g_xtask_lock.acquire()
+            $i := 0
+            while i < XTASK_MAX {
+                if g_xtasks[i].state == XTASK_UNUSED {
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+            if slot >= 0 {
+                assigned = g_next_tid
+                g_next_tid += u32(1)
+                if g_next_tid == u32(0) {
+                    g_next_tid = u32(1)
+                }
+                mem.memset((($&g_xtasks[slot]) as *raw XuTaskSlot) as *raw u8, u8(0), sizeof(XuTaskSlot))
+                g_xtasks[slot].state = XTASK_READY
+                g_xtasks[slot].priority = priority
+                g_xtasks[slot].prio_sub = prio_sub
+                g_xtasks[slot].core_affinity = core_affinity
+                if is_user { g_xtasks[slot].is_user = u8(1) }
+                g_xtasks[slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+                g_xtasks[slot].tid = assigned
+                g_xtasks[slot].pid = pid
+                g_xtasks[slot].entry_rip = entry_rip
+                g_xtasks[slot].stack_rsp = stack_rsp
+                g_xtask_active_count += u32(1)
+                mark_prio_ready_locked(priority)
+            }
+        }
+    }
+    if slot < 0 {
+        if pid != u32(0) {
+            proc_dec_tasks(pid)
+        }
+        << KERR_NO_SPACE
+    }
+    unsafe {
+        *out_tid = assigned
+    }
+    << KERR_OK
+}
+
+/// Spawns a new XuTask bound to `pid` (pid=0 for kernel task) with explicit priority band.
+pub fn xtask_spawn(pid u32, priority u8, is_user bool, entry_rip u64, stack_rsp u64, out_tid *raw u32) int {
+    << xtask_spawn_pinned(pid, priority, u8(0), CORE_ANY, is_user, entry_rip, stack_rsp, out_tid)
+}
+
+pub fn xtask_state(tid u32) u8 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << XTASK_UNUSED
+        }
+        << g_xtasks[slot].state
+    }
+}
+
+pub fn xtask_set_affinity(tid u32, core_affinity u8) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        g_xtasks[slot].core_affinity = core_affinity
+    }
+    << KERR_OK
+}
+
+pub fn xtask_get_affinity(tid u32) u8 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << CORE_ANY
+        }
+        << g_xtasks[slot].core_affinity
+    }
+}
+
+pub fn xtask_set_priority(tid u32, priority u8, prio_sub u8) int {
+    if priority > PRIO_INTERACTIVE {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        old_prio := g_xtasks[slot].priority
+        was_ready := g_xtasks[slot].state == XTASK_READY
+        g_xtasks[slot].priority = priority
+        g_xtasks[slot].prio_sub = prio_sub
+        if was_ready && old_prio != priority {
+            mark_prio_ready_locked(priority)
+            refresh_prio_band_locked(old_prio)
+        }
+    }
+    << KERR_OK
+}
+
+pub fn xtask_get_priority(tid u32) u8 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << u8(0)
+        }
+        << g_xtasks[slot].priority
+    }
+}
+
+pub fn xtask_get_prio_sub(tid u32) u8 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << u8(0)
+        }
+        << g_xtasks[slot].prio_sub
+    }
+}
+
+/// Blocks `tid` waiting for messages or peer closure on `ep_id`.
+pub fn xtask_block_on_channel(tid u32, ep_id u32) int {
+    if ep_id == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        was_ready := g_xtasks[slot].state == XTASK_READY
+        prio := g_xtasks[slot].priority
+        g_xtasks[slot].state = XTASK_BLOCKED_CHAN
+        g_xtasks[slot].wait_chan_ep = ep_id
+        if was_ready {
+            refresh_prio_band_locked(prio)
+        }
+    }
+    << KERR_OK
+}
+
+/// Called automatically by `xkernel/channel.xu` on send or peer close to wake blocked tasks.
+pub fn xtask_wake_on_channel(ep_id u32) int {
+    if ep_id == u32(0) {
+        << 0
+    }
+    $woken := 0
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        $i := 0
+        while i < XTASK_MAX {
+            if g_xtasks[i].state == XTASK_BLOCKED_CHAN && g_xtasks[i].wait_chan_ep == ep_id {
+                g_xtasks[i].state = XTASK_READY
+                g_xtasks[i].wait_chan_ep = u32(0)
+                mark_prio_ready_locked(g_xtasks[i].priority)
+                woken += 1
+                g_xtask_total_wakes += u64(1)
+            }
+            i += 1
+        }
+    }
+    << woken
+}
+
+/// Blocks `tid` on an arbitrary wait tag with optional deadline (`wake_tick == 0` waits indefinitely).
+pub fn xtask_block_wait(tid u32, wait_tag u32, wake_tick u64) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        was_ready := g_xtasks[slot].state == XTASK_READY
+        prio := g_xtasks[slot].priority
+        g_xtasks[slot].state = XTASK_BLOCKED_WAIT
+        g_xtasks[slot].wait_chan_ep = wait_tag
+        g_xtasks[slot].wake_tick = wake_tick
+        if was_ready {
+            refresh_prio_band_locked(prio)
+        }
+        note_deadline_locked(wake_tick)
+    }
+    << KERR_OK
+}
+
+/// Unblocks a single blocked task back to READY regardless of wait reason.
+pub fn xtask_unblock(tid u32) bool {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << false
+        }
+        st := g_xtasks[slot].state
+        if st == XTASK_BLOCKED_WAIT || st == XTASK_BLOCKED_SLEEP || st == XTASK_BLOCKED_CHAN {
+            had_dl := (st == XTASK_BLOCKED_SLEEP) || (g_xtasks[slot].wake_tick != u64(0))
+            g_xtasks[slot].state = XTASK_READY
+            g_xtasks[slot].wait_chan_ep = u32(0)
+            g_xtasks[slot].wake_tick = u64(0)
+            mark_prio_ready_locked(g_xtasks[slot].priority)
+            if had_dl {
+                recompute_next_deadline_locked()
+            }
+            g_xtask_total_wakes += u64(1)
+            << true
+        }
+    }
+    << false
+}
+
+/// Wakes highest-priority waiter (or all waiters when `wake_all` is true) blocked on `wait_tag`.
+pub fn xtask_wake_wait(wait_tag u32, wake_all bool) int {
+    if wait_tag == u32(0) {
+        << 0
+    }
+    $woken := 0
+    $had_dl := false
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        if wake_all {
+            $i := 0
+            while i < XTASK_MAX {
+                if g_xtasks[i].state == XTASK_BLOCKED_WAIT && g_xtasks[i].wait_chan_ep == wait_tag {
+                    if g_xtasks[i].wake_tick != u64(0) { had_dl = true }
+                    g_xtasks[i].state = XTASK_READY
+                    g_xtasks[i].wait_chan_ep = u32(0)
+                    g_xtasks[i].wake_tick = u64(0)
+                    mark_prio_ready_locked(g_xtasks[i].priority)
+                    woken += 1
+                    g_xtask_total_wakes += u64(1)
+                }
+                i += 1
+            }
+        } else {
+            $best_idx := -1
+            $best_rank := -1
+            $i := 0
+            while i < XTASK_MAX {
+                if g_xtasks[i].state == XTASK_BLOCKED_WAIT && g_xtasks[i].wait_chan_ep == wait_tag {
+                    rank := (int(g_xtasks[i].priority) << 8) | int(g_xtasks[i].prio_sub)
+                    if rank > best_rank {
+                        best_rank = rank
+                        best_idx = i
+                    }
+                }
+                i += 1
+            }
+            if best_idx >= 0 {
+                if g_xtasks[best_idx].wake_tick != u64(0) { had_dl = true }
+                g_xtasks[best_idx].state = XTASK_READY
+                g_xtasks[best_idx].wait_chan_ep = u32(0)
+                g_xtasks[best_idx].wake_tick = u64(0)
+                mark_prio_ready_locked(g_xtasks[best_idx].priority)
+                woken = 1
+                g_xtask_total_wakes += u64(1)
+            }
+        }
+        if had_dl {
+            recompute_next_deadline_locked()
+        }
+    }
+    << woken
+}
+
+pub fn xtask_suspend(tid u32) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        old_st := g_xtasks[slot].state
+        had_dl := (old_st == XTASK_BLOCKED_SLEEP) || (old_st == XTASK_BLOCKED_WAIT && g_xtasks[slot].wake_tick != u64(0))
+        prio := g_xtasks[slot].priority
+        g_xtasks[slot].state = XTASK_SUSPENDED
+        g_xtasks[slot].wait_chan_ep = u32(0)
+        g_xtasks[slot].wake_tick = u64(0)
+        if old_st == XTASK_READY {
+            refresh_prio_band_locked(prio)
+        }
+        if had_dl {
+            recompute_next_deadline_locked()
+        }
+    }
+    << KERR_OK
+}
+
+pub fn xtask_resume(tid u32) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_xtasks[slot].state == XTASK_SUSPENDED {
+            g_xtasks[slot].state = XTASK_READY
+            mark_prio_ready_locked(g_xtasks[slot].priority)
+            g_xtask_total_wakes += u64(1)
+        }
+    }
+    << KERR_OK
+}
+
+/// Puts `tid` to sleep until `wake_tick`.
+pub fn xtask_sleep_until(tid u32, wake_tick u64) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        was_ready := g_xtasks[slot].state == XTASK_READY
+        prio := g_xtasks[slot].priority
+        g_xtasks[slot].state = XTASK_BLOCKED_SLEEP
+        g_xtasks[slot].wake_tick = wake_tick
+        if was_ready {
+            refresh_prio_band_locked(prio)
+        }
+        if wake_tick < g_next_wake_tick {
+            g_next_wake_tick = wake_tick
+        }
+    }
+    << KERR_OK
+}
+
+fn xtask_wake_expired_locked(now_tick u64) int {
+    unsafe {
+        // O(1) Tickless fastpath: skip 64-slot scan when earliest deadline has not arrived!
+        if now_tick < g_next_wake_tick {
+            << 0
+        }
+        $woken := 0
+        $min_next := XTASK_NO_DEADLINE
+        $i := 0
+        while i < XTASK_MAX {
+            st := g_xtasks[i].state
+            wt := g_xtasks[i].wake_tick
+            if st == XTASK_BLOCKED_SLEEP {
+                if now_tick >= wt {
+                    g_xtasks[i].state = XTASK_READY
+                    g_xtasks[i].wake_tick = u64(0)
+                    mark_prio_ready_locked(g_xtasks[i].priority)
+                    woken += 1
+                    g_xtask_total_wakes += u64(1)
+                } else if wt < min_next {
+                    min_next = wt
+                }
+            } else if st == XTASK_BLOCKED_WAIT && wt != u64(0) {
+                if now_tick >= wt {
+                    g_xtasks[i].state = XTASK_READY
+                    g_xtasks[i].wait_chan_ep = u32(0)
+                    g_xtasks[i].wake_tick = u64(0)
+                    mark_prio_ready_locked(g_xtasks[i].priority)
+                    woken += 1
+                    g_xtask_total_wakes += u64(1)
+                } else if wt < min_next {
+                    min_next = wt
+                }
+            }
+            i += 1
+        }
+        g_next_wake_tick = min_next
+        << woken
+    }
+}
+
+/// Timer tick wake logic: wakes any sleeping or timed-wait tasks whose deadline has passed.
+pub fn xtask_on_tick(now_tick u64) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        << xtask_wake_expired_locked(now_tick)
+    }
+}
+
+/// IRQ0 timer tick hook: honors `g_xtask_selftest_pause` while `xupm_self_test` owns an isolated snapshot.
+pub fn xtask_on_tick_irq(now_tick u64) int {
+    unsafe {
+        if g_xtask_selftest_pause != u8(0) {
+            << 0
+        }
+        _g := g_xtask_lock.acquire()
+        if g_xtask_selftest_pause != u8(0) {
+            << 0
+        }
+        << xtask_wake_expired_locked(now_tick)
+    }
+}
+
+/// Saves and clears live xtask state before running isolated `xupm_self_test()`.
+pub fn xtask_selftest_save() bool {
+    pa := hal_alloc_frame()
+    if pa == u64(0) {
+        << false
+    }
+    $dup := false
+    unsafe {
+        if true {
+            _g := g_xtask_lock.acquire()
+            if g_xtask_saved_active != u8(0) {
+                dup = true
+            } else {
+                mem.memcpy(pa as *raw u8,
+                           (($&g_xtasks[0]) as *raw XuTaskSlot) as *raw u8,
+                           sizeof([XTASK_MAX]XuTaskSlot))
+                g_xtask_saved_pa = pa
+                g_xtask_saved_next_tid = g_next_tid
+                for i in 0:4 {
+                    g_xtask_saved_rr[i] = g_rr_cursor[i]
+                }
+                g_xtask_saved_count = g_xtask_active_count
+                g_xtask_saved_wakes = g_xtask_total_wakes
+                g_xtask_saved_mask = g_ready_prio_mask
+                g_xtask_saved_wake_tick = g_next_wake_tick
+                g_xtask_saved_active = u8(1)
+                g_xtask_selftest_pause = u8(1)
+
+                mem.memset((($&g_xtasks[0]) as *raw XuTaskSlot) as *raw u8, u8(0), sizeof([XTASK_MAX]XuTaskSlot))
+                g_next_tid = u32(1)
+                for i in 0:4 {
+                    g_rr_cursor[i] = 0
+                }
+                g_xtask_active_count = u32(0)
+                g_xtask_total_wakes = u64(0)
+                g_ready_prio_mask = u8(0)
+                g_next_wake_tick = XTASK_NO_DEADLINE
+            }
+        }
+    }
+    if dup {
+        hal_free_frame(pa)
+        << false
+    }
+    << true
+}
+
+/// Restores live xtask state after `xupm_self_test()`.
+pub fn xtask_selftest_restore() {
+    $pa_to_free := u64(0)
+    unsafe {
+        if true {
+            _g := g_xtask_lock.acquire()
+            if g_xtask_saved_active != u8(0) {
+                if g_xtask_saved_pa != u64(0) {
+                    mem.memcpy((($&g_xtasks[0]) as *raw XuTaskSlot) as *raw u8,
+                               g_xtask_saved_pa as *raw u8,
+                               sizeof([XTASK_MAX]XuTaskSlot))
+                    pa_to_free = g_xtask_saved_pa
+                }
+                g_xtask_saved_pa = u64(0)
+                g_next_tid = g_xtask_saved_next_tid
+                for i in 0:4 {
+                    g_rr_cursor[i] = g_xtask_saved_rr[i]
+                }
+                g_xtask_active_count = g_xtask_saved_count
+                g_xtask_total_wakes = g_xtask_saved_wakes
+                g_ready_prio_mask = g_xtask_saved_mask
+                g_next_wake_tick = g_xtask_saved_wake_tick
+                g_xtask_saved_active = u8(0)
+                g_xtask_selftest_pause = u8(0)
+            }
+        }
+    }
+    if pa_to_free != u64(0) {
+        hal_free_frame(pa_to_free)
+    }
+}
+
+/// Marks `tid` as RUNNING on `cpu_id` (used for the initial thread and wake-back transitions).
+pub fn xtask_set_running(tid u32, cpu_id u8) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        old_st := g_xtasks[slot].state
+        prio := g_xtasks[slot].priority
+        had_dl := (old_st == XTASK_BLOCKED_SLEEP) || (old_st == XTASK_BLOCKED_WAIT && g_xtasks[slot].wake_tick != u64(0))
+        g_xtasks[slot].state = XTASK_RUNNING
+        g_xtasks[slot].cpu_id = cpu_id
+        g_xtasks[slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+        g_xtasks[slot].wait_chan_ep = u32(0)
+        g_xtasks[slot].wake_tick = u64(0)
+        if old_st == XTASK_READY {
+            refresh_prio_band_locked(prio)
+        }
+        if had_dl {
+            recompute_next_deadline_locked()
+        }
+    }
+    << KERR_OK
+}
+
+pub fn xtask_set_rsp(tid u32, rsp u64) {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot >= 0 {
+            g_xtasks[slot].stack_rsp = rsp
+        }
+    }
+}
+
+pub fn xtask_get_rsp(tid u32) u64 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << u64(0)
+        }
+        << g_xtasks[slot].stack_rsp
+    }
+}
+
+/// Kernel-thread tick preemption check (skips `is_user != 0` tasks and replenishes quantum if no peer is ready).
+pub fn xtask_tick_preempt_kernel(cpu_id u8, now_tick u64, current_tid u32) bool {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        _ := xtask_wake_expired_locked(now_tick)
+
+        $cur_slot := -1
+        $cur_rank := -1
+        $cur_prio := 0
+        $cur_q := u16(0)
+        $cur_running := false
+        if current_tid != u32(0) {
+            cur_slot = xtask_find_slot_locked(current_tid)
+            if cur_slot >= 0 {
+                g_xtasks[cur_slot].ticks += u64(1)
+                if g_xtasks[cur_slot].quantum_rem > u16(0) {
+                    g_xtasks[cur_slot].quantum_rem -= u16(1)
+                }
+                cur_q = g_xtasks[cur_slot].quantum_rem
+                cur_prio = int(g_xtasks[cur_slot].priority)
+                cur_rank = (cur_prio << 8) | int(g_xtasks[cur_slot].prio_sub)
+                cur_running = (g_xtasks[cur_slot].state == XTASK_RUNNING)
+            }
+        }
+
+        if g_ready_prio_mask != u8(0) && !(cur_running && cur_q > u16(0) && (int(g_ready_prio_mask) >> cur_prio) == 0) {
+            $i := 0
+            while i < XTASK_MAX {
+                if g_xtasks[i].state == XTASK_READY && g_xtasks[i].is_user == u8(0) && g_xtasks[i].on_cpu_flag == u32(0) {
+                    aff := g_xtasks[i].core_affinity
+                    if aff == CORE_ANY || aff == cpu_id {
+                        if !cur_running {
+                            << true
+                        }
+                        rank := (int(g_xtasks[i].priority) << 8) | int(g_xtasks[i].prio_sub)
+                        if rank > cur_rank {
+                            << true
+                        }
+                        if cur_q == u16(0) && rank == cur_rank {
+                            << true
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+
+        if cur_running && cur_q == u16(0) && cur_slot >= 0 {
+            g_xtasks[cur_slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+        }
+    }
+    << false
+}
+
+/// Picks the next READY kernel task (`is_user == 0`) eligible for `cpu_id`.
+pub fn xtask_pick_next_kernel(cpu_id u8, exclude_tid u32) u32 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        if g_ready_prio_mask == u8(0) {
+            << u32(0)
+        }
+        $prio := 3
+        while prio >= 0 {
+            if (int(g_ready_prio_mask) & (1 << prio)) == 0 {
+                prio -= 1
+                ->
+            }
+            start := g_rr_cursor[prio]
+            $best_idx := -1
+            $best_sub := -1
+            $off := 0
+            while off < XTASK_MAX {
+                idx := (start + off) % XTASK_MAX
+                if g_xtasks[idx].state == XTASK_READY && g_xtasks[idx].is_user == u8(0) &&
+                   g_xtasks[idx].on_cpu_flag == u32(0) &&
+                   int(g_xtasks[idx].priority) == prio && g_xtasks[idx].tid != exclude_tid {
+                    aff := g_xtasks[idx].core_affinity
+                    if aff == CORE_ANY || aff == cpu_id {
+                        sub := int(g_xtasks[idx].prio_sub)
+                        if sub > best_sub {
+                            best_sub = sub
+                            best_idx = idx
+                        }
+                    }
+                }
+                off += 1
+            }
+            if best_idx >= 0 {
+                g_xtasks[best_idx].state = XTASK_RUNNING
+                g_xtasks[best_idx].cpu_id = cpu_id
+                g_xtasks[best_idx].quantum_rem = XTASK_DEFAULT_QUANTUM
+                g_xtasks[best_idx].switches += u64(1)
+                g_rr_cursor[prio] = (best_idx + 1) % XTASK_MAX
+                refresh_prio_band_locked(u8(prio))
+                << g_xtasks[best_idx].tid
+            }
+            prio -= 1
+        }
+    }
+    << u32(0)
+}
+
+/// Tick preemption check for `cpu_id`: wakes expired timers, advances `current_tid` accounting,
+/// and returns true when a higher-priority task is READY or the current quantum expired with a peer READY.
+pub fn xtask_tick_preempt(cpu_id u8, now_tick u64, current_tid u32) bool {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        _ := xtask_wake_expired_locked(now_tick)
+
+        $cur_slot := -1
+        $cur_rank := -1
+        $cur_prio := 0
+        $cur_q := u16(0)
+        $cur_is_user := u8(0)
+        $cur_running := false
+        if current_tid != u32(0) {
+            cur_slot = xtask_find_slot_locked(current_tid)
+            if cur_slot >= 0 {
+                g_xtasks[cur_slot].ticks += u64(1)
+                if g_xtasks[cur_slot].quantum_rem > u16(0) {
+                    g_xtasks[cur_slot].quantum_rem -= u16(1)
+                }
+                cur_q = g_xtasks[cur_slot].quantum_rem
+                cur_prio = int(g_xtasks[cur_slot].priority)
+                cur_rank = (cur_prio << 8) | int(g_xtasks[cur_slot].prio_sub)
+                cur_is_user = g_xtasks[cur_slot].is_user
+                cur_running = (g_xtasks[cur_slot].state == XTASK_RUNNING)
+            }
+        }
+
+        // O(1) fastpath: if no tasks are READY in any band, no preemption is possible
+        if g_ready_prio_mask == u8(0) {
+            if cur_running && cur_q == u16(0) && cur_slot >= 0 {
+                if cur_is_user != u8(0) {
+                    g_xtasks[cur_slot].quantum_rem = XTASK_USER_QUANTUM
+                } else {
+                    g_xtasks[cur_slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+                }
+            }
+            << false
+        }
+        // O(1) fastpath: if current task still has quantum and no READY band >= cur_prio exists
+        if cur_running && cur_q > u16(0) && (int(g_ready_prio_mask) >> cur_prio) == 0 {
+            << false
+        }
+
+        $i := 0
+        while i < XTASK_MAX {
+            if g_xtasks[i].state == XTASK_READY && g_xtasks[i].on_cpu_flag == u32(0) {
+                aff := g_xtasks[i].core_affinity
+                if aff == CORE_ANY || aff == cpu_id {
+                    if !cur_running {
+                        << true
+                    }
+                    rank := (int(g_xtasks[i].priority) << 8) | int(g_xtasks[i].prio_sub)
+                    if rank > cur_rank {
+                        << true
+                    }
+                    if cur_q == u16(0) && rank == cur_rank {
+                        << true
+                    }
+                }
+            }
+            i += 1
+        }
+        if cur_running && cur_q == u16(0) && cur_slot >= 0 {
+            if cur_is_user != u8(0) {
+                g_xtasks[cur_slot].quantum_rem = XTASK_USER_QUANTUM
+            } else {
+                g_xtasks[cur_slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+            }
+        }
+    }
+    << false
+}
+
+/// Picks the next READY task eligible for `cpu_id` (excluding `exclude_tid` if non-zero).
+/// When `set_on_cpu` is true, atomically marks `on_cpu_flag = 1` until `xtask_finish_switch`.
+pub fn xtask_pick_next_smp(cpu_id u8, exclude_tid u32, set_on_cpu bool) u32 {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        if g_ready_prio_mask == u8(0) {
+            << u32(0)
+        }
+        $prio := 3
+        while prio >= 0 {
+            if (int(g_ready_prio_mask) & (1 << prio)) == 0 {
+                prio -= 1
+                ->
+            }
+            start := g_rr_cursor[prio]
+            $best_idx := -1
+            $best_sub := -1
+            $off := 0
+            while off < XTASK_MAX {
+                idx := (start + off) % XTASK_MAX
+                if g_xtasks[idx].state == XTASK_READY && g_xtasks[idx].on_cpu_flag == u32(0) &&
+                   int(g_xtasks[idx].priority) == prio && g_xtasks[idx].tid != exclude_tid {
+                    aff := g_xtasks[idx].core_affinity
+                    if aff == CORE_ANY || aff == cpu_id {
+                        sub := int(g_xtasks[idx].prio_sub)
+                        if sub > best_sub {
+                            best_sub = sub
+                            best_idx = idx
+                        }
+                    }
+                }
+                off += 1
+            }
+            if best_idx >= 0 {
+                g_xtasks[best_idx].state = XTASK_RUNNING
+                g_xtasks[best_idx].cpu_id = cpu_id
+                if set_on_cpu {
+                    g_xtasks[best_idx].on_cpu_flag = u32(1)
+                }
+                if g_xtasks[best_idx].is_user != u8(0) {
+                    g_xtasks[best_idx].quantum_rem = XTASK_USER_QUANTUM
+                } else {
+                    g_xtasks[best_idx].quantum_rem = XTASK_DEFAULT_QUANTUM
+                }
+                g_xtasks[best_idx].switches += u64(1)
+                g_rr_cursor[prio] = (best_idx + 1) % XTASK_MAX
+                refresh_prio_band_locked(u8(prio))
+                << g_xtasks[best_idx].tid
+            }
+            prio -= 1
+        }
+    }
+    << u32(0)
+}
+
+pub fn xtask_pick_next_excluding(cpu_id u8, exclude_tid u32) u32 {
+    << xtask_pick_next_smp(cpu_id, exclude_tid, false)
+}
+
+pub fn xtask_pick_next(cpu_id u8) u32 {
+    << xtask_pick_next_smp(cpu_id, u32(0), false)
+}
+
+/// Requeues a preempted RUNNING task back to READY and resets its quantum.
+pub fn xtask_requeue_running(tid u32) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_xtasks[slot].state == XTASK_RUNNING {
+            g_xtasks[slot].state = XTASK_READY
+            g_xtasks[slot].on_cpu_flag = u32(0)
+            if g_xtasks[slot].is_user != u8(0) {
+                g_xtasks[slot].quantum_rem = XTASK_USER_QUANTUM
+            } else {
+                g_xtasks[slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+            }
+            mark_prio_ready_locked(g_xtasks[slot].priority)
+        }
+    }
+    << KERR_OK
+}
+
+/// Requeues a preempted RUNNING task back to READY while keeping `on_cpu_flag = 1`
+/// until the outgoing CPU calls `xtask_finish_switch` after leaving its kernel stack.
+pub fn xtask_requeue_preempted(tid u32) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_xtasks[slot].state == XTASK_RUNNING {
+            g_xtasks[slot].state = XTASK_READY
+            g_xtasks[slot].on_cpu_flag = u32(1)
+            if g_xtasks[slot].is_user != u8(0) {
+                g_xtasks[slot].quantum_rem = XTASK_USER_QUANTUM
+            } else {
+                g_xtasks[slot].quantum_rem = XTASK_DEFAULT_QUANTUM
+            }
+            mark_prio_ready_locked(g_xtasks[slot].priority)
+        }
+    }
+    << KERR_OK
+}
+
+pub fn xtask_set_on_cpu(tid u32, on bool) {
+    if tid == u32(0) {
+        <<
+    }
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot >= 0 {
+            if on {
+                g_xtasks[slot].on_cpu_flag = u32(1)
+            } else {
+                g_xtasks[slot].on_cpu_flag = u32(0)
+            }
+        }
+    }
+}
+
+pub fn xtask_finish_switch(old_tid u32) {
+    xtask_set_on_cpu(old_tid, false)
+}
+
+/// Returns true if a READY task eligible for `cpu_id` has strictly higher priority than `current_tid`
+/// (or if `current_tid == 0` / not RUNNING and any eligible task is READY). Used by cross-core IPIs.
+pub fn xtask_has_higher_ready(cpu_id u8, current_tid u32) bool {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        if g_ready_prio_mask == u8(0) {
+            << false
+        }
+        $cur_rank := -1
+        $cur_running := false
+        if current_tid != u32(0) {
+            slot := xtask_find_slot_locked(current_tid)
+            if slot >= 0 && g_xtasks[slot].state == XTASK_RUNNING {
+                cur_rank = (int(g_xtasks[slot].priority) << 8) | int(g_xtasks[slot].prio_sub)
+                cur_running = true
+            }
+        }
+        $i := 0
+        while i < XTASK_MAX {
+            if g_xtasks[i].state == XTASK_READY {
+                aff := g_xtasks[i].core_affinity
+                if aff == CORE_ANY || aff == cpu_id {
+                    if !cur_running { << true }
+                    rank := (int(g_xtasks[i].priority) << 8) | int(g_xtasks[i].prio_sub)
+                    if rank > cur_rank { << true }
+                }
+            }
+            i += 1
+        }
+    }
+    << false
+}
+
+/// Yields a RUNNING task back to READY.
+pub fn xtask_yield(tid u32) int {
+    unsafe {
+        _g := g_xtask_lock.acquire()
+        slot := xtask_find_slot_locked(tid)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_xtasks[slot].state == XTASK_RUNNING {
+            g_xtasks[slot].state = XTASK_READY
+            mark_prio_ready_locked(g_xtasks[slot].priority)
+        }
+    }
+    << KERR_OK
+}
+
+/// Exits and reclaims a task slot, decrementing its parent process's live task count.
+pub fn xtask_exit(tid u32) int {
+    $pid := u32(0)
+    unsafe {
+        if true {
+            _g := g_xtask_lock.acquire()
+            slot := xtask_find_slot_locked(tid)
+            if slot < 0 {
+                << KERR_NOT_FOUND
+            }
+            old_st := g_xtasks[slot].state
+            old_prio := g_xtasks[slot].priority
+            had_dl := (old_st == XTASK_BLOCKED_SLEEP) || (old_st == XTASK_BLOCKED_WAIT && g_xtasks[slot].wake_tick != u64(0))
+            pid = g_xtasks[slot].pid
+            mem.memset((($&g_xtasks[slot]) as *raw XuTaskSlot) as *raw u8, u8(0), sizeof(XuTaskSlot))
+            if g_xtask_active_count > u32(0) {
+                g_xtask_active_count -= u32(1)
+            }
+            if old_st == XTASK_READY {
+                refresh_prio_band_locked(old_prio)
+            }
+            if had_dl {
+                recompute_next_deadline_locked()
+            }
+        }
+    }
+    if pid != u32(0) {
+        proc_dec_tasks(pid)
+    }
+    << KERR_OK
+}

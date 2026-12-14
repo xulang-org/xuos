@@ -1,0 +1,610 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Native Event-Driven WaitSet & Borrowed WaitSetRef:
+// Polymorphic kernel-level event multiplexer binding XuChannel endpoints,
+// shared-memory async XuRing completion queues, and hardware/MSI-X IRQ vectors
+// with O(1) push-driven task wakeup notifications and race-free blocking.
+
+#core/mem
+#core/sync
+
+pub const SIG_READABLE = u32(1)
+pub const SIG_WRITABLE = u32(2)
+pub const SIG_PEER_CLOSED = u32(4)
+pub const SIG_IRQ = u32(8)
+pub const SIG_PROC_EXITED = u32(16)
+pub const SIG_FENCE_SIGNALED = u32(32)
+
+pub const WAIT_SRC_NONE = u8(0)
+pub const WAIT_SRC_CHANNEL = u8(1)
+pub const WAIT_SRC_XURING = u8(2)
+pub const WAIT_SRC_IRQ = u8(3)
+pub const WAIT_SRC_PROC = u8(4)
+pub const WAIT_SRC_FENCE = u8(5)
+
+pub const WAITSET_MAX = 16
+pub const WAITSET_ENTRIES = 16
+pub const WAITSET_IRQ_VECS = 256
+pub const WAITSET_TAG_BASE = u32(0x57530000)
+
+@repr("C")
+pub struct WaitEvent {
+    pub key u64
+    pub signals u32
+    pub pending u32
+}
+
+@repr("C")
+struct WaitBinding {
+    used u8
+    src_kind u8
+    pad1 u16
+    ep_id u32
+    interest u32
+    seen_seq u32
+    key u64
+}
+
+static_assert(sizeof(WaitBinding) == 24 && sizeof(WaitEvent) == 16, "WaitSet ABI layout mismatch")
+
+@repr("C")
+struct WaitSetSlot {
+    active u8
+    pad0 u8
+    pad1 u16
+    refs u32
+    notify_seq u64
+    bindings [WAITSET_ENTRIES]WaitBinding
+}
+
+static $g_ws_lock sync.IrqSpinlock
+static $g_ws_pool_ptr *raw WaitSetSlot
+static $g_ws_active_count sync.AtomicU32
+static $g_irq_seq [WAITSET_IRQ_VECS]sync.AtomicU32
+
+fn xws_base() *raw WaitSetSlot {
+    unsafe {
+        if (g_ws_pool_ptr as usize) == usize(0) {
+            g_ws_pool_ptr = xws_default_storage()
+        }
+        << g_ws_pool_ptr
+    }
+}
+
+fn ws_slot(idx int) *raw WaitSetSlot {
+    base := xws_base()
+    << ((base as usize) + usize(idx) * usize(sizeof(WaitSetSlot))) as *raw WaitSetSlot
+}
+
+pub fn waitset_wait_tag(ws_id u32) u32 {
+    << WAITSET_TAG_BASE | ws_id
+}
+
+pub fn waitset_subsystem_reset() {
+    base := xws_base()
+    unsafe {
+        if (base as usize) != usize(0) {
+            mem.memset(base as *raw u8, u8(0), sizeof([WAITSET_MAX]WaitSetSlot))
+        }
+        mem.memset((($&g_irq_seq[0]) as *raw sync.AtomicU32) as *raw u8, u8(0), sizeof([WAITSET_IRQ_VECS]sync.AtomicU32))
+        g_ws_lock = sync.irq_spinlock_new()
+        g_ws_active_count = sync.atomic_u32_new(u32(0))
+    }
+}
+
+pub fn waitset_active_count() u32 {
+    unsafe {
+        << g_ws_active_count.load()
+    }
+}
+
+pub fn waitset_irq_seq(irq_vec u32) u32 {
+    if irq_vec == u32(0) || irq_vec >= u32(WAITSET_IRQ_VECS) {
+        << u32(0)
+    }
+    unsafe {
+        << g_irq_seq[int(irq_vec)].load()
+    }
+}
+
+pub fn waitset_retain_id(id u32) bool {
+    if id == u32(0) || id > u32(WAITSET_MAX) || (xws_base() as usize) == usize(0) {
+        << false
+    }
+    idx := int(id) - 1
+    unsafe {
+        _g := g_ws_lock.acquire()
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) || sw.refs == u32(0) {
+            << false
+        }
+        sw.refs += u32(1)
+        << true
+    }
+}
+
+pub fn waitset_release_id(id u32) {
+    if id == u32(0) || id > u32(WAITSET_MAX) || (xws_base() as usize) == usize(0) {
+        <<
+    }
+    idx := int(id) - 1
+    $freed := false
+    unsafe {
+        if true {
+            _g := g_ws_lock.acquire()
+            sw := ws_slot(idx) as $&WaitSetSlot
+            if sw.active == u8(0) {
+                <<
+            }
+            if sw.refs > u32(1) {
+                sw.refs -= u32(1)
+                <<
+            }
+            mem.memset(ws_slot(idx) as *raw u8, u8(0), sizeof(WaitSetSlot))
+            if g_ws_active_count.load() > u32(0) {
+                _ := g_ws_active_count.fetch_sub(u32(1))
+            }
+            freed = true
+        }
+    }
+    if freed {
+        _ := xtask_wake_wait(waitset_wait_tag(id), true)
+    }
+}
+
+fn waitset_notify_source(src_kind u8, src_id u32, fired_sigs u32) int {
+    if src_kind == WAIT_SRC_NONE || src_id == u32(0) || fired_sigs == u32(0) || (xws_base() as usize) == usize(0) {
+        << 0
+    }
+    unsafe {
+        if g_ws_active_count.load_ordered(sync.ORDER_RELAXED) == u32(0) {
+            << 0
+        }
+    }
+    $matched_ids := [16]u32{}
+    $matched_cnt := 0
+    unsafe {
+        if true {
+            _g := g_ws_lock.acquire()
+            if g_ws_active_count.load() == u32(0) {
+                << 0
+            }
+            $w := 0
+            while w < WAITSET_MAX {
+                sw := ws_slot(w) as $&WaitSetSlot
+                if sw.active != u8(0) {
+                    $b := 0
+                    while b < WAITSET_ENTRIES {
+                        if sw.bindings[b].used != u8(0) &&
+                           sw.bindings[b].src_kind == src_kind &&
+                           sw.bindings[b].ep_id == src_id &&
+                           (sw.bindings[b].interest & fired_sigs) != u32(0) {
+                            sw.notify_seq += u64(1)
+                            matched_ids[matched_cnt] = u32(w + 1)
+                            matched_cnt += 1
+                            <-
+                        }
+                        b += 1
+                    }
+                }
+                w += 1
+            }
+        }
+    }
+    $woken := 0
+    $k := 0
+    while k < matched_cnt {
+        woken += xtask_wake_wait(waitset_wait_tag(matched_ids[k]), true)
+        k += 1
+    }
+    << woken
+}
+
+/// Push hook invoked by `xkernel/channel.xu` whenever `ep_id` transitions to `fired_sigs`.
+pub fn waitset_notify_ep(ep_id u32, fired_sigs u32) int {
+    << waitset_notify_source(WAIT_SRC_CHANNEL, ep_id, fired_sigs)
+}
+
+/// Push hook invoked by `xkernel/xuring.xu` whenever `ring_id` posts new `XuCqe` completions.
+pub fn waitset_notify_ring(ring_id u32, fired_sigs u32) int {
+    << waitset_notify_source(WAIT_SRC_XURING, ring_id, fired_sigs)
+}
+
+/// Push hook invoked by `xkernel/process.xu` whenever `pid` exits.
+pub fn waitset_notify_proc(pid u32, fired_sigs u32) int {
+    << waitset_notify_source(WAIT_SRC_PROC, pid, fired_sigs)
+}
+
+/// Push hook invoked by `xkernel/fence.xu` whenever `fence_id` is signaled or aborted.
+pub fn waitset_notify_fence(fence_id u32, fired_sigs u32) int {
+    << waitset_notify_source(WAIT_SRC_FENCE, fence_id, fired_sigs)
+}
+
+/// ISR-safe O(1) push hook invoked by hardware/MSI-X interrupt handlers (e.g. VirtIO-Blk `vec=0x50`).
+pub fn waitset_notify_irq(irq_vec u32) int {
+    if irq_vec == u32(0) || irq_vec >= u32(WAITSET_IRQ_VECS) {
+        << 0
+    }
+    unsafe {
+        _ := g_irq_seq[int(irq_vec)].fetch_add(u32(1))
+    }
+    if !is_ready() {
+        << 0
+    }
+    << waitset_notify_source(WAIT_SRC_IRQ, irq_vec, SIG_IRQ)
+}
+
+// ===== Zero-Destructor Borrowed View: WaitSetRef =====
+
+pub struct WaitSetRef {
+    pub id u64
+}
+
+pub fn waitset_ref(id u32) WaitSetRef {
+    << WaitSetRef{id: u64(id)}
+}
+
+pub fn (ws &WaitSetRef) is_valid() bool {
+    << ws.id != u64(0) && ws.id <= u64(WAITSET_MAX)
+}
+
+pub fn (ws &WaitSetRef) notify_count() u64 {
+    if !ws.is_valid() || (xws_base() as usize) == usize(0) {
+        << u64(0)
+    }
+    idx := int(ws.id) - 1
+    unsafe {
+        _g := g_ws_lock.acquire()
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) {
+            << u64(0)
+        }
+        << sw.notify_seq
+    }
+}
+
+fn (ws &WaitSetRef) bind_source(src_kind u8, src_id u32, interest u32, key u64) int {
+    if !ws.is_valid() || src_kind == WAIT_SRC_NONE || src_id == u32(0) || interest == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    if (xws_base() as usize) == usize(0) {
+        << KERR_NO_MEM
+    }
+    if src_kind == WAIT_SRC_IRQ && src_id >= u32(WAITSET_IRQ_VECS) {
+        << KERR_INVALID_ARG
+    }
+    $init_seq := u32(0)
+    if src_kind == WAIT_SRC_IRQ {
+        init_seq = waitset_irq_seq(src_id)
+    }
+    idx := int(ws.id) - 1
+    unsafe {
+        _g := g_ws_lock.acquire()
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        $free_i := -1
+        $i := 0
+        while i < WAITSET_ENTRIES {
+            if sw.bindings[i].used != u8(0) &&
+               sw.bindings[i].src_kind == src_kind &&
+               sw.bindings[i].ep_id == src_id {
+                sw.bindings[i].interest = interest
+                sw.bindings[i].seen_seq = init_seq
+                sw.bindings[i].key = key
+                << KERR_OK
+            }
+            if sw.bindings[i].used == u8(0) && free_i < 0 {
+                free_i = i
+            }
+            i += 1
+        }
+        if free_i < 0 {
+            << KERR_NO_SPACE
+        }
+        sw.bindings[free_i].used = u8(1)
+        sw.bindings[free_i].src_kind = src_kind
+        sw.bindings[free_i].ep_id = src_id
+        sw.bindings[free_i].interest = interest
+        sw.bindings[free_i].seen_seq = init_seq
+        sw.bindings[free_i].key = key
+    }
+    << KERR_OK
+}
+
+fn (ws &WaitSetRef) unbind_source(src_kind u8, src_id u32) int {
+    if !ws.is_valid() || src_kind == WAIT_SRC_NONE || src_id == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    if (xws_base() as usize) == usize(0) {
+        << KERR_NO_MEM
+    }
+    idx := int(ws.id) - 1
+    unsafe {
+        _g := g_ws_lock.acquire()
+        sw := ws_slot(idx) as $&WaitSetSlot
+        if sw.active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        $i := 0
+        while i < WAITSET_ENTRIES {
+            if sw.bindings[i].used != u8(0) &&
+               sw.bindings[i].src_kind == src_kind &&
+               sw.bindings[i].ep_id == src_id {
+                sw.bindings[i].used = u8(0)
+                sw.bindings[i].src_kind = WAIT_SRC_NONE
+                sw.bindings[i].ep_id = u32(0)
+                sw.bindings[i].seen_seq = u32(0)
+                << KERR_OK
+            }
+            i += 1
+        }
+    }
+    << KERR_NOT_FOUND
+}
+
+pub fn (ws &WaitSetRef) bind_channel(ep_id u32, interest u32, key u64) int {
+    << ws.bind_source(WAIT_SRC_CHANNEL, ep_id, interest, key)
+}
+
+pub fn (ws &WaitSetRef) unbind_channel(ep_id u32) int {
+    << ws.unbind_source(WAIT_SRC_CHANNEL, ep_id)
+}
+
+pub fn (ws &WaitSetRef) bind_xuring(ring_id u32, interest u32, key u64) int {
+    << ws.bind_source(WAIT_SRC_XURING, ring_id, interest, key)
+}
+
+pub fn (ws &WaitSetRef) unbind_xuring(ring_id u32) int {
+    << ws.unbind_source(WAIT_SRC_XURING, ring_id)
+}
+
+pub fn (ws &WaitSetRef) bind_irq(irq_vec u32, key u64) int {
+    << ws.bind_source(WAIT_SRC_IRQ, irq_vec, SIG_IRQ, key)
+}
+
+pub fn (ws &WaitSetRef) unbind_irq(irq_vec u32) int {
+    << ws.unbind_source(WAIT_SRC_IRQ, irq_vec)
+}
+
+pub fn (ws &WaitSetRef) bind_proc(pid u32, interest u32, key u64) int {
+    << ws.bind_source(WAIT_SRC_PROC, pid, interest, key)
+}
+
+pub fn (ws &WaitSetRef) unbind_proc(pid u32) int {
+    << ws.unbind_source(WAIT_SRC_PROC, pid)
+}
+
+pub fn (ws &WaitSetRef) bind_fence(fence_id u32, interest u32, key u64) int {
+    << ws.bind_source(WAIT_SRC_FENCE, fence_id, interest, key)
+}
+
+pub fn (ws &WaitSetRef) unbind_fence(fence_id u32) int {
+    << ws.unbind_source(WAIT_SRC_FENCE, fence_id)
+}
+
+fn (ws &WaitSetRef) poll_internal(out_events *raw WaitEvent, max_events int, consume_irq bool) int {
+    if !ws.is_valid() || max_events <= 0 || (out_events as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    if (xws_base() as usize) == usize(0) {
+        << KERR_NO_MEM
+    }
+    idx := int(ws.id) - 1
+    $snap_slot := [16]int{}
+    $snap_kind := [16]u8{}
+    $snap_eps := [16]u32{}
+    $snap_int := [16]u32{}
+    $snap_seq := [16]u32{}
+    $snap_key := [16]u64{}
+    $snap_cnt := 0
+    unsafe {
+        if true {
+            _g := g_ws_lock.acquire()
+            sw := ws_slot(idx) as $&WaitSetSlot
+            if sw.active == u8(0) {
+                << KERR_BAD_HANDLE
+            }
+            $i := 0
+            while i < WAITSET_ENTRIES {
+                if sw.bindings[i].used != u8(0) {
+                    snap_slot[snap_cnt] = i
+                    snap_kind[snap_cnt] = sw.bindings[i].src_kind
+                    snap_eps[snap_cnt] = sw.bindings[i].ep_id
+                    snap_int[snap_cnt] = sw.bindings[i].interest
+                    snap_seq[snap_cnt] = sw.bindings[i].seen_seq
+                    snap_key[snap_cnt] = sw.bindings[i].key
+                    snap_cnt += 1
+                }
+                i += 1
+            }
+        }
+    }
+    $ready := 0
+    $k := 0
+    while k < snap_cnt && ready < max_events {
+        $pending := u32(0)
+        $sigs := u32(0)
+        kind := snap_kind[k]
+        unsafe {
+            if kind == WAIT_SRC_CHANNEL {
+                sigs = chan_query_signals(snap_eps[k], ($&pending) as *raw u32)
+            } else if kind == WAIT_SRC_XURING {
+                sigs = xuring_query_signals(snap_eps[k], ($&pending) as *raw u32)
+            } else if kind == WAIT_SRC_PROC {
+                sigs = proc_query_signals(snap_eps[k], ($&pending) as *raw u32)
+            } else if kind == WAIT_SRC_FENCE {
+                sigs = fence_query_signals(snap_eps[k], ($&pending) as *raw u32)
+            } else if kind == WAIT_SRC_IRQ {
+                cur_seq := waitset_irq_seq(snap_eps[k])
+                delta := cur_seq - snap_seq[k]
+                if delta != u32(0) {
+                    sigs = SIG_IRQ
+                    pending = delta
+                    if consume_irq {
+                        _g := g_ws_lock.acquire()
+                        sw := ws_slot(idx) as $&WaitSetSlot
+                        bs := snap_slot[k]
+                        if sw.active != u8(0) &&
+                           sw.bindings[bs].used != u8(0) &&
+                           sw.bindings[bs].src_kind == WAIT_SRC_IRQ &&
+                           sw.bindings[bs].ep_id == snap_eps[k] {
+                            sw.bindings[bs].seen_seq = cur_seq
+                        }
+                    }
+                }
+            }
+            matched := sigs & snap_int[k]
+            if matched != u32(0) {
+                ev_p := (((out_events as usize) + usize(ready * sizeof(WaitEvent))) as *raw WaitEvent)
+                (*ev_p).key = snap_key[k]
+                (*ev_p).signals = matched
+                (*ev_p).pending = pending
+                ready += 1
+            }
+        }
+        k += 1
+    }
+    << ready
+}
+
+/// Polls all bound sources (Channel, XuRing, MSI-X IRQ) and emits ready events into `out_events`.
+pub fn (ws &WaitSetRef) poll(out_events *raw WaitEvent, max_events int) int {
+    << ws.poll_internal(out_events, max_events, true)
+}
+
+/// Race-free event-driven wait registration for `tid`:
+/// Uses a non-consuming peek (`consume_irq == false`) so pending IRQ counts are preserved for `poll()`.
+pub fn (ws &WaitSetRef) block_task(tid u32, wake_tick u64) int {
+    if !ws.is_valid() || tid == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    seq0 := ws.notify_count()
+    $probe_ev := WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+    $n := 0
+    unsafe {
+        n = ws.poll_internal(($&probe_ev) as *raw WaitEvent, 1, false)
+    }
+    if n < 0 {
+        << n
+    }
+    if n > 0 {
+        << 1
+    }
+    rc := xtask_block_wait(tid, waitset_wait_tag(u32(ws.id)), wake_tick)
+    if rc != KERR_OK {
+        << rc
+    }
+    if ws.notify_count() != seq0 {
+        _ := xtask_unblock(tid)
+        << 1
+    }
+    << 0
+}
+
+// ===== Owning RAII WaitSet =====
+
+pub struct WaitSet {
+    pub id u64
+}
+
+pub fn waitset_create() WaitSet {
+    if (xws_base() as usize) == usize(0) {
+        << WaitSet{id: u64(0)}
+    }
+    $slot := -1
+    unsafe {
+        _g := g_ws_lock.acquire()
+        $i := 0
+        while i < WAITSET_MAX {
+            sw := ws_slot(i) as $&WaitSetSlot
+            if sw.active == u8(0) {
+                mem.memset(ws_slot(i) as *raw u8, u8(0), sizeof(WaitSetSlot))
+                sw.active = u8(1)
+                sw.refs = u32(1)
+                _ := g_ws_active_count.fetch_add(u32(1))
+                slot = i
+                <-
+            }
+            i += 1
+        }
+    }
+    if slot < 0 {
+        << WaitSet{id: u64(0)}
+    }
+    << WaitSet{id: u64(slot + 1)}
+}
+
+pub fn (ws &WaitSet) as_ref() WaitSetRef {
+    << WaitSetRef{id: ws.id}
+}
+
+pub fn (ws &WaitSet) is_valid() bool {
+    << ws.id != u64(0) && ws.id <= u64(WAITSET_MAX)
+}
+
+pub fn (ws &WaitSet) bind_channel(ep_id u32, interest u32, key u64) int {
+    r := WaitSetRef{id: ws.id}
+    << r.bind_channel(ep_id, interest, key)
+}
+
+pub fn (ws &WaitSet) unbind_channel(ep_id u32) int {
+    r := WaitSetRef{id: ws.id}
+    << r.unbind_channel(ep_id)
+}
+
+pub fn (ws &WaitSet) bind_xuring(ring_id u32, interest u32, key u64) int {
+    r := WaitSetRef{id: ws.id}
+    << r.bind_xuring(ring_id, interest, key)
+}
+
+pub fn (ws &WaitSet) unbind_xuring(ring_id u32) int {
+    r := WaitSetRef{id: ws.id}
+    << r.unbind_xuring(ring_id)
+}
+
+pub fn (ws &WaitSet) bind_irq(irq_vec u32, key u64) int {
+    r := WaitSetRef{id: ws.id}
+    << r.bind_irq(irq_vec, key)
+}
+
+pub fn (ws &WaitSet) unbind_irq(irq_vec u32) int {
+    r := WaitSetRef{id: ws.id}
+    << r.unbind_irq(irq_vec)
+}
+
+pub fn (ws &WaitSet) bind_proc(pid u32, interest u32, key u64) int {
+    r := WaitSetRef{id: ws.id}
+    << r.bind_proc(pid, interest, key)
+}
+
+pub fn (ws &WaitSet) unbind_proc(pid u32) int {
+    r := WaitSetRef{id: ws.id}
+    << r.unbind_proc(pid)
+}
+
+pub fn (ws &WaitSet) poll(out_events *raw WaitEvent, max_events int) int {
+    r := WaitSetRef{id: ws.id}
+    << r.poll(out_events, max_events)
+}
+
+pub fn (ws &WaitSet) block_task(tid u32, wake_tick u64) int {
+    r := WaitSetRef{id: ws.id}
+    << r.block_task(tid, wake_tick)
+}
+
+pub fn (ws $&WaitSet) into_raw() u32 {
+    raw := u32(ws.id)
+    ws.id = u64(0)
+    << raw
+}
+
+pub fn (ws $&WaitSet) drop() {
+    if ws.id != u64(0) {
+        raw := u32(ws.id)
+        ws.id = u64(0)
+        waitset_release_id(raw)
+    }
+}

@@ -1,0 +1,237 @@
+@xuos/netstack
+
+// FIPS 203 ML-KEM-768 Key Exchange + RFC 8439 ChaCha20-Poly1305 AEAD XUNP Tunnel (`#xuos/netstack`).
+
+#crypto/mlkem
+#crypto/chacha20poly1305
+#crypto/sha256
+
+pub const XUNP_SEC_MAGIC     = u32(0x58534543) // "XSEC"
+pub const XUNP_SEC_HDR_BYTES = 24
+pub const XUNP_SEC_TAG_BYTES = 16
+pub const XUNP_SEC_MAX_PLAIN = 88
+
+pub struct XunpSecSession {
+    pub active bool
+    pub kem_ok bool
+    pub key [32]u8
+    pub session_id u32
+    pub tx_seq u32
+    pub rx_seq u32
+}
+
+pub fn xunp_sec_session_empty() XunpSecSession {
+    << XunpSecSession{
+        active: false,
+        kem_ok: false,
+        key: [32]u8{},
+        session_id: u32(0),
+        tx_seq: u32(0),
+        rx_seq: u32(0)
+    }
+}
+
+fn sec_splitmix64(x u64) u64 {
+    $z := x + 0x9E3779B97F4A7C15u64
+    z = (z ^ (z >> u64(30))) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> u64(27))) * 0x94D049BB133111EBu64
+    << z ^ (z >> u64(31))
+}
+
+fn sec_make_seed(len int, salt u64) string {
+    $s := make_string(len)
+    $st := salt ^ 0x585345434B454D31u64
+    for i in 0:len {
+        st = sec_splitmix64(st + u64(i))
+        s[i] = int(st & u64(0xFF))
+    }
+    << s
+}
+
+fn verify_kem_exchange(dk &mlkem.DecapsulationKey768, ct &string, ss_cli &string, out_ss $&string) bool {
+    if ss_cli.len != 32 || ct.len != mlkem.CIPHERTEXT_SIZE_768 {
+        << false
+    }
+    ss_srv := dk.decapsulate(ct) >>> (err) {
+        _ := err
+        << false
+    }
+    if ss_srv.len != 32 || ss_srv != *ss_cli {
+        << false
+    }
+    // Verify FIPS 203 implicit rejection on 1-bit corrupted ML-KEM ciphertext
+    $bad_ct := *ct + ""
+    bad_ct[16] = (bad_ct[16] & 255) ^ 1
+    ss_bad := dk.decapsulate(&bad_ct) >>> (err) {
+        _ := err
+        << false
+    }
+    if ss_bad == *ss_cli {
+        << false
+    }
+    *out_ss = *ss_cli + ""
+    << true
+}
+
+fn try_rand_mlkem_secret(out_ss $&string) bool {
+    dk := mlkem.generate_key_768() >>> (err) {
+        _ := err
+        << false
+    }
+    ek := dk.encapsulation_key()
+    enc := ek.encapsulate() >>> (err) {
+        _ := err
+        << false
+    }
+    << verify_kem_exchange(&dk, &enc.ciphertext, &enc.shared_key, out_ss)
+}
+
+fn try_det_mlkem_secret(seed64 &string, m32 &string, out_ss $&string) bool {
+    dk := mlkem.new_decapsulation_key_768(seed64) >>> (err) {
+        _ := err
+        << false
+    }
+    ek := dk.encapsulation_key()
+    enc := ek.encapsulate_deterministic(m32) >>> (err) {
+        _ := err
+        << false
+    }
+    << verify_kem_exchange(&dk, &enc.ciphertext, &enc.shared_key, out_ss)
+}
+
+fn try_chacha_seal(key &string, nonce &string, pt &string, aad &string) string {
+    aead := chacha20poly1305.new(key) >>> (err) {
+        _ := err
+        << ""
+    }
+    << aead.seal(nonce, pt, aad) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn try_chacha_open(key &string, nonce &string, ct_tag &string, aad &string, out_ok $&bool) string {
+    *out_ok = false
+    aead := chacha20poly1305.new(key) >>> (err) {
+        _ := err
+        << ""
+    }
+    pt := aead.open(nonce, ct_tag, aad) >>> (err) {
+        _ := err
+        << ""
+    }
+    *out_ok = true
+    << pt
+}
+
+pub fn xunp_sec_handshake(salt u32, out $&XunpSecSession) bool {
+    out.active = false
+    out.kem_ok = false
+    out.session_id = u32(0)
+    out.tx_seq = u32(0)
+    out.rx_seq = u32(0)
+    for zi in 0:32 {
+        out.key[zi] = u8(0)
+    }
+
+    $ss := ""
+    $ok := try_rand_mlkem_secret($&ss)
+    if !ok {
+        dk_seed := sec_make_seed(64, u64(salt) * u64(0x9E37))
+        m_seed := sec_make_seed(32, u64(salt) ^ 0xA55AA55Au64)
+        ok = try_det_mlkem_secret(&dk_seed, &m_seed, $&ss)
+    }
+    if !ok || ss.len != 32 {
+        << false
+    }
+
+    kbytes := sha256.sum256_bytes(ss + "xuos-xunp-sec-v1")
+    if kbytes.len != 32 {
+        << false
+    }
+    for i in 0:32 {
+        out.key[i] = u8(kbytes[i] & 255)
+    }
+    out.session_id = ((u32(kbytes[0] & 255) << u32(24)) | (u32(kbytes[1] & 255) << u32(16)) | (u32(kbytes[2] & 255) << u32(8)) | u32(kbytes[3] & 255)) ^ (salt | u32(1))
+    out.active = true
+    out.kem_ok = true
+    << true
+}
+
+pub fn xunp_sec_seal(sess $&XunpSecSession, plain_ptr u64, plain_len int, out_ptr u64, out_cap int) int {
+    if !sess.active || plain_ptr == u64(0) || out_ptr == u64(0) || plain_len <= 0 || plain_len > XUNP_SEC_MAX_PLAIN {
+        << -1
+    }
+    need := XUNP_SEC_HDR_BYTES + plain_len + XUNP_SEC_TAG_BYTES
+    if out_cap < need {
+        << -1
+    }
+    sess.tx_seq += u32(1)
+    seq := sess.tx_seq
+
+    $aad := make_string(XUNP_SEC_HDR_BYTES)
+    $nonce := make_string(chacha20poly1305.NONCE_SIZE)
+    $k := make_string(chacha20poly1305.KEY_SIZE)
+    $pt := make_string(plain_len)
+    for ki in 0:32 {
+        k[ki] = int(sess.key[ki])
+    }
+    for pi in 0:plain_len {
+        pt[pi] = int(wire_rd8(plain_ptr, pi))
+    }
+
+    wire_wr_be32(out_ptr, 0, XUNP_SEC_MAGIC)
+    wire_wr_be32(out_ptr, 4, sess.session_id)
+    wire_wr_be32(out_ptr, 8, seq)
+    $nv := sec_splitmix64((u64(sess.session_id) << u64(32)) ^ u64(seq) ^ 0x4E4F4E43455F3031u64)
+    for ni in 0:12 {
+        b := u8((nv ^ u64(ni * 29 + 7)) & u64(0xFF))
+        nv = sec_splitmix64(nv ^ u64(b))
+        wire_wr8(out_ptr, 12 + ni, b)
+        nonce[ni] = int(b)
+    }
+    for ai in 0:XUNP_SEC_HDR_BYTES {
+        aad[ai] = int(wire_rd8(out_ptr, ai))
+    }
+
+    ct_tag := try_chacha_seal(&k, &nonce, &pt, &aad)
+    if ct_tag.len != plain_len + XUNP_SEC_TAG_BYTES {
+        << -1
+    }
+    for ci in 0:ct_tag.len {
+        wire_wr8(out_ptr, XUNP_SEC_HDR_BYTES + ci, u8(ct_tag[ci] & 255))
+    }
+    << need
+}
+
+pub fn xunp_sec_open(sess $&XunpSecSession, pkt_ptr u64, pkt_len int, out_ptr u64, out_cap int) int {
+    if !sess.active || pkt_ptr == u64(0) || out_ptr == u64(0) || pkt_len < XUNP_SEC_HDR_BYTES + XUNP_SEC_TAG_BYTES + 1 {
+        << -1
+    }
+    if wire_rd_be32(pkt_ptr, 0) != XUNP_SEC_MAGIC { << -1 }
+    if wire_rd_be32(pkt_ptr, 4) != sess.session_id { << -1 }
+    seq := wire_rd_be32(pkt_ptr, 8)
+    if seq <= sess.rx_seq { << -1 }
+
+    ct_len := pkt_len - XUNP_SEC_HDR_BYTES
+    plain_len := ct_len - XUNP_SEC_TAG_BYTES
+    if plain_len <= 0 || plain_len > out_cap { << -1 }
+
+    $aad := make_string(XUNP_SEC_HDR_BYTES)
+    $nonce := make_string(chacha20poly1305.NONCE_SIZE)
+    $k := make_string(chacha20poly1305.KEY_SIZE)
+    $ct_tag := make_string(ct_len)
+    for ki in 0:32 { k[ki] = int(sess.key[ki]) }
+    for ai in 0:XUNP_SEC_HDR_BYTES { aad[ai] = int(wire_rd8(pkt_ptr, ai)) }
+    for ni in 0:12 { nonce[ni] = int(wire_rd8(pkt_ptr, 12 + ni)) }
+    for ci in 0:ct_len { ct_tag[ci] = int(wire_rd8(pkt_ptr, XUNP_SEC_HDR_BYTES + ci)) }
+
+    $ok := false
+    pt := try_chacha_open(&k, &nonce, &ct_tag, &aad, $&ok)
+    if !ok || pt.len != plain_len { << -1 }
+    for pi in 0:plain_len {
+        wire_wr8(out_ptr, pi, u8(pt[pi] & 255))
+    }
+    sess.rx_seq = seq
+    << plain_len
+}

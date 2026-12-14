@@ -112,6 +112,8 @@ _boot64:
     /* Extract mem_upper_kb from Multiboot1 info if valid. */
     mov $130048, %rcx              /* fallback: 127 MiB upper (128 MiB total) */
     movq $0, os_boot_auto_ui(%rip)
+    movq $0, os_boot_mmap_addr(%rip)
+    movq $0, os_boot_mmap_len(%rip)
     mov saved_mb_magic(%rip), %eax
     cmp $0x2BADB002, %eax
     jne .Lmb_done
@@ -124,15 +126,15 @@ _boot64:
     mov 8(%rdi), %ecx              /* mb_info->mem_upper (in KiB) */
 .Lmb_chk_ui:
     test $4, %edx
-    jz .Lmb_done
+    jz .Lmb_chk_mmap
     mov 16(%rdi), %esi
     test %rsi, %rsi
-    jz .Lmb_done
+    jz .Lmb_chk_mmap
     mov $0x20, %al                 /* previous char (' ' = token start boundary) */
 .Lcmd_scan:
     mov (%rsi), %ah
     test %ah, %ah
-    jz .Lmb_done
+    jz .Lmb_chk_mmap
     cmp $0x20, %al
     jne .Lcmd_next
     cmp $0x75, %ah                 /* 'u' */
@@ -146,11 +148,18 @@ _boot64:
     jne .Lcmd_next
 .Lcmd_found_ui:
     movq $1, os_boot_auto_ui(%rip)
-    jmp .Lmb_done
+    jmp .Lmb_chk_mmap
 .Lcmd_next:
     mov %ah, %al
     inc %rsi
     jmp .Lcmd_scan
+.Lmb_chk_mmap:
+    testl $0x40, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MEM_MAP */
+    jz .Lmb_done
+    movl 44(%rdi), %eax            /* mb_info->mmap_length */
+    movq %rax, os_boot_mmap_len(%rip)
+    movl 48(%rdi), %eax            /* mb_info->mmap_addr */
+    movq %rax, os_boot_mmap_addr(%rip)
 .Lmb_done:
 
     /* Populate BootInfo directly in linked .bss.boot symbol os_boot_info. */
@@ -247,6 +256,22 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 
+/* Per-CPU Local APIC periodic timer IRQ for AP preemption (vector 0x83 = 131, DPL=0) */
+.globl lapic_timer_isr_asm
+.align 8
+lapic_timer_isr_asm:
+    pushq $0
+    pushq $131
+    jmp isr_common
+
+/* Cross-core AP->BSP 0-syscall SQPOLL process retirement IPI (vector 0x85 = 133, DPL=0) */
+.globl sqpoll_exit_ipi_asm
+.align 8
+sqpoll_exit_ipi_asm:
+    pushq $0
+    pushq $133
+    jmp isr_common
+
 /* Matches #core/task.TrapFrame (176 bytes): r15..rax, vec, error_code, rip, cs, rflags, rsp, ss */
 isr_common:
     pushq %rax
@@ -269,11 +294,21 @@ isr_common:
     mov %rsp, %rbx
     and $-16, %rsp
     cld
+    cmpq $0, g_boot_smap_enabled(%rip)
+    jz .Lisr_no_clac
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lisr_no_clac:
 
     call xu_trap_handler
     test %rax, %rax
     cmovz %rbx, %rax
     mov %rax, %rsp
+    cmp %rbx, %rax
+    je .Lrestore_regs
+    mov %rsp, %rbx
+    and $-16, %rsp
+    call xu_sched_post_switch
+    mov %rbx, %rsp
 
 .Lrestore_regs:
     popq %r15
@@ -307,6 +342,11 @@ enter_ring3:
 
     cli
     movq %cr3, %rax
+    movq %cr4, %r8
+    testq $(1 << 17), %r8
+    jz .Lsave_kcr3
+    btsq $63, %rax
+.Lsave_kcr3:
     movq %rax, 96(%rdx)
     movq %rcx, %cr3
 
@@ -373,7 +413,13 @@ syscall_entry_asm:
     je .Lsys_exit
     cmpq $0x2000001, %rcx   /* macOS Darwin SYS_EXIT */
     je .Lsys_exit
+    cmpq $0x3000000, %rcx   /* XuCore Native XU_SYS_EXIT */
+    je .Lsys_exit
+    cmpq $0x4000001, %rcx   /* Windows Bridge ExitProcess */
+    je .Lsys_exit
 
+    cmpq $0x3000000, %rcx   /* XuCore Native & Windows Bridge syscalls return raw RAX */
+    jae .Lsys_ret_linux
     cmpq $0x2000000, %rcx
     jb .Lsys_ret_linux
     /* macOS Darwin BSD syscall: CF=0 on success, CF=1 & rax=errno on -4095..-1 */
@@ -399,11 +445,21 @@ syscall_entry_asm:
     popq %rbx
     popq %rbp
     popq %r11
+    andq $0x00240ED5, %r11
+    orq  $0x202, %r11
     popq %rcx
+    pushq %r8
+    movq %rcx, %r8
+    shrq $47, %r8
+    testq %r8, %r8
+    popq %r8
+    jnz .Lsys_bad_rip
     popq %rsp
     swapgs
     sysretq
 
+.Lsys_bad_rip:
+    movq $-11, %rax
 .Lsys_exit:
     movq $0, %gs:200
     movq $0, %gs:208
@@ -496,6 +552,17 @@ os_wrpkru:
     wrpkru
     ret
 
+.globl os_invpcid
+/* void os_invpcid(u64 kind, u64 pcid, u64 addr) */
+os_invpcid:
+    subq $16, %rsp
+    movq %rsi, 0(%rsp)
+    movq %rdx, 8(%rsp)
+    movq %rdi, %rax
+    .byte 0x66, 0x0f, 0x38, 0x82, 0x04, 0x24
+    addq $16, %rsp
+    ret
+
 .globl vmmouse_cmd_asm
 /* void vmmouse_cmd_asm(u32 cmd, u32 arg, u32 *out_eax, u32 *out_ebx, u32 *out_ecx, u32 *out_edx) */
 vmmouse_cmd_asm:
@@ -519,6 +586,101 @@ vmmouse_cmd_asm:
     popq %r12
     popq %rbx
     ret
+
+.globl os_copy_user_raw
+/* u64 os_copy_user_raw(u8 *dst, u8 *src, usize len, u64 use_smap) -> 0 ok, 1 fault */
+os_copy_user_raw:
+    testq %rdx, %rdx
+    jz .Lcu_done_no_smap
+    testq %rcx, %rcx
+    jz .Lcu_q_loop
+    .byte 0x0f, 0x01, 0xcb          /* stac */
+.Lcu_q_loop:
+    cmpq $8, %rdx
+    jb .Lcu_b_loop
+.Lcu_ld_q:
+    movq (%rsi), %rax
+.Lcu_st_q:
+    movq %rax, (%rdi)
+    addq $8, %rsi
+    addq $8, %rdi
+    subq $8, %rdx
+    jmp .Lcu_q_loop
+.Lcu_b_loop:
+    testq %rdx, %rdx
+    jz .Lcu_ok
+.Lcu_ld_b:
+    movb (%rsi), %al
+.Lcu_st_b:
+    movb %al, (%rdi)
+    incq %rsi
+    incq %rdi
+    decq %rdx
+    jmp .Lcu_b_loop
+.Lcu_ok:
+    testq %rcx, %rcx
+    jz .Lcu_done_no_smap
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcu_done_no_smap:
+    xorl %eax, %eax
+    ret
+.Lcu_fault:
+    testq %rcx, %rcx
+    jz .Lcu_fault_ret
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcu_fault_ret:
+    movl $1, %eax
+    ret
+
+.globl os_copy_cstr_user_raw
+/* i64 os_copy_cstr_user_raw(u8 *dst, u64 user_src, usize max_len, u64 use_smap) -> len >=0, -1 fault, -2 no nul */
+os_copy_cstr_user_raw:
+    testq %rdx, %rdx
+    jz .Lcs_no_nul_raw
+    xorq %r8, %r8
+    testq %rcx, %rcx
+    jz .Lcs_loop
+    .byte 0x0f, 0x01, 0xcb          /* stac */
+.Lcs_loop:
+    cmpq %rdx, %r8
+    jae .Lcs_no_nul
+.Lcs_ld:
+    movb (%rsi,%r8,1), %al
+    movb %al, (%rdi,%r8,1)
+    testb %al, %al
+    jz .Lcs_ok
+    incq %r8
+    jmp .Lcs_loop
+.Lcs_ok:
+    testq %rcx, %rcx
+    jz .Lcs_ok_ret
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcs_ok_ret:
+    movq %r8, %rax
+    ret
+.Lcs_no_nul:
+    testq %rcx, %rcx
+    jz .Lcs_no_nul_raw
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcs_no_nul_raw:
+    movq $-2, %rax
+    ret
+.Lcs_fault:
+    testq %rcx, %rcx
+    jz .Lcs_fault_ret
+    .byte 0x0f, 0x01, 0xca          /* clac */
+.Lcs_fault_ret:
+    movq $-1, %rax
+    ret
+
+.pushsection .ex_table, "a"
+    .align 8
+    .quad .Lcu_ld_q, .Lcu_fault
+    .quad .Lcu_st_q, .Lcu_fault
+    .quad .Lcu_ld_b, .Lcu_fault
+    .quad .Lcu_st_b, .Lcu_fault
+    .quad .Lcs_ld, .Lcs_fault
+.popsection
 
 /* ===== Relocatable 16->32->64-bit AP Startup Trampoline (copied to 0x8000) ===== */
 .code16
@@ -685,6 +847,101 @@ user_demo_code_start:
 .Luser_msg_end:
 user_demo_code_end:
 
+/* Multi-core preemptive Ring-3 worker stub (RDI = worker_id 0..3):
+   - Checks private CR3 page at VA 0x500000 equals (0xA0000000 | worker_id)
+   - Exercises LNX_MMAP + demand-#PF write/read + LNX_MUNMAP
+   - Runs 16 busy-wait/syscall rounds so both BSP PIT and AP LAPIC preempt across tasks
+   - Verifies private CR3 cookie again after preemptions and exits via SYS_EXIT(0x40 + worker_id) */
+.align 16
+.globl smp_user_worker_code_start
+.globl smp_user_worker_code_end
+smp_user_worker_code_start:
+    movq %rdi, %r12
+    movq $0x500000, %r13
+    movl $0xA0000000, %r14d
+    orl %r12d, %r14d
+
+    movl (%r13), %eax
+    cmpl %r14d, %eax
+    jne .Lsmp_user_fail
+
+    /* LNX_MMAP(addr=0, len=4096, prot=3, flags=0x22, fd=-1, off=0) */
+    movq $9, %rax
+    xorq %rdi, %rdi
+    movq $4096, %rsi
+    movq $3, %rdx
+    movq $0x22, %r10
+    movq $-1, %r8
+    xorq %r9, %r9
+    syscall
+    cmpq $-4096, %rax
+    jae .Lsmp_user_fail
+    movq %rax, %r15
+    movl %r14d, (%r15)
+    movl (%r15), %eax
+    cmpl %r14d, %eax
+    jne .Lsmp_user_fail
+
+    /* LNX_MUNMAP(va, 4096) */
+    movq $11, %rax
+    movq %r15, %rdi
+    movq $4096, %rsi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_user_fail
+
+    /* Establish host-speed-independent 40-tick wall-clock window via SYS_GETINFO */
+    movq $2, %rax
+    syscall
+    cmpq $0x3300, %rax
+    jb .Lsmp_user_fail
+    leaq 40(%rax), %rbx
+    xorq %r15, %r15
+
+.Lsmp_user_loop:
+    movq $2000, %rcx
+.Lsmp_user_spin:
+    pause
+    decq %rcx
+    jnz .Lsmp_user_spin
+
+    /* LNX_GETPID (39) */
+    movq $39, %rax
+    syscall
+    testq %rax, %rax
+    jz .Lsmp_user_fail
+
+    /* SYS_GETINFO (2) -> 0x3300 + trap_ticks() */
+    movq $2, %rax
+    syscall
+    cmpq $0x3300, %rax
+    jb .Lsmp_user_fail
+
+    /* Re-verify private CR3 page wasn't clobbered across cross-core context switches */
+    movl (%r13), %edx
+    cmpl %r14d, %edx
+    jne .Lsmp_user_fail
+
+    incq %r15
+    cmpq $16, %r15
+    jb .Lsmp_user_loop
+    cmpq %rbx, %rax
+    jae .Lsmp_user_done
+    cmpq $50000, %r15
+    jb .Lsmp_user_loop
+
+.Lsmp_user_done:
+    /* SYS_EXIT(0x40 + worker_id) */
+    movq $60, %rax
+    leaq 0x40(%r12), %rdi
+    syscall
+
+.Lsmp_user_fail:
+    movq $60, %rax
+    movq $99, %rdi
+    syscall
+smp_user_worker_code_end:
+
 /* Ring 3 FSGSBASE + PKRU (CR4.PKE) protection key test stub:
    rdi = data_va, rsi = pku_va (mapped with PTE key 1), rdx = fs_target_va */
 .align 16
@@ -760,8 +1017,18 @@ isr_stub_table:
     .quad isr_stub_40, isr_stub_41, isr_stub_42, isr_stub_43
     .quad isr_stub_44, isr_stub_45, isr_stub_46, isr_stub_47
 
+.section .text
+.globl os_set_smap_enabled
+/* void os_set_smap_enabled(u64 enabled) */
+os_set_smap_enabled:
+    movq %rdi, g_boot_smap_enabled(%rip)
+    ret
+
 .section .data.boot, "aw"
 .align 8
+.globl g_boot_smap_enabled
+g_boot_smap_enabled:
+    .quad 0
 saved_mb_magic:
     .long 0
 saved_mb_info:
@@ -774,6 +1041,12 @@ os_boot_info:
     .skip 64
 .globl os_boot_auto_ui
 os_boot_auto_ui:
+    .skip 8
+.globl os_boot_mmap_addr
+os_boot_mmap_addr:
+    .skip 8
+.globl os_boot_mmap_len
+os_boot_mmap_len:
     .skip 8
 .align 4096
 boot_pml4:

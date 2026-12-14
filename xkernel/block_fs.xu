@@ -1,0 +1,5071 @@
+@xuos/xkernel
+$freestanding
+
+#core/mem
+#core/sync
+
+// Bus-Independent Cross-Architecture Block Filesystems (GPT + FAT32 + ext2).
+// Shared across ARM64 EL1/EL0, x86_64 Long Mode, and RISC-V 32-bit substrates.
+// Decouples on-disk filesystem parsing from PCIe NVMe, AHCI SATA, VirtIO-Blk, and RAMDisk drivers.
+
+pub const BLKFS_MBR_SIG       = u16(0xAA55)
+pub const BLKFS_MBR_TYPE_GPT  = u8(0xEE)
+pub const BLKFS_GPT_REV_1_0   = u32(0x00010000)
+pub const BLKFS_GPT_HDR_SIZE  = u32(92)
+pub const BLKFS_FAT32_EOC     = u32(0x0FFFFFF8)
+
+pub const BLKFS_EXT2_MAGIC    = u16(0xEF53)
+pub const BLKFS_EXT2_ROOT_INO = u32(2)
+pub const BLKFS_S_IFMT        = u32(0xF000)
+pub const BLKFS_S_IFDIR       = u32(0x4000)
+pub const BLKFS_S_IFREG       = u32(0x8000)
+
+pub const BLKFS_SLOT_FAT32    = 0
+pub const BLKFS_SLOT_EXT2     = 1
+pub const BLKFS_SLOT_TEST_F32 = 2
+pub const BLKFS_SLOT_TEST_E2  = 3
+
+const BLKFS_BCACHE_SETS       = 32
+const BLKFS_BCACHE_WAYS       = 4
+const BLKFS_BCACHE_SLOTS      = 128
+const BLKFS_BCACHE_FRAMES     = 16
+const BLKFS_BCACHE_WB_HIGH_WM = u32(96)
+const BLKFS_BCACHE_WB_LOW_WM  = u32(64)
+pub const BLKFS_WB_DEFAULT_AGE_TICKS = u64(1500)
+
+pub struct BlkDevOps {
+    pub dev_id u32
+    pub sector_bytes u32
+    pub total_sectors u64
+    pub read_sectors fn(u32, u64, int, *raw u8) int
+    pub write_sectors fn(u32, u64, int, *raw u8) int
+}
+
+@repr("C")
+pub struct GptPartInfo {
+    pub valid u8
+    pub basic_data_guid u8
+    pub pad0 u16
+    pub entry_count u32
+    pub first_lba u64
+    pub last_lba u64
+    pub hdr_crc32 u32
+    pub entries_crc32 u32
+}
+
+@repr("C")
+pub struct Fat32Volume {
+    pub mounted u8
+    pub has_gpt u8
+    pub num_fats u8
+    pub sec_per_clus u8
+    pub bytes_per_sec u16
+    pub reserved_secs u16
+    pub fsinfo_sec u16
+    pub pad0 u16
+    pub ops_slot u32
+    pub fat_size_secs u32
+    pub root_cluster u32
+    pub total_clusters u32
+    pub free_clusters u32
+    pub alloc_hint u32
+    pub part_start_lba u64
+    pub part_last_lba u64
+    pub fat_start_lba u64
+    pub data_start_lba u64
+}
+
+@repr("C")
+pub struct Ext2Volume {
+    pub mounted u8
+    pub ops_slot u8
+    pub inode_size u16
+    pub block_size u32
+    pub secs_per_block u32
+    pub inodes_per_group u32
+    pub blocks_per_group u32
+    pub total_inodes u32
+    pub total_blocks u32
+    pub free_blocks u32
+    pub free_inodes u32
+    pub first_data_block u32
+    pub bgd_start_block u32
+    pub bg0_inode_table u32
+    pub first_ino u32
+    pub group_count u32
+    pub alloc_blk_hint u32
+    pub part_start_lba u64
+    pub vol_name [16]u8
+}
+
+static $g_blkfs_dev0 BlkDevOps
+static $g_blkfs_dev1 BlkDevOps
+static $g_blkfs_dev2 BlkDevOps
+static $g_blkfs_dev3 BlkDevOps
+static $g_blkfs_dev_valid [4]u8
+
+// Shared 64 KiB (32 Sets x 4 Ways x 512 B) Write-Back / Write-Through Sector LRU Cache.
+// Data pages (16 x 4 KiB) are allocated once via `hal_alloc_frame()` at volume mount,
+// keeping static `.bss` under 2.0 KiB and `.xapp` runtime PMM allocations at zero.
+static $g_bcache_lock sync.IrqSpinlock
+static $g_bcache_ready u8
+static $g_bcache_wb_mode u8
+static $g_bcache_reentrant u8
+static $g_bcache_frames [16]u64
+static $g_bcache_valid [128]u8
+static $g_bcache_dirty [128]u8
+static $g_bcache_tag [128]u64
+static $g_bcache_dirty_tick [128]u64
+static $g_bcache_stamp [128]u32
+static $g_bcache_clock u32
+static $g_bcache_dirty_count u32
+static $g_bcache_hits u64
+static $g_bcache_misses u64
+static $g_bcache_writebacks u64
+static $g_bcache_bg_flushes u64
+
+pub fn blkfs_cache_is_ready() bool {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_ready != u8(0)
+    }
+}
+
+pub fn blkfs_cache_is_writeback() bool {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_wb_mode != u8(0)
+    }
+}
+
+pub fn blkfs_cache_set_writeback(enable bool) {
+    if !enable {
+        _ := blkfs_cache_sync_all()
+    }
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if enable {
+            g_bcache_wb_mode = u8(1)
+        } else {
+            g_bcache_wb_mode = u8(0)
+        }
+    }
+}
+
+pub fn blkfs_cache_hits() u64 {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_hits
+    }
+}
+
+pub fn blkfs_cache_misses() u64 {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_misses
+    }
+}
+
+pub fn blkfs_cache_dirty_lines() u32 {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_dirty_count
+    }
+}
+
+pub fn blkfs_cache_writebacks() u64 {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_writebacks
+    }
+}
+
+pub fn blkfs_cache_bg_flushes() u64 {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << g_bcache_bg_flushes
+    }
+}
+
+pub fn blkfs_cache_slot_dirty_lines(slot int) u32 {
+    s_u := u64(slot & 3)
+    $cnt := u32(0)
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if g_bcache_ready == u8(0) {
+            << u32(0)
+        }
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && g_bcache_dirty[i] != u8(0) && (g_bcache_tag[i] >> u64(56)) == s_u {
+                cnt += u32(1)
+            }
+            i += 1
+        }
+    }
+    << cnt
+}
+
+fn blkfs_bcache_mark_dirty_locked(idx int) {
+    unsafe {
+        if g_bcache_dirty[idx] == u8(0) {
+            g_bcache_dirty[idx] = u8(1)
+            g_bcache_dirty_tick[idx] = hal_ticks()
+            g_bcache_dirty_count += u32(1)
+        }
+    }
+}
+
+fn blkfs_bcache_clear_dirty_locked(idx int) {
+    unsafe {
+        if g_bcache_dirty[idx] != u8(0) {
+            g_bcache_dirty[idx] = u8(0)
+            g_bcache_dirty_tick[idx] = u64(0)
+            if g_bcache_dirty_count > u32(0) {
+                g_bcache_dirty_count -= u32(1)
+            }
+        }
+    }
+}
+
+fn blkfs_cache_invalidate_slot_locked(slot int) {
+    s_u := u64(slot & 3)
+    unsafe {
+        if g_bcache_ready == u8(0) {
+            <<
+        }
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && (g_bcache_tag[i] >> u64(56)) == s_u {
+                blkfs_bcache_clear_dirty_locked(i)
+                g_bcache_valid[i] = u8(0)
+            }
+            i += 1
+        }
+    }
+}
+
+pub fn blkfs_cache_invalidate_slot(slot int) {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        blkfs_cache_invalidate_slot_locked(slot)
+    }
+}
+
+fn blkfs_bcache_ensure_init() bool {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if g_bcache_ready != u8(0) {
+            << true
+        }
+        $fi := 0
+        while fi < BLKFS_BCACHE_FRAMES {
+            pa := hal_alloc_frame()
+            if pa == u64(0) {
+                $k := 0
+                while k < fi {
+                    hal_free_frame(g_bcache_frames[k])
+                    g_bcache_frames[k] = u64(0)
+                    k += 1
+                }
+                << false
+            }
+            mem.memset(usize(pa) as *raw u8, u8(0), 4096)
+            g_bcache_frames[fi] = pa
+            fi += 1
+        }
+        $si := 0
+        while si < BLKFS_BCACHE_SLOTS {
+            g_bcache_valid[si] = u8(0)
+            g_bcache_dirty[si] = u8(0)
+            g_bcache_tag[si] = u64(0)
+            g_bcache_dirty_tick[si] = u64(0)
+            g_bcache_stamp[si] = u32(0)
+            si += 1
+        }
+        g_bcache_dirty_count = u32(0)
+        g_bcache_clock = u32(1)
+        g_bcache_reentrant = u8(0)
+        g_bcache_wb_mode = u8(1)
+        g_bcache_ready = u8(1)
+        << true
+    }
+}
+
+fn blkfs_bcache_release(restore_hits u64, restore_misses u64, restore_wbs u64, restore_bg u64) {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if g_bcache_ready != u8(0) {
+            $fi := 0
+            while fi < BLKFS_BCACHE_FRAMES {
+                if g_bcache_frames[fi] != u64(0) {
+                    hal_free_frame(g_bcache_frames[fi])
+                    g_bcache_frames[fi] = u64(0)
+                }
+                fi += 1
+            }
+            $si := 0
+            while si < BLKFS_BCACHE_SLOTS {
+                g_bcache_valid[si] = u8(0)
+                g_bcache_dirty[si] = u8(0)
+                g_bcache_dirty_tick[si] = u64(0)
+                si += 1
+            }
+            g_bcache_dirty_count = u32(0)
+            g_bcache_reentrant = u8(0)
+            g_bcache_ready = u8(0)
+            g_bcache_wb_mode = u8(0)
+        }
+        g_bcache_hits = restore_hits
+        g_bcache_misses = restore_misses
+        g_bcache_writebacks = restore_wbs
+        g_bcache_bg_flushes = restore_bg
+    }
+}
+
+fn blkfs_bcache_line_ptr(idx int) *raw u8 {
+    unsafe {
+        pa := g_bcache_frames[(idx >> 3) & 15]
+        << usize(pa + u64((idx & 7) << 9)) as *raw u8
+    }
+}
+
+fn blkfs_bcache_set_index(s int, lba u64) int {
+    << int((lba ^ (lba >> u64(5)) ^ (u64(s) * u64(13))) & u64(BLKFS_BCACHE_SETS - 1))
+}
+
+fn blkfs_bcache_make_tag(s int, lba u64) u64 {
+    << (u64(s & 3) << u64(56)) | (lba & u64(0x00FFFFFFFFFFFFFF))
+}
+
+fn blkfs_bcache_flush_line_locked(idx int) bool {
+    unsafe {
+        if g_bcache_ready == u8(0) || g_bcache_valid[idx] == u8(0) || g_bcache_dirty[idx] == u8(0) {
+            << true
+        }
+        v_slot := int((g_bcache_tag[idx] >> u64(56)) & u64(3))
+        v_lba := g_bcache_tag[idx] & u64(0x00FFFFFFFFFFFFFF)
+        if g_blkfs_dev_valid[v_slot] != u8(0) {
+            if !bfs_raw_write_secs(v_slot, v_lba, 1, blkfs_bcache_line_ptr(idx)) {
+                << false
+            }
+            g_bcache_writebacks += u64(1)
+        }
+        blkfs_bcache_clear_dirty_locked(idx)
+        << true
+    }
+}
+
+fn blkfs_bcache_sort_oldest(d_idx *raw u8, dn int) {
+    unsafe {
+        $a := 1
+        while a < dn {
+            key_i := *(((d_idx as usize) + usize(a)) as *raw u8)
+            key_t := g_bcache_dirty_tick[int(key_i)]
+            key_s := g_bcache_stamp[int(key_i)]
+            $b := a - 1
+            while b >= 0 {
+                cur_i := int(*(((d_idx as usize) + usize(b)) as *raw u8))
+                cur_t := g_bcache_dirty_tick[cur_i]
+                cur_s := g_bcache_stamp[cur_i]
+                if cur_t < key_t || (cur_t == key_t && cur_s <= key_s) {
+                    <-
+                }
+                *(((d_idx as usize) + usize(b + 1)) as *raw u8) = u8(cur_i)
+                b -= 1
+            }
+            *(((d_idx as usize) + usize(b + 1)) as *raw u8) = key_i
+            a += 1
+        }
+    }
+}
+
+fn blkfs_bcache_flush_tag_sorted_locked(d_idx *raw u8, dn int, is_bg bool, out_ok *raw bool) int {
+    if dn <= 0 {
+        unsafe {
+            if (out_ok as usize) != usize(0) { *out_ok = true }
+        }
+        << 0
+    }
+    unsafe {
+        // Sort by full 64-bit tag ((slot << 56) | lba) so device slots & adjacent LBAs coalesce in one pass
+        $a := 1
+        while a < dn {
+            key_i := *(((d_idx as usize) + usize(a)) as *raw u8)
+            key_tag := g_bcache_tag[int(key_i)]
+            $b := a - 1
+            while b >= 0 {
+                cur_i := *(((d_idx as usize) + usize(b)) as *raw u8)
+                if g_bcache_tag[int(cur_i)] <= key_tag {
+                    <-
+                }
+                *(((d_idx as usize) + usize(b + 1)) as *raw u8) = cur_i
+                b -= 1
+            }
+            *(((d_idx as usize) + usize(b + 1)) as *raw u8) = key_i
+            a += 1
+        }
+        $coal := [4096]u8{}
+        cp := ($&coal[0]) as *raw u8
+        $ok := true
+        $flushed := 0
+        $p := 0
+        while p < dn {
+            first_idx := int(*(((d_idx as usize) + usize(p)) as *raw u8))
+            base_tag := g_bcache_tag[first_idx]
+            s := int((base_tag >> u64(56)) & u64(3))
+            base_lba := base_tag & u64(0x00FFFFFFFFFFFFFF)
+            if g_blkfs_dev_valid[s] == u8(0) {
+                blkfs_bcache_clear_dirty_locked(first_idx)
+                p += 1
+            } else {
+                $run := 1
+                while (p + run) < dn && run < 8 {
+                    nxt_idx := int(*(((d_idx as usize) + usize(p + run)) as *raw u8))
+                    if g_bcache_tag[nxt_idx] != base_tag + u64(run) {
+                        <-
+                    }
+                    run += 1
+                }
+                if run == 1 {
+                    if bfs_raw_write_secs(s, base_lba, 1, blkfs_bcache_line_ptr(first_idx)) {
+                        blkfs_bcache_clear_dirty_locked(first_idx)
+                        g_bcache_writebacks += u64(1)
+                        if is_bg { g_bcache_bg_flushes += u64(1) }
+                        flushed += 1
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    $r := 0
+                    while r < run {
+                        r_idx := int(*(((d_idx as usize) + usize(p + r)) as *raw u8))
+                        mem.memcpy(((cp as usize) + usize(r * 512)) as *raw u8, blkfs_bcache_line_ptr(r_idx), 512)
+                        r += 1
+                    }
+                    if bfs_raw_write_secs(s, base_lba, run, cp) {
+                        $c := 0
+                        while c < run {
+                            c_idx := int(*(((d_idx as usize) + usize(p + c)) as *raw u8))
+                            blkfs_bcache_clear_dirty_locked(c_idx)
+                            c += 1
+                        }
+                        g_bcache_writebacks += u64(run)
+                        if is_bg { g_bcache_bg_flushes += u64(run) }
+                        flushed += run
+                    } else {
+                        ok = false
+                    }
+                }
+                p += run
+            }
+        }
+        if (out_ok as usize) != usize(0) { *out_ok = ok }
+        << flushed
+    }
+}
+
+fn blkfs_cache_sync_slot_locked(slot int) bool {
+    s := slot & 3
+    s_u := u64(s)
+    $d_idx := [128]u8{}
+    $dn := 0
+    unsafe {
+        if g_bcache_ready == u8(0) || g_bcache_dirty_count == u32(0) {
+            << true
+        }
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && g_bcache_dirty[i] != u8(0) && (g_bcache_tag[i] >> u64(56)) == s_u {
+                d_idx[dn] = u8(i)
+                dn += 1
+            }
+            i += 1
+        }
+        if dn == 0 {
+            << true
+        }
+        $ok := true
+        _ := blkfs_bcache_flush_tag_sorted_locked(($&d_idx[0]) as *raw u8, dn, false, ($&ok) as *raw bool)
+        << ok
+    }
+}
+
+pub fn blkfs_cache_sync_slot(slot int) bool {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        << blkfs_cache_sync_slot_locked(slot)
+    }
+}
+
+pub fn blkfs_cache_sync_all() bool {
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        ok0 := blkfs_cache_sync_slot_locked(0)
+        ok1 := blkfs_cache_sync_slot_locked(1)
+        ok2 := blkfs_cache_sync_slot_locked(2)
+        ok3 := blkfs_cache_sync_slot_locked(3)
+        << ok0 && ok1 && ok2 && ok3
+    }
+}
+
+/// Incrementally flushes aged dirty block-cache lines (`now_tick - dirty_tick >= max_age_ticks`),
+/// coalescing adjacent LBAs up to `max_lines` sectors per poll to keep frame/scheduler latency bounded.
+pub fn blkfs_cache_writeback_aged(now_tick u64, max_age_ticks u64, max_lines int) int {
+    if max_lines <= 0 {
+        << 0
+    }
+    $d_idx := [128]u8{}
+    $dn := 0
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if g_bcache_ready == u8(0) || g_bcache_dirty_count == u32(0) || g_bcache_reentrant != u8(0) {
+            << 0
+        }
+        g_bcache_reentrant = u8(1)
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && g_bcache_dirty[i] != u8(0) {
+                dt := g_bcache_dirty_tick[i]
+                if now_tick >= dt && (now_tick - dt) >= max_age_ticks {
+                    d_idx[dn] = u8(i)
+                    dn += 1
+                }
+            }
+            i += 1
+        }
+        if dn == 0 {
+            g_bcache_reentrant = u8(0)
+            << 0
+        }
+        dp := ($&d_idx[0]) as *raw u8
+        if dn > max_lines {
+            blkfs_bcache_sort_oldest(dp, dn)
+            dn = max_lines
+        }
+        $ok := true
+        flushed := blkfs_bcache_flush_tag_sorted_locked(dp, dn, true, ($&ok) as *raw bool)
+        g_bcache_reentrant = u8(0)
+        << flushed
+    }
+}
+
+fn blkfs_bcache_balance_dirty_locked() {
+    $d_idx := [128]u8{}
+    $dn := 0
+    unsafe {
+        if g_bcache_ready == u8(0) || g_bcache_reentrant != u8(0) || g_bcache_dirty_count < BLKFS_BCACHE_WB_HIGH_WM {
+            <<
+        }
+        g_bcache_reentrant = u8(1)
+        $i := 0
+        while i < BLKFS_BCACHE_SLOTS {
+            if g_bcache_valid[i] != u8(0) && g_bcache_dirty[i] != u8(0) {
+                d_idx[dn] = u8(i)
+                dn += 1
+            }
+            i += 1
+        }
+        target := int(BLKFS_BCACHE_WB_LOW_WM)
+        if dn > target {
+            dp := ($&d_idx[0]) as *raw u8
+            blkfs_bcache_sort_oldest(dp, dn)
+            $ok := true
+            _ := blkfs_bcache_flush_tag_sorted_locked(dp, dn - target, true, ($&ok) as *raw bool)
+        }
+        g_bcache_reentrant = u8(0)
+    }
+}
+
+fn blkfs_bcache_lookup_locked(s int, lba u64, dst *raw u8) bool {
+    unsafe {
+        if g_bcache_ready == u8(0) {
+            << false
+        }
+        base := blkfs_bcache_set_index(s, lba) * BLKFS_BCACHE_WAYS
+        tag := blkfs_bcache_make_tag(s, lba)
+        $w := 0
+        while w < BLKFS_BCACHE_WAYS {
+            idx := base + w
+            if g_bcache_valid[idx] != u8(0) && g_bcache_tag[idx] == tag {
+                g_bcache_clock += u32(1)
+                g_bcache_stamp[idx] = g_bcache_clock
+                g_bcache_hits += u64(1)
+                mem.memcpy(dst, blkfs_bcache_line_ptr(idx), 512)
+                << true
+            }
+            w += 1
+        }
+    }
+    << false
+}
+
+fn blkfs_bcache_store_locked(s int, lba u64, src *raw u8, only_if_present bool, mark_dirty bool) bool {
+    unsafe {
+        if g_bcache_ready == u8(0) {
+            << true
+        }
+        base := blkfs_bcache_set_index(s, lba) * BLKFS_BCACHE_WAYS
+        tag := blkfs_bcache_make_tag(s, lba)
+        $victim := base
+        $min_stamp := u32(0xFFFFFFFF)
+        $has_free := false
+        $w := 0
+        while w < BLKFS_BCACHE_WAYS {
+            idx := base + w
+            if g_bcache_valid[idx] != u8(0) && g_bcache_tag[idx] == tag {
+                g_bcache_clock += u32(1)
+                g_bcache_stamp[idx] = g_bcache_clock
+                mem.memcpy(blkfs_bcache_line_ptr(idx), src, 512)
+                if mark_dirty {
+                    blkfs_bcache_mark_dirty_locked(idx)
+                } else {
+                    blkfs_bcache_clear_dirty_locked(idx)
+                }
+                << true
+            }
+            if !has_free {
+                if g_bcache_valid[idx] == u8(0) {
+                    victim = idx
+                    has_free = true
+                } else if g_bcache_stamp[idx] < min_stamp {
+                    min_stamp = g_bcache_stamp[idx]
+                    victim = idx
+                }
+            }
+            w += 1
+        }
+        if only_if_present {
+            << true
+        }
+        if g_bcache_valid[victim] != u8(0) && g_bcache_dirty[victim] != u8(0) {
+            if !blkfs_bcache_flush_line_locked(victim) {
+                << false
+            }
+        }
+        g_bcache_clock += u32(1)
+        g_bcache_valid[victim] = u8(1)
+        g_bcache_tag[victim] = tag
+        g_bcache_stamp[victim] = g_bcache_clock
+        mem.memcpy(blkfs_bcache_line_ptr(victim), src, 512)
+        if mark_dirty {
+            blkfs_bcache_mark_dirty_locked(victim)
+        } else {
+            blkfs_bcache_clear_dirty_locked(victim)
+        }
+        << true
+    }
+}
+
+fn blkfs_bcache_invalidate_lba_locked(s int, lba u64) {
+    unsafe {
+        if g_bcache_ready == u8(0) {
+            <<
+        }
+        base := blkfs_bcache_set_index(s, lba) * BLKFS_BCACHE_WAYS
+        tag := blkfs_bcache_make_tag(s, lba)
+        $w := 0
+        while w < BLKFS_BCACHE_WAYS {
+            idx := base + w
+            if g_bcache_valid[idx] != u8(0) && g_bcache_tag[idx] == tag {
+                blkfs_bcache_clear_dirty_locked(idx)
+                g_bcache_valid[idx] = u8(0)
+            }
+            w += 1
+        }
+    }
+}
+
+pub fn blkfs_register_dev(slot int, ops BlkDevOps) {
+    s := slot & 3
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        blkfs_cache_invalidate_slot_locked(s)
+        if s == 0 { g_blkfs_dev0 = ops }
+        else if s == 1 { g_blkfs_dev1 = ops }
+        else if s == 2 { g_blkfs_dev2 = ops }
+        else { g_blkfs_dev3 = ops }
+        g_blkfs_dev_valid[s] = u8(1)
+    }
+}
+
+fn bfs_divmod_u32(num u32, den u32, out_rem *raw u32) u32 {
+    if den == u32(0) {
+        unsafe {
+            if (out_rem as usize) != usize(0) { *out_rem = u32(0) }
+        }
+        << u32(0)
+    }
+    $q := u32(0)
+    $r := u32(0)
+    $bit := 31
+    while bit >= 0 {
+        r = (r << u32(1)) | ((num >> u32(bit)) & u32(1))
+        if r >= den {
+            r -= den
+            q = q | (u32(1) << u32(bit))
+        }
+        bit -= 1
+    }
+    unsafe {
+        if (out_rem as usize) != usize(0) { *out_rem = r }
+    }
+    << q
+}
+
+fn bfs_u8(buf *raw u8, off int) u8 {
+    unsafe {
+        << *(((buf as usize) + usize(off)) as *raw u8)
+    }
+}
+
+fn bfs_u16_le(buf *raw u8, off int) u16 {
+    b0 := u16(bfs_u8(buf, off))
+    b1 := u16(bfs_u8(buf, off + 1))
+    << b0 | (b1 << u16(8))
+}
+
+fn bfs_u32_le(buf *raw u8, off int) u32 {
+    b0 := u32(bfs_u8(buf, off))
+    b1 := u32(bfs_u8(buf, off + 1))
+    b2 := u32(bfs_u8(buf, off + 2))
+    b3 := u32(bfs_u8(buf, off + 3))
+    << b0 | (b1 << u32(8)) | (b2 << u32(16)) | (b3 << u32(24))
+}
+
+fn bfs_u64_le(buf *raw u8, off int) u64 {
+    lo := u64(bfs_u32_le(buf, off))
+    hi := u64(bfs_u32_le(buf, off + 4))
+    << lo | (hi << u64(32))
+}
+
+fn bfs_put_u16_le(buf *raw u8, off int, v u16) {
+    unsafe {
+        *(((buf as usize) + usize(off)) as *raw u8) = u8(v & u16(0xFF))
+        *(((buf as usize) + usize(off + 1)) as *raw u8) = u8((v >> u16(8)) & u16(0xFF))
+    }
+}
+
+fn bfs_put_u32_le(buf *raw u8, off int, v u32) {
+    unsafe {
+        *(((buf as usize) + usize(off)) as *raw u8) = u8(v & u32(0xFF))
+        *(((buf as usize) + usize(off + 1)) as *raw u8) = u8((v >> u32(8)) & u32(0xFF))
+        *(((buf as usize) + usize(off + 2)) as *raw u8) = u8((v >> u32(16)) & u32(0xFF))
+        *(((buf as usize) + usize(off + 3)) as *raw u8) = u8((v >> u32(24)) & u32(0xFF))
+    }
+}
+
+fn bfs_put_u64_le(buf *raw u8, off int, v u64) {
+    bfs_put_u32_le(buf, off, u32(v & u64(0xFFFFFFFF)))
+    bfs_put_u32_le(buf, off + 4, u32((v >> u64(32)) & u64(0xFFFFFFFF)))
+}
+
+pub fn blkfs_crc32_ieee_update(crc_init u32, ptr *raw u8, len usize) u32 {
+    $crc := crc_init ^ u32(0xFFFFFFFF)
+    $i := usize(0)
+    unsafe {
+        while i < len {
+            b := u32(*(((ptr as usize) + i) as *raw u8))
+            crc = crc ^ b
+            $bit := 0
+            while bit < 8 {
+                if (crc & u32(1)) != u32(0) {
+                    crc = (crc >> u32(1)) ^ u32(0xEDB88320)
+                } else {
+                    crc = crc >> u32(1)
+                }
+                bit += 1
+            }
+            i += usize(1)
+        }
+    }
+    << crc ^ u32(0xFFFFFFFF)
+}
+
+fn bfs_matches_lit(buf *raw u8, off int, lit &string) bool {
+    $i := 0
+    while i < lit.len {
+        if int(bfs_u8(buf, off + i)) != (lit[i] & 255) {
+            << false
+        }
+        i += 1
+    }
+    << true
+}
+
+fn bfs_to_upper_ascii(ch u8) u8 {
+    if ch >= u8(97) && ch <= u8(122) {
+        << ch - u8(32)
+    }
+    << ch
+}
+
+fn bfs_slot_total_sectors(slot int) u64 {
+    s := slot & 3
+    unsafe {
+        if g_blkfs_dev_valid[s] == u8(0) { << u64(0) }
+        if s == 0 { << g_blkfs_dev0.total_sectors }
+        if s == 1 { << g_blkfs_dev1.total_sectors }
+        if s == 2 { << g_blkfs_dev2.total_sectors }
+        << g_blkfs_dev3.total_sectors
+    }
+}
+
+fn bfs_slot_sector_bytes(slot int) u32 {
+    s := slot & 3
+    unsafe {
+        if g_blkfs_dev_valid[s] == u8(0) { << u32(0) }
+        if s == 0 { << g_blkfs_dev0.sector_bytes }
+        if s == 1 { << g_blkfs_dev1.sector_bytes }
+        if s == 2 { << g_blkfs_dev2.sector_bytes }
+        << g_blkfs_dev3.sector_bytes
+    }
+}
+
+fn bfs_raw_read_secs(s int, lba u64, count int, dst *raw u8) bool {
+    unsafe {
+        if g_blkfs_dev_valid[s] == u8(0) {
+            << false
+        }
+        if s == 0 {
+            if g_blkfs_dev0.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev0.total_sectors { << false }
+            f0 := g_blkfs_dev0.read_sectors
+            << f0(g_blkfs_dev0.dev_id, lba, count, dst) != 0
+        }
+        if s == 1 {
+            if g_blkfs_dev1.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev1.total_sectors { << false }
+            f1 := g_blkfs_dev1.read_sectors
+            << f1(g_blkfs_dev1.dev_id, lba, count, dst) != 0
+        }
+        if s == 2 {
+            if g_blkfs_dev2.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev2.total_sectors { << false }
+            f2 := g_blkfs_dev2.read_sectors
+            << f2(g_blkfs_dev2.dev_id, lba, count, dst) != 0
+        }
+        if g_blkfs_dev3.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev3.total_sectors { << false }
+        f3 := g_blkfs_dev3.read_sectors
+        << f3(g_blkfs_dev3.dev_id, lba, count, dst) != 0
+    }
+}
+
+fn bfs_read_secs(slot int, lba u64, count int, dst *raw u8) bool {
+    s := slot & 3
+    if count <= 0 || (dst as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if g_bcache_ready == u8(0) {
+            << bfs_raw_read_secs(s, lba, count, dst)
+        }
+        $i := 0
+        while i < count {
+            cur_lba := lba + u64(i)
+            out_p := ((dst as usize) + usize(i * 512)) as *raw u8
+            if blkfs_bcache_lookup_locked(s, cur_lba, out_p) {
+                i += 1
+            } else {
+                // Coalesce contiguous missed sectors into one hardware DMA transfer
+                $miss_run := 1
+                while (i + miss_run) < count {
+                    nxt_lba := lba + u64(i + miss_run)
+                    nxt_p := ((dst as usize) + usize((i + miss_run) * 512)) as *raw u8
+                    if blkfs_bcache_lookup_locked(s, nxt_lba, nxt_p) {
+                        <-
+                    }
+                    miss_run += 1
+                }
+                if !bfs_raw_read_secs(s, cur_lba, miss_run, out_p) {
+                    << false
+                }
+                g_bcache_misses += u64(miss_run)
+                $m := 0
+                while m < miss_run {
+                    _ := blkfs_bcache_store_locked(s, cur_lba + u64(m), ((out_p as usize) + usize(m * 512)) as *raw u8, false, false)
+                    m += 1
+                }
+                i += miss_run
+            }
+        }
+    }
+    << true
+}
+
+fn bfs_read_sec(slot int, lba u64, dst *raw u8) bool {
+    << bfs_read_secs(slot, lba, 1, dst)
+}
+
+fn bfs_dev_can_io(s int, lba u64, count int) bool {
+    if count <= 0 { << false }
+    unsafe {
+        if g_blkfs_dev_valid[s] == u8(0) { << false }
+        if s == 0 { << g_blkfs_dev0.sector_bytes == u32(512) && lba + u64(count) <= g_blkfs_dev0.total_sectors }
+        if s == 1 { << g_blkfs_dev1.sector_bytes == u32(512) && lba + u64(count) <= g_blkfs_dev1.total_sectors }
+        if s == 2 { << g_blkfs_dev2.sector_bytes == u32(512) && lba + u64(count) <= g_blkfs_dev2.total_sectors }
+        << g_blkfs_dev3.sector_bytes == u32(512) && lba + u64(count) <= g_blkfs_dev3.total_sectors
+    }
+}
+
+fn bfs_raw_write_secs(s int, lba u64, count int, src *raw u8) bool {
+    unsafe {
+        if g_blkfs_dev_valid[s] == u8(0) {
+            << false
+        }
+        if s == 0 {
+            if g_blkfs_dev0.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev0.total_sectors { << false }
+            f0 := g_blkfs_dev0.write_sectors
+            << f0(g_blkfs_dev0.dev_id, lba, count, src) != 0
+        }
+        if s == 1 {
+            if g_blkfs_dev1.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev1.total_sectors { << false }
+            f1 := g_blkfs_dev1.write_sectors
+            << f1(g_blkfs_dev1.dev_id, lba, count, src) != 0
+        }
+        if s == 2 {
+            if g_blkfs_dev2.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev2.total_sectors { << false }
+            f2 := g_blkfs_dev2.write_sectors
+            << f2(g_blkfs_dev2.dev_id, lba, count, src) != 0
+        }
+        if g_blkfs_dev3.sector_bytes != u32(512) || lba + u64(count) > g_blkfs_dev3.total_sectors { << false }
+        f3 := g_blkfs_dev3.write_sectors
+        << f3(g_blkfs_dev3.dev_id, lba, count, src) != 0
+    }
+}
+
+fn bfs_write_secs(slot int, lba u64, count int, src *raw u8) bool {
+    s := slot & 3
+    if count <= 0 || (src as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        _bg := g_bcache_lock.acquire()
+        if g_bcache_ready != u8(0) && g_bcache_wb_mode != u8(0) {
+            if !bfs_dev_can_io(s, lba, count) {
+                << false
+            }
+            $i := 0
+            while i < count {
+                if !blkfs_bcache_store_locked(s, lba + u64(i), ((src as usize) + usize(i * 512)) as *raw u8, false, true) {
+                    << false
+                }
+                i += 1
+            }
+            if g_bcache_dirty_count >= BLKFS_BCACHE_WB_HIGH_WM {
+                blkfs_bcache_balance_dirty_locked()
+            }
+            << true
+        }
+        ok := bfs_raw_write_secs(s, lba, count, src)
+        if g_bcache_ready != u8(0) {
+            $i := 0
+            while i < count {
+                cur_lba := lba + u64(i)
+                if ok {
+                    _ := blkfs_bcache_store_locked(s, cur_lba, ((src as usize) + usize(i * 512)) as *raw u8, false, false)
+                } else {
+                    blkfs_bcache_invalidate_lba_locked(s, cur_lba)
+                }
+                i += 1
+            }
+        }
+        << ok
+    }
+}
+
+fn bfs_write_sec(slot int, lba u64, src *raw u8) bool {
+    << bfs_write_secs(slot, lba, 1, src)
+}
+
+// ===== GPT Partition Table Parser & Validator =====
+
+fn bfs_is_basic_data_guid(buf *raw u8, off int) bool {
+    // Microsoft/EFI Basic Data GUID: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
+    << bfs_u32_le(buf, off) == u32(0xEBD0A0A2) &&
+       bfs_u16_le(buf, off + 4) == u16(0xB9E5) &&
+       bfs_u16_le(buf, off + 6) == u16(0x4433) &&
+       bfs_u8(buf, off + 8) == u8(0x87) &&
+       bfs_u8(buf, off + 9) == u8(0xC0) &&
+       bfs_u8(buf, off + 10) == u8(0x68) &&
+       bfs_u8(buf, off + 11) == u8(0xB6) &&
+       bfs_u8(buf, off + 12) == u8(0xB7) &&
+       bfs_u8(buf, off + 13) == u8(0x26) &&
+       bfs_u8(buf, off + 14) == u8(0x99) &&
+       bfs_u8(buf, off + 15) == u8(0xC7)
+}
+
+fn bfs_guid_non_zero(buf *raw u8, off int) bool {
+    << bfs_u64_le(buf, off) != u64(0) || bfs_u64_le(buf, off + 8) != u64(0)
+}
+
+pub fn gpt_parse_slot_first_partition(slot int, out_info *raw GptPartInfo) bool {
+    tot_secs := bfs_slot_total_sectors(slot)
+    if (out_info as usize) == usize(0) || tot_secs < u64(64) {
+        << false
+    }
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        (*out_info).valid = u8(0)
+        if !bfs_read_sec(slot, u64(0), sp) {
+            << false
+        }
+        if bfs_u16_le(sp, 510) != BLKFS_MBR_SIG || bfs_u8(sp, 450) != BLKFS_MBR_TYPE_GPT {
+            << false
+        }
+        if !bfs_read_sec(slot, u64(1), sp) {
+            << false
+        }
+        sig := "EFI PART"
+        if !bfs_matches_lit(sp, 0, &sig) {
+            << false
+        }
+        rev := bfs_u32_le(sp, 8)
+        hdr_size := bfs_u32_le(sp, 12)
+        hdr_crc := bfs_u32_le(sp, 16)
+        part_lba := bfs_u64_le(sp, 72)
+        num_entries := bfs_u32_le(sp, 80)
+        entry_size := bfs_u32_le(sp, 84)
+        entries_crc := bfs_u32_le(sp, 88)
+        if rev != BLKFS_GPT_REV_1_0 || hdr_size != BLKFS_GPT_HDR_SIZE ||
+           entry_size != u32(128) || num_entries == u32(0) || num_entries > u32(512) {
+            << false
+        }
+        bfs_put_u32_le(sp, 16, u32(0))
+        if blkfs_crc32_ieee_update(u32(0), sp, usize(92)) != hdr_crc {
+            << false
+        }
+        total_entry_bytes := int(num_entries) * 128
+        array_secs := (total_entry_bytes + 511) >> 9
+        if part_lba < u64(2) || part_lba >= tot_secs || u64(array_secs) > (tot_secs - part_lba) {
+            << false
+        }
+        $arr_crc := u32(0)
+        $rem_crc_bytes := total_entry_bytes
+        $found := false
+        $first_lba := u64(0)
+        $last_lba := u64(0)
+        $is_basic := u8(0)
+        $s := 0
+        while s < array_secs {
+            if !bfs_read_sec(slot, part_lba + u64(s), sp) {
+                << false
+            }
+            $take := 512
+            if take > rem_crc_bytes { take = rem_crc_bytes }
+            if take > 0 {
+                arr_crc = blkfs_crc32_ieee_update(arr_crc, sp, usize(take))
+                rem_crc_bytes -= take
+            }
+            if !found {
+                $e := 0
+                while e < 4 && (s * 4 + e) < int(num_entries) {
+                    eoff := e * 128
+                    if bfs_guid_non_zero(sp, eoff) {
+                        fl := bfs_u64_le(sp, eoff + 32)
+                        ll := bfs_u64_le(sp, eoff + 40)
+                        if fl > u64(0) && ll >= fl && ll < tot_secs {
+                            found = true
+                            first_lba = fl
+                            last_lba = ll
+                            if bfs_is_basic_data_guid(sp, eoff) {
+                                is_basic = u8(1)
+                            }
+                            <-
+                        }
+                    }
+                    e += 1
+                }
+            }
+            s += 1
+        }
+        if !found || arr_crc != entries_crc {
+            << false
+        }
+        *out_info = GptPartInfo{
+            valid: u8(1),
+            basic_data_guid: is_basic,
+            pad0: u16(0),
+            entry_count: num_entries,
+            first_lba: first_lba,
+            last_lba: last_lba,
+            hdr_crc32: hdr_crc,
+            entries_crc32: entries_crc
+        }
+        << true
+    }
+}
+
+pub fn gpt_parse_first_partition(slot int, ops BlkDevOps, out_info *raw GptPartInfo) bool {
+    blkfs_register_dev(slot, ops)
+    << gpt_parse_slot_first_partition(slot, out_info)
+}
+
+// ===== Generic Hierarchical FAT32 Filesystem Engine =====
+
+fn fat32_is_pow2_spc(v u8) bool {
+    << v == u8(1) || v == u8(2) || v == u8(4) || v == u8(8) ||
+       v == u8(16) || v == u8(32) || v == u8(64) || v == u8(128)
+}
+
+fn fat32_spc_shift(spc u8) u64 {
+    $sh := u64(0)
+    $v := int(spc)
+    while v > 1 {
+        sh += u64(1)
+        v = v >> 1
+    }
+    << sh
+}
+
+fn fat32_scan_free_clusters(vol *raw Fat32Volume) {
+    unsafe {
+        if (*vol).mounted == u8(0) || (*vol).total_clusters == u32(0) {
+            <<
+        }
+        max_clus := u32(2) + (*vol).total_clusters
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        if (*vol).fat_size_secs > u32(512) && (*vol).fsinfo_sec > u16(0) && (*vol).fsinfo_sec < (*vol).reserved_secs {
+            if bfs_read_sec(slot, (*vol).part_start_lba + u64((*vol).fsinfo_sec), sp) &&
+               bfs_u32_le(sp, 0) == u32(0x41615252) && bfs_u32_le(sp, 484) == u32(0x61417272) {
+                fc := bfs_u32_le(sp, 488)
+                nh := bfs_u32_le(sp, 492)
+                if fc <= (*vol).total_clusters {
+                    (*vol).free_clusters = fc
+                    if nh >= u32(2) && nh < max_clus {
+                        (*vol).alloc_hint = nh
+                    }
+                    <<
+                }
+            }
+        }
+        $scan_secs := (*vol).fat_size_secs
+        if scan_secs > u32(512) { scan_secs = u32(512) }
+        $free_cnt := u32(0)
+        $first_free := u32(0)
+        $s := u32(0)
+        while s < scan_secs {
+            base_c := s * u32(128)
+            if base_c >= max_clus { <- }
+            if !bfs_read_sec(slot, (*vol).fat_start_lba + u64(s), sp) { <- }
+            $i := u32(0)
+            while i < u32(128) {
+                cid := base_c + i
+                if cid >= max_clus { <- }
+                if cid >= u32(2) {
+                    ent := bfs_u32_le(sp, int(i) * 4) & u32(0x0FFFFFFF)
+                    if ent == u32(0) {
+                        free_cnt += u32(1)
+                        if first_free == u32(0) { first_free = cid }
+                    }
+                }
+                i += u32(1)
+            }
+            s += u32(1)
+        }
+        (*vol).free_clusters = free_cnt
+        if first_free >= u32(2) {
+            (*vol).alloc_hint = first_free
+        } else {
+            (*vol).alloc_hint = u32(2)
+        }
+    }
+}
+
+pub fn fat32_mount_slot(slot int, ops BlkDevOps, out_vol *raw Fat32Volume) bool {
+    if (out_vol as usize) == usize(0) {
+        << false
+    }
+    if slot == BLKFS_SLOT_FAT32 || slot == BLKFS_SLOT_EXT2 {
+        _ := blkfs_bcache_ensure_init()
+    }
+    blkfs_register_dev(slot, ops)
+    tot_secs := bfs_slot_total_sectors(slot)
+    if bfs_slot_sector_bytes(slot) != u32(512) || tot_secs < u64(32) {
+        << false
+    }
+    $gpt := GptPartInfo{
+        valid: u8(0), basic_data_guid: u8(0), pad0: u16(0), entry_count: u32(0),
+        first_lba: u64(0), last_lba: u64(0), hdr_crc32: u32(0), entries_crc32: u32(0)
+    }
+    $part_start := u64(0)
+    $part_last := tot_secs - u64(1)
+    $has_gpt := u8(0)
+    unsafe {
+        (*out_vol).mounted = u8(0)
+        if gpt_parse_slot_first_partition(slot, ($&gpt) as *raw GptPartInfo) {
+            part_start = gpt.first_lba
+            part_last = gpt.last_lba
+            has_gpt = u8(1)
+        }
+        $bpb := [512]u8{}
+        bp := ($&bpb[0]) as *raw u8
+        if !bfs_read_sec(slot, part_start, bp) {
+            << false
+        }
+        bps := bfs_u16_le(bp, 11)
+        spc := bfs_u8(bp, 13)
+        rsvd := bfs_u16_le(bp, 14)
+        nfats := bfs_u8(bp, 16)
+        root_ent_16 := bfs_u16_le(bp, 17)
+        tot_sec16 := bfs_u16_le(bp, 19)
+        fatsz16 := bfs_u16_le(bp, 22)
+        tot_sec32 := bfs_u32_le(bp, 32)
+        fatsz32 := bfs_u32_le(bp, 36)
+        root_clus := bfs_u32_le(bp, 44)
+        fsinfo := bfs_u16_le(bp, 48)
+        if bfs_u16_le(bp, 510) != BLKFS_MBR_SIG ||
+           bps != u16(512) || !fat32_is_pow2_spc(spc) ||
+           rsvd == u16(0) || nfats == u8(0) ||
+           root_ent_16 != u16(0) || fatsz16 != u16(0) ||
+           fatsz32 == u32(0) || root_clus < u32(2) {
+            << false
+        }
+        if u64(fatsz32) > u64(0x1000000) {
+            << false
+        }
+        fat_start := part_start + u64(rsvd)
+        meta_secs := u64(rsvd) + u64(nfats) * u64(fatsz32)
+        if part_start > part_last || meta_secs > (part_last - part_start) {
+            << false
+        }
+        data_start := part_start + meta_secs
+        $part_secs := part_last - part_start + u64(1)
+        $bpb_secs := u64(tot_sec32)
+        if tot_sec16 != u16(0) { bpb_secs = u64(tot_sec16) }
+        if bpb_secs > meta_secs && bpb_secs < part_secs {
+            part_secs = bpb_secs
+        }
+        data_secs := part_secs - meta_secs
+        spc_sh := fat32_spc_shift(spc)
+        $tot_clus := u32(data_secs >> spc_sh)
+        max_fat_clus_u64 := u64(fatsz32) * u64(128)
+        if max_fat_clus_u64 <= u64(2) {
+            << false
+        }
+        $max_fat_clus := u32(0x0FFFFFF6)
+        if max_fat_clus_u64 - u64(2) < u64(max_fat_clus) {
+            max_fat_clus = u32(max_fat_clus_u64 - u64(2))
+        }
+        if tot_clus > max_fat_clus {
+            tot_clus = max_fat_clus
+        }
+        if tot_clus == u32(0) {
+            << false
+        }
+        *out_vol = Fat32Volume{
+            mounted: u8(1),
+            has_gpt: has_gpt,
+            num_fats: nfats,
+            sec_per_clus: spc,
+            bytes_per_sec: bps,
+            reserved_secs: rsvd,
+            fsinfo_sec: fsinfo,
+            pad0: u16(0),
+            ops_slot: u32(slot & 3),
+            fat_size_secs: fatsz32,
+            root_cluster: root_clus,
+            total_clusters: tot_clus,
+            free_clusters: u32(0),
+            alloc_hint: u32(2),
+            part_start_lba: part_start,
+            part_last_lba: part_last,
+            fat_start_lba: fat_start,
+            data_start_lba: data_start
+        }
+        fat32_scan_free_clusters(out_vol)
+        << true
+    }
+}
+
+fn fat32_cluster_to_lba(vol &Fat32Volume, cluster u32) u64 {
+    << vol.data_start_lba + u64(cluster - u32(2)) * u64(vol.sec_per_clus)
+}
+
+pub fn fat32_next_cluster(vol &Fat32Volume, cluster u32) u32 {
+    if vol.mounted == u8(0) || cluster < u32(2) {
+        << BLKFS_FAT32_EOC
+    }
+    fat_byte_off := u64(cluster) * u64(4)
+    fat_sec_off := fat_byte_off >> u64(9)
+    if fat_sec_off >= u64(vol.fat_size_secs) {
+        << BLKFS_FAT32_EOC
+    }
+    in_sec := int(fat_byte_off & u64(511))
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(int(vol.ops_slot), vol.fat_start_lba + fat_sec_off, sp) {
+            << BLKFS_FAT32_EOC
+        }
+        << bfs_u32_le(sp, in_sec) & u32(0x0FFFFFFF)
+    }
+}
+
+pub fn fat32_count_chain_clusters(vol &Fat32Volume, first_cluster u32, max_walk int) int {
+    if vol.mounted == u8(0) || first_cluster < u32(2) {
+        << 0
+    }
+    $cur := first_cluster
+    $cnt := 0
+    while cur >= u32(2) && cur < BLKFS_FAT32_EOC && cnt < max_walk {
+        cnt += 1
+        cur = fat32_next_cluster(vol, cur)
+    }
+    << cnt
+}
+
+fn bfs_to_lower_ascii(ch u8) u8 {
+    if ch >= u8(65) && ch <= u8(90) {
+        << ch + u8(32)
+    }
+    << ch
+}
+
+fn fat32_format_83_name(de *raw u8, out_name *raw u8) int {
+    $pos := 0
+    unsafe {
+        nt_res := bfs_u8(de, 12)
+        low_base := (nt_res & u8(0x08)) != u8(0)
+        low_ext := (nt_res & u8(0x10)) != u8(0)
+        $base_end := 8
+        while base_end > 0 && bfs_u8(de, base_end - 1) == u8(32) {
+            base_end -= 1
+        }
+        $i := 0
+        while i < base_end {
+            $ch := bfs_u8(de, i)
+            if low_base { ch = bfs_to_lower_ascii(ch) }
+            *(((out_name as usize) + usize(pos)) as *raw u8) = ch
+            pos += 1
+            i += 1
+        }
+        $ext_end := 3
+        while ext_end > 0 && bfs_u8(de, 8 + ext_end - 1) == u8(32) {
+            ext_end -= 1
+        }
+        if ext_end > 0 {
+            *(((out_name as usize) + usize(pos)) as *raw u8) = u8(46)
+            pos += 1
+            $j := 0
+            while j < ext_end {
+                $ech := bfs_u8(de, 8 + j)
+                if low_ext { ech = bfs_to_lower_ascii(ech) }
+                *(((out_name as usize) + usize(pos)) as *raw u8) = ech
+                pos += 1
+                j += 1
+            }
+        }
+        *(((out_name as usize) + usize(pos)) as *raw u8) = u8(0)
+    }
+    << pos
+}
+
+fn fat32_lfn_checksum(short11 *raw u8) u8 {
+    $sum := u8(0)
+    $i := 0
+    while i < 11 {
+        c := bfs_u8(short11, i)
+        rot := u8(((int(sum) & 1) << 7) | (int(sum) >> 1))
+        sum = u8((int(rot) + int(c)) & 255)
+        i += 1
+    }
+    << sum
+}
+
+fn fat32_lfn_char_off(idx int) int {
+    if idx < 5 { << 1 + idx * 2 }
+    if idx < 11 { << 14 + (idx - 5) * 2 }
+    << 28 + (idx - 11) * 2
+}
+
+@repr("C")
+struct Fat32LfnAcc {
+    valid u8
+    chk u8
+    expect u8
+    cnt u8
+    len u8
+    pad0 u8
+    pad1 u16
+    lbas [6]u64
+    offs [6]u16
+    pad2 u32
+    buf [64]u8
+}
+
+fn fat32_lfn_reset(acc *raw Fat32LfnAcc) {
+    unsafe {
+        (*acc).valid = u8(0)
+        (*acc).chk = u8(0)
+        (*acc).expect = u8(0)
+        (*acc).cnt = u8(0)
+        (*acc).len = u8(0)
+    }
+}
+
+fn fat32_lfn_feed(acc *raw Fat32LfnAcc, sp *raw u8, off int, slba u64) {
+    unsafe {
+        ord := bfs_u8(sp, off)
+        if ord == u8(0) || ord == u8(0xE5) || bfs_u8(sp, off + 12) != u8(0) || bfs_u16_le(sp, off + 26) != u16(0) {
+            fat32_lfn_reset(acc)
+            <<
+        }
+        seq := int(ord & u8(0x1F))
+        is_last := (ord & u8(0x40)) != u8(0)
+        echk := bfs_u8(sp, off + 13)
+        if seq < 1 || seq > 5 {
+            fat32_lfn_reset(acc)
+            <<
+        }
+        $next := *acc
+        if is_last {
+            next.buf = [64]u8{}
+            next.lbas = [6]u64{}
+            next.offs = [6]u16{}
+            next.valid = u8(1)
+            next.chk = echk
+            next.expect = u8(seq - 1)
+            next.cnt = u8(1)
+            next.len = u8(0)
+            next.lbas[0] = slba
+            next.offs[0] = u16(off)
+        } else {
+            if next.valid == u8(0) || int(next.expect) != seq || next.chk != echk || int(next.cnt) >= 6 {
+                fat32_lfn_reset(acc)
+                <<
+            }
+            ci := int(next.cnt)
+            next.lbas[ci] = slba
+            next.offs[ci] = u16(off)
+            next.cnt = u8(ci + 1)
+            next.expect = u8(seq - 1)
+        }
+        base_pos := (seq - 1) * 13
+        $k := 0
+        while k < 13 {
+            cp := bfs_u16_le(sp, off + fat32_lfn_char_off(k))
+            if cp == u16(0) || cp == u16(0xFFFF) {
+                <-
+            }
+            dst_pos := base_pos + k
+            if dst_pos < 63 {
+                $b := u8(95)
+                if cp < u16(128) { b = u8(cp & u16(0x7F)) }
+                next.buf[dst_pos] = b
+                if dst_pos + 1 > int(next.len) {
+                    next.len = u8(dst_pos + 1)
+                }
+            }
+            k += 1
+        }
+        *acc = next
+    }
+}
+
+fn fat32_entry_extract_name(acc &Fat32LfnAcc, de *raw u8, out_name *raw u8) int {
+    unsafe {
+        if acc.valid != u8(0) && acc.expect == u8(0) && acc.len > u8(0) && acc.chk == fat32_lfn_checksum(de) {
+            n := int(acc.len)
+            $i := 0
+            while i < n {
+                *(((out_name as usize) + usize(i)) as *raw u8) = acc.buf[i]
+                i += 1
+            }
+            *(((out_name as usize) + usize(n)) as *raw u8) = u8(0)
+            << n
+        }
+    }
+    << fat32_format_83_name(de, out_name)
+}
+
+fn fat32_name_matches_83(de *raw u8, comp *raw u8, comp_len int) bool {
+    if comp_len <= 0 || comp_len > 12 {
+        << false
+    }
+    $fmt_buf := [16]u8{}
+    unsafe {
+        fp := ($&fmt_buf[0]) as *raw u8
+        flen := fat32_format_83_name(de, fp)
+        if flen != comp_len {
+            << false
+        }
+        $i := 0
+        while i < flen {
+            c1 := bfs_to_upper_ascii(fmt_buf[i])
+            c2 := bfs_to_upper_ascii(*(((comp as usize) + usize(i)) as *raw u8))
+            if c1 != c2 {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn fat32_entry_matches(acc &Fat32LfnAcc, de *raw u8, comp *raw u8, comp_len int) bool {
+    if comp_len <= 0 || comp_len > 63 {
+        << false
+    }
+    unsafe {
+        if acc.valid != u8(0) && acc.expect == u8(0) && int(acc.len) == comp_len && acc.chk == fat32_lfn_checksum(de) {
+            $ok := true
+            $i := 0
+            while i < comp_len {
+                c1 := bfs_to_upper_ascii(acc.buf[i])
+                c2 := bfs_to_upper_ascii(*(((comp as usize) + usize(i)) as *raw u8))
+                if c1 != c2 {
+                    ok = false
+                    <-
+                }
+                i += 1
+            }
+            if ok { << true }
+        }
+    }
+    << fat32_name_matches_83(de, comp, comp_len)
+}
+
+fn fat32_find_in_dir(vol &Fat32Volume, dir_clus u32, comp *raw u8, comp_len int,
+                     out_clus *raw u32, out_size *raw u32, out_is_dir *raw u8) bool {
+    $cur := dir_clus
+    $steps := 0
+    spc := int(vol.sec_per_clus)
+    $sec := [512]u8{}
+    $lfn := Fat32LfnAcc{
+        valid: u8(0), chk: u8(0), expect: u8(0), cnt: u8(0), len: u8(0),
+        pad0: u8(0), pad1: u16(0), lbas: [6]u64{}, offs: [6]u16{}, pad2: u32(0), buf: [64]u8{}
+    }
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        lp := ($&lfn) as *raw Fat32LfnAcc
+        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && steps < 64 {
+            base_lba := fat32_cluster_to_lba(vol, cur)
+            $s := 0
+            while s < spc {
+                slba := base_lba + u64(s)
+                if !bfs_read_sec(int(vol.ops_slot), slba, sp) {
+                    << false
+                }
+                $idx := 0
+                while idx < 16 {
+                    off := idx * 32
+                    first_ch := bfs_u8(sp, off)
+                    if first_ch == u8(0) {
+                        << false
+                    }
+                    attr := bfs_u8(sp, off + 11)
+                    if first_ch == u8(0xE5) {
+                        fat32_lfn_reset(lp)
+                    } else if attr == u8(0x0F) {
+                        fat32_lfn_feed(lp, sp, off, slba)
+                    } else if (attr & u8(0x08)) == u8(0) {
+                        de := ((sp as usize) + usize(off)) as *raw u8
+                        if fat32_entry_matches(&lfn, de, comp, comp_len) {
+                            hi := u32(bfs_u16_le(sp, off + 20))
+                            lo := u32(bfs_u16_le(sp, off + 26))
+                            *out_clus = (hi << u32(16)) | lo
+                            *out_size = bfs_u32_le(sp, off + 28)
+                            if (attr & u8(0x10)) != u8(0) {
+                                *out_is_dir = u8(1)
+                            } else {
+                                *out_is_dir = u8(0)
+                            }
+                            << true
+                        }
+                        fat32_lfn_reset(lp)
+                    } else {
+                        fat32_lfn_reset(lp)
+                    }
+                    idx += 1
+                }
+                s += 1
+            }
+            cur = fat32_next_cluster(vol, cur)
+            steps += 1
+        }
+    }
+    << false
+}
+
+pub fn fat32_resolve_rel(vol &Fat32Volume, rel *raw u8, rel_len int,
+                         out_clus *raw u32, out_size *raw u32, out_is_dir *raw u8) bool {
+    if vol.mounted == u8(0) {
+        << false
+    }
+    unsafe {
+        $cur_clus := vol.root_cluster
+        $cur_size := u32(0)
+        $cur_dir := u8(1)
+        $pos := 0
+        while pos < rel_len {
+            while pos < rel_len && *(((rel as usize) + usize(pos)) as *raw u8) == u8(47) {
+                pos += 1
+            }
+            if pos >= rel_len { <- }
+            if cur_dir == u8(0) {
+                << false
+            }
+            start := pos
+            while pos < rel_len && *(((rel as usize) + usize(pos)) as *raw u8) != u8(47) {
+                pos += 1
+            }
+            clen := pos - start
+            cptr := ((rel as usize) + usize(start)) as *raw u8
+            if clen == 1 && *cptr == u8(46) {
+                ->
+            }
+            $nclus := u32(0)
+            $nsize := u32(0)
+            $ndir := u8(0)
+            if !fat32_find_in_dir(vol, cur_clus, cptr, clen, ($&nclus) as *raw u32, ($&nsize) as *raw u32, ($&ndir) as *raw u8) {
+                << false
+            }
+            cur_clus = nclus
+            cur_size = nsize
+            cur_dir = ndir
+        }
+        if (out_clus as usize) != usize(0) { *out_clus = cur_clus }
+        if (out_size as usize) != usize(0) { *out_size = cur_size }
+        if (out_is_dir as usize) != usize(0) { *out_is_dir = cur_dir }
+        << true
+    }
+}
+
+pub fn fat32_stat_path(vol &Fat32Volume, rel *raw u8, rel_len int,
+                       out_size *raw u64, out_mode *raw u32, out_ino *raw u64) bool {
+    $clus := u32(0)
+    $sz := u32(0)
+    $is_d := u8(0)
+    unsafe {
+        if !fat32_resolve_rel(vol, rel, rel_len, ($&clus) as *raw u32, ($&sz) as *raw u32, ($&is_d) as *raw u8) {
+            << false
+        }
+        if (out_size as usize) != usize(0) {
+            if is_d != u8(0) { *out_size = u64(4096) } else { *out_size = u64(sz) }
+        }
+        if (out_mode as usize) != usize(0) {
+            if is_d != u8(0) { *out_mode = BLKFS_S_IFDIR | u32(0x1ED) } else { *out_mode = BLKFS_S_IFREG | u32(0x1A4) }
+        }
+        if (out_ino as usize) != usize(0) {
+            *out_ino = u64(1000) + u64(clus)
+        }
+    }
+    << true
+}
+
+pub fn fat32_read_at(vol &Fat32Volume, rel *raw u8, rel_len int, file_off u64, dst *raw u8, max_len int) int {
+    if max_len < 0 || (max_len > 0 && (dst as usize) == usize(0)) {
+        << -1
+    }
+    $clus := u32(0)
+    $fsize := u32(0)
+    $is_d := u8(0)
+    unsafe {
+        if !fat32_resolve_rel(vol, rel, rel_len, ($&clus) as *raw u32, ($&fsize) as *raw u32, ($&is_d) as *raw u8) || is_d != u8(0) {
+            << -1
+        }
+        if max_len == 0 || file_off >= u64(fsize) {
+            << 0
+        }
+        $to_read := int(u64(fsize) - file_off)
+        if to_read > max_len {
+            to_read = max_len
+        }
+        spc := int(vol.sec_per_clus)
+        if !fat32_is_pow2_spc(vol.sec_per_clus) { << -1 }
+        $clus_shift := u64(9)
+        $tmp_spc := spc
+        while tmp_spc > 1 {
+            clus_shift += u64(1)
+            tmp_spc = tmp_spc >> 1
+        }
+        clus_mask := (u64(1) << clus_shift) - u64(1)
+
+        $cur_clus := clus
+        $skip_clusters := file_off >> clus_shift
+        $in_clus_off := int(file_off & clus_mask)
+        $walk := 0
+        while skip_clusters > u64(0) && cur_clus >= u32(2) && cur_clus < BLKFS_FAT32_EOC && walk < 4096 {
+            cur_clus = fat32_next_cluster(vol, cur_clus)
+            skip_clusters -= u64(1)
+            walk += 1
+        }
+        if skip_clusters != u64(0) {
+            << 0
+        }
+
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        $copied := 0
+        while copied < to_read && cur_clus >= u32(2) && cur_clus < BLKFS_FAT32_EOC && walk < 8192 {
+            base_lba := fat32_cluster_to_lba(vol, cur_clus)
+            $sec_idx := in_clus_off >> 9
+            $in_sec := in_clus_off & 511
+            while sec_idx < spc && copied < to_read {
+                if !bfs_read_sec(int(vol.ops_slot), base_lba + u64(sec_idx), sp) {
+                    << -1
+                }
+                $take := 512 - in_sec
+                rem := to_read - copied
+                if take > rem { take = rem }
+                mem.memcpy(((dst as usize) + usize(copied)) as *raw u8, ((sp as usize) + usize(in_sec)) as *raw u8, take)
+                copied += take
+                in_sec = 0
+                sec_idx += 1
+            }
+            in_clus_off = 0
+            cur_clus = fat32_next_cluster(vol, cur_clus)
+            walk += 1
+        }
+        << copied
+    }
+}
+
+fn blkfs_emit_line(dst *raw u8, max_len int, cur_len int, name *raw u8, name_len int) int {
+    if name_len <= 0 || cur_len + name_len + 1 > max_len {
+        << cur_len
+    }
+    unsafe {
+        if (name_len == 1 && *name == u8(46)) ||
+           (name_len == 2 && *name == u8(46) && *(((name as usize) + usize(1)) as *raw u8) == u8(46)) {
+            << cur_len
+        }
+        mem.memcpy(((dst as usize) + usize(cur_len)) as *raw u8, name, name_len)
+        *(((dst as usize) + usize(cur_len + name_len)) as *raw u8) = u8(10)
+    }
+    << cur_len + name_len + 1
+}
+
+pub fn fat32_listdir_buf(vol &Fat32Volume, rel *raw u8, rel_len int, dst *raw u8, max_len int) int {
+    if (dst as usize) == usize(0) || max_len <= 0 {
+        << -1
+    }
+    $clus := u32(0)
+    $sz := u32(0)
+    $is_d := u8(0)
+    unsafe {
+        if !fat32_resolve_rel(vol, rel, rel_len, ($&clus) as *raw u32, ($&sz) as *raw u32, ($&is_d) as *raw u8) || is_d == u8(0) {
+            << -1
+        }
+        $cur := clus
+        $steps := 0
+        $out_len := 0
+        spc := int(vol.sec_per_clus)
+        $sec := [512]u8{}
+        $nm := [64]u8{}
+        $lfn := Fat32LfnAcc{
+            valid: u8(0), chk: u8(0), expect: u8(0), cnt: u8(0), len: u8(0),
+            pad0: u8(0), pad1: u16(0), lbas: [6]u64{}, offs: [6]u16{}, pad2: u32(0), buf: [64]u8{}
+        }
+        sp := ($&sec[0]) as *raw u8
+        np := ($&nm[0]) as *raw u8
+        lp := ($&lfn) as *raw Fat32LfnAcc
+        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && steps < 64 {
+            base_lba := fat32_cluster_to_lba(vol, cur)
+            $s := 0
+            while s < spc {
+                slba := base_lba + u64(s)
+                if !bfs_read_sec(int(vol.ops_slot), slba, sp) {
+                    << -1
+                }
+                $idx := 0
+                while idx < 16 {
+                    off := idx * 32
+                    first_ch := bfs_u8(sp, off)
+                    if first_ch == u8(0) {
+                        << out_len
+                    }
+                    attr := bfs_u8(sp, off + 11)
+                    if first_ch == u8(0xE5) {
+                        fat32_lfn_reset(lp)
+                    } else if attr == u8(0x0F) {
+                        fat32_lfn_feed(lp, sp, off, slba)
+                    } else if (attr & u8(0x08)) == u8(0) {
+                        de := ((sp as usize) + usize(off)) as *raw u8
+                        nlen := fat32_entry_extract_name(&lfn, de, np)
+                        out_len = blkfs_emit_line(dst, max_len, out_len, np, nlen)
+                        fat32_lfn_reset(lp)
+                    } else {
+                        fat32_lfn_reset(lp)
+                    }
+                    idx += 1
+                }
+                s += 1
+            }
+            cur = fat32_next_cluster(vol, cur)
+            steps += 1
+        }
+        << out_len
+    }
+}
+
+pub fn fat32_total_sectors(vol &Fat32Volume) u64 {
+    if vol.mounted == u8(0) {
+        << u64(0)
+    }
+    dev_secs := bfs_slot_total_sectors(int(vol.ops_slot))
+    if dev_secs > u64(0) {
+        << dev_secs
+    }
+    if vol.part_last_lba >= vol.part_start_lba && vol.part_last_lba > u64(0) {
+        << vol.part_last_lba - vol.part_start_lba + u64(1)
+    }
+    << u64(0)
+}
+
+pub fn fat32_free_sectors(vol &Fat32Volume) u64 {
+    if vol.mounted == u8(0) {
+        << u64(0)
+    }
+    << u64(vol.free_clusters) * u64(vol.sec_per_clus)
+}
+
+pub fn fat32_data_sectors(vol &Fat32Volume) u64 {
+    if vol.mounted == u8(0) {
+        << u64(0)
+    }
+    << u64(vol.total_clusters) * u64(vol.sec_per_clus)
+}
+
+fn fat32_sync_fsinfo(vol *raw Fat32Volume) {
+    unsafe {
+        if (*vol).mounted == u8(0) || (*vol).fsinfo_sec == u16(0) || (*vol).fsinfo_sec >= (*vol).reserved_secs {
+            <<
+        }
+        slot := int((*vol).ops_slot)
+        lba := (*vol).part_start_lba + u64((*vol).fsinfo_sec)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(slot, lba, sp) {
+            <<
+        }
+        if bfs_u32_le(sp, 0) == u32(0x41615252) && bfs_u32_le(sp, 484) == u32(0x61417272) {
+            bfs_put_u32_le(sp, 488, (*vol).free_clusters)
+            bfs_put_u32_le(sp, 492, (*vol).alloc_hint)
+            _ := bfs_write_sec(slot, lba, sp)
+        }
+    }
+}
+
+fn fat32_set_cluster(vol *raw Fat32Volume, cluster u32, val u32) bool {
+    unsafe {
+        if (*vol).mounted == u8(0) || cluster < u32(2) || cluster >= u32(2) + (*vol).total_clusters {
+            << false
+        }
+        fat_byte_off := u64(cluster) * u64(4)
+        fat_sec_off := fat_byte_off >> u64(9)
+        if fat_sec_off >= u64((*vol).fat_size_secs) {
+            << false
+        }
+        in_sec := int(fat_byte_off & u64(511))
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(slot, (*vol).fat_start_lba + fat_sec_off, sp) {
+            << false
+        }
+        old_raw := bfs_u32_le(sp, in_sec)
+        old_low := old_raw & u32(0x0FFFFFFF)
+        new_low := val & u32(0x0FFFFFFF)
+        bfs_put_u32_le(sp, in_sec, (old_raw & u32(0xF0000000)) | new_low)
+        $fi := 0
+        nf := int((*vol).num_fats)
+        while fi < nf {
+            flba := (*vol).fat_start_lba + u64(fi) * u64((*vol).fat_size_secs) + fat_sec_off
+            if !bfs_write_sec(slot, flba, sp) {
+                << false
+            }
+            fi += 1
+        }
+        if old_low == u32(0) && new_low != u32(0) {
+            if (*vol).free_clusters > u32(0) { (*vol).free_clusters -= u32(1) }
+        } else if old_low != u32(0) && new_low == u32(0) {
+            if (*vol).free_clusters < (*vol).total_clusters { (*vol).free_clusters += u32(1) }
+        }
+        << true
+    }
+}
+
+fn fat32_zero_cluster(vol *raw Fat32Volume, cluster u32) bool {
+    unsafe {
+        vsnap := *vol
+        spc := int(vsnap.sec_per_clus)
+        base_lba := fat32_cluster_to_lba(&vsnap, cluster)
+        slot := int((*vol).ops_slot)
+        $zsec := [512]u8{}
+        zp := ($&zsec[0]) as *raw u8
+        $s := 0
+        while s < spc {
+            if !bfs_write_sec(slot, base_lba + u64(s), zp) {
+                << false
+            }
+            s += 1
+        }
+        << true
+    }
+}
+
+fn fat32_alloc_cluster(vol *raw Fat32Volume, prev_clus u32) u32 {
+    unsafe {
+        if (*vol).mounted == u8(0) || (*vol).total_clusters == u32(0) || (*vol).free_clusters == u32(0) {
+            << u32(0)
+        }
+        max_clus := u32(2) + (*vol).total_clusters
+        slot := int((*vol).ops_slot)
+        $start_c := (*vol).alloc_hint
+        if start_c < u32(2) || start_c >= max_clus {
+            start_c = u32(2)
+        }
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        $cur_sec := u64(0xFFFFFFFF)
+        $checked := u32(0)
+        $cand := start_c
+        while checked < (*vol).total_clusters {
+            fsec := (u64(cand) * u64(4)) >> u64(9)
+            if fsec != cur_sec {
+                if !bfs_read_sec(slot, (*vol).fat_start_lba + fsec, sp) {
+                    << u32(0)
+                }
+                cur_sec = fsec
+            }
+            in_sec := int((u64(cand) * u64(4)) & u64(511))
+            if (bfs_u32_le(sp, in_sec) & u32(0x0FFFFFFF)) == u32(0) {
+                if !fat32_set_cluster(vol, cand, u32(0x0FFFFFFF)) {
+                    << u32(0)
+                }
+                if !fat32_zero_cluster(vol, cand) {
+                    _ := fat32_set_cluster(vol, cand, u32(0))
+                    << u32(0)
+                }
+                if prev_clus >= u32(2) {
+                    if !fat32_set_cluster(vol, prev_clus, cand) {
+                        _ := fat32_set_cluster(vol, cand, u32(0))
+                        << u32(0)
+                    }
+                }
+                $nxt_hint := cand + u32(1)
+                if nxt_hint >= max_clus { nxt_hint = u32(2) }
+                (*vol).alloc_hint = nxt_hint
+                fat32_sync_fsinfo(vol)
+                << cand
+            }
+            cand += u32(1)
+            if cand >= max_clus { cand = u32(2) }
+            checked += u32(1)
+        }
+        << u32(0)
+    }
+}
+
+fn fat32_free_chain(vol *raw Fat32Volume, first_clus u32) {
+    unsafe {
+        if (*vol).mounted == u8(0) || first_clus < u32(2) {
+            <<
+        }
+        vsnap := *vol
+        max_clus := u32(2) + vsnap.total_clusters
+        $cur := first_clus
+        $steps := 0
+        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && cur < max_clus && steps < 8192 {
+            nxt := fat32_next_cluster(&vsnap, cur)
+            _ := fat32_set_cluster(vol, cur, u32(0))
+            if cur < (*vol).alloc_hint { (*vol).alloc_hint = cur }
+            cur = nxt
+            steps += 1
+        }
+        fat32_sync_fsinfo(vol)
+    }
+}
+
+fn fat32_is_valid_83_char(ch u8) bool {
+    if ch <= u8(32) || ch >= u8(127) { << false }
+    if ch == u8(34) || ch == u8(42) || ch == u8(43) || ch == u8(44) ||
+       ch == u8(46) || ch == u8(47) || ch == u8(58) || ch == u8(59) ||
+       ch == u8(60) || ch == u8(61) || ch == u8(62) || ch == u8(63) ||
+       ch == u8(91) || ch == u8(92) || ch == u8(93) || ch == u8(124) {
+        << false
+    }
+    << true
+}
+
+fn fat32_encode_83_name(comp *raw u8, comp_len int, out_11 *raw u8) bool {
+    if (comp as usize) == usize(0) || (out_11 as usize) == usize(0) || comp_len <= 0 || comp_len > 12 {
+        << false
+    }
+    if blkfs_is_dot_or_dotdot(comp, comp_len) {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < 11 {
+            *(((out_11 as usize) + usize(i)) as *raw u8) = u8(32)
+            i += 1
+        }
+        $dot_idx := -1
+        $k := 0
+        while k < comp_len {
+            ch := *(((comp as usize) + usize(k)) as *raw u8)
+            if ch == u8(46) {
+                if dot_idx >= 0 || k == 0 || k == comp_len - 1 {
+                    << false
+                }
+                dot_idx = k
+            } else if !fat32_is_valid_83_char(ch) {
+                << false
+            }
+            k += 1
+        }
+        $base_len := comp_len
+        $ext_len := 0
+        if dot_idx >= 0 {
+            base_len = dot_idx
+            ext_len = comp_len - dot_idx - 1
+        }
+        if base_len < 1 || base_len > 8 || ext_len > 3 {
+            << false
+        }
+        $bi := 0
+        while bi < base_len {
+            ch := bfs_to_upper_ascii(*(((comp as usize) + usize(bi)) as *raw u8))
+            *(((out_11 as usize) + usize(bi)) as *raw u8) = ch
+            bi += 1
+        }
+        $ei := 0
+        while ei < ext_len {
+            ch := bfs_to_upper_ascii(*(((comp as usize) + usize(dot_idx + 1 + ei)) as *raw u8))
+            *(((out_11 as usize) + usize(8 + ei)) as *raw u8) = ch
+            ei += 1
+        }
+    }
+    << true
+}
+
+fn fat32_split_parent_child(vol &Fat32Volume, rel *raw u8, rel_len int,
+                            out_dir_clus *raw u32, out_child_off *raw int, out_child_len *raw int) bool {
+    if vol.mounted == u8(0) || (rel as usize) == usize(0) || rel_len <= 0 {
+        << false
+    }
+    unsafe {
+        $s := 0
+        while s < rel_len && *(((rel as usize) + usize(s)) as *raw u8) == u8(47) {
+            s += 1
+        }
+        $e := rel_len
+        while e > s && *(((rel as usize) + usize(e - 1)) as *raw u8) == u8(47) {
+            e -= 1
+        }
+        if e <= s {
+            << false
+        }
+        $last_slash := -1
+        $i := s
+        while i < e {
+            if *(((rel as usize) + usize(i)) as *raw u8) == u8(47) {
+                last_slash = i
+            }
+            i += 1
+        }
+        if last_slash < 0 {
+            *out_dir_clus = vol.root_cluster
+            *out_child_off = s
+            *out_child_len = e - s
+            << true
+        }
+        $pclus := u32(0)
+        $psz := u32(0)
+        $pdir := u8(0)
+        if !fat32_resolve_rel(vol, ((rel as usize) + usize(s)) as *raw u8, last_slash - s,
+                              ($&pclus) as *raw u32, ($&psz) as *raw u32, ($&pdir) as *raw u8) ||
+           pdir == u8(0) || pclus < u32(2) {
+            << false
+        }
+        $cs := last_slash + 1
+        while cs < e && *(((rel as usize) + usize(cs)) as *raw u8) == u8(47) {
+            cs += 1
+        }
+        if cs >= e {
+            << false
+        }
+        *out_dir_clus = pclus
+        *out_child_off = cs
+        *out_child_len = e - cs
+        << true
+    }
+}
+
+fn fat32_is_valid_lfn_name(comp *raw u8, comp_len int) bool {
+    if (comp as usize) == usize(0) || comp_len <= 0 || comp_len > 63 || blkfs_is_dot_or_dotdot(comp, comp_len) {
+        << false
+    }
+    unsafe {
+        last_ch := *(((comp as usize) + usize(comp_len - 1)) as *raw u8)
+        if last_ch == u8(32) || last_ch == u8(46) {
+            << false
+        }
+        $i := 0
+        while i < comp_len {
+            ch := *(((comp as usize) + usize(i)) as *raw u8)
+            if ch < u8(32) || ch >= u8(127) ||
+               ch == u8(34) || ch == u8(42) || ch == u8(47) || ch == u8(58) ||
+               ch == u8(60) || ch == u8(62) || ch == u8(63) || ch == u8(92) || ch == u8(124) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn fat32_needs_lfn(comp *raw u8, comp_len int, out_11 *raw u8) bool {
+    if !fat32_encode_83_name(comp, comp_len, out_11) {
+        << true
+    }
+    unsafe {
+        $i := 0
+        while i < comp_len {
+            ch := *(((comp as usize) + usize(i)) as *raw u8)
+            if ch >= u8(97) && ch <= u8(122) {
+                << true
+            }
+            i += 1
+        }
+    }
+    << false
+}
+
+fn fat32_short11_exists_in_dir(vol &Fat32Volume, dir_clus u32, short11 *raw u8) bool {
+    $cur := dir_clus
+    $steps := 0
+    spc := int(vol.sec_per_clus)
+    slot := int(vol.ops_slot)
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && steps < 64 {
+            base_lba := fat32_cluster_to_lba(vol, cur)
+            $s := 0
+            while s < spc {
+                if !bfs_read_sec(slot, base_lba + u64(s), sp) { << false }
+                $idx := 0
+                while idx < 16 {
+                    off := idx * 32
+                    first_ch := bfs_u8(sp, off)
+                    if first_ch == u8(0) { << false }
+                    attr := bfs_u8(sp, off + 11)
+                    if first_ch != u8(0xE5) && attr != u8(0x0F) && (attr & u8(0x08)) == u8(0) {
+                        if mem.memcmp(((sp as usize) + usize(off)) as *raw u8, short11, 11) == 0 {
+                            << true
+                        }
+                    }
+                    idx += 1
+                }
+                s += 1
+            }
+            cur = fat32_next_cluster(vol, cur)
+            steps += 1
+        }
+    }
+    << false
+}
+
+fn fat32_sanitize_83_char(ch u8) u8 {
+    up := bfs_to_upper_ascii(ch)
+    if fat32_is_valid_83_char(up) { << up }
+    << u8(95)
+}
+
+fn fat32_generate_basis_83(vol &Fat32Volume, dir_clus u32, comp *raw u8, comp_len int, out_11 *raw u8) bool {
+    unsafe {
+        $i := 0
+        while i < 11 {
+            *(((out_11 as usize) + usize(i)) as *raw u8) = u8(32)
+            i += 1
+        }
+        $s := 0
+        while s < comp_len {
+            ch := *(((comp as usize) + usize(s)) as *raw u8)
+            if ch != u8(32) && ch != u8(46) { <- }
+            s += 1
+        }
+        $last_dot := -1
+        $k := s
+        while k < comp_len {
+            if *(((comp as usize) + usize(k)) as *raw u8) == u8(46) {
+                last_dot = k
+            }
+            k += 1
+        }
+        $base_end := comp_len
+        if last_dot > s {
+            base_end = last_dot
+            $ei := 0
+            $ep := last_dot + 1
+            while ep < comp_len && ei < 3 {
+                ech := *(((comp as usize) + usize(ep)) as *raw u8)
+                if ech != u8(32) && ech != u8(46) {
+                    *(((out_11 as usize) + usize(8 + ei)) as *raw u8) = fat32_sanitize_83_char(ech)
+                    ei += 1
+                }
+                ep += 1
+            }
+        }
+        $base_buf := [6]u8{}
+        $blen := 0
+        $bp := s
+        while bp < base_end && blen < 6 {
+            bch := *(((comp as usize) + usize(bp)) as *raw u8)
+            if bch != u8(32) && bch != u8(46) {
+                base_buf[blen] = fat32_sanitize_83_char(bch)
+                blen += 1
+            }
+            bp += 1
+        }
+        if blen == 0 {
+            base_buf[0] = u8(76)
+            base_buf[1] = u8(70)
+            base_buf[2] = u8(78)
+            blen = 3
+        }
+        $t := 1
+        while t <= 35 {
+            $bi := 0
+            while bi < 8 {
+                *(((out_11 as usize) + usize(bi)) as *raw u8) = u8(32)
+                bi += 1
+            }
+            $ci := 0
+            while ci < blen {
+                *(((out_11 as usize) + usize(ci)) as *raw u8) = base_buf[ci]
+                ci += 1
+            }
+            *(((out_11 as usize) + usize(blen)) as *raw u8) = u8(126)
+            $tch := u8(48 + t)
+            if t >= 10 { tch = u8(65 + (t - 10)) }
+            *(((out_11 as usize) + usize(blen + 1)) as *raw u8) = tch
+            if !fat32_short11_exists_in_dir(vol, dir_clus, out_11) {
+                << true
+            }
+            t += 1
+        }
+    }
+    << false
+}
+
+@repr("C")
+struct Fat32DirRun {
+    found u8
+    cnt u8
+    lfn_cnt u8
+    pad0 u8
+    de_off int
+    de_lba u64
+    lbas [7]u64
+    offs [7]u16
+    pad1 u16
+    lfn_lbas [6]u64
+    lfn_offs [6]u16
+    pad2 u32
+}
+
+fn fat32_dir_find_or_alloc_run(vol *raw Fat32Volume, dir_clus u32, comp *raw u8, comp_len int,
+                               need_slots int, alloc_if_missing bool, out_run *raw Fat32DirRun) bool {
+    if (vol as usize) == usize(0) || (out_run as usize) == usize(0) || need_slots < 1 || need_slots > 6 {
+        << false
+    }
+    unsafe {
+        $res := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        *out_run = res
+        $cur := dir_clus
+        $last_clus := dir_clus
+        $steps := 0
+        spc := int((*vol).sec_per_clus)
+        slot := int((*vol).ops_slot)
+        $has_run := false
+        $cur_run := 0
+        $run_lbas := [7]u64{}
+        $run_offs := [7]u16{}
+        $end_s := 0
+        $end_idx := 0
+        $hit_end := false
+        $sec := [512]u8{}
+        $lfn := Fat32LfnAcc{
+            valid: u8(0), chk: u8(0), expect: u8(0), cnt: u8(0), len: u8(0),
+            pad0: u8(0), pad1: u16(0), lbas: [6]u64{}, offs: [6]u16{}, pad2: u32(0), buf: [64]u8{}
+        }
+        vsnap := *vol
+        sp := ($&sec[0]) as *raw u8
+        lp := ($&lfn) as *raw Fat32LfnAcc
+        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && steps < 64 && !hit_end {
+            last_clus = cur
+            base_lba := fat32_cluster_to_lba(&vsnap, cur)
+            $s := 0
+            while s < spc && !hit_end {
+                slba := base_lba + u64(s)
+                if !bfs_read_sec(slot, slba, sp) {
+                    << false
+                }
+                $idx := 0
+                while idx < 16 {
+                    off := idx * 32
+                    first_ch := bfs_u8(sp, off)
+                    if first_ch == u8(0) {
+                        end_s = s
+                        end_idx = idx
+                        hit_end = true
+                        <-
+                    }
+                    attr := bfs_u8(sp, off + 11)
+                    if first_ch == u8(0xE5) {
+                        fat32_lfn_reset(lp)
+                        if !has_run {
+                            if cur_run < need_slots {
+                                run_lbas[cur_run] = slba
+                                run_offs[cur_run] = u16(off)
+                                cur_run += 1
+                            }
+                            if cur_run >= need_slots {
+                                has_run = true
+                            }
+                        }
+                    } else {
+                        if !has_run { cur_run = 0 }
+                        if attr == u8(0x0F) {
+                            fat32_lfn_feed(lp, sp, off, slba)
+                        } else if (attr & u8(0x08)) == u8(0) {
+                            de := ((sp as usize) + usize(off)) as *raw u8
+                            if fat32_entry_matches(&lfn, de, comp, comp_len) {
+                                res.found = u8(1)
+                                res.de_lba = slba
+                                res.de_off = off
+                                if lfn.valid != u8(0) && lfn.expect == u8(0) && lfn.chk == fat32_lfn_checksum(de) {
+                                    lc := int(lfn.cnt)
+                                    res.lfn_cnt = u8(lc)
+                                    $li := 0
+                                    while li < lc && li < 6 {
+                                        res.lfn_lbas[li] = lfn.lbas[li]
+                                        res.lfn_offs[li] = lfn.offs[li]
+                                        li += 1
+                                    }
+                                }
+                                *out_run = res
+                                << true
+                            }
+                            fat32_lfn_reset(lp)
+                        } else {
+                            fat32_lfn_reset(lp)
+                        }
+                    }
+                    idx += 1
+                }
+                s += 1
+            }
+            if !hit_end {
+                cur = fat32_next_cluster(&vsnap, cur)
+                steps += 1
+            }
+        }
+        if !alloc_if_missing {
+            << false
+        }
+        if !has_run && hit_end {
+            base_lba := fat32_cluster_to_lba(&vsnap, last_clus)
+            $ts := end_s
+            $ti := end_idx
+            while ts < spc && cur_run < need_slots {
+                while ti < 16 && cur_run < need_slots {
+                    run_lbas[cur_run] = base_lba + u64(ts)
+                    run_offs[cur_run] = u16(ti * 32)
+                    cur_run += 1
+                    ti += 1
+                }
+                ti = 0
+                ts += 1
+            }
+            if cur_run >= need_slots {
+                has_run = true
+            }
+        }
+        if !has_run {
+            new_c := fat32_alloc_cluster(vol, last_clus)
+            if new_c < u32(2) {
+                << false
+            }
+            new_base := fat32_cluster_to_lba(&vsnap, new_c)
+            $ts := 0
+            $ti := 0
+            while ts < spc && cur_run < need_slots {
+                while ti < 16 && cur_run < need_slots {
+                    run_lbas[cur_run] = new_base + u64(ts)
+                    run_offs[cur_run] = u16(ti * 32)
+                    cur_run += 1
+                    ti += 1
+                }
+                ti = 0
+                ts += 1
+            }
+            if cur_run >= need_slots {
+                has_run = true
+            }
+        }
+        if !has_run {
+            << false
+        }
+        res.cnt = u8(need_slots)
+        $ri := 0
+        while ri < need_slots {
+            res.lbas[ri] = run_lbas[ri]
+            res.offs[ri] = run_offs[ri]
+            ri += 1
+        }
+        res.de_lba = run_lbas[need_slots - 1]
+        res.de_off = int(run_offs[need_slots - 1])
+        *out_run = res
+        << true
+    }
+}
+
+fn fat32_write_lfn_slots(slot int, run &Fat32DirRun, short11 *raw u8, comp *raw u8, comp_len int) bool {
+    lfn_n := int(run.cnt) - 1
+    if lfn_n <= 0 {
+        << true
+    }
+    chk := fat32_lfn_checksum(short11)
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        $i := 0
+        while i < lfn_n {
+            slba := run.lbas[i]
+            off := int(run.offs[i])
+            if !bfs_read_sec(slot, slba, sp) {
+                << false
+            }
+            seq := lfn_n - i
+            $ord := u8(seq)
+            if i == 0 { ord = ord | u8(0x40) }
+            mem.memset(((sp as usize) + usize(off)) as *raw u8, u8(0), 32)
+            *(((sp as usize) + usize(off)) as *raw u8) = ord
+            *(((sp as usize) + usize(off + 11)) as *raw u8) = u8(0x0F)
+            *(((sp as usize) + usize(off + 12)) as *raw u8) = u8(0)
+            *(((sp as usize) + usize(off + 13)) as *raw u8) = chk
+            bfs_put_u16_le(sp, off + 26, u16(0))
+            base_pos := (seq - 1) * 13
+            $k := 0
+            while k < 13 {
+                cpos := base_pos + k
+                $cp := u16(0xFFFF)
+                if cpos < comp_len {
+                    cp = u16(*(((comp as usize) + usize(cpos)) as *raw u8))
+                } else if cpos == comp_len {
+                    cp = u16(0)
+                }
+                bfs_put_u16_le(sp, off + fat32_lfn_char_off(k), cp)
+                k += 1
+            }
+            if !bfs_write_sec(slot, slba, sp) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+pub fn fat32_write_at(vol *raw Fat32Volume, rel *raw u8, rel_len int,
+                      file_off u64, src *raw u8, data_len int, trunc bool) int {
+    if (vol as usize) == usize(0) || data_len < 0 || (data_len > 0 && (src as usize) == usize(0)) ||
+       file_off + u64(data_len) > u64(1048576) {
+        << -1
+    }
+    unsafe {
+        if (*vol).mounted == u8(0) || !fat32_is_pow2_spc((*vol).sec_per_clus) {
+            << -1
+        }
+        vsnap := *vol
+        $dir_clus := u32(0)
+        $child_off := 0
+        $child_len := 0
+        if !fat32_split_parent_child(&vsnap, rel, rel_len, ($&dir_clus) as *raw u32, ($&child_off) as *raw int, ($&child_len) as *raw int) {
+            << -1
+        }
+        child_ptr := ((rel as usize) + usize(child_off)) as *raw u8
+        if !fat32_is_valid_lfn_name(child_ptr, child_len) {
+            << -1
+        }
+        $name11 := [12]u8{}
+        n11p := ($&name11[0]) as *raw u8
+        use_lfn := fat32_needs_lfn(child_ptr, child_len, n11p)
+        $need_slots := 1
+        if use_lfn {
+            need_slots = ((child_len + 12) / 13) + 1
+            if need_slots > 6 { << -1 }
+        }
+        $run := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        if !fat32_dir_find_or_alloc_run(vol, dir_clus, child_ptr, child_len, need_slots, true, ($&run) as *raw Fat32DirRun) {
+            << -1
+        }
+        found := run.found != u8(0)
+        if !found && use_lfn {
+            vsnap_cur := *vol
+            if !fat32_generate_basis_83(&vsnap_cur, dir_clus, child_ptr, child_len, n11p) {
+                << -1
+            }
+        }
+        de_lba := run.de_lba
+        de_off := run.de_off
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(slot, de_lba, sp) {
+            << -1
+        }
+        $first_clus := u32(0)
+        $cur_size := u32(0)
+        if found {
+            attr := bfs_u8(sp, de_off + 11)
+            if (attr & u8(0x10)) != u8(0) {
+                << -1
+            }
+            hi := u32(bfs_u16_le(sp, de_off + 20))
+            lo := u32(bfs_u16_le(sp, de_off + 26))
+            old_clus := (hi << u32(16)) | lo
+            old_size := bfs_u32_le(sp, de_off + 28)
+            if trunc && file_off == u64(0) {
+                if old_clus >= u32(2) {
+                    fat32_free_chain(vol, old_clus)
+                }
+                first_clus = u32(0)
+                cur_size = u32(0)
+            } else {
+                first_clus = old_clus
+                cur_size = old_size
+            }
+        }
+
+        end_off := u32(file_off + u64(data_len))
+        $new_size := cur_size
+        if trunc && file_off == u64(0) {
+            new_size = end_off
+        } else if end_off > new_size {
+            new_size = end_off
+        }
+
+        spc := int((*vol).sec_per_clus)
+        clus_shift := u64(9) + fat32_spc_shift((*vol).sec_per_clus)
+        clus_bytes := u64(1) << clus_shift
+        clus_mask := clus_bytes - u64(1)
+        $write_clus := u32(0)
+        start_clus_idx := int(file_off >> clus_shift)
+
+        if end_off > u32(0) {
+            need_clus := int((u64(end_off) + clus_mask) >> clus_shift)
+            if first_clus < u32(2) {
+                first_clus = fat32_alloc_cluster(vol, u32(0))
+                if first_clus < u32(2) { << -1 }
+            }
+            $walk_c := first_clus
+            $ci := 0
+            while ci < need_clus {
+                if ci == start_clus_idx {
+                    write_clus = walk_c
+                }
+                if ci + 1 < need_clus {
+                    $nxt := fat32_next_cluster(&vsnap, walk_c)
+                    if nxt < u32(2) || nxt >= BLKFS_FAT32_EOC {
+                        nxt = fat32_alloc_cluster(vol, walk_c)
+                        if nxt < u32(2) { << -1 }
+                    }
+                    walk_c = nxt
+                }
+                ci += 1
+            }
+        }
+
+        if data_len > 0 {
+            if write_clus < u32(2) { << -1 }
+            $cur_c := write_clus
+            $in_clus := int(file_off & clus_mask)
+            $written := 0
+            $wsteps := 0
+            while written < data_len && cur_c >= u32(2) && cur_c < BLKFS_FAT32_EOC && wsteps < 4096 {
+                base_lba := fat32_cluster_to_lba(&vsnap, cur_c)
+                $sec_idx := in_clus >> 9
+                $in_sec := in_clus & 511
+                while sec_idx < spc && written < data_len {
+                    slba := base_lba + u64(sec_idx)
+                    $take := 512 - in_sec
+                    rem := data_len - written
+                    if take > rem { take = rem }
+                    if in_sec != 0 || take < 512 {
+                        if !bfs_read_sec(slot, slba, sp) { << -1 }
+                    }
+                    mem.memcpy(((sp as usize) + usize(in_sec)) as *raw u8, ((src as usize) + usize(written)) as *raw u8, take)
+                    if !bfs_write_sec(slot, slba, sp) { << -1 }
+                    written += take
+                    in_sec = 0
+                    sec_idx += 1
+                }
+                in_clus = 0
+                if written < data_len {
+                    cur_c = fat32_next_cluster(&vsnap, cur_c)
+                }
+                wsteps += 1
+            }
+            if written != data_len {
+                << -1
+            }
+        }
+
+        if !found && use_lfn {
+            if !fat32_write_lfn_slots(slot, &run, n11p, child_ptr, child_len) {
+                << -1
+            }
+        }
+        if !bfs_read_sec(slot, de_lba, sp) {
+            << -1
+        }
+        if !found {
+            mem.memset(((sp as usize) + usize(de_off)) as *raw u8, u8(0), 32)
+            mem.memcpy(((sp as usize) + usize(de_off)) as *raw u8, n11p, 11)
+            *(((sp as usize) + usize(de_off + 11)) as *raw u8) = u8(0x20)
+            bfs_put_u16_le(sp, de_off + 14, u16(0x7800))
+            bfs_put_u16_le(sp, de_off + 16, u16(0x598B))
+        }
+        bfs_put_u16_le(sp, de_off + 22, u16(0x7800))
+        bfs_put_u16_le(sp, de_off + 24, u16(0x598B))
+        bfs_put_u16_le(sp, de_off + 20, u32_to_u16(first_clus >> u32(16)))
+        bfs_put_u16_le(sp, de_off + 26, u32_to_u16(first_clus))
+        bfs_put_u32_le(sp, de_off + 28, new_size)
+        if !bfs_write_sec(slot, de_lba, sp) {
+            << -1
+        }
+        << data_len
+    }
+}
+
+fn fat32_dir_is_empty(vol &Fat32Volume, dir_clus u32) bool {
+    if dir_clus < u32(2) {
+        << true
+    }
+    $cur := dir_clus
+    $steps := 0
+    spc := int(vol.sec_per_clus)
+    slot := int(vol.ops_slot)
+    $sec := [512]u8{}
+    $nm := [16]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        np := ($&nm[0]) as *raw u8
+        while cur >= u32(2) && cur < BLKFS_FAT32_EOC && steps < 64 {
+            base_lba := fat32_cluster_to_lba(vol, cur)
+            $s := 0
+            while s < spc {
+                if !bfs_read_sec(slot, base_lba + u64(s), sp) { << false }
+                $idx := 0
+                while idx < 16 {
+                    off := idx * 32
+                    first_ch := bfs_u8(sp, off)
+                    if first_ch == u8(0) {
+                        << true
+                    }
+                    attr := bfs_u8(sp, off + 11)
+                    if first_ch != u8(0xE5) && attr != u8(0x0F) && (attr & u8(0x08)) == u8(0) {
+                        nlen := fat32_format_83_name(((sp as usize) + usize(off)) as *raw u8, np)
+                        if !blkfs_is_dot_or_dotdot(np, nlen) {
+                            << false
+                        }
+                    }
+                    idx += 1
+                }
+                s += 1
+            }
+            cur = fat32_next_cluster(vol, cur)
+            steps += 1
+        }
+    }
+    << true
+}
+
+pub fn fat32_mkdir_path(vol *raw Fat32Volume, rel *raw u8, rel_len int) bool {
+    if (vol as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        if (*vol).mounted == u8(0) {
+            << false
+        }
+        vsnap := *vol
+        $dir_clus := u32(0)
+        $child_off := 0
+        $child_len := 0
+        if !fat32_split_parent_child(&vsnap, rel, rel_len, ($&dir_clus) as *raw u32, ($&child_off) as *raw int, ($&child_len) as *raw int) {
+            << false
+        }
+        child_ptr := ((rel as usize) + usize(child_off)) as *raw u8
+        if !fat32_is_valid_lfn_name(child_ptr, child_len) {
+            << false
+        }
+        $name11 := [12]u8{}
+        n11p := ($&name11[0]) as *raw u8
+        use_lfn := fat32_needs_lfn(child_ptr, child_len, n11p)
+        $need_slots := 1
+        if use_lfn {
+            need_slots = ((child_len + 12) / 13) + 1
+            if need_slots > 6 { << false }
+        }
+        $run := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        if !fat32_dir_find_or_alloc_run(vol, dir_clus, child_ptr, child_len, need_slots, true, ($&run) as *raw Fat32DirRun) || run.found != u8(0) {
+            << false
+        }
+        if use_lfn {
+            vsnap_cur := *vol
+            if !fat32_generate_basis_83(&vsnap_cur, dir_clus, child_ptr, child_len, n11p) {
+                << false
+            }
+        }
+        dclus := fat32_alloc_cluster(vol, u32(0))
+        if dclus < u32(2) {
+            << false
+        }
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        s_dot := ".          "
+        s_dot2 := "..         "
+        bfs_write_lit(sp, 0, &s_dot)
+        *(((sp as usize) + usize(11)) as *raw u8) = u8(0x10)
+        bfs_put_u16_le(sp, 20, u32_to_u16(dclus >> u32(16)))
+        bfs_put_u16_le(sp, 26, u32_to_u16(dclus))
+
+        bfs_write_lit(sp, 32, &s_dot2)
+        *(((sp as usize) + usize(32 + 11)) as *raw u8) = u8(0x10)
+        $p_ref := dir_clus
+        if p_ref == (*vol).root_cluster { p_ref = u32(0) }
+        bfs_put_u16_le(sp, 32 + 20, u32_to_u16(p_ref >> u32(16)))
+        bfs_put_u16_le(sp, 32 + 26, u32_to_u16(p_ref))
+        dir_base_lba := fat32_cluster_to_lba(&vsnap, dclus)
+        if !bfs_write_sec(slot, dir_base_lba, sp) {
+            fat32_free_chain(vol, dclus)
+            << false
+        }
+        if vsnap.sec_per_clus > u8(1) {
+            mem.memset(sp, u8(0), 512)
+            $zs := 1
+            while zs < int(vsnap.sec_per_clus) {
+                if !bfs_write_sec(slot, dir_base_lba + u64(zs), sp) {
+                    fat32_free_chain(vol, dclus)
+                    << false
+                }
+                zs += 1
+            }
+        }
+
+        if use_lfn && !fat32_write_lfn_slots(slot, &run, n11p, child_ptr, child_len) {
+            fat32_free_chain(vol, dclus)
+            << false
+        }
+        de_lba := run.de_lba
+        de_off := run.de_off
+        if !bfs_read_sec(slot, de_lba, sp) {
+            fat32_free_chain(vol, dclus)
+            << false
+        }
+        mem.memset(((sp as usize) + usize(de_off)) as *raw u8, u8(0), 32)
+        mem.memcpy(((sp as usize) + usize(de_off)) as *raw u8, n11p, 11)
+        *(((sp as usize) + usize(de_off + 11)) as *raw u8) = u8(0x10)
+        bfs_put_u16_le(sp, de_off + 14, u16(0x7800))
+        bfs_put_u16_le(sp, de_off + 16, u16(0x598B))
+        bfs_put_u16_le(sp, de_off + 20, u32_to_u16(dclus >> u32(16)))
+        bfs_put_u16_le(sp, de_off + 26, u32_to_u16(dclus))
+        bfs_put_u32_le(sp, de_off + 28, u32(0))
+        if !bfs_write_sec(slot, de_lba, sp) {
+            fat32_free_chain(vol, dclus)
+            << false
+        }
+        << true
+    }
+}
+
+pub fn fat32_unlink_path(vol *raw Fat32Volume, rel *raw u8, rel_len int) bool {
+    if (vol as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        if (*vol).mounted == u8(0) {
+            << false
+        }
+        vsnap := *vol
+        $dir_clus := u32(0)
+        $child_off := 0
+        $child_len := 0
+        if !fat32_split_parent_child(&vsnap, rel, rel_len, ($&dir_clus) as *raw u32, ($&child_off) as *raw int, ($&child_len) as *raw int) {
+            << false
+        }
+        child_ptr := ((rel as usize) + usize(child_off)) as *raw u8
+        if blkfs_is_dot_or_dotdot(child_ptr, child_len) {
+            << false
+        }
+        $run := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        if !fat32_dir_find_or_alloc_run(vol, dir_clus, child_ptr, child_len, 1, false, ($&run) as *raw Fat32DirRun) || run.found == u8(0) {
+            << false
+        }
+        de_lba := run.de_lba
+        de_off := run.de_off
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(slot, de_lba, sp) {
+            << false
+        }
+        attr := bfs_u8(sp, de_off + 11)
+        hi := u32(bfs_u16_le(sp, de_off + 20))
+        lo := u32(bfs_u16_le(sp, de_off + 26))
+        eclus := (hi << u32(16)) | lo
+        if (attr & u8(0x10)) != u8(0) && !fat32_dir_is_empty(&vsnap, eclus) {
+            << false
+        }
+        if !fat32_tombstone_run(slot, &run) {
+            << false
+        }
+        if eclus >= u32(2) {
+            fat32_free_chain(vol, eclus)
+        }
+        << true
+    }
+}
+
+fn fat32_tombstone_run(slot int, run &Fat32DirRun) bool {
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(slot, run.de_lba, sp) {
+            << false
+        }
+        *(((sp as usize) + usize(run.de_off)) as *raw u8) = u8(0xE5)
+        if !bfs_write_sec(slot, run.de_lba, sp) {
+            << false
+        }
+        $li := 0
+        lcnt := int(run.lfn_cnt)
+        while li < lcnt && li < 6 {
+            llba := run.lfn_lbas[li]
+            loff := int(run.lfn_offs[li])
+            if bfs_read_sec(slot, llba, sp) {
+                *(((sp as usize) + usize(loff)) as *raw u8) = u8(0xE5)
+                _ := bfs_write_sec(slot, llba, sp)
+            }
+            li += 1
+        }
+    }
+    << true
+}
+
+fn blkfs_check_rename_rels(src_rel *raw u8, src_len int, dst_rel *raw u8, dst_len int, ci_cmp bool) int {
+    if (src_rel as usize) == usize(0) || (dst_rel as usize) == usize(0) || src_len <= 0 || dst_len <= 0 {
+        << -1
+    }
+    unsafe {
+        $s0 := 0
+        while s0 < src_len && *(((src_rel as usize) + usize(s0)) as *raw u8) == u8(47) { s0 += 1 }
+        $s1 := src_len
+        while s1 > s0 && *(((src_rel as usize) + usize(s1 - 1)) as *raw u8) == u8(47) { s1 -= 1 }
+        $d0 := 0
+        while d0 < dst_len && *(((dst_rel as usize) + usize(d0)) as *raw u8) == u8(47) { d0 += 1 }
+        $d1 := dst_len
+        while d1 > d0 && *(((dst_rel as usize) + usize(d1 - 1)) as *raw u8) == u8(47) { d1 -= 1 }
+        slen := s1 - s0
+        dlen := d1 - d0
+        if slen <= 0 || dlen <= 0 {
+            << -1
+        }
+        if slen == dlen {
+            if mem.memcmp(((src_rel as usize) + usize(s0)) as *raw u8, ((dst_rel as usize) + usize(d0)) as *raw u8, slen) == 0 {
+                << 1
+            }
+        }
+        if dlen > slen && *(((dst_rel as usize) + usize(d0 + slen)) as *raw u8) == u8(47) {
+            $pref_eq := true
+            $i := 0
+            while i < slen {
+                $ca := *(((src_rel as usize) + usize(s0 + i)) as *raw u8)
+                $cb := *(((dst_rel as usize) + usize(d0 + i)) as *raw u8)
+                if ci_cmp {
+                    ca = bfs_to_upper_ascii(ca)
+                    cb = bfs_to_upper_ascii(cb)
+                }
+                if ca != cb {
+                    pref_eq = false
+                    <-
+                }
+                i += 1
+            }
+            if pref_eq {
+                << -1
+            }
+        }
+    }
+    << 0
+}
+
+pub fn fat32_rename_path(vol *raw Fat32Volume, src_rel *raw u8, src_len int, dst_rel *raw u8, dst_len int) bool {
+    if (vol as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        if (*vol).mounted == u8(0) {
+            << false
+        }
+        rel_cmp := blkfs_check_rename_rels(src_rel, src_len, dst_rel, dst_len, true)
+        if rel_cmp < 0 { << false }
+        vsnap := *vol
+        if rel_cmp == 1 {
+            << fat32_stat_path(&vsnap, src_rel, src_len, 0 as *raw u64, 0 as *raw u32, 0 as *raw u64)
+        }
+        $src_dir_clus := u32(0)
+        $src_off := 0
+        $src_clen := 0
+        if !fat32_split_parent_child(&vsnap, src_rel, src_len, ($&src_dir_clus) as *raw u32, ($&src_off) as *raw int, ($&src_clen) as *raw int) {
+            << false
+        }
+        src_ptr := ((src_rel as usize) + usize(src_off)) as *raw u8
+        if blkfs_is_dot_or_dotdot(src_ptr, src_clen) { << false }
+        $src_run := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        if !fat32_dir_find_or_alloc_run(vol, src_dir_clus, src_ptr, src_clen, 1, false, ($&src_run) as *raw Fat32DirRun) || src_run.found == u8(0) {
+            << false
+        }
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        $src_de := [32]u8{}
+        sp := ($&sec[0]) as *raw u8
+        sdep := ($&src_de[0]) as *raw u8
+        if !bfs_read_sec(slot, src_run.de_lba, sp) {
+            << false
+        }
+        mem.memcpy(sdep, ((sp as usize) + usize(src_run.de_off)) as *raw u8, 32)
+        src_attr := src_de[11]
+        src_is_dir := (src_attr & u8(0x10)) != u8(0)
+        src_hi := u32(bfs_u16_le(sdep, 20))
+        src_lo := u32(bfs_u16_le(sdep, 26))
+        src_clus := (src_hi << u32(16)) | src_lo
+
+        $dst_dir_clus := u32(0)
+        $dst_off := 0
+        $dst_clen := 0
+        if !fat32_split_parent_child(&vsnap, dst_rel, dst_len, ($&dst_dir_clus) as *raw u32, ($&dst_off) as *raw int, ($&dst_clen) as *raw int) {
+            << false
+        }
+        dst_ptr := ((dst_rel as usize) + usize(dst_off)) as *raw u8
+        if !fat32_is_valid_lfn_name(dst_ptr, dst_clen) {
+            << false
+        }
+
+        $src_tombstoned := false
+        $chk_dst := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        if fat32_dir_find_or_alloc_run(vol, dst_dir_clus, dst_ptr, dst_clen, 1, false, ($&chk_dst) as *raw Fat32DirRun) && chk_dst.found != u8(0) {
+            if chk_dst.de_lba == src_run.de_lba && chk_dst.de_off == src_run.de_off {
+                if !fat32_tombstone_run(slot, &src_run) {
+                    << false
+                }
+                src_tombstoned = true
+            } else {
+                if !bfs_read_sec(slot, chk_dst.de_lba, sp) { << false }
+                dst_attr := bfs_u8(sp, chk_dst.de_off + 11)
+                dst_is_dir := (dst_attr & u8(0x10)) != u8(0)
+                if src_is_dir != dst_is_dir { << false }
+                dst_hi := u32(bfs_u16_le(sp, chk_dst.de_off + 20))
+                dst_lo := u32(bfs_u16_le(sp, chk_dst.de_off + 26))
+                dst_clus := (dst_hi << u32(16)) | dst_lo
+                if dst_is_dir && !fat32_dir_is_empty(&vsnap, dst_clus) { << false }
+                if !fat32_unlink_path(vol, dst_rel, dst_len) { << false }
+            }
+        }
+
+        $name11 := [12]u8{}
+        n11p := ($&name11[0]) as *raw u8
+        use_lfn := fat32_needs_lfn(dst_ptr, dst_clen, n11p)
+        $need_slots := 1
+        if use_lfn {
+            need_slots = ((dst_clen + 12) / 13) + 1
+            if need_slots > 6 { << false }
+        }
+        $dst_run := Fat32DirRun{
+            found: u8(0), cnt: u8(0), lfn_cnt: u8(0), pad0: u8(0), de_off: 0, de_lba: u64(0),
+            lbas: [7]u64{}, offs: [7]u16{}, pad1: u16(0), lfn_lbas: [6]u64{}, lfn_offs: [6]u16{}, pad2: u32(0)
+        }
+        if !fat32_dir_find_or_alloc_run(vol, dst_dir_clus, dst_ptr, dst_clen, need_slots, true, ($&dst_run) as *raw Fat32DirRun) || dst_run.found != u8(0) {
+            << false
+        }
+        if use_lfn {
+            vsnap_cur := *vol
+            if !fat32_generate_basis_83(&vsnap_cur, dst_dir_clus, dst_ptr, dst_clen, n11p) {
+                << false
+            }
+            if !fat32_write_lfn_slots(slot, &dst_run, n11p, dst_ptr, dst_clen) {
+                << false
+            }
+        }
+        if !bfs_read_sec(slot, dst_run.de_lba, sp) {
+            << false
+        }
+        mem.memcpy(((sp as usize) + usize(dst_run.de_off)) as *raw u8, sdep, 32)
+        mem.memcpy(((sp as usize) + usize(dst_run.de_off)) as *raw u8, n11p, 11)
+        *(((sp as usize) + usize(dst_run.de_off + 12)) as *raw u8) = u8(0)
+        if !bfs_write_sec(slot, dst_run.de_lba, sp) {
+            << false
+        }
+        if !src_tombstoned {
+            if !fat32_tombstone_run(slot, &src_run) {
+                << false
+            }
+        }
+        if src_is_dir && dst_dir_clus != src_dir_clus && src_clus >= u32(2) {
+            vsnap_d := *vol
+            dlba := fat32_cluster_to_lba(&vsnap_d, src_clus)
+            if bfs_read_sec(slot, dlba, sp) {
+                $p_ref := dst_dir_clus
+                if p_ref == vsnap_d.root_cluster { p_ref = u32(0) }
+                bfs_put_u16_le(sp, 32 + 20, u32_to_u16(p_ref >> u32(16)))
+                bfs_put_u16_le(sp, 32 + 26, u32_to_u16(p_ref))
+                _ := bfs_write_sec(slot, dlba, sp)
+            }
+        }
+        << true
+    }
+}
+
+fn blkfs_is_dot_or_dotdot(name *raw u8, name_len int) bool {
+    if name_len <= 0 {
+        << true
+    }
+    unsafe {
+        if name_len == 1 && *name == u8(46) {
+            << true
+        }
+        if name_len == 2 && *name == u8(46) && *(((name as usize) + usize(1)) as *raw u8) == u8(46) {
+            << true
+        }
+    }
+    << false
+}
+
+fn blkfs_format_u64_dec(val u64, out_digits *raw u8) int {
+    unsafe {
+        if val == u64(0) {
+            *out_digits = u8(48)
+            << 1
+        }
+        $tmp := [24]u8{}
+        $v := val
+        $n := 0
+        while v > u64(0) && n < 22 {
+            rem := v % u64(10)
+            tmp[n] = u8(u64(48) + rem)
+            v = v / u64(10)
+            n += 1
+        }
+        $i := 0
+        while i < n {
+            *(((out_digits as usize) + usize(i)) as *raw u8) = tmp[n - 1 - i]
+            i += 1
+        }
+        << n
+    }
+}
+
+fn blkfs_emit_tsv_entry(dst *raw u8, max_len int, cur_len int,
+                        pfx *raw u8, pfx_len int,
+                        sub *raw u8, sub_len int,
+                        name *raw u8, name_len int,
+                        fsize u64) int {
+    if (dst as usize) == usize(0) || pfx_len <= 0 || name_len <= 0 || blkfs_is_dot_or_dotdot(name, name_len) {
+        << cur_len
+    }
+    $dig := [24]u8{}
+    unsafe {
+        dp := ($&dig[0]) as *raw u8
+        dlen := blkfs_format_u64_dec(fsize, dp)
+        $extra_sub := 0
+        if sub_len > 0 {
+            extra_sub = sub_len + 1
+        }
+        needed := pfx_len + 1 + extra_sub + name_len + 1 + dlen + 1
+        if cur_len + needed > max_len {
+            << cur_len
+        }
+        $pos := cur_len
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, pfx, pfx_len)
+        pos += pfx_len
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+        pos += 1
+        if sub_len > 0 {
+            mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, sub, sub_len)
+            pos += sub_len
+            *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+            pos += 1
+        }
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, name, name_len)
+        pos += name_len
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(9)
+        pos += 1
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, dp, dlen)
+        pos += dlen
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(10)
+        pos += 1
+        << pos
+    }
+}
+
+fn blkfs_emit_tsv_dir_entry(dst *raw u8, max_len int, cur_len int,
+                            pfx *raw u8, pfx_len int,
+                            rel_dir *raw u8, rel_dir_len int) int {
+    if (dst as usize) == usize(0) || pfx_len <= 0 || rel_dir_len <= 0 {
+        << cur_len
+    }
+    needed := pfx_len + 1 + rel_dir_len + 4
+    if cur_len + needed > max_len {
+        << cur_len
+    }
+    unsafe {
+        $pos := cur_len
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, pfx, pfx_len)
+        pos += pfx_len
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+        pos += 1
+        mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, rel_dir, rel_dir_len)
+        pos += rel_dir_len
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+        pos += 1
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(9)
+        pos += 1
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(48)
+        pos += 1
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(10)
+        pos += 1
+        << pos
+    }
+}
+
+fn blkfs_join_rel_dir(parent *raw u8, parent_len int, child *raw u8, child_len int, out_buf *raw u8) int {
+    if child_len <= 0 || (out_buf as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        if parent_len <= 0 {
+            if child_len > 62 { << -1 }
+            mem.memcpy(out_buf, child, child_len)
+            << child_len
+        }
+        if parent_len + 1 + child_len > 62 {
+            << -1
+        }
+        mem.memcpy(out_buf, parent, parent_len)
+        *(((out_buf as usize) + usize(parent_len)) as *raw u8) = u8(47)
+        mem.memcpy(((out_buf as usize) + usize(parent_len + 1)) as *raw u8, child, child_len)
+        << parent_len + 1 + child_len
+    }
+}
+
+@repr("C")
+struct BlkfsSubdirRec {
+    id u32
+    nlen u8
+    pad0 u8
+    pad1 u16
+    name [64]u8
+}
+
+pub fn fat32_enum_files_tsv(vol &Fat32Volume, mount_pfx &string, dst *raw u8, max_len int, cur_len int) int {
+    if vol.mounted == u8(0) || (dst as usize) == usize(0) || mount_pfx.len <= 0 || mount_pfx.len >= 32 {
+        << cur_len
+    }
+    $pfx_buf := [32]u8{}
+    for pi in 0:mount_pfx.len {
+        pfx_buf[pi] = u8(mount_pfx[pi] & 255)
+    }
+    spc := int(vol.sec_per_clus)
+    $sec := [512]u8{}
+    $nm := [64]u8{}
+    $jbuf := [64]u8{}
+    $subdirs := [16]BlkfsSubdirRec{}
+    $lfn := Fat32LfnAcc{
+        valid: u8(0), chk: u8(0), expect: u8(0), cnt: u8(0), len: u8(0),
+        pad0: u8(0), pad1: u16(0), lbas: [6]u64{}, offs: [6]u16{}, pad2: u32(0), buf: [64]u8{}
+    }
+    $q_head := 0
+    $q_tail := 1
+    subdirs[0] = BlkfsSubdirRec{id: vol.root_cluster, nlen: u8(0), pad0: u8(0), pad1: u16(0), name: [64]u8{}}
+    $out_len := cur_len
+    unsafe {
+        pp := ($&pfx_buf[0]) as *raw u8
+        sp := ($&sec[0]) as *raw u8
+        np := ($&nm[0]) as *raw u8
+        jp := ($&jbuf[0]) as *raw u8
+        lp := ($&lfn) as *raw Fat32LfnAcc
+
+        while q_head < q_tail {
+            $par_buf := [64]u8{}
+            par_l := int(subdirs[q_head].nlen)
+            for cpi in 0:par_l { par_buf[cpi] = subdirs[q_head].name[cpi] }
+            par_p := ($&par_buf[0]) as *raw u8
+            $scur := subdirs[q_head].id
+            q_head += 1
+            $ssteps := 0
+            $done_dir := false
+            fat32_lfn_reset(lp)
+            while scur >= u32(2) && scur < BLKFS_FAT32_EOC && ssteps < 16 && !done_dir {
+                base_lba := fat32_cluster_to_lba(vol, scur)
+                $s := 0
+                while s < spc && !done_dir {
+                    slba := base_lba + u64(s)
+                    if !bfs_read_sec(int(vol.ops_slot), slba, sp) {
+                        done_dir = true
+                        <-
+                    }
+                    $idx := 0
+                    while idx < 16 {
+                        off := idx * 32
+                        first_ch := bfs_u8(sp, off)
+                        if first_ch == u8(0) {
+                            done_dir = true
+                            <-
+                        }
+                        attr := bfs_u8(sp, off + 11)
+                        if first_ch == u8(0xE5) {
+                            fat32_lfn_reset(lp)
+                        } else if attr == u8(0x0F) {
+                            fat32_lfn_feed(lp, sp, off, slba)
+                        } else if (attr & u8(0x08)) == u8(0) {
+                            de := ((sp as usize) + usize(off)) as *raw u8
+                            nlen := fat32_entry_extract_name(&lfn, de, np)
+                            if !blkfs_is_dot_or_dotdot(np, nlen) {
+                                hi := u32(bfs_u16_le(sp, off + 20))
+                                lo := u32(bfs_u16_le(sp, off + 26))
+                                eclus := (hi << u32(16)) | lo
+                                esize := bfs_u32_le(sp, off + 28)
+                                if (attr & u8(0x10)) != u8(0) {
+                                    jlen := blkfs_join_rel_dir(par_p, par_l, np, nlen, jp)
+                                    if jlen > 0 {
+                                        out_len = blkfs_emit_tsv_dir_entry(dst, max_len, out_len, pp, mount_pfx.len, jp, jlen)
+                                        if q_tail < 16 && eclus >= u32(2) {
+                                            $sname := [64]u8{}
+                                            for ki in 0:jlen { sname[ki] = jbuf[ki] }
+                                            subdirs[q_tail] = BlkfsSubdirRec{
+                                                id: eclus,
+                                                nlen: u8(jlen),
+                                                pad0: u8(0),
+                                                pad1: u16(0),
+                                                name: sname
+                                            }
+                                            q_tail += 1
+                                        }
+                                    }
+                                } else {
+                                    out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, par_p, par_l, np, nlen, u64(esize))
+                                }
+                            }
+                            fat32_lfn_reset(lp)
+                        } else {
+                            fat32_lfn_reset(lp)
+                        }
+                        idx += 1
+                    }
+                    s += 1
+                }
+                scur = fat32_next_cluster(vol, scur)
+                ssteps += 1
+            }
+        }
+    }
+    << out_len
+}
+
+// ===== Generic Hierarchical ext2 Filesystem Engine (1K/2K/4K Blocks, Multi-Group, Direct + Indirect) =====
+
+pub fn ext2_mount_slot(slot int, ops BlkDevOps, part_start_lba u64, out_vol *raw Ext2Volume) bool {
+    if (out_vol as usize) == usize(0) {
+        << false
+    }
+    if slot == BLKFS_SLOT_FAT32 || slot == BLKFS_SLOT_EXT2 {
+        _ := blkfs_bcache_ensure_init()
+    }
+    blkfs_register_dev(slot, ops)
+    if bfs_slot_sector_bytes(slot) != u32(512) || part_start_lba + u64(8) > bfs_slot_total_sectors(slot) {
+        << false
+    }
+    $sb := [1024]u8{}
+    unsafe {
+        (*out_vol).mounted = u8(0)
+        sbp := ($&sb[0]) as *raw u8
+        if !bfs_read_secs(slot, part_start_lba + u64(2), 2, sbp) {
+            << false
+        }
+        tot_inos := bfs_u32_le(sbp, 0)
+        tot_blks := bfs_u32_le(sbp, 4)
+        $free_blks := bfs_u32_le(sbp, 12)
+        $free_inos := bfs_u32_le(sbp, 16)
+        first_data_blk := bfs_u32_le(sbp, 20)
+        log_blk_sz := bfs_u32_le(sbp, 24)
+        blks_per_grp := bfs_u32_le(sbp, 32)
+        inos_per_grp := bfs_u32_le(sbp, 40)
+        magic := bfs_u16_le(sbp, 56)
+        rev_level := bfs_u32_le(sbp, 76)
+        $first_ino := u32(11)
+        $ino_sz := u16(128)
+        if rev_level >= u32(1) {
+            first_ino = bfs_u32_le(sbp, 84)
+            ino_sz = bfs_u16_le(sbp, 88)
+        }
+        if first_ino < u32(3) {
+            first_ino = u32(11)
+            if first_ino > tot_inos { first_ino = u32(3) }
+        }
+        if magic != BLKFS_EXT2_MAGIC || log_blk_sz > u32(2) ||
+           inos_per_grp == u32(0) || blks_per_grp == u32(0) || tot_inos < u32(2) || tot_blks < u32(4) ||
+           tot_blks <= first_data_blk ||
+           ino_sz < u16(128) || ino_sz > u16(1024) || (int(ino_sz) & 127) != 0 {
+            << false
+        }
+        tracked_blks := tot_blks - first_data_blk
+        $rem_b := u32(0)
+        $b_grps := bfs_divmod_u32(tracked_blks, blks_per_grp, ($&rem_b) as *raw u32)
+        if rem_b != u32(0) { b_grps += u32(1) }
+        $rem_i := u32(0)
+        $i_grps := bfs_divmod_u32(tot_inos, inos_per_grp, ($&rem_i) as *raw u32)
+        if rem_i != u32(0) { i_grps += u32(1) }
+        if b_grps == u32(0) || b_grps != i_grps {
+            << false
+        }
+        if free_blks > tot_blks { free_blks = tot_blks }
+        if free_inos > tot_inos { free_inos = tot_inos }
+        blk_sz := u32(1024) << log_blk_sz
+        secs_per_blk := blk_sz >> u32(9)
+        $bgd_blk := u32(1)
+        if blk_sz == u32(1024) {
+            bgd_blk = first_data_blk + u32(1)
+        }
+
+        $bgd_sec := [512]u8{}
+        bgp := ($&bgd_sec[0]) as *raw u8
+        bgd_lba := part_start_lba + u64(bgd_blk) * u64(secs_per_blk)
+        if !bfs_read_sec(slot, bgd_lba, bgp) {
+            << false
+        }
+        bg0_itable := bfs_u32_le(bgp, 8)
+        if bg0_itable == u32(0) {
+            << false
+        }
+
+        $vname := [16]u8{}
+        $vi := 0
+        while vi < 16 {
+            vname[vi] = bfs_u8(sbp, 120 + vi)
+            vi += 1
+        }
+
+        *out_vol = Ext2Volume{
+            mounted: u8(1),
+            ops_slot: u8(slot & 3),
+            inode_size: ino_sz,
+            block_size: blk_sz,
+            secs_per_block: secs_per_blk,
+            inodes_per_group: inos_per_grp,
+            blocks_per_group: blks_per_grp,
+            total_inodes: tot_inos,
+            total_blocks: tot_blks,
+            free_blocks: free_blks,
+            free_inodes: free_inos,
+            first_data_block: first_data_blk,
+            bgd_start_block: bgd_blk,
+            bg0_inode_table: bg0_itable,
+            first_ino: first_ino,
+            group_count: b_grps,
+            alloc_blk_hint: u32(0),
+            part_start_lba: part_start_lba,
+            vol_name: vname
+        }
+        << true
+    }
+}
+
+pub fn ext2_volume_name_eq(vol &Ext2Volume, expected &string) bool {
+    if vol.mounted == u8(0) || expected.len > 16 {
+        << false
+    }
+    $i := 0
+    while i < expected.len {
+        if int(vol.vol_name[i]) != (expected[i] & 255) {
+            << false
+        }
+        i += 1
+    }
+    if expected.len < 16 {
+        el := expected.len
+        if vol.vol_name[el] != u8(0) {
+            << false
+        }
+    }
+    << true
+}
+
+fn ext2_block_shift(bsz u32) int {
+    if bsz == u32(1024) { << 10 }
+    if bsz == u32(2048) { << 11 }
+    if bsz == u32(4096) { << 12 }
+    << -1
+}
+
+fn ext2_read_block(vol &Ext2Volume, blk_num u32, dst_4k *raw u8) bool {
+    if vol.mounted == u8(0) || blk_num == u32(0) || blk_num >= vol.total_blocks {
+        << false
+    }
+    spb := int(vol.secs_per_block)
+    if spb <= 0 || spb > 8 {
+        << false
+    }
+    lba := vol.part_start_lba + u64(blk_num) * u64(spb)
+    << bfs_read_secs(int(vol.ops_slot), lba, spb, dst_4k)
+}
+
+fn ext2_group_inode_table(vol &Ext2Volume, group u32) u32 {
+    if group >= vol.group_count {
+        << u32(0)
+    }
+    if group == u32(0) {
+        << vol.bg0_inode_table
+    }
+    bgd_byte_off := u64(group) * u64(32)
+    sec_off := bgd_byte_off >> u64(9)
+    in_sec := int(bgd_byte_off & u64(511))
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        base_lba := vol.part_start_lba + u64(vol.bgd_start_block) * u64(vol.secs_per_block)
+        if !bfs_read_sec(int(vol.ops_slot), base_lba + sec_off, sp) {
+            << u32(0)
+        }
+        << bfs_u32_le(sp, in_sec + 8)
+    }
+}
+
+fn ext2_read_inode_raw(vol &Ext2Volume, ino u32, out_128 *raw u8) bool {
+    if vol.mounted == u8(0) || ino == u32(0) || ino > vol.total_inodes {
+        << false
+    }
+    ipg := vol.inodes_per_group
+    if ipg == u32(0) {
+        << false
+    }
+    $local_idx := u32(0)
+    $grp := u32(0)
+    unsafe {
+        grp = bfs_divmod_u32(ino - u32(1), ipg, ($&local_idx) as *raw u32)
+    }
+    if grp >= vol.group_count {
+        << false
+    }
+    itable_blk := ext2_group_inode_table(vol, grp)
+    if itable_blk == u32(0) {
+        << false
+    }
+    byte_off := u64(local_idx) * u64(vol.inode_size)
+    sec_off := byte_off >> u64(9)
+    in_sec := int(byte_off & u64(511))
+    if in_sec + 128 > 512 {
+        << false
+    }
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        base_lba := vol.part_start_lba + u64(itable_blk) * u64(vol.secs_per_block)
+        if !bfs_read_sec(int(vol.ops_slot), base_lba + sec_off, sp) {
+            << false
+        }
+        mem.memcpy(out_128, ((sp as usize) + usize(in_sec)) as *raw u8, 128)
+    }
+    << true
+}
+
+fn ext2_read_ptr_in_block(vol &Ext2Volume, blk_num u32, idx u32) u32 {
+    if blk_num == u32(0) {
+        << u32(0)
+    }
+    byte_off := u64(idx) << u64(2)
+    sec_off := byte_off >> u64(9)
+    if sec_off >= u64(vol.secs_per_block) {
+        << u32(0)
+    }
+    in_sec := int(byte_off & u64(511))
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        base_lba := vol.part_start_lba + u64(blk_num) * u64(vol.secs_per_block)
+        if !bfs_read_sec(int(vol.ops_slot), base_lba + sec_off, sp) {
+            << u32(0)
+        }
+        << bfs_u32_le(sp, in_sec)
+    }
+}
+
+fn ext2_map_file_block(vol &Ext2Volume, ino_128 *raw u8, logical_blk u32) u32 {
+    if logical_blk < u32(12) {
+        << bfs_u32_le(ino_128, 40 + int(logical_blk) * 4)
+    }
+    bsh := ext2_block_shift(vol.block_size)
+    if bsh < 10 {
+        << u32(0)
+    }
+    psh := u32(bsh - 2)
+    p_cnt := u64(1) << u64(psh)
+    pmask := u32(p_cnt - u64(1))
+    lblk64 := u64(logical_blk)
+    base2 := u64(12) + p_cnt
+    if lblk64 < base2 {
+        ind1 := bfs_u32_le(ino_128, 40 + 12 * 4)
+        << ext2_read_ptr_in_block(vol, ind1, u32(lblk64 - u64(12)))
+    }
+    p2 := p_cnt * p_cnt
+    base3 := base2 + p2
+    if lblk64 < base3 {
+        ind2 := bfs_u32_le(ino_128, 40 + 13 * 4)
+        if ind2 == u32(0) { << u32(0) }
+        rel2 := u32(lblk64 - base2)
+        l1 := ext2_read_ptr_in_block(vol, ind2, rel2 >> psh)
+        << ext2_read_ptr_in_block(vol, l1, rel2 & pmask)
+    }
+    p3 := p2 * p_cnt
+    if lblk64 < base3 + p3 {
+        ind3 := bfs_u32_le(ino_128, 40 + 14 * 4)
+        if ind3 == u32(0) { << u32(0) }
+        rel3 := lblk64 - base3
+        l1 := ext2_read_ptr_in_block(vol, ind3, u32(rel3 >> u64(psh * u32(2))))
+        if l1 == u32(0) { << u32(0) }
+        l2 := ext2_read_ptr_in_block(vol, l1, u32((rel3 >> u64(psh)) & u64(pmask)))
+        << ext2_read_ptr_in_block(vol, l2, u32(rel3 & u64(pmask)))
+    }
+    << u32(0)
+}
+
+fn ext2_find_in_dir(vol &Ext2Volume, dir_ino_128 *raw u8, comp *raw u8, comp_len int, out_ino *raw u32) bool {
+    if comp_len <= 0 || comp_len > 255 {
+        << false
+    }
+    dir_size := bfs_u32_le(dir_ino_128, 4)
+    bsh := ext2_block_shift(vol.block_size)
+    if bsh < 0 {
+        << false
+    }
+    bsz := int(vol.block_size)
+    num_blks := (int(dir_size) + bsz - 1) >> bsh
+    $blk_buf := [4096]u8{}
+    unsafe {
+        bp := ($&blk_buf[0]) as *raw u8
+        $b := 0
+        while b < num_blks && b < 32 {
+            pblk := ext2_map_file_block(vol, dir_ino_128, u32(b))
+            if pblk != u32(0) && ext2_read_block(vol, pblk, bp) {
+                $off := 0
+                while off + 8 <= bsz {
+                    de_ino := bfs_u32_le(bp, off)
+                    de_rec := int(bfs_u16_le(bp, off + 4))
+                    de_nlen := int(bfs_u8(bp, off + 6))
+                    if de_rec < 8 || off + de_rec > bsz {
+                        <-
+                    }
+                    if de_ino != u32(0) && de_nlen == comp_len && off + 8 + de_nlen <= bsz {
+                        if mem.memcmp(((bp as usize) + usize(off + 8)) as *raw u8, comp, comp_len) == 0 {
+                            *out_ino = de_ino
+                            << true
+                        }
+                    }
+                    off += de_rec
+                }
+            }
+            b += 1
+        }
+    }
+    << false
+}
+
+pub fn ext2_resolve_rel(vol &Ext2Volume, rel *raw u8, rel_len int, out_ino_num *raw u32, out_ino_128 *raw u8) bool {
+    if vol.mounted == u8(0) || (out_ino_128 as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        $cur_ino := BLKFS_EXT2_ROOT_INO
+        if !ext2_read_inode_raw(vol, cur_ino, out_ino_128) {
+            << false
+        }
+        $pos := 0
+        while pos < rel_len {
+            while pos < rel_len && *(((rel as usize) + usize(pos)) as *raw u8) == u8(47) {
+                pos += 1
+            }
+            if pos >= rel_len { <- }
+            cur_mode := u32(bfs_u16_le(out_ino_128, 0))
+            if (cur_mode & BLKFS_S_IFMT) != BLKFS_S_IFDIR {
+                << false
+            }
+            start := pos
+            while pos < rel_len && *(((rel as usize) + usize(pos)) as *raw u8) != u8(47) {
+                pos += 1
+            }
+            clen := pos - start
+            cptr := ((rel as usize) + usize(start)) as *raw u8
+            if clen == 1 && *cptr == u8(46) {
+                ->
+            }
+            $next_ino := u32(0)
+            if !ext2_find_in_dir(vol, out_ino_128, cptr, clen, ($&next_ino) as *raw u32) {
+                << false
+            }
+            if !ext2_read_inode_raw(vol, next_ino, out_ino_128) {
+                << false
+            }
+            cur_ino = next_ino
+        }
+        if (out_ino_num as usize) != usize(0) {
+            *out_ino_num = cur_ino
+        }
+        << true
+    }
+}
+
+pub fn ext2_stat_path(vol &Ext2Volume, rel *raw u8, rel_len int,
+                      out_size *raw u64, out_mode *raw u32, out_ino *raw u64) bool {
+    $ino_num := u32(0)
+    $ino_raw := [128]u8{}
+    unsafe {
+        ip := ($&ino_raw[0]) as *raw u8
+        if !ext2_resolve_rel(vol, rel, rel_len, ($&ino_num) as *raw u32, ip) {
+            << false
+        }
+        mode := u32(bfs_u16_le(ip, 0))
+        sz_lo := u64(bfs_u32_le(ip, 4))
+        if (out_size as usize) != usize(0) { *out_size = sz_lo }
+        if (out_mode as usize) != usize(0) { *out_mode = mode }
+        if (out_ino as usize) != usize(0) { *out_ino = u64(ino_num) }
+    }
+    << true
+}
+
+pub fn ext2_read_at(vol &Ext2Volume, rel *raw u8, rel_len int, file_off u64, dst *raw u8, max_len int) int {
+    if max_len < 0 || (max_len > 0 && (dst as usize) == usize(0)) {
+        << -1
+    }
+    $ino_num := u32(0)
+    $ino_raw := [128]u8{}
+    unsafe {
+        ip := ($&ino_raw[0]) as *raw u8
+        if !ext2_resolve_rel(vol, rel, rel_len, ($&ino_num) as *raw u32, ip) {
+            << -1
+        }
+        mode := u32(bfs_u16_le(ip, 0))
+        if (mode & BLKFS_S_IFMT) != BLKFS_S_IFREG {
+            << -1
+        }
+        fsize := u64(bfs_u32_le(ip, 4))
+        if max_len == 0 || file_off >= fsize {
+            << 0
+        }
+        $to_read := int(fsize - file_off)
+        if to_read > max_len {
+            to_read = max_len
+        }
+        bsh := ext2_block_shift(vol.block_size)
+        if bsh < 0 {
+            << -1
+        }
+        bsz := int(vol.block_size)
+        bsh_u64 := u64(bsh)
+        blk_mask := u64(bsz - 1)
+        $blk_buf := [4096]u8{}
+        bp := ($&blk_buf[0]) as *raw u8
+        $cur_off := file_off
+        $copied := 0
+        while copied < to_read {
+            lblk := u32(cur_off >> bsh_u64)
+            in_blk := int(cur_off & blk_mask)
+            $take := bsz - in_blk
+            rem := to_read - copied
+            if take > rem { take = rem }
+            pblk := ext2_map_file_block(vol, ip, lblk)
+            if pblk == u32(0) {
+                mem.memset(((dst as usize) + usize(copied)) as *raw u8, u8(0), take)
+            } else {
+                if !ext2_read_block(vol, pblk, bp) {
+                    << -1
+                }
+                mem.memcpy(((dst as usize) + usize(copied)) as *raw u8, ((bp as usize) + usize(in_blk)) as *raw u8, take)
+            }
+            copied += take
+            cur_off += u64(take)
+        }
+        << copied
+    }
+}
+
+pub fn ext2_listdir_buf(vol &Ext2Volume, rel *raw u8, rel_len int, dst *raw u8, max_len int) int {
+    if (dst as usize) == usize(0) || max_len <= 0 {
+        << -1
+    }
+    $ino_num := u32(0)
+    $ino_raw := [128]u8{}
+    unsafe {
+        ip := ($&ino_raw[0]) as *raw u8
+        if !ext2_resolve_rel(vol, rel, rel_len, ($&ino_num) as *raw u32, ip) {
+            << -1
+        }
+        mode := u32(bfs_u16_le(ip, 0))
+        if (mode & BLKFS_S_IFMT) != BLKFS_S_IFDIR {
+            << -1
+        }
+        dir_size := bfs_u32_le(ip, 4)
+        bsh := ext2_block_shift(vol.block_size)
+        if bsh < 0 {
+            << -1
+        }
+        bsz := int(vol.block_size)
+        num_blks := (int(dir_size) + bsz - 1) >> bsh
+        $blk_buf := [4096]u8{}
+        bp := ($&blk_buf[0]) as *raw u8
+        $out_len := 0
+        $b := 0
+        while b < num_blks && b < 32 {
+            pblk := ext2_map_file_block(vol, ip, u32(b))
+            if pblk != u32(0) && ext2_read_block(vol, pblk, bp) {
+                $off := 0
+                while off + 8 <= bsz {
+                    de_ino := bfs_u32_le(bp, off)
+                    de_rec := int(bfs_u16_le(bp, off + 4))
+                    de_nlen := int(bfs_u8(bp, off + 6))
+                    if de_rec < 8 || off + de_rec > bsz {
+                        <-
+                    }
+                    if de_ino != u32(0) && de_nlen > 0 && off + 8 + de_nlen <= bsz {
+                        out_len = blkfs_emit_line(dst, max_len, out_len, ((bp as usize) + usize(off + 8)) as *raw u8, de_nlen)
+                    }
+                    off += de_rec
+                }
+            }
+            b += 1
+        }
+        << out_len
+    }
+}
+
+pub fn ext2_total_sectors(vol &Ext2Volume) u64 {
+    if vol.mounted == u8(0) {
+        << u64(0)
+    }
+    fs_secs := u64(vol.total_blocks) * u64(vol.secs_per_block)
+    if fs_secs > u64(0) {
+        << fs_secs
+    }
+    << bfs_slot_total_sectors(int(vol.ops_slot))
+}
+
+pub fn ext2_free_sectors(vol &Ext2Volume) u64 {
+    if vol.mounted == u8(0) {
+        << u64(0)
+    }
+    << u64(vol.free_blocks) * u64(vol.secs_per_block)
+}
+
+pub fn ext2_total_inodes(vol &Ext2Volume) u32 {
+    if vol.mounted == u8(0) {
+        << u32(0)
+    }
+    << vol.total_inodes
+}
+
+pub fn ext2_free_inodes(vol &Ext2Volume) u32 {
+    if vol.mounted == u8(0) {
+        << u32(0)
+    }
+    << vol.free_inodes
+}
+
+pub fn ext2_group_count(vol &Ext2Volume) u32 {
+    if vol.mounted == u8(0) {
+        << u32(0)
+    }
+    << vol.group_count
+}
+
+pub fn ext2_enum_files_tsv(vol &Ext2Volume, mount_pfx &string, dst *raw u8, max_len int, cur_len int) int {
+    if vol.mounted == u8(0) || (dst as usize) == usize(0) || mount_pfx.len <= 0 || mount_pfx.len >= 32 {
+        << cur_len
+    }
+    bsh := ext2_block_shift(vol.block_size)
+    if bsh < 0 {
+        << cur_len
+    }
+    bsz := int(vol.block_size)
+    $pfx_buf := [32]u8{}
+    for pi in 0:mount_pfx.len {
+        pfx_buf[pi] = u8(mount_pfx[pi] & 255)
+    }
+    $dir_ino := [128]u8{}
+    $ent_ino := [128]u8{}
+    $blk_buf := [4096]u8{}
+    $jbuf := [64]u8{}
+    $subdirs := [16]BlkfsSubdirRec{}
+    $q_head := 0
+    $q_tail := 1
+    subdirs[0] = BlkfsSubdirRec{id: BLKFS_EXT2_ROOT_INO, nlen: u8(0), pad0: u8(0), pad1: u16(0), name: [64]u8{}}
+    $out_len := cur_len
+    unsafe {
+        pp := ($&pfx_buf[0]) as *raw u8
+        dp := ($&dir_ino[0]) as *raw u8
+        ep := ($&ent_ino[0]) as *raw u8
+        bp := ($&blk_buf[0]) as *raw u8
+        jp := ($&jbuf[0]) as *raw u8
+
+        while q_head < q_tail {
+            cur_ino := subdirs[q_head].id
+            $par_buf := [64]u8{}
+            par_l := int(subdirs[q_head].nlen)
+            for cpi in 0:par_l { par_buf[cpi] = subdirs[q_head].name[cpi] }
+            par_p := ($&par_buf[0]) as *raw u8
+            q_head += 1
+            if ext2_read_inode_raw(vol, cur_ino, dp) {
+                smode := u32(bfs_u16_le(dp, 0))
+                if (smode & BLKFS_S_IFMT) == BLKFS_S_IFDIR {
+                    ssize := int(bfs_u32_le(dp, 4))
+                    sblks := (ssize + bsz - 1) >> bsh
+                    $sb := 0
+                    while sb < sblks && sb < 16 {
+                        pblk := ext2_map_file_block(vol, dp, u32(sb))
+                        if pblk != u32(0) && ext2_read_block(vol, pblk, bp) {
+                            $off := 0
+                            while off + 8 <= bsz {
+                                de_ino := bfs_u32_le(bp, off)
+                                de_rec := int(bfs_u16_le(bp, off + 4))
+                                de_nlen := int(bfs_u8(bp, off + 6))
+                                if de_rec < 8 || off + de_rec > bsz {
+                                    <-
+                                }
+                                if de_ino != u32(0) && de_nlen > 0 && off + 8 + de_nlen <= bsz {
+                                    np := ((bp as usize) + usize(off + 8)) as *raw u8
+                                    if !blkfs_is_dot_or_dotdot(np, de_nlen) && ext2_read_inode_raw(vol, de_ino, ep) {
+                                        emode := u32(bfs_u16_le(ep, 0))
+                                        esize := u64(bfs_u32_le(ep, 4))
+                                        if (emode & BLKFS_S_IFMT) == BLKFS_S_IFDIR {
+                                            $is_lnf := false
+                                            if par_l == 0 {
+                                                lnf := "lost+found"
+                                                if de_nlen == lnf.len {
+                                                    is_lnf = true
+                                                    for li in 0:lnf.len {
+                                                        if int(*(((np as usize) + usize(li)) as *raw u8)) != (lnf[li] & 255) {
+                                                            is_lnf = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !is_lnf {
+                                                jlen := blkfs_join_rel_dir(par_p, par_l, np, de_nlen, jp)
+                                                if jlen > 0 {
+                                                    out_len = blkfs_emit_tsv_dir_entry(dst, max_len, out_len, pp, mount_pfx.len, jp, jlen)
+                                                    if q_tail < 16 {
+                                                        $sname := [64]u8{}
+                                                        for ki in 0:jlen { sname[ki] = jbuf[ki] }
+                                                        subdirs[q_tail] = BlkfsSubdirRec{
+                                                            id: de_ino,
+                                                            nlen: u8(jlen),
+                                                            pad0: u8(0),
+                                                            pad1: u16(0),
+                                                            name: sname
+                                                        }
+                                                        q_tail += 1
+                                                    }
+                                                }
+                                            }
+                                        } else if (emode & BLKFS_S_IFMT) == BLKFS_S_IFREG {
+                                            out_len = blkfs_emit_tsv_entry(dst, max_len, out_len, pp, mount_pfx.len, par_p, par_l, np, de_nlen, esize)
+                                        }
+                                    }
+                                }
+                                off += de_rec
+                            }
+                        }
+                        sb += 1
+                    }
+                }
+            }
+        }
+    }
+    << out_len
+}
+
+fn ext2_write_block(vol &Ext2Volume, blk_num u32, src_4k *raw u8) bool {
+    if vol.mounted == u8(0) || blk_num == u32(0) || blk_num >= vol.total_blocks {
+        << false
+    }
+    spb := int(vol.secs_per_block)
+    if spb <= 0 || spb > 8 {
+        << false
+    }
+    lba := vol.part_start_lba + u64(blk_num) * u64(spb)
+    << bfs_write_secs(int(vol.ops_slot), lba, spb, src_4k)
+}
+
+fn ext2_zero_block(vol &Ext2Volume, blk_num u32) bool {
+    if vol.mounted == u8(0) || blk_num == u32(0) || blk_num >= vol.total_blocks {
+        << false
+    }
+    spb := int(vol.secs_per_block)
+    if spb <= 0 || spb > 8 {
+        << false
+    }
+    lba := vol.part_start_lba + u64(blk_num) * u64(spb)
+    slot := int(vol.ops_slot)
+    $zsec := [512]u8{}
+    unsafe {
+        zp := ($&zsec[0]) as *raw u8
+        $s := 0
+        while s < spb {
+            if !bfs_write_sec(slot, lba + u64(s), zp) {
+                << false
+            }
+            s += 1
+        }
+    }
+    << true
+}
+
+fn ext2_inode_group(vol &Ext2Volume, ino u32) u32 {
+    if ino == u32(0) || vol.inodes_per_group == u32(0) || vol.group_count == u32(0) {
+        << u32(0)
+    }
+    $rem := u32(0)
+    $g := u32(0)
+    unsafe {
+        g = bfs_divmod_u32(ino - u32(1), vol.inodes_per_group, ($&rem) as *raw u32)
+    }
+    if g >= vol.group_count {
+        << u32(0)
+    }
+    << g
+}
+
+fn ext2_write_inode_raw(vol &Ext2Volume, ino u32, in_128 *raw u8) bool {
+    if vol.mounted == u8(0) || ino == u32(0) || ino > vol.total_inodes {
+        << false
+    }
+    ipg := vol.inodes_per_group
+    if ipg == u32(0) { << false }
+    $rem_idx := u32(0)
+    $grp := u32(0)
+    unsafe {
+        grp = bfs_divmod_u32(ino - u32(1), ipg, ($&rem_idx) as *raw u32)
+    }
+    if grp >= vol.group_count { << false }
+    itable_blk := ext2_group_inode_table(vol, grp)
+    if itable_blk == u32(0) { << false }
+    byte_off := u64(rem_idx) * u64(vol.inode_size)
+    sec_off := byte_off >> u64(9)
+    in_sec := int(byte_off & u64(511))
+    if in_sec + 128 > 512 { << false }
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        lba := vol.part_start_lba + u64(itable_blk) * u64(vol.secs_per_block) + sec_off
+        slot := int(vol.ops_slot)
+        if !bfs_read_sec(slot, lba, sp) {
+            << false
+        }
+        mem.memcpy(((sp as usize) + usize(in_sec)) as *raw u8, in_128, 128)
+        << bfs_write_sec(slot, lba, sp)
+    }
+}
+
+fn ext2_group_desc_rw(vol &Ext2Volume, grp u32, buf_32 *raw u8, is_write bool) bool {
+    if grp >= vol.group_count {
+        << false
+    }
+    bgd_byte_off := u64(grp) * u64(32)
+    sec_off := bgd_byte_off >> u64(9)
+    in_sec := int(bgd_byte_off & u64(511))
+    $sec := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        lba := vol.part_start_lba + u64(vol.bgd_start_block) * u64(vol.secs_per_block) + sec_off
+        slot := int(vol.ops_slot)
+        if !bfs_read_sec(slot, lba, sp) {
+            << false
+        }
+        if is_write {
+            mem.memcpy(((sp as usize) + usize(in_sec)) as *raw u8, buf_32, 32)
+            << bfs_write_sec(slot, lba, sp)
+        }
+        mem.memcpy(buf_32, ((sp as usize) + usize(in_sec)) as *raw u8, 32)
+        << true
+    }
+}
+
+fn ext2_adjust_counts(vol *raw Ext2Volume, grp u32, blk_delta int, ino_delta int, dir_delta int) bool {
+    $bgd := [32]u8{}
+    $sec := [512]u8{}
+    unsafe {
+        vsnap := *vol
+        bgp := ($&bgd[0]) as *raw u8
+        if !ext2_group_desc_rw(&vsnap, grp, bgp, false) {
+            << false
+        }
+        $g_fb := int(bfs_u16_le(bgp, 12)) + blk_delta
+        $g_fi := int(bfs_u16_le(bgp, 14)) + ino_delta
+        $g_ud := int(bfs_u16_le(bgp, 16)) + dir_delta
+        if g_fb < 0 { g_fb = 0 }
+        if g_fb > 65535 { g_fb = 65535 }
+        if g_fi < 0 { g_fi = 0 }
+        if g_fi > 65535 { g_fi = 65535 }
+        if g_ud < 0 { g_ud = 0 }
+        if g_ud > 65535 { g_ud = 65535 }
+        bfs_put_u16_le(bgp, 12, u32_to_u16(u32(g_fb)))
+        bfs_put_u16_le(bgp, 14, u32_to_u16(u32(g_fi)))
+        bfs_put_u16_le(bgp, 16, u32_to_u16(u32(g_ud)))
+        if !ext2_group_desc_rw(&vsnap, grp, bgp, true) {
+            << false
+        }
+
+        $s_fb := int((*vol).free_blocks) + blk_delta
+        $s_fi := int((*vol).free_inodes) + ino_delta
+        if s_fb < 0 { s_fb = 0 }
+        if s_fb > int((*vol).total_blocks) { s_fb = int((*vol).total_blocks) }
+        if s_fi < 0 { s_fi = 0 }
+        if s_fi > int((*vol).total_inodes) { s_fi = int((*vol).total_inodes) }
+        (*vol).free_blocks = u32(s_fb)
+        (*vol).free_inodes = u32(s_fi)
+
+        sp := ($&sec[0]) as *raw u8
+        sb_lba := (*vol).part_start_lba + u64(2)
+        slot := int((*vol).ops_slot)
+        if !bfs_read_sec(slot, sb_lba, sp) {
+            << false
+        }
+        bfs_put_u32_le(sp, 12, (*vol).free_blocks)
+        bfs_put_u32_le(sp, 16, (*vol).free_inodes)
+        << bfs_write_sec(slot, sb_lba, sp)
+    }
+}
+
+fn ext2_alloc_block_near(vol *raw Ext2Volume, pref_grp u32) u32 {
+    unsafe {
+        if (*vol).mounted == u8(0) || (*vol).free_blocks == u32(0) ||
+           (*vol).total_blocks <= (*vol).first_data_block || (*vol).group_count == u32(0) {
+            << u32(0)
+        }
+        vsnap := *vol
+        bsh := ext2_block_shift(vsnap.block_size)
+        if bsh < 0 { << u32(0) }
+        bpg := vsnap.blocks_per_group
+        gcnt := vsnap.group_count
+        spb := int(vsnap.secs_per_block)
+        slot := int(vsnap.ops_slot)
+        itable_bytes := u64(vsnap.inodes_per_group) * u64(vsnap.inode_size)
+        itable_blks := u32((itable_bytes + u64(vsnap.block_size - u32(1))) >> u64(bsh))
+        $start_g := pref_grp
+        if start_g >= gcnt { start_g = vsnap.alloc_blk_hint }
+        if start_g >= gcnt { start_g = u32(0) }
+        $bgd := [32]u8{}
+        $sec := [512]u8{}
+        bgp := ($&bgd[0]) as *raw u8
+        sp := ($&sec[0]) as *raw u8
+        $step := u32(0)
+        while step < gcnt {
+            $grp := start_g + step
+            if grp >= gcnt { grp -= gcnt }
+            grp_base := vsnap.first_data_block + grp * bpg
+            if grp_base < vsnap.total_blocks {
+                $grp_bits := bpg
+                rem_blks := vsnap.total_blocks - grp_base
+                if grp_bits > rem_blks { grp_bits = rem_blks }
+                if ext2_group_desc_rw(&vsnap, grp, bgp, false) && bfs_u16_le(bgp, 12) > u16(0) {
+                    bmp_blk := bfs_u32_le(bgp, 0)
+                    ibmp_blk := bfs_u32_le(bgp, 4)
+                    itbl_blk := bfs_u32_le(bgp, 8)
+                    if bmp_blk > u32(0) && bmp_blk < vsnap.total_blocks {
+                        bmp_base := vsnap.part_start_lba + u64(bmp_blk) * u64(spb)
+                        $s := 0
+                        while s < spb {
+                            sec_first_bit := u32(s * 4096)
+                            if sec_first_bit >= grp_bits { <- }
+                            if !bfs_read_sec(slot, bmp_base + u64(s), sp) { << u32(0) }
+                            $max_in_sec := grp_bits - sec_first_bit
+                            if max_in_sec > u32(4096) { max_in_sec = u32(4096) }
+                            $bit := u32(0)
+                            while bit < max_in_sec {
+                                byte_i := int(bit >> u32(3))
+                                mask := u8(1) << u8(bit & u32(7))
+                                if (sec[byte_i] & mask) == u8(0) {
+                                    phys_blk := grp_base + sec_first_bit + bit
+                                    if phys_blk >= vsnap.total_blocks { <- }
+                                    is_meta := phys_blk == bmp_blk || phys_blk == ibmp_blk ||
+                                               (itbl_blk > u32(0) && phys_blk >= itbl_blk && phys_blk < itbl_blk + itable_blks)
+                                    if !is_meta {
+                                        sec[byte_i] = sec[byte_i] | mask
+                                        if !bfs_write_sec(slot, bmp_base + u64(s), sp) {
+                                            << u32(0)
+                                        }
+                                        if !ext2_zero_block(&vsnap, phys_blk) {
+                                            << u32(0)
+                                        }
+                                        _ := ext2_adjust_counts(vol, grp, -1, 0, 0)
+                                        (*vol).alloc_blk_hint = grp
+                                        << phys_blk
+                                    }
+                                }
+                                bit += u32(1)
+                            }
+                            s += 1
+                        }
+                    }
+                }
+            }
+            step += u32(1)
+        }
+    }
+    << u32(0)
+}
+
+fn ext2_alloc_block(vol *raw Ext2Volume) u32 {
+    unsafe {
+        if (vol as usize) == usize(0) { << u32(0) }
+        << ext2_alloc_block_near(vol, (*vol).alloc_blk_hint)
+    }
+}
+
+fn ext2_free_block(vol *raw Ext2Volume, phys_blk u32) {
+    unsafe {
+        if (*vol).mounted == u8(0) || phys_blk < (*vol).first_data_block || phys_blk >= (*vol).total_blocks {
+            <<
+        }
+        vsnap := *vol
+        idx := phys_blk - vsnap.first_data_block
+        bpg := vsnap.blocks_per_group
+        if bpg == u32(0) { << }
+        $bit_in_grp := u32(0)
+        grp := bfs_divmod_u32(idx, bpg, ($&bit_in_grp) as *raw u32)
+        if grp >= vsnap.group_count { << }
+        $bgd := [32]u8{}
+        $sec := [512]u8{}
+        bgp := ($&bgd[0]) as *raw u8
+        sp := ($&sec[0]) as *raw u8
+        if !ext2_group_desc_rw(&vsnap, grp, bgp, false) { << }
+        bmp_blk := bfs_u32_le(bgp, 0)
+        if bmp_blk == u32(0) || bmp_blk >= vsnap.total_blocks { << }
+        sec_idx := bit_in_grp >> u32(12)
+        in_sec_bit := bit_in_grp & u32(4095)
+        if sec_idx >= vsnap.secs_per_block { << }
+        lba := vsnap.part_start_lba + u64(bmp_blk) * u64(vsnap.secs_per_block) + u64(sec_idx)
+        slot := int(vsnap.ops_slot)
+        if !bfs_read_sec(slot, lba, sp) { << }
+        byte_i := int(in_sec_bit >> u32(3))
+        mask := u8(1) << u8(in_sec_bit & u32(7))
+        if (sec[byte_i] & mask) != u8(0) {
+            sec[byte_i] = sec[byte_i] & (mask ^ u8(0xFF))
+            if bfs_write_sec(slot, lba, sp) {
+                _ := ext2_adjust_counts(vol, grp, 1, 0, 0)
+            }
+        }
+    }
+}
+
+fn ext2_alloc_inode_near(vol *raw Ext2Volume, parent_ino u32, is_dir bool) u32 {
+    unsafe {
+        if (*vol).mounted == u8(0) || (*vol).free_inodes == u32(0) || (*vol).group_count == u32(0) {
+            << u32(0)
+        }
+        vsnap := *vol
+        ipg := vsnap.inodes_per_group
+        gcnt := vsnap.group_count
+        spb := int(vsnap.secs_per_block)
+        slot := int(vsnap.ops_slot)
+        $bgd := [32]u8{}
+        $sec := [512]u8{}
+        $zino := [128]u8{}
+        bgp := ($&bgd[0]) as *raw u8
+        sp := ($&sec[0]) as *raw u8
+        zp := ($&zino[0]) as *raw u8
+
+        pgrp := ext2_inode_group(&vsnap, parent_ino)
+        $start_g := pgrp
+        if is_dir && gcnt > u32(1) {
+            // Orlov-inspired multi-group directory balancing: select group with most free inodes (tie-break free blocks)
+            $best_g := pgrp + u32(1)
+            if best_g >= gcnt { best_g = u32(0) }
+            $best_fi := u16(0)
+            $best_fb := u16(0)
+            $gs := u32(0)
+            while gs < gcnt {
+                $cg := pgrp + u32(1) + gs
+                while cg >= gcnt { cg -= gcnt }
+                if ext2_group_desc_rw(&vsnap, cg, bgp, false) {
+                    fb := bfs_u16_le(bgp, 12)
+                    fi := bfs_u16_le(bgp, 14)
+                    if fi > best_fi || (fi == best_fi && fb > best_fb) {
+                        best_fi = fi
+                        best_fb = fb
+                        best_g = cg
+                    }
+                }
+                gs += u32(1)
+            }
+            start_g = best_g
+        }
+
+        $step := u32(0)
+        while step < gcnt {
+            $grp := start_g + step
+            if grp >= gcnt { grp -= gcnt }
+            grp_ino_base := grp * ipg
+            if grp_ino_base < vsnap.total_inodes {
+                $grp_bits := ipg
+                rem_inos := vsnap.total_inodes - grp_ino_base
+                if grp_bits > rem_inos { grp_bits = rem_inos }
+                if ext2_group_desc_rw(&vsnap, grp, bgp, false) && bfs_u16_le(bgp, 14) > u16(0) {
+                    ibmp_blk := bfs_u32_le(bgp, 4)
+                    if ibmp_blk > u32(0) && ibmp_blk < vsnap.total_blocks {
+                        bmp_base := vsnap.part_start_lba + u64(ibmp_blk) * u64(spb)
+                        $s := 0
+                        while s < spb {
+                            sec_first_bit := u32(s * 4096)
+                            if sec_first_bit >= grp_bits { <- }
+                            if !bfs_read_sec(slot, bmp_base + u64(s), sp) { << u32(0) }
+                            $max_in_sec := grp_bits - sec_first_bit
+                            if max_in_sec > u32(4096) { max_in_sec = u32(4096) }
+                            $bit := u32(0)
+                            while bit < max_in_sec {
+                                cand_ino := grp_ino_base + sec_first_bit + bit + u32(1)
+                                if cand_ino >= vsnap.first_ino && cand_ino <= vsnap.total_inodes {
+                                    byte_i := int(bit >> u32(3))
+                                    mask := u8(1) << u8(bit & u32(7))
+                                    if (sec[byte_i] & mask) == u8(0) {
+                                        sec[byte_i] = sec[byte_i] | mask
+                                        if !bfs_write_sec(slot, bmp_base + u64(s), sp) {
+                                            << u32(0)
+                                        }
+                                        _ := ext2_write_inode_raw(&vsnap, cand_ino, zp)
+                                        $dd := 0
+                                        if is_dir { dd = 1 }
+                                        _ := ext2_adjust_counts(vol, grp, 0, -1, dd)
+                                        << cand_ino
+                                    }
+                                }
+                                bit += u32(1)
+                            }
+                            s += 1
+                        }
+                    }
+                }
+            }
+            step += u32(1)
+        }
+    }
+    << u32(0)
+}
+
+fn ext2_alloc_inode(vol *raw Ext2Volume, is_dir bool) u32 {
+    << ext2_alloc_inode_near(vol, BLKFS_EXT2_ROOT_INO, is_dir)
+}
+
+fn ext2_free_inode(vol *raw Ext2Volume, ino u32, is_dir bool) {
+    unsafe {
+        if (*vol).mounted == u8(0) || ino < (*vol).first_ino || ino > (*vol).total_inodes {
+            <<
+        }
+        vsnap := *vol
+        ipg := vsnap.inodes_per_group
+        if ipg == u32(0) { << }
+        $zino := [128]u8{}
+        _ := ext2_write_inode_raw(&vsnap, ino, ($&zino[0]) as *raw u8)
+        idx0 := ino - u32(1)
+        $bit_in_grp := u32(0)
+        grp := bfs_divmod_u32(idx0, ipg, ($&bit_in_grp) as *raw u32)
+        if grp >= vsnap.group_count { << }
+        $bgd := [32]u8{}
+        $sec := [512]u8{}
+        bgp := ($&bgd[0]) as *raw u8
+        sp := ($&sec[0]) as *raw u8
+        if !ext2_group_desc_rw(&vsnap, grp, bgp, false) { << }
+        ibmp_blk := bfs_u32_le(bgp, 4)
+        if ibmp_blk == u32(0) || ibmp_blk >= vsnap.total_blocks { << }
+        sec_idx := bit_in_grp >> u32(12)
+        in_sec_bit := bit_in_grp & u32(4095)
+        if sec_idx >= vsnap.secs_per_block { << }
+        lba := vsnap.part_start_lba + u64(ibmp_blk) * u64(vsnap.secs_per_block) + u64(sec_idx)
+        slot := int(vsnap.ops_slot)
+        if !bfs_read_sec(slot, lba, sp) { << }
+        byte_i := int(in_sec_bit >> u32(3))
+        mask := u8(1) << u8(in_sec_bit & u32(7))
+        if (sec[byte_i] & mask) != u8(0) {
+            sec[byte_i] = sec[byte_i] & (mask ^ u8(0xFF))
+            if bfs_write_sec(slot, lba, sp) {
+                $dd := 0
+                if is_dir { dd = -1 }
+                _ := ext2_adjust_counts(vol, grp, 0, 1, dd)
+            }
+        }
+    }
+}
+
+fn ext2_ensure_root_ptr(vol *raw Ext2Volume, pref_grp u32, ino_128 *raw u8, ino_off int) u32 {
+    unsafe {
+        $rblk := bfs_u32_le(ino_128, ino_off)
+        if rblk == u32(0) {
+            rblk = ext2_alloc_block_near(vol, pref_grp)
+            if rblk == u32(0) { << u32(0) }
+            bfs_put_u32_le(ino_128, ino_off, rblk)
+            bfs_put_u32_le(ino_128, 28, bfs_u32_le(ino_128, 28) + (*vol).secs_per_block)
+        }
+        << rblk
+    }
+}
+
+fn ext2_ensure_child_ptr(vol *raw Ext2Volume, pref_grp u32, ino_128 *raw u8, parent_blk u32, idx u32) u32 {
+    if parent_blk == u32(0) {
+        << u32(0)
+    }
+    unsafe {
+        spb := (*vol).secs_per_block
+        byte_off := u64(idx) << u64(2)
+        sec_off := byte_off >> u64(9)
+        if sec_off >= u64(spb) {
+            << u32(0)
+        }
+        in_sec := int(byte_off & u64(511))
+        lba := (*vol).part_start_lba + u64(parent_blk) * u64(spb) + sec_off
+        slot := int((*vol).ops_slot)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        if !bfs_read_sec(slot, lba, sp) {
+            << u32(0)
+        }
+        $cblk := bfs_u32_le(sp, in_sec)
+        if cblk == u32(0) {
+            cblk = ext2_alloc_block_near(vol, pref_grp)
+            if cblk == u32(0) { << u32(0) }
+            bfs_put_u32_le(sp, in_sec, cblk)
+            if !bfs_write_sec(slot, lba, sp) {
+                ext2_free_block(vol, cblk)
+                << u32(0)
+            }
+            bfs_put_u32_le(ino_128, 28, bfs_u32_le(ino_128, 28) + spb)
+        }
+        << cblk
+    }
+}
+
+fn ext2_ensure_file_block(vol *raw Ext2Volume, owner_ino u32, ino_128 *raw u8, logical_blk u32) u32 {
+    unsafe {
+        vsnap := *vol
+        pref_grp := ext2_inode_group(&vsnap, owner_ino)
+        if logical_blk < u32(12) {
+            << ext2_ensure_root_ptr(vol, pref_grp, ino_128, 40 + int(logical_blk) * 4)
+        }
+        bsh := ext2_block_shift(vsnap.block_size)
+        if bsh < 10 {
+            << u32(0)
+        }
+        psh := u32(bsh - 2)
+        p_cnt := u64(1) << u64(psh)
+        pmask := u32(p_cnt - u64(1))
+        lblk64 := u64(logical_blk)
+        base2 := u64(12) + p_cnt
+        if lblk64 < base2 {
+            r1 := ext2_ensure_root_ptr(vol, pref_grp, ino_128, 40 + 12 * 4)
+            << ext2_ensure_child_ptr(vol, pref_grp, ino_128, r1, u32(lblk64 - u64(12)))
+        }
+        p2 := p_cnt * p_cnt
+        base3 := base2 + p2
+        if lblk64 < base3 {
+            rel2 := u32(lblk64 - base2)
+            r2 := ext2_ensure_root_ptr(vol, pref_grp, ino_128, 40 + 13 * 4)
+            l1 := ext2_ensure_child_ptr(vol, pref_grp, ino_128, r2, rel2 >> psh)
+            << ext2_ensure_child_ptr(vol, pref_grp, ino_128, l1, rel2 & pmask)
+        }
+        p3 := p2 * p_cnt
+        if lblk64 < base3 + p3 {
+            rel3 := lblk64 - base3
+            r3 := ext2_ensure_root_ptr(vol, pref_grp, ino_128, 40 + 14 * 4)
+            l1 := ext2_ensure_child_ptr(vol, pref_grp, ino_128, r3, u32(rel3 >> u64(psh * u32(2))))
+            l2 := ext2_ensure_child_ptr(vol, pref_grp, ino_128, l1, u32((rel3 >> u64(psh)) & u64(pmask)))
+            << ext2_ensure_child_ptr(vol, pref_grp, ino_128, l2, u32(rel3 & u64(pmask)))
+        }
+        << u32(0)
+    }
+}
+
+fn ext2_free_ind_tree(vol *raw Ext2Volume, blk_num u32, depth int) {
+    if blk_num == u32(0) || depth <= 0 {
+        <<
+    }
+    unsafe {
+        spb := int((*vol).secs_per_block)
+        slot := int((*vol).ops_slot)
+        base_lba := (*vol).part_start_lba + u64(blk_num) * u64(spb)
+        $sec := [512]u8{}
+        sp := ($&sec[0]) as *raw u8
+        $s := 0
+        while s < spb {
+            if bfs_read_sec(slot, base_lba + u64(s), sp) {
+                $k := 0
+                while k < 128 {
+                    cblk := bfs_u32_le(sp, k * 4)
+                    if cblk != u32(0) {
+                        if depth > 1 {
+                            ext2_free_ind_tree(vol, cblk, depth - 1)
+                        } else {
+                            ext2_free_block(vol, cblk)
+                        }
+                    }
+                    k += 1
+                }
+            }
+            s += 1
+        }
+        ext2_free_block(vol, blk_num)
+    }
+}
+
+fn ext2_free_inode_blocks(vol *raw Ext2Volume, ino_128 *raw u8) {
+    unsafe {
+        $i := 0
+        while i < 12 {
+            pblk := bfs_u32_le(ino_128, 40 + i * 4)
+            if pblk != u32(0) {
+                ext2_free_block(vol, pblk)
+                bfs_put_u32_le(ino_128, 40 + i * 4, u32(0))
+            }
+            i += 1
+        }
+        ind1 := bfs_u32_le(ino_128, 40 + 12 * 4)
+        if ind1 != u32(0) {
+            ext2_free_ind_tree(vol, ind1, 1)
+            bfs_put_u32_le(ino_128, 40 + 12 * 4, u32(0))
+        }
+        ind2 := bfs_u32_le(ino_128, 40 + 13 * 4)
+        if ind2 != u32(0) {
+            ext2_free_ind_tree(vol, ind2, 2)
+            bfs_put_u32_le(ino_128, 40 + 13 * 4, u32(0))
+        }
+        ind3 := bfs_u32_le(ino_128, 40 + 14 * 4)
+        if ind3 != u32(0) {
+            ext2_free_ind_tree(vol, ind3, 3)
+            bfs_put_u32_le(ino_128, 40 + 14 * 4, u32(0))
+        }
+        bfs_put_u32_le(ino_128, 4, u32(0))
+        bfs_put_u32_le(ino_128, 28, u32(0))
+    }
+}
+
+fn ext2_is_valid_name(comp *raw u8, comp_len int) bool {
+    if (comp as usize) == usize(0) || comp_len <= 0 || comp_len > 63 || blkfs_is_dot_or_dotdot(comp, comp_len) {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < comp_len {
+            ch := *(((comp as usize) + usize(i)) as *raw u8)
+            if ch == u8(0) || ch == u8(47) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn ext2_split_parent_child(vol &Ext2Volume, rel *raw u8, rel_len int,
+                           out_p_ino *raw u32, out_p_128 *raw u8,
+                           out_c_off *raw int, out_c_len *raw int) bool {
+    if vol.mounted == u8(0) || (rel as usize) == usize(0) || rel_len <= 0 {
+        << false
+    }
+    unsafe {
+        $s := 0
+        while s < rel_len && *(((rel as usize) + usize(s)) as *raw u8) == u8(47) {
+            s += 1
+        }
+        $e := rel_len
+        while e > s && *(((rel as usize) + usize(e - 1)) as *raw u8) == u8(47) {
+            e -= 1
+        }
+        if e <= s { << false }
+        $last_slash := -1
+        $i := s
+        while i < e {
+            if *(((rel as usize) + usize(i)) as *raw u8) == u8(47) {
+                last_slash = i
+            }
+            i += 1
+        }
+        if last_slash < 0 {
+            if !ext2_read_inode_raw(vol, BLKFS_EXT2_ROOT_INO, out_p_128) {
+                << false
+            }
+            *out_p_ino = BLKFS_EXT2_ROOT_INO
+            *out_c_off = s
+            *out_c_len = e - s
+            << true
+        }
+        $pino := u32(0)
+        if !ext2_resolve_rel(vol, ((rel as usize) + usize(s)) as *raw u8, last_slash - s, ($&pino) as *raw u32, out_p_128) {
+            << false
+        }
+        pmode := u32(bfs_u16_le(out_p_128, 0))
+        if (pmode & BLKFS_S_IFMT) != BLKFS_S_IFDIR {
+            << false
+        }
+        $cs := last_slash + 1
+        while cs < e && *(((rel as usize) + usize(cs)) as *raw u8) == u8(47) {
+            cs += 1
+        }
+        if cs >= e { << false }
+        *out_p_ino = pino
+        *out_c_off = cs
+        *out_c_len = e - cs
+        << true
+    }
+}
+
+fn ext2_dir_rec_min_len(name_len int) int {
+    << 8 + ((name_len + 3) & (0 - 4))
+}
+
+fn ext2_dir_add_entry(vol *raw Ext2Volume, dir_ino u32, dir_128 *raw u8,
+                      child_ino u32, ftype u8, name *raw u8, name_len int) bool {
+    unsafe {
+        vsnap := *vol
+        bsh := ext2_block_shift(vsnap.block_size)
+        if bsh < 0 { << false }
+        bsz := int(vsnap.block_size)
+        need_rec := ext2_dir_rec_min_len(name_len)
+        dir_size := int(bfs_u32_le(dir_128, 4))
+        num_blks := (dir_size + bsz - 1) >> bsh
+        $blk_buf := [4096]u8{}
+        bp := ($&blk_buf[0]) as *raw u8
+        $b := 0
+        while b < num_blks && b < 12 {
+            pblk := ext2_map_file_block(&vsnap, dir_128, u32(b))
+            if pblk != u32(0) && ext2_read_block(&vsnap, pblk, bp) {
+                $off := 0
+                while off + 8 <= bsz {
+                    de_ino := bfs_u32_le(bp, off)
+                    de_rec := int(bfs_u16_le(bp, off + 4))
+                    de_nlen := int(bfs_u8(bp, off + 6))
+                    if de_rec < 8 || off + de_rec > bsz { <- }
+                    if de_ino == u32(0) {
+                        if de_rec >= need_rec {
+                            bfs_put_u32_le(bp, off, child_ino)
+                            bfs_put_u16_le(bp, off + 4, u32_to_u16(u32(de_rec)))
+                            *(((bp as usize) + usize(off + 6)) as *raw u8) = u8(name_len)
+                            *(((bp as usize) + usize(off + 7)) as *raw u8) = ftype
+                            mem.memcpy(((bp as usize) + usize(off + 8)) as *raw u8, name, name_len)
+                            << ext2_write_block(&vsnap, pblk, bp)
+                        }
+                    } else {
+                        used_rec := ext2_dir_rec_min_len(de_nlen)
+                        rem_rec := de_rec - used_rec
+                        if rem_rec >= need_rec {
+                            bfs_put_u16_le(bp, off + 4, u32_to_u16(u32(used_rec)))
+                            noff := off + used_rec
+                            mem.memset(((bp as usize) + usize(noff)) as *raw u8, u8(0), rem_rec)
+                            bfs_put_u32_le(bp, noff, child_ino)
+                            bfs_put_u16_le(bp, noff + 4, u32_to_u16(u32(rem_rec)))
+                            *(((bp as usize) + usize(noff + 6)) as *raw u8) = u8(name_len)
+                            *(((bp as usize) + usize(noff + 7)) as *raw u8) = ftype
+                            mem.memcpy(((bp as usize) + usize(noff + 8)) as *raw u8, name, name_len)
+                            << ext2_write_block(&vsnap, pblk, bp)
+                        }
+                    }
+                    off += de_rec
+                }
+            }
+            b += 1
+        }
+        if num_blks >= 12 { << false }
+        new_pblk := ext2_ensure_file_block(vol, dir_ino, dir_128, u32(num_blks))
+        if new_pblk == u32(0) { << false }
+        mem.memset(bp, u8(0), bsz)
+        bfs_put_u32_le(bp, 0, child_ino)
+        bfs_put_u16_le(bp, 4, u32_to_u16(u32(bsz)))
+        *(((bp as usize) + usize(6)) as *raw u8) = u8(name_len)
+        *(((bp as usize) + usize(7)) as *raw u8) = ftype
+        mem.memcpy(((bp as usize) + usize(8)) as *raw u8, name, name_len)
+        vsnap2 := *vol
+        if !ext2_write_block(&vsnap2, new_pblk, bp) {
+            << false
+        }
+        bfs_put_u32_le(dir_128, 4, u32((num_blks + 1) * bsz))
+        << ext2_write_inode_raw(&vsnap2, dir_ino, dir_128)
+    }
+}
+
+fn ext2_dir_detach_entry(vol &Ext2Volume, dir_ino u32, target_ino u32, name *raw u8, name_len int) bool {
+    bsh := ext2_block_shift(vol.block_size)
+    if bsh < 0 { << false }
+    bsz := int(vol.block_size)
+    $dir_raw := [128]u8{}
+    $blk_buf := [4096]u8{}
+    unsafe {
+        dp := ($&dir_raw[0]) as *raw u8
+        bp := ($&blk_buf[0]) as *raw u8
+        if !ext2_read_inode_raw(vol, dir_ino, dp) {
+            << false
+        }
+        dir_size := int(bfs_u32_le(dp, 4))
+        num_blks := (dir_size + bsz - 1) >> bsh
+        $b := 0
+        while b < num_blks && b < 16 {
+            pblk := ext2_map_file_block(vol, dp, u32(b))
+            if pblk != u32(0) && ext2_read_block(vol, pblk, bp) {
+                $prev_off := -1
+                $off := 0
+                while off + 8 <= bsz {
+                    de_ino := bfs_u32_le(bp, off)
+                    de_rec := int(bfs_u16_le(bp, off + 4))
+                    de_nlen := int(bfs_u8(bp, off + 6))
+                    if de_rec < 8 || off + de_rec > bsz { <- }
+                    if de_ino == target_ino && de_nlen == name_len && off + 8 + de_nlen <= bsz &&
+                       mem.memcmp(((bp as usize) + usize(off + 8)) as *raw u8, name, name_len) == 0 {
+                        if prev_off >= 0 {
+                            prev_rec := int(bfs_u16_le(bp, prev_off + 4))
+                            bfs_put_u16_le(bp, prev_off + 4, u32_to_u16(u32(prev_rec + de_rec)))
+                        } else {
+                            bfs_put_u32_le(bp, off, u32(0))
+                        }
+                        << ext2_write_block(vol, pblk, bp)
+                    }
+                    prev_off = off
+                    off += de_rec
+                }
+            }
+            b += 1
+        }
+    }
+    << false
+}
+
+fn ext2_dir_is_empty(vol &Ext2Volume, dir_128 *raw u8) bool {
+    bsh := ext2_block_shift(vol.block_size)
+    if bsh < 0 { << false }
+    bsz := int(vol.block_size)
+    dir_size := int(bfs_u32_le(dir_128, 4))
+    num_blks := (dir_size + bsz - 1) >> bsh
+    $blk_buf := [4096]u8{}
+    unsafe {
+        bp := ($&blk_buf[0]) as *raw u8
+        $b := 0
+        while b < num_blks && b < 16 {
+            pblk := ext2_map_file_block(vol, dir_128, u32(b))
+            if pblk != u32(0) && ext2_read_block(vol, pblk, bp) {
+                $off := 0
+                while off + 8 <= bsz {
+                    de_ino := bfs_u32_le(bp, off)
+                    de_rec := int(bfs_u16_le(bp, off + 4))
+                    de_nlen := int(bfs_u8(bp, off + 6))
+                    if de_rec < 8 || off + de_rec > bsz { <- }
+                    if de_ino != u32(0) && de_nlen > 0 && off + 8 + de_nlen <= bsz {
+                        if !blkfs_is_dot_or_dotdot(((bp as usize) + usize(off + 8)) as *raw u8, de_nlen) {
+                            << false
+                        }
+                    }
+                    off += de_rec
+                }
+            }
+            b += 1
+        }
+    }
+    << true
+}
+
+pub fn ext2_write_at(vol *raw Ext2Volume, rel *raw u8, rel_len int,
+                     file_off u64, src *raw u8, data_len int, trunc bool) int {
+    if (vol as usize) == usize(0) || data_len < 0 || (data_len > 0 && (src as usize) == usize(0)) ||
+       file_off > u64(0x7FFFFFFF) || u64(data_len) > u64(0x7FFFFFFF) - file_off {
+        << -1
+    }
+    unsafe {
+        if (*vol).mounted == u8(0) { << -1 }
+        vsnap := *vol
+        bsh := ext2_block_shift(vsnap.block_size)
+        if bsh < 0 { << -1 }
+        bsz := int(vsnap.block_size)
+        spb := int(vsnap.secs_per_block)
+        slot := int(vsnap.ops_slot)
+        $p_ino := u32(0)
+        $p_raw := [128]u8{}
+        $f_raw := [128]u8{}
+        $c_off := 0
+        $c_len := 0
+        pp := ($&p_raw[0]) as *raw u8
+        fp := ($&f_raw[0]) as *raw u8
+        if !ext2_split_parent_child(&vsnap, rel, rel_len, ($&p_ino) as *raw u32, pp, ($&c_off) as *raw int, ($&c_len) as *raw int) {
+            << -1
+        }
+        c_ptr := ((rel as usize) + usize(c_off)) as *raw u8
+        if !ext2_is_valid_name(c_ptr, c_len) {
+            << -1
+        }
+        $f_ino := u32(0)
+        if ext2_find_in_dir(&vsnap, pp, c_ptr, c_len, ($&f_ino) as *raw u32) {
+            if !ext2_read_inode_raw(&vsnap, f_ino, fp) {
+                << -1
+            }
+            fmode := u32(bfs_u16_le(fp, 0))
+            if (fmode & BLKFS_S_IFMT) != BLKFS_S_IFREG {
+                << -1
+            }
+            if trunc && file_off == u64(0) {
+                ext2_free_inode_blocks(vol, fp)
+            }
+        } else {
+            f_ino = ext2_alloc_inode_near(vol, p_ino, false)
+            if f_ino == u32(0) {
+                << -1
+            }
+            mem.memset(fp, u8(0), 128)
+            bfs_put_u16_le(fp, 0, u16(0x81A4))
+            bfs_put_u16_le(fp, 26, u16(1))
+            vsnap_mk := *vol
+            if !ext2_write_inode_raw(&vsnap_mk, f_ino, fp) ||
+               !ext2_dir_add_entry(vol, p_ino, pp, f_ino, u8(1), c_ptr, c_len) {
+                ext2_free_inode(vol, f_ino, false)
+                << -1
+            }
+        }
+
+        $cur_size := bfs_u32_le(fp, 4)
+        end_off := u32(file_off + u64(data_len))
+        if trunc && file_off == u64(0) {
+            cur_size = end_off
+        } else if end_off > cur_size {
+            cur_size = end_off
+        }
+
+        if data_len > 0 {
+            bsh_u64 := u64(bsh)
+            blk_mask := u64(bsz - 1)
+            $sec := [512]u8{}
+            sp := ($&sec[0]) as *raw u8
+            $pos_off := file_off
+            $written := 0
+            while written < data_len {
+                lblk := u32(pos_off >> bsh_u64)
+                pblk := ext2_ensure_file_block(vol, f_ino, fp, lblk)
+                if pblk == u32(0) {
+                    << -1
+                }
+                in_blk := int(pos_off & blk_mask)
+                sec_in_blk := in_blk >> 9
+                in_sec := in_blk & 511
+                if sec_in_blk >= spb { << -1 }
+                slba := (*vol).part_start_lba + u64(pblk) * u64(spb) + u64(sec_in_blk)
+                $take := 512 - in_sec
+                rem := data_len - written
+                if take > rem { take = rem }
+                if in_sec != 0 || take < 512 {
+                    if !bfs_read_sec(slot, slba, sp) { << -1 }
+                }
+                mem.memcpy(((sp as usize) + usize(in_sec)) as *raw u8, ((src as usize) + usize(written)) as *raw u8, take)
+                if !bfs_write_sec(slot, slba, sp) { << -1 }
+                written += take
+                pos_off += u64(take)
+            }
+        }
+
+        bfs_put_u32_le(fp, 4, cur_size)
+        vsnap_end := *vol
+        if !ext2_write_inode_raw(&vsnap_end, f_ino, fp) {
+            << -1
+        }
+        << data_len
+    }
+}
+
+pub fn ext2_mkdir_path(vol *raw Ext2Volume, rel *raw u8, rel_len int) bool {
+    if (vol as usize) == usize(0) { << false }
+    unsafe {
+        if (*vol).mounted == u8(0) { << false }
+        vsnap := *vol
+        bsz := int(vsnap.block_size)
+        if bsz < 1024 || bsz > 4096 { << false }
+        $p_ino := u32(0)
+        $p_raw := [128]u8{}
+        $d_raw := [128]u8{}
+        $c_off := 0
+        $c_len := 0
+        pp := ($&p_raw[0]) as *raw u8
+        dp := ($&d_raw[0]) as *raw u8
+        if !ext2_split_parent_child(&vsnap, rel, rel_len, ($&p_ino) as *raw u32, pp, ($&c_off) as *raw int, ($&c_len) as *raw int) {
+            << false
+        }
+        c_ptr := ((rel as usize) + usize(c_off)) as *raw u8
+        if !ext2_is_valid_name(c_ptr, c_len) {
+            << false
+        }
+        $existing := u32(0)
+        if ext2_find_in_dir(&vsnap, pp, c_ptr, c_len, ($&existing) as *raw u32) {
+            << false
+        }
+        d_ino := ext2_alloc_inode_near(vol, p_ino, true)
+        if d_ino == u32(0) { << false }
+        vsnap_d := *vol
+        d_blk := ext2_alloc_block_near(vol, ext2_inode_group(&vsnap_d, d_ino))
+        if d_blk == u32(0) {
+            ext2_free_inode(vol, d_ino, true)
+            << false
+        }
+        $blk_buf := [4096]u8{}
+        bp := ($&blk_buf[0]) as *raw u8
+        bfs_put_u32_le(bp, 0, d_ino)
+        bfs_put_u16_le(bp, 4, u16(12))
+        *(((bp as usize) + usize(6)) as *raw u8) = u8(1)
+        *(((bp as usize) + usize(7)) as *raw u8) = u8(2)
+        *(((bp as usize) + usize(8)) as *raw u8) = u8(46)
+
+        bfs_put_u32_le(bp, 12, p_ino)
+        bfs_put_u16_le(bp, 16, u32_to_u16(u32(bsz - 12)))
+        *(((bp as usize) + usize(18)) as *raw u8) = u8(2)
+        *(((bp as usize) + usize(19)) as *raw u8) = u8(2)
+        *(((bp as usize) + usize(20)) as *raw u8) = u8(46)
+        *(((bp as usize) + usize(21)) as *raw u8) = u8(46)
+
+        vsnap2 := *vol
+        if !ext2_write_block(&vsnap2, d_blk, bp) {
+            ext2_free_block(vol, d_blk)
+            ext2_free_inode(vol, d_ino, true)
+            << false
+        }
+        bfs_put_u16_le(dp, 0, u16(0x41ED))
+        bfs_put_u32_le(dp, 4, u32(bsz))
+        bfs_put_u16_le(dp, 26, u16(2))
+        bfs_put_u32_le(dp, 28, vsnap2.secs_per_block)
+        bfs_put_u32_le(dp, 40, d_blk)
+        if !ext2_write_inode_raw(&vsnap2, d_ino, dp) ||
+           !ext2_dir_add_entry(vol, p_ino, pp, d_ino, u8(2), c_ptr, c_len) {
+            ext2_free_block(vol, d_blk)
+            ext2_free_inode(vol, d_ino, true)
+            << false
+        }
+        vsnap3 := *vol
+        if ext2_read_inode_raw(&vsnap3, p_ino, pp) {
+            plinks := bfs_u16_le(pp, 26)
+            bfs_put_u16_le(pp, 26, plinks + u16(1))
+            _ := ext2_write_inode_raw(&vsnap3, p_ino, pp)
+        }
+        << true
+    }
+}
+
+pub fn ext2_unlink_path(vol *raw Ext2Volume, rel *raw u8, rel_len int) bool {
+    if (vol as usize) == usize(0) { << false }
+    unsafe {
+        if (*vol).mounted == u8(0) { << false }
+        vsnap := *vol
+        bsh := ext2_block_shift(vsnap.block_size)
+        if bsh < 0 { << false }
+        bsz := int(vsnap.block_size)
+        $p_ino := u32(0)
+        $p_raw := [128]u8{}
+        $t_raw := [128]u8{}
+        $c_off := 0
+        $c_len := 0
+        pp := ($&p_raw[0]) as *raw u8
+        tp := ($&t_raw[0]) as *raw u8
+        if !ext2_split_parent_child(&vsnap, rel, rel_len, ($&p_ino) as *raw u32, pp, ($&c_off) as *raw int, ($&c_len) as *raw int) {
+            << false
+        }
+        c_ptr := ((rel as usize) + usize(c_off)) as *raw u8
+        if !ext2_is_valid_name(c_ptr, c_len) {
+            << false
+        }
+        dir_size := int(bfs_u32_le(pp, 4))
+        num_blks := (dir_size + bsz - 1) >> bsh
+        $blk_buf := [4096]u8{}
+        bp := ($&blk_buf[0]) as *raw u8
+        $b := 0
+        while b < num_blks && b < 16 {
+            pblk := ext2_map_file_block(&vsnap, pp, u32(b))
+            if pblk != u32(0) && ext2_read_block(&vsnap, pblk, bp) {
+                $prev_off := -1
+                $off := 0
+                while off + 8 <= bsz {
+                    de_ino := bfs_u32_le(bp, off)
+                    de_rec := int(bfs_u16_le(bp, off + 4))
+                    de_nlen := int(bfs_u8(bp, off + 6))
+                    if de_rec < 8 || off + de_rec > bsz { <- }
+                    if de_ino != u32(0) && de_nlen == c_len && off + 8 + de_nlen <= bsz &&
+                       mem.memcmp(((bp as usize) + usize(off + 8)) as *raw u8, c_ptr, c_len) == 0 {
+                        if !ext2_read_inode_raw(&vsnap, de_ino, tp) {
+                            << false
+                        }
+                        tmode := u32(bfs_u16_le(tp, 0))
+                        is_dir := (tmode & BLKFS_S_IFMT) == BLKFS_S_IFDIR
+                        if is_dir && !ext2_dir_is_empty(&vsnap, tp) {
+                            << false
+                        }
+                        if prev_off >= 0 {
+                            prev_rec := int(bfs_u16_le(bp, prev_off + 4))
+                            bfs_put_u16_le(bp, prev_off + 4, u32_to_u16(u32(prev_rec + de_rec)))
+                        } else {
+                            bfs_put_u32_le(bp, off, u32(0))
+                        }
+                        if !ext2_write_block(&vsnap, pblk, bp) {
+                            << false
+                        }
+                        ext2_free_inode_blocks(vol, tp)
+                        ext2_free_inode(vol, de_ino, is_dir)
+                        if is_dir {
+                            vsnap_u := *vol
+                            if ext2_read_inode_raw(&vsnap_u, p_ino, pp) {
+                                plinks := bfs_u16_le(pp, 26)
+                                if plinks > u16(2) {
+                                    bfs_put_u16_le(pp, 26, plinks - u16(1))
+                                    _ := ext2_write_inode_raw(&vsnap_u, p_ino, pp)
+                                }
+                            }
+                        }
+                        << true
+                    }
+                    prev_off = off
+                    off += de_rec
+                }
+            }
+            b += 1
+        }
+    }
+    << false
+}
+
+pub fn ext2_rename_path(vol *raw Ext2Volume, src_rel *raw u8, src_len int, dst_rel *raw u8, dst_len int) bool {
+    if (vol as usize) == usize(0) { << false }
+    unsafe {
+        if (*vol).mounted == u8(0) { << false }
+        rel_cmp := blkfs_check_rename_rels(src_rel, src_len, dst_rel, dst_len, false)
+        if rel_cmp < 0 { << false }
+        vsnap := *vol
+        if rel_cmp == 1 {
+            << ext2_stat_path(&vsnap, src_rel, src_len, 0 as *raw u64, 0 as *raw u32, 0 as *raw u64)
+        }
+        $src_p_ino := u32(0)
+        $src_p_raw := [128]u8{}
+        $src_raw := [128]u8{}
+        $src_off := 0
+        $src_clen := 0
+        spp := ($&src_p_raw[0]) as *raw u8
+        srp := ($&src_raw[0]) as *raw u8
+        if !ext2_split_parent_child(&vsnap, src_rel, src_len, ($&src_p_ino) as *raw u32, spp, ($&src_off) as *raw int, ($&src_clen) as *raw int) {
+            << false
+        }
+        src_ptr := ((src_rel as usize) + usize(src_off)) as *raw u8
+        if !ext2_is_valid_name(src_ptr, src_clen) { << false }
+        $src_ino := u32(0)
+        if !ext2_find_in_dir(&vsnap, spp, src_ptr, src_clen, ($&src_ino) as *raw u32) ||
+           !ext2_read_inode_raw(&vsnap, src_ino, srp) {
+            << false
+        }
+        src_mode := u32(bfs_u16_le(srp, 0))
+        src_is_dir := (src_mode & BLKFS_S_IFMT) == BLKFS_S_IFDIR
+
+        $dst_p_ino := u32(0)
+        $dst_p_raw := [128]u8{}
+        $dst_raw := [128]u8{}
+        $dst_off := 0
+        $dst_clen := 0
+        dpp := ($&dst_p_raw[0]) as *raw u8
+        drp := ($&dst_raw[0]) as *raw u8
+        if !ext2_split_parent_child(&vsnap, dst_rel, dst_len, ($&dst_p_ino) as *raw u32, dpp, ($&dst_off) as *raw int, ($&dst_clen) as *raw int) {
+            << false
+        }
+        dst_ptr := ((dst_rel as usize) + usize(dst_off)) as *raw u8
+        if !ext2_is_valid_name(dst_ptr, dst_clen) { << false }
+
+        $dst_ino := u32(0)
+        if ext2_find_in_dir(&vsnap, dpp, dst_ptr, dst_clen, ($&dst_ino) as *raw u32) {
+            if dst_ino == src_ino && src_p_ino == dst_p_ino && src_clen == dst_clen &&
+               mem.memcmp(src_ptr, dst_ptr, src_clen) == 0 {
+                << true
+            }
+            if !ext2_read_inode_raw(&vsnap, dst_ino, drp) { << false }
+            dst_mode := u32(bfs_u16_le(drp, 0))
+            dst_is_dir := (dst_mode & BLKFS_S_IFMT) == BLKFS_S_IFDIR
+            if src_is_dir != dst_is_dir { << false }
+            if dst_is_dir && !ext2_dir_is_empty(&vsnap, drp) { << false }
+            if !ext2_unlink_path(vol, dst_rel, dst_len) { << false }
+            vsnap_after_ul := *vol
+            if !ext2_read_inode_raw(&vsnap_after_ul, dst_p_ino, dpp) { << false }
+        }
+
+        $ftype := u8(1)
+        if src_is_dir { ftype = u8(2) }
+        if !ext2_dir_add_entry(vol, dst_p_ino, dpp, src_ino, ftype, dst_ptr, dst_clen) {
+            << false
+        }
+        vsnap_det := *vol
+        if !ext2_dir_detach_entry(&vsnap_det, src_p_ino, src_ino, src_ptr, src_clen) {
+            << false
+        }
+        if src_is_dir && src_p_ino != dst_p_ino {
+            $blk_buf := [4096]u8{}
+            bp := ($&blk_buf[0]) as *raw u8
+            dblk0 := ext2_map_file_block(&vsnap_det, srp, u32(0))
+            if dblk0 != u32(0) && ext2_read_block(&vsnap_det, dblk0, bp) {
+                if bfs_u8(bp, 18) == u8(2) && bfs_u8(bp, 20) == u8(46) && bfs_u8(bp, 21) == u8(46) {
+                    bfs_put_u32_le(bp, 12, dst_p_ino)
+                    _ := ext2_write_block(&vsnap_det, dblk0, bp)
+                }
+            }
+            if ext2_read_inode_raw(&vsnap_det, src_p_ino, spp) {
+                olinks := bfs_u16_le(spp, 26)
+                if olinks > u16(2) {
+                    bfs_put_u16_le(spp, 26, olinks - u16(1))
+                    _ := ext2_write_inode_raw(&vsnap_det, src_p_ino, spp)
+                }
+            }
+            if ext2_read_inode_raw(&vsnap_det, dst_p_ino, dpp) {
+                nlinks := bfs_u16_le(dpp, 26)
+                bfs_put_u16_le(dpp, 26, nlinks + u16(1))
+                _ := ext2_write_inode_raw(&vsnap_det, dst_p_ino, dpp)
+            }
+        }
+        << true
+    }
+}
+
+fn bfs_write_lit(dst *raw u8, off int, lit &string) {
+    unsafe {
+        $i := 0
+        while i < lit.len {
+            *(((dst as usize) + usize(off + i)) as *raw u8) = u8(lit[i] & 255)
+            i += 1
+        }
+    }
+}
+
+fn u32_to_u16(v u32) u16 {
+    << u16(v & u32(0xFFFF))
+}

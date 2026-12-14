@@ -1,0 +1,368 @@
+@xuos/drivers
+$freestanding
+$!cfg(release)
+
+// v0.38.0 Pillar 4A: Unified Zero-Heap Hardware Driver DMA Bandwidth QoS Token-Bucket Governor,
+// 4-Stage Thermal Throttling (`NORMAL` / `WARM` / `THROTTLE` / `CRITICAL`) & Hardware Watchdog
+// Fault-Isolation Telemetry (`#xuos/drivers`).
+// Enforces deterministic per-driver DMA byte quotas across 8 policy slots, dynamically scales
+// token replenishment under thermal pressure while preserving critical scanout/control lanes,
+// and isolates hung peripherals on missed watchdog heartbeats — strictly freestanding, zero-heap,
+// and zero-coupled to `hal/` or `surfaces/*`.
+
+pub const MAX_QOS_POLICIES = 8
+
+pub const QOS_CLASS_REALTIME = u8(1)
+pub const QOS_CLASS_INTERACTIVE = u8(2)
+pub const QOS_CLASS_BULK_IO = u8(3)
+
+pub const THERMAL_STAGE_NORMAL = u8(0)
+pub const THERMAL_STAGE_WARM = u8(1)
+pub const THERMAL_STAGE_THROTTLE = u8(2)
+pub const THERMAL_STAGE_CRITICAL = u8(3)
+
+pub struct DriverQosBucket {
+    pub active bool
+    pub qos_class u8
+    pub watchdog_armed bool
+    pub isolated bool
+    pub drv_id u16
+    pub watchdog_limit_ticks u16
+    pub missed_heartbeats u16
+    pub pad0 u16
+    pub quota_bytes u32
+    pub tokens_bytes u32
+    pub admitted_batches u32
+    pub throttled_batches u32
+}
+
+pub struct DriverQosTelemetryTable {
+    pub policy_count int
+    pub thermal_stage u8
+    pub temp_celsius i16
+    pub isolated_faults u16
+    pub watchdog_trips u32
+    pub total_admitted_bytes u64
+    pub buckets [8]DriverQosBucket
+}
+
+static $g_qos_inited bool = false
+static $g_qos_tbl DriverQosTelemetryTable
+
+fn empty_qos_bucket() DriverQosBucket {
+    << DriverQosBucket{
+        active: false,
+        qos_class: u8(0),
+        watchdog_armed: false,
+        isolated: false,
+        drv_id: u16(0),
+        watchdog_limit_ticks: u16(0),
+        missed_heartbeats: u16(0),
+        pad0: u16(0),
+        quota_bytes: u32(0),
+        tokens_bytes: u32(0),
+        admitted_batches: u32(0),
+        throttled_batches: u32(0)
+    }
+}
+
+pub fn qos_telemetry_table_new() DriverQosTelemetryTable {
+    << DriverQosTelemetryTable{
+        policy_count: 0,
+        thermal_stage: THERMAL_STAGE_NORMAL,
+        temp_celsius: i16(38),
+        isolated_faults: u16(0),
+        watchdog_trips: u32(0),
+        total_admitted_bytes: u64(0),
+        buckets: [8]DriverQosBucket{
+            empty_qos_bucket(), empty_qos_bucket(), empty_qos_bucket(), empty_qos_bucket(),
+            empty_qos_bucket(), empty_qos_bucket(), empty_qos_bucket(), empty_qos_bucket()
+        }
+    }
+}
+
+fn qos_scaled_quota(quota u32, qos_class u8, stage u8) u32 {
+    if stage == THERMAL_STAGE_NORMAL {
+        << quota
+    }
+    if stage == THERMAL_STAGE_WARM {
+        if qos_class == QOS_CLASS_REALTIME {
+            << quota
+        }
+        << (quota >> u32(1)) + (quota >> u32(2))
+    }
+    if stage == THERMAL_STAGE_THROTTLE {
+        if qos_class == QOS_CLASS_REALTIME {
+            << (quota >> u32(1)) + (quota >> u32(2))
+        }
+        << quota >> u32(1)
+    }
+    // THERMAL_STAGE_CRITICAL: isolate bulk background DMA, keep 25% emergency realtime/interactive budget
+    if qos_class == QOS_CLASS_BULK_IO {
+        << u32(0)
+    }
+    << quota >> u32(2)
+}
+
+pub fn qos_attach_policy(reg &DriverRegistry, tbl $&DriverQosTelemetryTable, drv_id int, qos_class u8, quota_bytes u32, watchdog_ticks u16) int {
+    if drv_id <= 0 || drv_id > reg.count || qos_class < QOS_CLASS_REALTIME || qos_class > QOS_CLASS_BULK_IO || quota_bytes < u32(512) {
+        << -1
+    }
+    d_idx := drv_id - 1
+    d := &reg.entries[d_idx]
+    if d.state == DRV_STATE_UNBOUND || ((d.caps & DRV_CAP_DMA) == u32(0) && (d.caps & DRV_CAP_ZERO_COPY_VMO) == u32(0)) {
+        << -1
+    }
+    for i in 0:MAX_QOS_POLICIES {
+        if tbl.buckets[i].active && int(tbl.buckets[i].drv_id) == drv_id {
+            << -1
+        }
+    }
+    for i in 0:MAX_QOS_POLICIES {
+        if !tbl.buckets[i].active {
+            init_tok := qos_scaled_quota(quota_bytes, qos_class, tbl.thermal_stage)
+            tbl.buckets[i] = DriverQosBucket{
+                active: true,
+                qos_class: qos_class,
+                watchdog_armed: watchdog_ticks > u16(0),
+                isolated: false,
+                drv_id: u16(drv_id),
+                watchdog_limit_ticks: watchdog_ticks,
+                missed_heartbeats: u16(0),
+                pad0: u16(0),
+                quota_bytes: quota_bytes,
+                tokens_bytes: init_tok,
+                admitted_batches: u32(0),
+                throttled_batches: u32(0)
+            }
+            tbl.policy_count += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn qos_refill_epoch(tbl $&DriverQosTelemetryTable) {
+    st := tbl.thermal_stage
+    for i in 0:MAX_QOS_POLICIES {
+        if tbl.buckets[i].active && !tbl.buckets[i].isolated {
+            tbl.buckets[i].tokens_bytes = qos_scaled_quota(tbl.buckets[i].quota_bytes, tbl.buckets[i].qos_class, st)
+        }
+    }
+}
+
+pub fn qos_update_thermal_celsius(tbl $&DriverQosTelemetryTable, temp_c i16) u8 {
+    tbl.temp_celsius = temp_c
+    $st := THERMAL_STAGE_NORMAL
+    if temp_c >= i16(95) {
+        st = THERMAL_STAGE_CRITICAL
+    } else if temp_c >= i16(80) {
+        st = THERMAL_STAGE_THROTTLE
+    } else if temp_c >= i16(65) {
+        st = THERMAL_STAGE_WARM
+    }
+    tbl.thermal_stage = st
+    for i in 0:MAX_QOS_POLICIES {
+        if tbl.buckets[i].active && !tbl.buckets[i].isolated {
+            cap_b := qos_scaled_quota(tbl.buckets[i].quota_bytes, tbl.buckets[i].qos_class, st)
+            if tbl.buckets[i].tokens_bytes > cap_b {
+                tbl.buckets[i].tokens_bytes = cap_b
+            }
+        }
+    }
+    << st
+}
+
+pub fn qos_admit_dma_bytes(tbl $&DriverQosTelemetryTable, slot int, req_bytes u32) bool {
+    if slot < 0 || slot >= MAX_QOS_POLICIES || !tbl.buckets[slot].active || req_bytes == u32(0) {
+        << false
+    }
+    if tbl.buckets[slot].isolated || tbl.buckets[slot].tokens_bytes < req_bytes {
+        tbl.buckets[slot].throttled_batches += u32(1)
+        << false
+    }
+    tbl.buckets[slot].tokens_bytes -= req_bytes
+    tbl.buckets[slot].admitted_batches += u32(1)
+    tbl.total_admitted_bytes += u64(req_bytes)
+    << true
+}
+
+pub fn qos_watchdog_heartbeat(tbl $&DriverQosTelemetryTable, slot int) bool {
+    if slot < 0 || slot >= MAX_QOS_POLICIES || !tbl.buckets[slot].active || !tbl.buckets[slot].watchdog_armed || tbl.buckets[slot].isolated {
+        << false
+    }
+    tbl.buckets[slot].missed_heartbeats = u16(0)
+    << true
+}
+
+pub fn qos_watchdog_tick(reg $&DriverRegistry, tbl $&DriverQosTelemetryTable, elapsed_ticks u16) int {
+    if elapsed_ticks == u16(0) {
+        << 0
+    }
+    $tripped := 0
+    for i in 0:MAX_QOS_POLICIES {
+        if tbl.buckets[i].active && tbl.buckets[i].watchdog_armed && !tbl.buckets[i].isolated {
+            nxt := tbl.buckets[i].missed_heartbeats + elapsed_ticks
+            tbl.buckets[i].missed_heartbeats = nxt
+            if nxt >= tbl.buckets[i].watchdog_limit_ticks {
+                tbl.buckets[i].isolated = true
+                tbl.buckets[i].tokens_bytes = u32(0)
+                tbl.isolated_faults += u16(1)
+                tbl.watchdog_trips += u32(1)
+                _ := reg_mark_fault(reg, int(tbl.buckets[i].drv_id))
+                tripped += 1
+            }
+        }
+    }
+    << tripped
+}
+
+pub fn qos_recover_isolated(reg $&DriverRegistry, tbl $&DriverQosTelemetryTable, slot int) bool {
+    if slot < 0 || slot >= MAX_QOS_POLICIES || !tbl.buckets[slot].active || !tbl.buckets[slot].isolated {
+        << false
+    }
+    did := int(tbl.buckets[slot].drv_id)
+    if !reg_recover_fault(reg, did) {
+        << false
+    }
+    tbl.buckets[slot].isolated = false
+    tbl.buckets[slot].missed_heartbeats = u16(0)
+    tbl.buckets[slot].tokens_bytes = qos_scaled_quota(tbl.buckets[slot].quota_bytes, tbl.buckets[slot].qos_class, tbl.thermal_stage)
+    if tbl.isolated_faults > u16(0) {
+        tbl.isolated_faults -= u16(1)
+    }
+    << true
+}
+
+pub fn qos_detach_driver(tbl $&DriverQosTelemetryTable, drv_id int) int {
+    $removed := 0
+    for i in 0:MAX_QOS_POLICIES {
+        if tbl.buckets[i].active && int(tbl.buckets[i].drv_id) == drv_id {
+            if tbl.buckets[i].isolated && tbl.isolated_faults > u16(0) {
+                tbl.isolated_faults -= u16(1)
+            }
+            tbl.buckets[i] = empty_qos_bucket()
+            tbl.policy_count -= 1
+            removed += 1
+        }
+    }
+    << removed
+}
+
+pub fn global_qos_telemetry_reset() {
+    unsafe {
+        g_qos_tbl = qos_telemetry_table_new()
+        g_qos_inited = true
+    }
+}
+
+fn ensure_global_qos() {
+    unsafe {
+        if !g_qos_inited {
+            g_qos_tbl = qos_telemetry_table_new()
+            g_qos_inited = true
+        }
+    }
+}
+
+pub fn global_attach_qos_policy(drv_id int, qos_class u8, quota_bytes u32, watchdog_ticks u16) int {
+    ensure_global_qos()
+    unsafe {
+        if !g_drv_inited {
+            << -1
+        }
+        << qos_attach_policy(&g_drv_reg, $&g_qos_tbl, drv_id, qos_class, quota_bytes, watchdog_ticks)
+    }
+}
+
+pub fn global_set_thermal_celsius(temp_c i16) u8 {
+    ensure_global_qos()
+    unsafe {
+        << qos_update_thermal_celsius($&g_qos_tbl, temp_c)
+    }
+}
+
+pub fn global_qos_policy_count() int {
+    unsafe {
+        if !g_qos_inited {
+            << 0
+        }
+        << g_qos_tbl.policy_count
+    }
+}
+
+pub fn global_thermal_stage() u8 {
+    unsafe {
+        if !g_qos_inited {
+            << THERMAL_STAGE_NORMAL
+        }
+        << g_qos_tbl.thermal_stage
+    }
+}
+
+pub fn global_isolated_fault_count() int {
+    unsafe {
+        if !g_qos_inited {
+            << 0
+        }
+        << int(g_qos_tbl.isolated_faults)
+    }
+}
+
+pub fn qos_telemetry_self_test(reg $&DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    // Non-DMA touch (#4) or UART (#1) rejected; DMA display, storage & network attach QoS buckets
+    $tbl := qos_telemetry_table_new()
+    if qos_attach_policy(reg, $&tbl, id_tch, QOS_CLASS_INTERACTIVE, u32(16384), u16(4)) >= 0 ||
+       qos_attach_policy(reg, $&tbl, 1, QOS_CLASS_BULK_IO, u32(16384), u16(4)) >= 0 {
+        << false
+    }
+    s_dsi := qos_attach_policy(reg, $&tbl, id_dsi, QOS_CLASS_REALTIME, u32(65536), u16(6))
+    s_blk := qos_attach_policy(reg, $&tbl, id_blk, QOS_CLASS_BULK_IO, u32(32768), u16(8))
+    s_net := qos_attach_policy(reg, $&tbl, id_net, QOS_CLASS_INTERACTIVE, u32(32768), u16(4))
+    if s_dsi < 0 || s_blk < 0 || s_net < 0 || tbl.policy_count != 3 {
+        << false
+    }
+    // Duplicate driver policy attachment rejected
+    if qos_attach_policy(reg, $&tbl, id_blk, QOS_CLASS_BULK_IO, u32(32768), u16(8)) >= 0 {
+        << false
+    }
+    // Token-bucket byte quota admission & exhaustion check
+    if !qos_admit_dma_bytes($&tbl, s_blk, u32(24576)) ||
+       qos_admit_dma_bytes($&tbl, s_blk, u32(16384)) ||
+       tbl.buckets[s_blk].throttled_batches != u32(1) {
+        << false
+    }
+    // Thermal escalation: 84C -> THROTTLE (50% bulk = 16384 B, 75% realtime = 49152 B); 98C -> CRITICAL (0 B bulk, 25% realtime = 16384 B)
+    if qos_update_thermal_celsius($&tbl, i16(84)) != THERMAL_STAGE_THROTTLE {
+        << false
+    }
+    qos_refill_epoch($&tbl)
+    if tbl.buckets[s_blk].tokens_bytes != u32(16384) || tbl.buckets[s_dsi].tokens_bytes != u32(49152) {
+        << false
+    }
+    if qos_update_thermal_celsius($&tbl, i16(98)) != THERMAL_STAGE_CRITICAL ||
+       tbl.buckets[s_blk].tokens_bytes != u32(0) ||
+       qos_admit_dma_bytes($&tbl, s_blk, u32(512)) ||
+       !qos_admit_dma_bytes($&tbl, s_dsi, u32(16384)) {
+        << false
+    }
+    // Cool back to 42C NORMAL & verify watchdog fault isolation + recovery on network driver
+    if qos_update_thermal_celsius($&tbl, i16(42)) != THERMAL_STAGE_NORMAL {
+        << false
+    }
+    qos_refill_epoch($&tbl)
+    if !qos_watchdog_heartbeat($&tbl, s_dsi) || !qos_watchdog_heartbeat($&tbl, s_blk) {
+        << false
+    }
+    // Advance 4 ticks -> net (limit=4) trips watchdog & isolates driver in DriverRegistry; dsi (limit=6) & blk (limit=8) remain healthy!
+    if qos_watchdog_tick(reg, $&tbl, u16(4)) != 1 ||
+       !tbl.buckets[s_net].isolated || tbl.isolated_faults != u16(1) ||
+       qos_admit_dma_bytes($&tbl, s_net, u32(1024)) {
+        << false
+    }
+    if !qos_recover_isolated(reg, $&tbl, s_net) || tbl.isolated_faults != u16(0) ||
+       !qos_admit_dma_bytes($&tbl, s_net, u32(8192)) {
+        << false
+    }
+    << qos_detach_driver($&tbl, id_net) == 1 && tbl.policy_count == 2
+}

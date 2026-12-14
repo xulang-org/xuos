@@ -1,0 +1,258 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Exclusive Hardware Input Ownership (`INPUT_CTL_*`):
+// Arbitrates single hardware HID/Touch/Keyboard mastership so an active userspace
+// display compositor (`XuDisplayD`) owns exclusive raw hardware input event polling
+// (`XU_SYS_INPUT_POLL`, `XURING_UI_INPUT_POLL`, `/dev/input`), while raw HID bypasses
+// from non-master processes are denied (`KERR_ACCESS_DENIED`) and auto-released on
+// `HandleTable.drop()` or process exit. Also provides a kernel-side injected input ring
+// for PID-1 supervisor/diagnostic deterministic UI event injection (`INPUT_CTL_INJECT`).
+
+#core/mem
+#core/sync
+
+pub const INPUT_CTL_ACQUIRE = u32(1)
+pub const INPUT_CTL_RELEASE = u32(2)
+pub const INPUT_CTL_QUERY = u32(3)
+pub const INPUT_CTL_INJECT = u32(4)
+
+pub const INPUT_BACKEND_NONE = u32(0)
+pub const INPUT_BACKEND_PS2_HID = u32(1)
+pub const INPUT_BACKEND_VIRTIO_MMIO = u32(2)
+
+pub const INPUT_EV_NONE = i32(0)
+pub const INPUT_EV_KEY_DOWN = i32(1)
+pub const INPUT_EV_KEY_UP = i32(2)
+pub const INPUT_EV_MOUSE_MOVE = i32(3)
+pub const INPUT_EV_MOUSE_DOWN = i32(4)
+pub const INPUT_EV_MOUSE_UP = i32(5)
+pub const INPUT_EV_TOUCH_DOWN = i32(6)
+pub const INPUT_EV_TOUCH_UP = i32(7)
+
+pub const INPUT_RING_CAP = 32
+
+@repr("C")
+pub struct XuInputEvent {
+    pub kind i32
+    pub x i32
+    pub y i32
+    pub val i32
+}
+
+static_assert(sizeof(XuInputEvent) == 16, "XuInputEvent ABI layout mismatch")
+
+@repr("C")
+pub struct XuInputInfo {
+    pub owner_pid u32
+    pub owner_ht_id u32
+    pub backend u32
+    pub ring_count u32
+    pub injected_count u64
+    pub poll_count u64
+    pub denied_count u64
+    pub reserved u64
+}
+
+static_assert(sizeof(XuInputInfo) == 48, "XuInputInfo ABI layout mismatch")
+
+static $g_im_lock sync.IrqSpinlock
+static $g_im_info XuInputInfo
+static $g_im_ring [INPUT_RING_CAP]XuInputEvent
+static $g_im_head int = 0
+static $g_im_tail int = 0
+static $g_im_count int = 0
+
+pub fn input_master_reset() {
+    unsafe {
+        mem.memset((($&g_im_info) as *raw XuInputInfo) as *raw u8, u8(0), sizeof(XuInputInfo))
+        mem.memset((($&g_im_ring[0]) as *raw XuInputEvent) as *raw u8, u8(0), INPUT_RING_CAP * sizeof(XuInputEvent))
+        g_im_head = 0
+        g_im_tail = 0
+        g_im_count = 0
+        g_im_lock = sync.irq_spinlock_new()
+    }
+}
+
+pub fn input_master_configure(backend u32) {
+    unsafe {
+        _g := g_im_lock.acquire()
+        g_im_info.backend = backend
+    }
+}
+
+pub fn input_master_acquire(ht_id u32, pid u32) int {
+    if ht_id == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_im_lock.acquire()
+        if g_im_info.owner_ht_id != u32(0) {
+            if g_im_info.owner_ht_id == ht_id {
+                << KERR_OK
+            }
+            << KERR_ALREADY_EXISTS
+        }
+        g_im_info.owner_pid = pid
+        g_im_info.owner_ht_id = ht_id
+        g_im_info.poll_count = u64(0)
+        g_im_info.denied_count = u64(0)
+        g_im_info.injected_count = u64(0)
+        g_im_head = 0
+        g_im_tail = 0
+        g_im_count = 0
+        g_im_info.ring_count = u32(0)
+    }
+    << KERR_OK
+}
+
+pub fn input_master_release(ht_id u32, pid u32) int {
+    unsafe {
+        _g := g_im_lock.acquire()
+        if g_im_info.owner_ht_id == u32(0) {
+            << KERR_ACCESS_DENIED
+        }
+        ht_match := g_im_info.owner_ht_id == ht_id && ht_id != u32(0)
+        pid_match := pid != u32(0) && g_im_info.owner_pid == pid
+        if !ht_match && !pid_match {
+            << KERR_ACCESS_DENIED
+        }
+        g_im_info.owner_pid = u32(0)
+        g_im_info.owner_ht_id = u32(0)
+        g_im_head = 0
+        g_im_tail = 0
+        g_im_count = 0
+        g_im_info.ring_count = u32(0)
+    }
+    << KERR_OK
+}
+
+pub fn input_master_release_by_ht(ht_id u32) {
+    if ht_id == u32(0) {
+        <<
+    }
+    unsafe {
+        _g := g_im_lock.acquire()
+        if g_im_info.owner_ht_id == ht_id {
+            g_im_info.owner_pid = u32(0)
+            g_im_info.owner_ht_id = u32(0)
+            g_im_head = 0
+            g_im_tail = 0
+            g_im_count = 0
+            g_im_info.ring_count = u32(0)
+        }
+    }
+}
+
+pub fn input_master_release_by_pid(pid u32) {
+    if pid == u32(0) {
+        <<
+    }
+    unsafe {
+        _g := g_im_lock.acquire()
+        if g_im_info.owner_pid == pid {
+            g_im_info.owner_pid = u32(0)
+            g_im_info.owner_ht_id = u32(0)
+            g_im_head = 0
+            g_im_tail = 0
+            g_im_count = 0
+            g_im_info.ring_count = u32(0)
+        }
+    }
+}
+
+pub fn input_master_allows_ht(ht_id u32) bool {
+    unsafe {
+        _g := g_im_lock.acquire()
+        if g_im_info.owner_ht_id == u32(0) || g_im_info.owner_ht_id == ht_id {
+            << true
+        }
+        << false
+    }
+}
+
+pub fn input_master_is_owner_ht(ht_id u32) bool {
+    if ht_id == u32(0) {
+        << false
+    }
+    unsafe {
+        _g := g_im_lock.acquire()
+        << g_im_info.owner_ht_id == ht_id
+    }
+}
+
+pub fn input_master_pid() u32 {
+    unsafe {
+        _g := g_im_lock.acquire()
+        << g_im_info.owner_pid
+    }
+}
+
+pub fn input_master_ht() u32 {
+    unsafe {
+        _g := g_im_lock.acquire()
+        << g_im_info.owner_ht_id
+    }
+}
+
+pub fn input_master_note_poll() {
+    unsafe {
+        _g := g_im_lock.acquire()
+        g_im_info.poll_count += u64(1)
+    }
+}
+
+pub fn input_master_note_denied() {
+    unsafe {
+        _g := g_im_lock.acquire()
+        g_im_info.denied_count += u64(1)
+    }
+}
+
+pub fn input_master_inject(ev &XuInputEvent) int {
+    if ev.kind <= INPUT_EV_NONE || ev.kind > INPUT_EV_TOUCH_UP {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_im_lock.acquire()
+        if g_im_count >= INPUT_RING_CAP {
+            << KERR_WOULD_BLOCK
+        }
+        g_im_ring[g_im_tail] = XuInputEvent{kind: ev.kind, x: ev.x, y: ev.y, val: ev.val}
+        g_im_tail = (g_im_tail + 1) % INPUT_RING_CAP
+        g_im_count += 1
+        g_im_info.ring_count = u32(g_im_count)
+        g_im_info.injected_count += u64(1)
+    }
+    << KERR_OK
+}
+
+pub fn input_master_pop_injected(dst *raw u8, max_bytes int) int {
+    if (dst as usize) == usize(0) || max_bytes < 16 {
+        << 0
+    }
+    $nbytes := 0
+    unsafe {
+        _g := g_im_lock.acquire()
+        while g_im_count > 0 && nbytes + 16 <= max_bytes {
+            g_im_head = (g_im_head + 1) % INPUT_RING_CAP
+            g_im_count -= 1
+            src_idx := (g_im_head + INPUT_RING_CAP - 1) % INPUT_RING_CAP
+            mem.memcpy(((dst as usize) + usize(nbytes)) as *raw u8, (($&g_im_ring[src_idx]) as *raw XuInputEvent) as *raw u8, sizeof(XuInputEvent))
+            nbytes += 16
+        }
+        g_im_info.ring_count = u32(g_im_count)
+    }
+    << nbytes
+}
+
+pub fn input_master_query(out_info *raw XuInputInfo) int {
+    if (out_info as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_im_lock.acquire()
+        *out_info = g_im_info
+    }
+    << KERR_OK
+}

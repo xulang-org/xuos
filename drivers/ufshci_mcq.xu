@@ -1,0 +1,410 @@
+@xuos/drivers
+$freestanding
+$!cfg(release)
+
+// UFS 4.0 Host Controller Interface Multi-Circular Queue (MCQ), MIPI UniPro Hibern8
+// Link Power State Machine & Replay Protected Memory Block (RPMB) Monotonic Engine.
+// Zero-heap, freestanding, and strictly decoupled from ISA/MMU layers.
+
+pub const MAX_UFSHCI_CTRLS = 4
+pub const MAX_UFSHCI_MCQ_QUEUES = 8
+pub const UFSHCI_MCQ_RING_DEPTH = u16(64)
+pub const UFSHCI_RPMB_MAX_BLOCKS_PER_REQ = u16(64)
+
+pub const UIC_LINK_OFF = u8(0)
+pub const UIC_LINK_ACTIVE_HS_G5 = u8(1)
+pub const UIC_LINK_HIBERN8 = u8(2)
+
+pub const MCQ_PRIO_HIGH_RPMB = u8(1)
+pub const MCQ_PRIO_INTERACTIVE = u8(2)
+pub const MCQ_PRIO_BULK = u8(3)
+
+pub struct UfshciMcqQueue {
+    pub active bool
+    pub prio_class u8
+    pub irq_watermark u16
+    pub sq_head u16
+    pub sq_tail u16
+    pub cq_head u16
+    pub cq_tail u16
+    pub in_flight u16
+    pub completed_cmds u32
+    pub irq_aggregations u32
+}
+
+pub struct UfshciController {
+    pub active bool
+    pub drv_id u16
+    pub uic_state u8
+    pub hs_gear u8
+    pub active_lanes u8
+    pub rpmb_provisioned bool
+    pub hw_ver u32
+    pub total_blocks_4k u64
+    pub rpmb_key_hi u64
+    pub rpmb_key_lo u64
+    pub rpmb_write_counter u32
+    pub rpmb_authed_blocks u32
+    pub rpmb_replay_blocks u32
+    pub hibern8_transitions u32
+    pub active_mcqs u8
+    pub queues [8]UfshciMcqQueue
+}
+
+pub struct UfshciTable {
+    pub active_ctrls int
+    pub ctrls [4]UfshciController
+}
+
+fn ufshci_zero_queue() UfshciMcqQueue {
+    << UfshciMcqQueue{
+        active: false,
+        prio_class: u8(0),
+        irq_watermark: u16(0),
+        sq_head: u16(0),
+        sq_tail: u16(0),
+        cq_head: u16(0),
+        cq_tail: u16(0),
+        in_flight: u16(0),
+        completed_cmds: u32(0),
+        irq_aggregations: u32(0)
+    }
+}
+
+fn ufshci_zero_ctrl() UfshciController {
+    $c := UfshciController{
+        active: false,
+        drv_id: u16(0),
+        uic_state: UIC_LINK_OFF,
+        hs_gear: u8(0),
+        active_lanes: u8(0),
+        rpmb_provisioned: false,
+        hw_ver: u32(0),
+        total_blocks_4k: u64(0),
+        rpmb_key_hi: u64(0),
+        rpmb_key_lo: u64(0),
+        rpmb_write_counter: u32(0),
+        rpmb_authed_blocks: u32(0),
+        rpmb_replay_blocks: u32(0),
+        hibern8_transitions: u32(0),
+        active_mcqs: u8(0),
+        queues: [8]UfshciMcqQueue{}
+    }
+    for i in 0:MAX_UFSHCI_MCQ_QUEUES {
+        c.queues[i] = ufshci_zero_queue()
+    }
+    << c
+}
+
+pub fn ufshci_table_new() UfshciTable {
+    $t := UfshciTable{
+        active_ctrls: 0,
+        ctrls: [4]UfshciController{}
+    }
+    for i in 0:MAX_UFSHCI_CTRLS {
+        t.ctrls[i] = ufshci_zero_ctrl()
+    }
+    << t
+}
+
+pub fn ufshci_register_ctrl(tbl $&UfshciTable, drv_id u16, hw_ver u32, hs_gear u8, lanes u8, total_blocks_4k u64) int {
+    if hs_gear == u8(0) || hs_gear > u8(5) || (lanes != u8(1) && lanes != u8(2)) || total_blocks_4k == u64(0) {
+        << -1
+    }
+    for i in 0:MAX_UFSHCI_CTRLS {
+        if tbl.ctrls[i].active && tbl.ctrls[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:MAX_UFSHCI_CTRLS {
+        if !tbl.ctrls[i].active {
+            tbl.ctrls[i] = ufshci_zero_ctrl()
+            tbl.ctrls[i].active = true
+            tbl.ctrls[i].drv_id = drv_id
+            tbl.ctrls[i].uic_state = UIC_LINK_ACTIVE_HS_G5
+            tbl.ctrls[i].hs_gear = hs_gear
+            tbl.ctrls[i].active_lanes = lanes
+            tbl.ctrls[i].hw_ver = hw_ver
+            tbl.ctrls[i].total_blocks_4k = total_blocks_4k
+            tbl.active_ctrls += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn ufshci_configure_mcq(tbl $&UfshciTable, ctrl_idx int, qid int, prio_class u8, irq_watermark u16) bool {
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active ||
+       qid < 0 || qid >= MAX_UFSHCI_MCQ_QUEUES {
+        << false
+    }
+    if prio_class != MCQ_PRIO_HIGH_RPMB && prio_class != MCQ_PRIO_INTERACTIVE && prio_class != MCQ_PRIO_BULK {
+        << false
+    }
+    if irq_watermark == u16(0) || irq_watermark > UFSHCI_MCQ_RING_DEPTH {
+        << false
+    }
+    was_active := tbl.ctrls[ctrl_idx].queues[qid].active
+    if was_active && tbl.ctrls[ctrl_idx].queues[qid].in_flight != u16(0) {
+        << false
+    }
+    tbl.ctrls[ctrl_idx].queues[qid] = ufshci_zero_queue()
+    tbl.ctrls[ctrl_idx].queues[qid].active = true
+    tbl.ctrls[ctrl_idx].queues[qid].prio_class = prio_class
+    tbl.ctrls[ctrl_idx].queues[qid].irq_watermark = irq_watermark
+    if !was_active {
+        tbl.ctrls[ctrl_idx].active_mcqs += u8(1)
+    }
+    << true
+}
+
+pub fn ufshci_enter_hibern8(tbl $&UfshciTable, ctrl_idx int) bool {
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active ||
+       tbl.ctrls[ctrl_idx].uic_state != UIC_LINK_ACTIVE_HS_G5 {
+        << false
+    }
+    // Fail-closed: cannot enter UniPro Hibern8 while any MCQ has in-flight commands
+    for q in 0:MAX_UFSHCI_MCQ_QUEUES {
+        if tbl.ctrls[ctrl_idx].queues[q].active && tbl.ctrls[ctrl_idx].queues[q].in_flight != u16(0) {
+            << false
+        }
+    }
+    tbl.ctrls[ctrl_idx].uic_state = UIC_LINK_HIBERN8
+    tbl.ctrls[ctrl_idx].hibern8_transitions += u32(1)
+    << true
+}
+
+pub fn ufshci_exit_hibern8(tbl $&UfshciTable, ctrl_idx int) bool {
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active ||
+       tbl.ctrls[ctrl_idx].uic_state != UIC_LINK_HIBERN8 {
+        << false
+    }
+    tbl.ctrls[ctrl_idx].uic_state = UIC_LINK_ACTIVE_HS_G5
+    tbl.ctrls[ctrl_idx].hibern8_transitions += u32(1)
+    << true
+}
+
+pub fn ufshci_mcq_submit(tbl $&UfshciTable, ctrl_idx int, qid int, cmd_count u16) bool {
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active ||
+       tbl.ctrls[ctrl_idx].uic_state != UIC_LINK_ACTIVE_HS_G5 ||
+       qid < 0 || qid >= MAX_UFSHCI_MCQ_QUEUES || !tbl.ctrls[ctrl_idx].queues[qid].active ||
+       cmd_count == u16(0) {
+        << false
+    }
+    cur_inf := tbl.ctrls[ctrl_idx].queues[qid].in_flight
+    if cur_inf + cmd_count > UFSHCI_MCQ_RING_DEPTH {
+        << false
+    }
+    mask := UFSHCI_MCQ_RING_DEPTH - u16(1)
+    tbl.ctrls[ctrl_idx].queues[qid].sq_tail = (tbl.ctrls[ctrl_idx].queues[qid].sq_tail + cmd_count) & mask
+    tbl.ctrls[ctrl_idx].queues[qid].in_flight = cur_inf + cmd_count
+    << true
+}
+
+pub fn ufshci_mcq_complete(tbl $&UfshciTable, ctrl_idx int, qid int, done_count u16, out_irq_fired $&bool) bool {
+    *out_irq_fired = false
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active ||
+       tbl.ctrls[ctrl_idx].uic_state != UIC_LINK_ACTIVE_HS_G5 ||
+       qid < 0 || qid >= MAX_UFSHCI_MCQ_QUEUES || !tbl.ctrls[ctrl_idx].queues[qid].active ||
+       done_count == u16(0) {
+        << false
+    }
+    cur_inf := tbl.ctrls[ctrl_idx].queues[qid].in_flight
+    if done_count > cur_inf {
+        << false
+    }
+    mask := UFSHCI_MCQ_RING_DEPTH - u16(1)
+    tbl.ctrls[ctrl_idx].queues[qid].sq_head = (tbl.ctrls[ctrl_idx].queues[qid].sq_head + done_count) & mask
+    tbl.ctrls[ctrl_idx].queues[qid].cq_tail = (tbl.ctrls[ctrl_idx].queues[qid].cq_tail + done_count) & mask
+    tbl.ctrls[ctrl_idx].queues[qid].cq_head = tbl.ctrls[ctrl_idx].queues[qid].cq_tail
+    tbl.ctrls[ctrl_idx].queues[qid].in_flight = cur_inf - done_count
+    tbl.ctrls[ctrl_idx].queues[qid].completed_cmds += u32(done_count)
+    if done_count >= tbl.ctrls[ctrl_idx].queues[qid].irq_watermark || tbl.ctrls[ctrl_idx].queues[qid].in_flight == u16(0) {
+        tbl.ctrls[ctrl_idx].queues[qid].irq_aggregations += u32(1)
+        *out_irq_fired = true
+    }
+    << true
+}
+
+pub fn ufshci_rpmb_compute_mac_tag(key_hi u64, key_lo u64, write_counter u32, nonce_tag u64, block_addr u16, block_count u16) u64 {
+    mix0 := key_hi ^ (key_lo << u64(7)) ^ (key_lo >> u64(13))
+    mix1 := nonce_tag ^ (u64(write_counter) << u64(20)) ^ (u64(block_addr) << u64(4)) ^ u64(block_count)
+    magic := (u64(0x55465334) << u64(32)) | u64(0x52504D42)
+    << (mix0 ^ mix1 ^ magic)
+}
+
+pub fn ufshci_rpmb_provision_key(tbl $&UfshciTable, ctrl_idx int, key_hi u64, key_lo u64, init_counter u32) bool {
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active ||
+       tbl.ctrls[ctrl_idx].rpmb_provisioned || (key_hi == u64(0) && key_lo == u64(0)) {
+        << false
+    }
+    tbl.ctrls[ctrl_idx].rpmb_provisioned = true
+    tbl.ctrls[ctrl_idx].rpmb_key_hi = key_hi
+    tbl.ctrls[ctrl_idx].rpmb_key_lo = key_lo
+    tbl.ctrls[ctrl_idx].rpmb_write_counter = init_counter
+    << true
+}
+
+pub fn ufshci_rpmb_auth_write(tbl $&UfshciTable, ctrl_idx int, req_counter u32, nonce_tag u64, mac_tag u64, block_addr u16, block_count u16) bool {
+    if ctrl_idx < 0 || ctrl_idx >= MAX_UFSHCI_CTRLS || !tbl.ctrls[ctrl_idx].active {
+        << false
+    }
+    if !tbl.ctrls[ctrl_idx].rpmb_provisioned || tbl.ctrls[ctrl_idx].uic_state != UIC_LINK_ACTIVE_HS_G5 ||
+       nonce_tag == u64(0) || block_count == u16(0) || block_count > UFSHCI_RPMB_MAX_BLOCKS_PER_REQ {
+        tbl.ctrls[ctrl_idx].rpmb_replay_blocks += u32(1)
+        << false
+    }
+    expected_ctr := tbl.ctrls[ctrl_idx].rpmb_write_counter + u32(1)
+    expected_mac := ufshci_rpmb_compute_mac_tag(
+        tbl.ctrls[ctrl_idx].rpmb_key_hi,
+        tbl.ctrls[ctrl_idx].rpmb_key_lo,
+        req_counter,
+        nonce_tag,
+        block_addr,
+        block_count
+    )
+    if req_counter != expected_ctr || mac_tag != expected_mac {
+        tbl.ctrls[ctrl_idx].rpmb_replay_blocks += u32(1)
+        << false
+    }
+    tbl.ctrls[ctrl_idx].rpmb_write_counter = expected_ctr
+    tbl.ctrls[ctrl_idx].rpmb_authed_blocks += u32(block_count)
+    << true
+}
+
+static $g_ufshci_inited bool = false
+
+fn ensure_global_ufshci() {
+    unsafe {
+        tbl := drv_ufshci_tbl()
+        if (tbl as usize) != usize(0) && !g_ufshci_inited {
+            *tbl = ufshci_table_new()
+            g_ufshci_inited = true
+        }
+    }
+}
+
+pub fn global_ufshci_reset() {
+    unsafe {
+        tbl := drv_ufshci_tbl()
+        if (tbl as usize) == usize(0) {
+            g_ufshci_inited = false
+            <<
+        }
+        *tbl = ufshci_table_new()
+        g_ufshci_inited = true
+    }
+}
+
+pub fn global_ufshci_register_ctrl(drv_id u16, hw_ver u32, hs_gear u8, lanes u8, total_blocks_4k u64) int {
+    ensure_global_ufshci()
+    tbl := drv_ufshci_tbl()
+    if (tbl as usize) == usize(0) { << -1 }
+    $idx := -1
+    unsafe {
+        idx = ufshci_register_ctrl(tbl as $&UfshciTable, drv_id, hw_ver, hs_gear, lanes, total_blocks_4k)
+    }
+    << idx
+}
+
+pub fn global_ufshci_configure_mcq(ctrl_idx int, qid int, prio_class u8, irq_watermark u16) bool {
+    ensure_global_ufshci()
+    tbl := drv_ufshci_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        ok = ufshci_configure_mcq(tbl as $&UfshciTable, ctrl_idx, qid, prio_class, irq_watermark)
+    }
+    << ok
+}
+
+pub fn global_ufshci_rpmb_provision_key(ctrl_idx int, key_hi u64, key_lo u64, init_counter u32) bool {
+    ensure_global_ufshci()
+    tbl := drv_ufshci_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        ok = ufshci_rpmb_provision_key(tbl as $&UfshciTable, ctrl_idx, key_hi, key_lo, init_counter)
+    }
+    << ok
+}
+
+pub fn global_ufshci_active_ctrls() int {
+    ensure_global_ufshci()
+    tbl := drv_ufshci_tbl()
+    if (tbl as usize) == usize(0) { << 0 }
+    $n := 0
+    unsafe {
+        n = (*tbl).active_ctrls
+    }
+    << n
+}
+
+pub fn ufshci_mcq_self_test() bool {
+    $tbl := ufshci_table_new()
+    // Reject invalid gear (>5) or invalid lane count (3)
+    if ufshci_register_ctrl($&tbl, u16(1), u32(0x0400), u8(6), u8(2), u64(262144)) >= 0 ||
+       ufshci_register_ctrl($&tbl, u16(1), u32(0x0400), u8(5), u8(3), u64(262144)) >= 0 {
+        << false
+    }
+    c0 := ufshci_register_ctrl($&tbl, u16(1), u32(0x0400), u8(5), u8(2), u64(524288))
+    if c0 != 0 || tbl.active_ctrls != 1 || ufshci_register_ctrl($&tbl, u16(1), u32(0x0400), u8(5), u8(2), u64(524288)) >= 0 {
+        << false
+    }
+    if !ufshci_configure_mcq($&tbl, c0, 0, MCQ_PRIO_HIGH_RPMB, u16(1)) ||
+       !ufshci_configure_mcq($&tbl, c0, 1, MCQ_PRIO_INTERACTIVE, u16(8)) ||
+       !ufshci_configure_mcq($&tbl, c0, 2, MCQ_PRIO_BULK, u16(16)) ||
+       tbl.ctrls[c0].active_mcqs != u8(3) {
+        << false
+    }
+    // Submit 12 cmds on queue 1 (depth 64); reject overflow (>64) and reject Hibern8 while in-flight > 0!
+    if !ufshci_mcq_submit($&tbl, c0, 1, u16(12)) ||
+       ufshci_mcq_submit($&tbl, c0, 1, u16(53)) ||
+       ufshci_enter_hibern8($&tbl, c0) {
+        << false
+    }
+    $irq_fired := false
+    // Complete 4 (< watermark 8, still 8 in-flight -> no IRQ); then complete remaining 8 (>= watermark / drain -> IRQ fires!)
+    if !ufshci_mcq_complete($&tbl, c0, 1, u16(4), $&irq_fired) || irq_fired {
+        << false
+    }
+    if !ufshci_mcq_complete($&tbl, c0, 1, u16(8), $&irq_fired) || !irq_fired ||
+       tbl.ctrls[c0].queues[1].in_flight != u16(0) || tbl.ctrls[c0].queues[1].completed_cmds != u32(12) {
+        << false
+    }
+    // Now queue is drained: enter Hibern8 succeeds; doorbell submit while in Hibern8 MUST fail-closed!
+    if !ufshci_enter_hibern8($&tbl, c0) || ufshci_mcq_submit($&tbl, c0, 1, u16(1)) {
+        << false
+    }
+    if !ufshci_exit_hibern8($&tbl, c0) || tbl.ctrls[c0].hibern8_transitions != u32(2) {
+        << false
+    }
+    // Wrap-around circular ring pointer test (60 + 8 wraps modulo 64 cleanly)
+    if !ufshci_mcq_submit($&tbl, c0, 2, u16(60)) || !ufshci_mcq_complete($&tbl, c0, 2, u16(60), $&irq_fired) ||
+       !ufshci_mcq_submit($&tbl, c0, 2, u16(8)) || tbl.ctrls[c0].queues[2].sq_tail != u16(4) ||
+       !ufshci_mcq_complete($&tbl, c0, 2, u16(8), $&irq_fired) {
+        << false
+    }
+    // RPMB OTP key provision (one-time only) & monotonic write counter replay protection
+    khi := (u64(0x1E3779B9) << u64(32)) | u64(0x7F4A7C15)
+    klo := (u64(0x6A09E667) << u64(32)) | u64(0x73BCC908)
+    if !ufshci_rpmb_provision_key($&tbl, c0, khi, klo, u32(41)) ||
+       ufshci_rpmb_provision_key($&tbl, c0, khi, klo, u32(0)) {
+        << false
+    }
+    nonce1 := (u64(0x255A1122) << u64(32)) | u64(0x33445566)
+    mac_ok := ufshci_rpmb_compute_mac_tag(khi, klo, u32(42), nonce1, u16(0x10), u16(4))
+    if !ufshci_rpmb_auth_write($&tbl, c0, u32(42), nonce1, mac_ok, u16(0x10), u16(4)) ||
+       tbl.ctrls[c0].rpmb_write_counter != u32(42) || tbl.ctrls[c0].rpmb_authed_blocks != u32(4) {
+        << false
+    }
+    // Replaying counter 42 or skipping to 44 or bad MAC MUST fail-closed and increment rpmb_replay_blocks!
+    mac_skip := ufshci_rpmb_compute_mac_tag(khi, klo, u32(44), nonce1, u16(0x14), u16(2))
+    if ufshci_rpmb_auth_write($&tbl, c0, u32(42), nonce1, mac_ok, u16(0x10), u16(4)) ||
+       ufshci_rpmb_auth_write($&tbl, c0, u32(44), nonce1, mac_skip, u16(0x14), u16(2)) ||
+       ufshci_rpmb_auth_write($&tbl, c0, u32(43), nonce1, mac_ok ^ u64(1), u16(0x14), u16(2)) ||
+       tbl.ctrls[c0].rpmb_replay_blocks != u32(3) || tbl.ctrls[c0].rpmb_write_counter != u32(42) {
+        << false
+    }
+    << true
+}

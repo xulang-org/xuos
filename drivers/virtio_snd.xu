@@ -1,0 +1,496 @@
+@xuos/drivers
+
+$freestanding
+$!cfg(release)
+
+// ===== v0.51.0 Pillar 4A: VirtIO 1.2 Sound PCM Duplex & Jack/Chmap Controller (VIRTIO_ID_SOUND = 25) =====
+// Freestanding, zero-heap, architecture-independent VirtIO 1.2 Section 5.14 sound device
+// 4-virtqueue (controlq, eventq, txq, rxq) PCM duplex stream, jack hotplug & channel-map state machine:
+//   - 4 VirtIO-SND device instances x 4 PCM playback/capture streams, 4 HDA jacks & 4 channel maps,
+//   - Strict VirtIO 1.2 §5.14.6.6.1 PCM state machine (SET_PARAMS -> PREPARE -> START -> STOP -> RELEASE),
+//   - Fail-closed rejection of invalid vq depth, misaligned period/buffer geometry, wrong direction,
+//     illegal state transitions, buffer overrun/underrun (atomic XRUN guard), and hot-detach while active.
+
+pub const VIRTIO_ID_SOUND = u16(25)
+pub const VIRTIO_SND_MAX_INSTANCES = 4
+pub const VIRTIO_SND_MAX_STREAMS = 4
+pub const VIRTIO_SND_MAX_JACKS = 4
+pub const VIRTIO_SND_MAX_CHMAPS = 4
+
+pub const VIRTIO_SND_D_OUTPUT = u8(0)
+pub const VIRTIO_SND_D_INPUT = u8(1)
+
+pub const VIRTIO_SND_PCM_FMT_S16 = u8(5)
+pub const VIRTIO_SND_PCM_FMT_S24 = u8(7)
+pub const VIRTIO_SND_PCM_FMT_S32 = u8(9)
+pub const VIRTIO_SND_PCM_FMT_FLOAT = u8(14)
+
+pub const VIRTIO_SND_PCM_RATE_16000 = u8(3)
+pub const VIRTIO_SND_PCM_RATE_44100 = u8(6)
+pub const VIRTIO_SND_PCM_RATE_48000 = u8(7)
+pub const VIRTIO_SND_PCM_RATE_96000 = u8(9)
+
+pub const VIRTIO_SND_PCM_STATE_IDLE = u8(0)
+pub const VIRTIO_SND_PCM_STATE_PARAMS_SET = u8(1)
+pub const VIRTIO_SND_PCM_STATE_PREPARED = u8(2)
+pub const VIRTIO_SND_PCM_STATE_RUNNING = u8(3)
+pub const VIRTIO_SND_PCM_STATE_STOPPED = u8(4)
+
+pub const VIRTIO_SND_R_PCM_SET_PARAMS = u32(0x0101)
+pub const VIRTIO_SND_R_PCM_PREPARE = u32(0x0102)
+pub const VIRTIO_SND_R_PCM_RELEASE = u32(0x0103)
+pub const VIRTIO_SND_R_PCM_START = u32(0x0104)
+pub const VIRTIO_SND_R_PCM_STOP = u32(0x0105)
+
+pub const VIRTIO_SND_EVT_JACK_CONNECTED = u32(0x1000)
+pub const VIRTIO_SND_EVT_JACK_DISCONNECTED = u32(0x1001)
+pub const VIRTIO_SND_EVT_PCM_XRUN = u32(0x1101)
+
+pub const VIRTIO_SND_S_OK = u32(0x8000)
+pub const VIRTIO_SND_S_BAD_MSG = u32(0x8001)
+pub const VIRTIO_SND_S_NOT_SUPP = u32(0x8002)
+pub const VIRTIO_SND_S_IO_ERR = u32(0x8003)
+
+pub struct VirtioSndStream {
+    pub direction u8
+    pub state u8
+    pub channels u8
+    pub fmt_code u8
+    pub rate_code u8
+    pub pad0 u8
+    pub pad1 u16
+    pub buffer_bytes u32
+    pub period_bytes u32
+    pub in_flight_bytes u32
+    pub xrun_count u32
+    pub frames_transferred u64
+}
+
+pub struct VirtioSndJack {
+    pub active bool
+    pub connected bool
+    pub direction u8
+    pub pad0 u8
+    pub hda_nid u16
+    pub hotplug_seq u16
+}
+
+pub struct VirtioSndChmap {
+    pub active bool
+    pub direction u8
+    pub channels u8
+    pub pos_mask u8
+}
+
+pub struct VirtioSndInstance {
+    pub active bool
+    pub num_jacks u8
+    pub num_streams u8
+    pub num_chmaps u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub vq_depth u16
+    pub pad0 u16
+    pub ctrl_cmds u32
+    pub event_notifies u32
+    pub xrun_rejects u32
+    pub detach_rejects u32
+    pub total_frames u64
+    pub streams [4]VirtioSndStream
+    pub jacks [4]VirtioSndJack
+    pub chmaps [4]VirtioSndChmap
+}
+
+pub struct VirtioSndTable {
+    pub instances [4]VirtioSndInstance
+    pub active_count int
+}
+
+static $g_vsnd_inited bool = false
+
+fn vsnd_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+fn vsnd_valid_fmt(f u8) bool {
+    << f == VIRTIO_SND_PCM_FMT_S16 || f == VIRTIO_SND_PCM_FMT_S24 ||
+       f == VIRTIO_SND_PCM_FMT_S32 || f == VIRTIO_SND_PCM_FMT_FLOAT
+}
+
+fn vsnd_valid_rate(r u8) bool {
+    << r == VIRTIO_SND_PCM_RATE_16000 || r == VIRTIO_SND_PCM_RATE_44100 ||
+       r == VIRTIO_SND_PCM_RATE_48000 || r == VIRTIO_SND_PCM_RATE_96000
+}
+
+pub fn virtio_snd_table_new() VirtioSndTable {
+    $tbl := VirtioSndTable{
+        instances: [4]VirtioSndInstance{},
+        active_count: 0
+    }
+    for i in 0:VIRTIO_SND_MAX_INSTANCES {
+        tbl.instances[i].virtio_dev_id = VIRTIO_ID_SOUND
+    }
+    << tbl
+}
+
+pub fn virtio_snd_register(tbl $&VirtioSndTable, drv_id u16, vq_depth u16, num_jacks u8, num_streams u8, num_chmaps u8) int {
+    if drv_id == u16(0) || !vsnd_valid_vq_depth(vq_depth) ||
+       num_streams < u8(2) || int(num_streams) > VIRTIO_SND_MAX_STREAMS ||
+       num_jacks == u8(0) || int(num_jacks) > VIRTIO_SND_MAX_JACKS ||
+       num_chmaps == u8(0) || int(num_chmaps) > VIRTIO_SND_MAX_CHMAPS {
+        << -1
+    }
+    for i in 0:VIRTIO_SND_MAX_INSTANCES {
+        if tbl.instances[i].active && tbl.instances[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_SND_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            $inst := VirtioSndInstance{
+                active: true,
+                num_jacks: num_jacks,
+                num_streams: num_streams,
+                num_chmaps: num_chmaps,
+                drv_id: drv_id,
+                virtio_dev_id: VIRTIO_ID_SOUND,
+                vq_depth: vq_depth,
+                pad0: u16(0),
+                ctrl_cmds: u32(0),
+                event_notifies: u32(0),
+                xrun_rejects: u32(0),
+                detach_rejects: u32(0),
+                total_frames: u64(0),
+                streams: [4]VirtioSndStream{},
+                jacks: [4]VirtioSndJack{},
+                chmaps: [4]VirtioSndChmap{}
+            }
+            // First half playback (txq), second half capture (rxq)
+            half := int(num_streams) / 2
+            for s in 0:int(num_streams) {
+                $dir := VIRTIO_SND_D_OUTPUT
+                if s >= half {
+                    dir = VIRTIO_SND_D_INPUT
+                }
+                inst.streams[s] = VirtioSndStream{
+                    direction: dir,
+                    state: VIRTIO_SND_PCM_STATE_IDLE,
+                    channels: u8(0),
+                    fmt_code: u8(0),
+                    rate_code: u8(0),
+                    pad0: u8(0),
+                    pad1: u16(0),
+                    buffer_bytes: u32(0),
+                    period_bytes: u32(0),
+                    in_flight_bytes: u32(0),
+                    xrun_count: u32(0),
+                    frames_transferred: u64(0)
+                }
+            }
+            for j in 0:int(num_jacks) {
+                $jdir := VIRTIO_SND_D_OUTPUT
+                if (j & 1) == 1 {
+                    jdir = VIRTIO_SND_D_INPUT
+                }
+                inst.jacks[j] = VirtioSndJack{
+                    active: true,
+                    connected: j < 2,
+                    direction: jdir,
+                    pad0: u8(0),
+                    hda_nid: u16(0x14 + j * 4),
+                    hotplug_seq: u16(0)
+                }
+            }
+            for c in 0:int(num_chmaps) {
+                $cdir := VIRTIO_SND_D_OUTPUT
+                if (c & 1) == 1 {
+                    cdir = VIRTIO_SND_D_INPUT
+                }
+                inst.chmaps[c] = VirtioSndChmap{
+                    active: true,
+                    direction: cdir,
+                    channels: u8(2),
+                    pos_mask: u8(0x03)
+                }
+            }
+            tbl.instances[i] = inst
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_snd_pcm_set_params(tbl $&VirtioSndTable, idx int, stream_id u8, buffer_bytes u32, period_bytes u32, channels u8, fmt_code u8, rate_code u8) u32 {
+    if idx < 0 || idx >= VIRTIO_SND_MAX_INSTANCES || !tbl.instances[idx].active ||
+       stream_id >= tbl.instances[idx].num_streams {
+        << VIRTIO_SND_S_BAD_MSG
+    }
+    if !vsnd_valid_fmt(fmt_code) || !vsnd_valid_rate(rate_code) || channels == u8(0) || channels > u8(8) {
+        << VIRTIO_SND_S_NOT_SUPP
+    }
+    if period_bytes < u32(64) || buffer_bytes < (period_bytes * u32(2)) || (buffer_bytes % period_bytes) != u32(0) {
+        << VIRTIO_SND_S_BAD_MSG
+    }
+    si := int(stream_id)
+    st := tbl.instances[idx].streams[si].state
+    if st == VIRTIO_SND_PCM_STATE_RUNNING || tbl.instances[idx].streams[si].in_flight_bytes != u32(0) {
+        << VIRTIO_SND_S_BAD_MSG
+    }
+    tbl.instances[idx].streams[si].buffer_bytes = buffer_bytes
+    tbl.instances[idx].streams[si].period_bytes = period_bytes
+    tbl.instances[idx].streams[si].channels = channels
+    tbl.instances[idx].streams[si].fmt_code = fmt_code
+    tbl.instances[idx].streams[si].rate_code = rate_code
+    tbl.instances[idx].streams[si].state = VIRTIO_SND_PCM_STATE_PARAMS_SET
+    tbl.instances[idx].ctrl_cmds = tbl.instances[idx].ctrl_cmds + u32(1)
+    << VIRTIO_SND_S_OK
+}
+
+pub fn virtio_snd_pcm_ctl(tbl $&VirtioSndTable, idx int, stream_id u8, cmd u32) u32 {
+    if idx < 0 || idx >= VIRTIO_SND_MAX_INSTANCES || !tbl.instances[idx].active ||
+       stream_id >= tbl.instances[idx].num_streams {
+        << VIRTIO_SND_S_BAD_MSG
+    }
+    si := int(stream_id)
+    st := tbl.instances[idx].streams[si].state
+    if cmd == VIRTIO_SND_R_PCM_PREPARE {
+        if st != VIRTIO_SND_PCM_STATE_PARAMS_SET && st != VIRTIO_SND_PCM_STATE_PREPARED && st != VIRTIO_SND_PCM_STATE_STOPPED {
+            << VIRTIO_SND_S_BAD_MSG
+        }
+        tbl.instances[idx].streams[si].in_flight_bytes = u32(0)
+        tbl.instances[idx].streams[si].state = VIRTIO_SND_PCM_STATE_PREPARED
+        tbl.instances[idx].ctrl_cmds = tbl.instances[idx].ctrl_cmds + u32(1)
+        << VIRTIO_SND_S_OK
+    }
+    if cmd == VIRTIO_SND_R_PCM_START {
+        if st != VIRTIO_SND_PCM_STATE_PREPARED && st != VIRTIO_SND_PCM_STATE_STOPPED {
+            << VIRTIO_SND_S_BAD_MSG
+        }
+        tbl.instances[idx].streams[si].state = VIRTIO_SND_PCM_STATE_RUNNING
+        tbl.instances[idx].ctrl_cmds = tbl.instances[idx].ctrl_cmds + u32(1)
+        << VIRTIO_SND_S_OK
+    }
+    if cmd == VIRTIO_SND_R_PCM_STOP {
+        if st != VIRTIO_SND_PCM_STATE_RUNNING {
+            << VIRTIO_SND_S_BAD_MSG
+        }
+        tbl.instances[idx].streams[si].state = VIRTIO_SND_PCM_STATE_STOPPED
+        tbl.instances[idx].ctrl_cmds = tbl.instances[idx].ctrl_cmds + u32(1)
+        << VIRTIO_SND_S_OK
+    }
+    if cmd == VIRTIO_SND_R_PCM_RELEASE {
+        if (st != VIRTIO_SND_PCM_STATE_PARAMS_SET && st != VIRTIO_SND_PCM_STATE_PREPARED && st != VIRTIO_SND_PCM_STATE_STOPPED) ||
+           tbl.instances[idx].streams[si].in_flight_bytes != u32(0) {
+            << VIRTIO_SND_S_BAD_MSG
+        }
+        tbl.instances[idx].streams[si].state = VIRTIO_SND_PCM_STATE_IDLE
+        tbl.instances[idx].streams[si].buffer_bytes = u32(0)
+        tbl.instances[idx].streams[si].period_bytes = u32(0)
+        tbl.instances[idx].ctrl_cmds = tbl.instances[idx].ctrl_cmds + u32(1)
+        << VIRTIO_SND_S_OK
+    }
+    << VIRTIO_SND_S_NOT_SUPP
+}
+
+pub fn virtio_snd_submit_pcm_period(tbl $&VirtioSndTable, idx int, stream_id u8, direction u8, io_bytes u32, frames u32) u32 {
+    if idx < 0 || idx >= VIRTIO_SND_MAX_INSTANCES || !tbl.instances[idx].active ||
+       stream_id >= tbl.instances[idx].num_streams || frames == u32(0) {
+        << VIRTIO_SND_S_BAD_MSG
+    }
+    si := int(stream_id)
+    if tbl.instances[idx].streams[si].direction != direction ||
+       tbl.instances[idx].streams[si].state != VIRTIO_SND_PCM_STATE_RUNNING ||
+       io_bytes != tbl.instances[idx].streams[si].period_bytes {
+        << VIRTIO_SND_S_BAD_MSG
+    }
+    next_inflight := tbl.instances[idx].streams[si].in_flight_bytes + io_bytes
+    if next_inflight > tbl.instances[idx].streams[si].buffer_bytes {
+        tbl.instances[idx].streams[si].xrun_count = tbl.instances[idx].streams[si].xrun_count + u32(1)
+        tbl.instances[idx].xrun_rejects = tbl.instances[idx].xrun_rejects + u32(1)
+        tbl.instances[idx].event_notifies = tbl.instances[idx].event_notifies + u32(1)
+        << VIRTIO_SND_S_IO_ERR
+    }
+    tbl.instances[idx].streams[si].in_flight_bytes = next_inflight
+    tbl.instances[idx].streams[si].frames_transferred = tbl.instances[idx].streams[si].frames_transferred + u64(frames)
+    tbl.instances[idx].total_frames = tbl.instances[idx].total_frames + u64(frames)
+    << VIRTIO_SND_S_OK
+}
+
+pub fn virtio_snd_complete_pcm_period(tbl $&VirtioSndTable, idx int, stream_id u8, io_bytes u32) bool {
+    if idx < 0 || idx >= VIRTIO_SND_MAX_INSTANCES || !tbl.instances[idx].active ||
+       stream_id >= tbl.instances[idx].num_streams || io_bytes == u32(0) {
+        << false
+    }
+    si := int(stream_id)
+    if io_bytes != tbl.instances[idx].streams[si].period_bytes ||
+       tbl.instances[idx].streams[si].in_flight_bytes < io_bytes {
+        << false
+    }
+    tbl.instances[idx].streams[si].in_flight_bytes = tbl.instances[idx].streams[si].in_flight_bytes - io_bytes
+    << true
+}
+
+pub fn virtio_snd_notify_jack_hotplug(tbl $&VirtioSndTable, idx int, jack_id u8, connected bool) bool {
+    if idx < 0 || idx >= VIRTIO_SND_MAX_INSTANCES || !tbl.instances[idx].active ||
+       jack_id >= tbl.instances[idx].num_jacks {
+        << false
+    }
+    ji := int(jack_id)
+    if !tbl.instances[idx].jacks[ji].active {
+        << false
+    }
+    tbl.instances[idx].jacks[ji].connected = connected
+    tbl.instances[idx].jacks[ji].hotplug_seq = tbl.instances[idx].jacks[ji].hotplug_seq + u16(1)
+    tbl.instances[idx].event_notifies = tbl.instances[idx].event_notifies + u32(1)
+    << true
+}
+
+pub fn virtio_snd_detach(tbl $&VirtioSndTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_SND_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    for s in 0:int(tbl.instances[idx].num_streams) {
+        if tbl.instances[idx].streams[s].state == VIRTIO_SND_PCM_STATE_RUNNING ||
+           tbl.instances[idx].streams[s].in_flight_bytes != u32(0) {
+            tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+            << false
+        }
+    }
+    tbl.instances[idx].active = false
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_snd() {
+    unsafe {
+        tbl := drv_vsnd_tbl()
+        if (tbl as usize) != usize(0) && !g_vsnd_inited {
+            *tbl = virtio_snd_table_new()
+            g_vsnd_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_snd_reset() {
+    unsafe {
+        tbl := drv_vsnd_tbl()
+        if (tbl as usize) == usize(0) {
+            g_vsnd_inited = false
+            <<
+        }
+        *tbl = virtio_snd_table_new()
+        g_vsnd_inited = true
+    }
+}
+
+pub fn global_virtio_snd_register(drv_id u16, vq_depth u16, num_jacks u8, num_streams u8, num_chmaps u8) int {
+    ensure_global_virtio_snd()
+    tbl := drv_vsnd_tbl()
+    if (tbl as usize) == usize(0) { << -1 }
+    $idx := -1
+    unsafe {
+        idx = virtio_snd_register(tbl as $&VirtioSndTable, drv_id, vq_depth, num_jacks, num_streams, num_chmaps)
+    }
+    << idx
+}
+
+pub fn global_virtio_snd_seed_duplex(idx int) bool {
+    ensure_global_virtio_snd()
+    tbl := drv_vsnd_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        if virtio_snd_pcm_set_params(tbl as $&VirtioSndTable, idx, u8(0), u32(8192), u32(2048), u8(2), VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000) == VIRTIO_SND_S_OK &&
+           virtio_snd_pcm_ctl(tbl as $&VirtioSndTable, idx, u8(0), VIRTIO_SND_R_PCM_PREPARE) == VIRTIO_SND_S_OK &&
+           virtio_snd_pcm_ctl(tbl as $&VirtioSndTable, idx, u8(0), VIRTIO_SND_R_PCM_START) == VIRTIO_SND_S_OK &&
+           virtio_snd_submit_pcm_period(tbl as $&VirtioSndTable, idx, u8(0), VIRTIO_SND_D_OUTPUT, u32(2048), u32(512)) == VIRTIO_SND_S_OK &&
+           virtio_snd_complete_pcm_period(tbl as $&VirtioSndTable, idx, u8(0), u32(2048)) &&
+           virtio_snd_pcm_ctl(tbl as $&VirtioSndTable, idx, u8(0), VIRTIO_SND_R_PCM_STOP) == VIRTIO_SND_S_OK &&
+           virtio_snd_pcm_set_params(tbl as $&VirtioSndTable, idx, u8(2), u32(8192), u32(2048), u8(2), VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000) == VIRTIO_SND_S_OK &&
+           virtio_snd_pcm_ctl(tbl as $&VirtioSndTable, idx, u8(2), VIRTIO_SND_R_PCM_PREPARE) == VIRTIO_SND_S_OK {
+            ok = true
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_snd_active_instances() int {
+    ensure_global_virtio_snd()
+    tbl := drv_vsnd_tbl()
+    if (tbl as usize) == usize(0) { << 0 }
+    $n := 0
+    unsafe {
+        n = (*tbl).active_count
+    }
+    << n
+}
+
+pub fn global_virtio_snd_total_frames() u64 {
+    ensure_global_virtio_snd()
+    tbl := drv_vsnd_tbl()
+    if (tbl as usize) == usize(0) { << u64(0) }
+    $tot := u64(0)
+    unsafe {
+        for i in 0:VIRTIO_SND_MAX_INSTANCES {
+            if (*tbl).instances[i].active {
+                tot = tot + (*tbl).instances[i].total_frames
+            }
+        }
+    }
+    << tot
+}
+
+pub fn virtio_snd_self_test() bool {
+    $tbl := virtio_snd_table_new()
+    // Reject drv_id=0, non-pow2 vq_depth, <2 streams, or >4 jacks/chmaps
+    if virtio_snd_register($&tbl, u16(0), u16(64), u8(4), u8(4), u8(4)) >= 0 ||
+       virtio_snd_register($&tbl, u16(60), u16(48), u8(4), u8(4), u8(4)) >= 0 ||
+       virtio_snd_register($&tbl, u16(60), u16(64), u8(4), u8(1), u8(4)) >= 0 ||
+       virtio_snd_register($&tbl, u16(60), u16(64), u8(5), u8(4), u8(4)) >= 0 {
+        << false
+    }
+    si := virtio_snd_register($&tbl, u16(60), u16(64), u8(4), u8(4), u8(4))
+    if si != 0 || virtio_snd_register($&tbl, u16(60), u16(32), u8(2), u8(2), u8(2)) >= 0 {
+        << false
+    }
+    // PREPARE or START from IDLE MUST fail closed; misaligned buffer_bytes % period_bytes != 0 MUST fail closed
+    if virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_PREPARE) != VIRTIO_SND_S_BAD_MSG ||
+       virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_START) != VIRTIO_SND_S_BAD_MSG ||
+       virtio_snd_pcm_set_params($&tbl, si, u8(0), u32(5000), u32(2048), u8(2), VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000) != VIRTIO_SND_S_BAD_MSG {
+        << false
+    }
+    // Configure playback stream 0 (2 periods x 2048B = 4096B) and capture stream 2
+    if virtio_snd_pcm_set_params($&tbl, si, u8(0), u32(4096), u32(2048), u8(2), VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000) != VIRTIO_SND_S_OK ||
+       virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_PREPARE) != VIRTIO_SND_S_OK ||
+       virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_START) != VIRTIO_SND_S_OK {
+        << false
+    }
+    // Wrong direction (INPUT on OUTPUT stream 0) MUST fail closed; 2 periods fill buffer, 3rd triggers atomic XRUN!
+    if virtio_snd_submit_pcm_period($&tbl, si, u8(0), VIRTIO_SND_D_INPUT, u32(2048), u32(512)) != VIRTIO_SND_S_BAD_MSG ||
+       virtio_snd_submit_pcm_period($&tbl, si, u8(0), VIRTIO_SND_D_OUTPUT, u32(2048), u32(512)) != VIRTIO_SND_S_OK ||
+       virtio_snd_submit_pcm_period($&tbl, si, u8(0), VIRTIO_SND_D_OUTPUT, u32(2048), u32(512)) != VIRTIO_SND_S_OK ||
+       virtio_snd_submit_pcm_period($&tbl, si, u8(0), VIRTIO_SND_D_OUTPUT, u32(2048), u32(512)) != VIRTIO_SND_S_IO_ERR ||
+       tbl.instances[si].xrun_rejects != u32(1) {
+        << false
+    }
+    // Hot-detach or RELEASE while RUNNING / in-flight MUST fail closed
+    if virtio_snd_detach($&tbl, si) || tbl.instances[si].detach_rejects != u32(1) ||
+       virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_RELEASE) != VIRTIO_SND_S_BAD_MSG {
+        << false
+    }
+    // Complete both periods, verify jack hotplug eventq tracking, STOP -> RELEASE -> DETACH cleanly!
+    if !virtio_snd_complete_pcm_period($&tbl, si, u8(0), u32(2048)) ||
+       !virtio_snd_complete_pcm_period($&tbl, si, u8(0), u32(2048)) ||
+       !virtio_snd_notify_jack_hotplug($&tbl, si, u8(2), true) ||
+       !tbl.instances[si].jacks[2].connected ||
+       virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_STOP) != VIRTIO_SND_S_OK ||
+       virtio_snd_pcm_ctl($&tbl, si, u8(0), VIRTIO_SND_R_PCM_RELEASE) != VIRTIO_SND_S_OK ||
+       tbl.instances[si].total_frames != u64(1024) ||
+       !virtio_snd_detach($&tbl, si) ||
+       tbl.active_count != 0 {
+        << false
+    }
+    << true
+}

@@ -1,0 +1,1368 @@
+@xuos/bridge/windows
+$freestanding
+$x64
+
+// XUOS Ring-3 Windows WDM/NDIS/StorPort `.sys` Miniport DriverHost:
+// Loads PE32+ NATIVE kernel driver binaries (`Subsystem == 1`) into a
+// capability-scoped user address space with strict W^X sections + PE-RELRO
+// read-only/NX IAT pages, resolving `ntoskrnl.exe`/`hal.dll`/`ndis.sys`/
+// `storport.sys` imports onto `WINDRV_SYS_CLASS` (0x05000000+) -> `#xuos/drivers`
+// (`DriverHost`, `XU_SYS_DRV_*`) and `nt_env` (`\Device\*`, `\??\*`).
+
+#core/arch
+#core/mem
+#xuos/drivers
+#xuos/xkernel
+#xuos/hal/pmm
+#xuos/hal/x64
+kproc #xuos/proc
+
+pub const WINDRV_STATE_ADDR = 0x010B0000u64
+pub const WINDRV_SCRATCH_PE_ADDR = 0x010B8000u64
+
+pub const USER_WINDRV_TRAMP_VA = 0x000000800EF20000u64
+pub const USER_WINDRV_DATA_VA = 0x000000800EF21000u64
+pub const USER_WINDRV_PE_BASE = 0x0000000142000000u64
+
+pub const WINDRV_MAX_DRIVERS = 8
+pub const PE_SUBSYSTEM_NATIVE = u16(1)
+const WD_DOS_MAGIC = u16(0x5A4D)
+const WD_NT_SIG = u32(0x00004550)
+const WD_MACHINE_AMD64 = u16(0x8664)
+const WD_OPT_MAGIC_64 = u16(0x020B)
+const WD_SCN_MEM_EXEC = u32(0x20000000)
+const WD_SCN_MEM_WRITE = u32(0x80000000)
+const WD_REL_BASED_DIR64 = u16(10)
+
+pub const WINDRV_FN_DBG_PRINT = 1
+pub const WINDRV_FN_RTL_INIT_UNICODE = 2
+pub const WINDRV_FN_IO_CREATE_DEVICE = 3
+pub const WINDRV_FN_IO_CREATE_SYMLINK = 4
+pub const WINDRV_FN_IO_DELETE_DEVICE = 5
+pub const WINDRV_FN_IO_DELETE_SYMLINK = 6
+pub const WINDRV_FN_EX_ALLOC_POOL = 7
+pub const WINDRV_FN_EX_FREE_POOL = 8
+pub const WINDRV_FN_MM_MAP_IO_SPACE = 9
+pub const WINDRV_FN_MM_UNMAP_IO_SPACE = 10
+pub const WINDRV_FN_MM_ALLOC_CONTIG = 11
+pub const WINDRV_FN_MM_FREE_CONTIG = 12
+pub const WINDRV_FN_KE_STALL = 13
+pub const WINDRV_FN_NDIS_REG_MINIPORT = 14
+pub const WINDRV_FN_STORPORT_INIT = 15
+pub const WINDRV_FN_STUB = 63
+
+@repr("C")
+pub struct WinDrvState {
+    pub inited u32
+    pub active_host_id u16
+    pub active_dev_id u16
+    pub tramp_calls u64
+    pub last_load_base u64
+    pub last_iat_pte u64
+    pub last_ro_iat u32
+    pub ndis_registered u32
+    pub storport_registered u32
+    pub dev_created u32
+    pub last_dev_len u32
+    pub last_sym_len u32
+    pub active_host_h i32
+    pub last_dev_name [48]u8
+    pub last_sym_name [24]u8
+}
+
+@repr("C")
+struct WindrvTrackAlloc {
+    active u8
+    kind u8
+    host_h i32
+    pml4 u64
+    va u64
+    len u64
+}
+
+static $g_wd_pool_allocs [16]WindrvTrackAlloc
+static $g_wd_dma_allocs [16]WindrvTrackAlloc
+
+static windrv_common_thunk_bytes [22]u8 = [
+    0x57,                         // push rdi
+    0x56,                         // push rsi
+    0x48, 0x89, 0xCF,             // mov rdi, rcx
+    0x48, 0x89, 0xD6,             // mov rsi, rdx
+    0x4C, 0x89, 0xC2,             // mov rdx, r8
+    0x4D, 0x89, 0xCA,             // mov r10, r9
+    0x4C, 0x8B, 0x44, 0x24, 0x38, // mov r8, [rsp + 0x38]
+    0x0F, 0x05,                   // syscall
+    0x5E                          // pop rsi (followed by 0x5F pop rdi, 0xC3 ret)
+]
+
+fn wd_state_ptr() *raw WinDrvState {
+    << WINDRV_STATE_ADDR as *raw WinDrvState
+}
+
+fn wd_dev_name_ptr() *raw u8 {
+    << (usize(WINDRV_STATE_ADDR) + usize(offsetof(WinDrvState, last_dev_name))) as *raw u8
+}
+
+fn wd_sym_name_ptr() *raw u8 {
+    << (usize(WINDRV_STATE_ADDR) + usize(offsetof(WinDrvState, last_sym_name))) as *raw u8
+}
+
+fn wd_ensure_init() {
+    unsafe {
+        st := wd_state_ptr()
+        if (*st).inited == u32(0) {
+            mem.memset(st as *raw u8, u8(0), sizeof(WinDrvState))
+            mem.memset((($&g_wd_pool_allocs[0]) as *raw WindrvTrackAlloc) as *raw u8, u8(0), sizeof([16]WindrvTrackAlloc))
+            mem.memset((($&g_wd_dma_allocs[0]) as *raw WindrvTrackAlloc) as *raw u8, u8(0), sizeof([16]WindrvTrackAlloc))
+            (*st).inited = u32(1)
+        }
+    }
+}
+
+fn wd_rd_u16(p *raw u8, off usize) u16 {
+    unsafe { << *(((p as usize) + off) as *raw u16) }
+}
+
+fn wd_rd_u32(p *raw u8, off usize) u32 {
+    unsafe { << *(((p as usize) + off) as *raw u32) }
+}
+
+fn wd_rd_u64(p *raw u8, off usize) u64 {
+    unsafe { << *(((p as usize) + off) as *raw u64) }
+}
+
+fn wd_wr_u8(p *raw u8, off usize, v u8) {
+    unsafe { *(((p as usize) + off) as *raw u8) = v }
+}
+
+fn wd_wr_u16(p *raw u8, off usize, v u16) {
+    unsafe { *(((p as usize) + off) as *raw u16) = v }
+}
+
+fn wd_wr_u32(p *raw u8, off usize, v u32) {
+    unsafe { *(((p as usize) + off) as *raw u32) = v }
+}
+
+fn wd_wr_u64(p *raw u8, off usize, v u64) {
+    unsafe { *(((p as usize) + off) as *raw u64) = v }
+}
+
+fn wd_cstr_eq(p *raw u8, max_len int, lit &string) bool {
+    if (p as usize) == usize(0) || max_len <= lit.len { << false }
+    unsafe {
+        for i in 0:lit.len {
+            b := *(((p as usize) + usize(i)) as *raw u8)
+            if b != u8(lit[i] & 255) { << false }
+        }
+        << *(((p as usize) + usize(lit.len)) as *raw u8) == u8(0)
+    }
+}
+
+fn wd_rva_to_off(bin_buf *raw u8, sec_off int, nsec int, rva u32, bin_size int) int {
+    rva_u := u64(rva)
+    $i := 0
+    while i < nsec {
+        sh := ((bin_buf as usize) + usize(sec_off + i * 40)) as *raw u8
+        vsz := u64(wd_rd_u32(sh, usize(8)))
+        va := u64(wd_rd_u32(sh, usize(12)))
+        rsz := u64(wd_rd_u32(sh, usize(16)))
+        rptr := u64(wd_rd_u32(sh, usize(20)))
+        $span := vsz
+        if rsz > span { span = rsz }
+        if rva_u >= va && rva_u - va < span {
+            off := rptr + (rva_u - va)
+            if off < u64(bin_size) { << int(off) }
+            << -1
+        }
+        i += 1
+    }
+    if rva_u < u64(bin_size) { << int(rva_u) }
+    << -1
+}
+
+fn wd_resolve_import_id(name_ptr *raw u8, max_len int) int {
+    s_dbg := "DbgPrint"
+    s_rtl := "RtlInitUnicodeString"
+    s_iocd := "IoCreateDevice"
+    s_iosl := "IoCreateSymbolicLink"
+    s_iodd := "IoDeleteDevice"
+    s_iods := "IoDeleteSymbolicLink"
+    s_ex2 := "ExAllocatePool2"
+    s_exw := "ExAllocatePoolWithTag"
+    s_exf := "ExFreePoolWithTag"
+    s_mmap := "MmMapIoSpace"
+    s_munmap := "MmUnmapIoSpace"
+    s_malloc := "MmAllocateContiguousMemory"
+    s_mfree := "MmFreeContiguousMemory"
+    s_stall := "KeStallExecutionProcessor"
+    s_ndis := "NdisMRegisterMiniportDriver"
+    s_stor := "StorPortInitialize"
+
+    if wd_cstr_eq(name_ptr, max_len, &s_dbg) { << WINDRV_FN_DBG_PRINT }
+    if wd_cstr_eq(name_ptr, max_len, &s_rtl) { << WINDRV_FN_RTL_INIT_UNICODE }
+    if wd_cstr_eq(name_ptr, max_len, &s_iocd) { << WINDRV_FN_IO_CREATE_DEVICE }
+    if wd_cstr_eq(name_ptr, max_len, &s_iosl) { << WINDRV_FN_IO_CREATE_SYMLINK }
+    if wd_cstr_eq(name_ptr, max_len, &s_iodd) { << WINDRV_FN_IO_DELETE_DEVICE }
+    if wd_cstr_eq(name_ptr, max_len, &s_iods) { << WINDRV_FN_IO_DELETE_SYMLINK }
+    if wd_cstr_eq(name_ptr, max_len, &s_ex2) || wd_cstr_eq(name_ptr, max_len, &s_exw) { << WINDRV_FN_EX_ALLOC_POOL }
+    if wd_cstr_eq(name_ptr, max_len, &s_exf) { << WINDRV_FN_EX_FREE_POOL }
+    if wd_cstr_eq(name_ptr, max_len, &s_mmap) { << WINDRV_FN_MM_MAP_IO_SPACE }
+    if wd_cstr_eq(name_ptr, max_len, &s_munmap) { << WINDRV_FN_MM_UNMAP_IO_SPACE }
+    if wd_cstr_eq(name_ptr, max_len, &s_malloc) { << WINDRV_FN_MM_ALLOC_CONTIG }
+    if wd_cstr_eq(name_ptr, max_len, &s_mfree) { << WINDRV_FN_MM_FREE_CONTIG }
+    if wd_cstr_eq(name_ptr, max_len, &s_stall) { << WINDRV_FN_KE_STALL }
+    if wd_cstr_eq(name_ptr, max_len, &s_ndis) { << WINDRV_FN_NDIS_REG_MINIPORT }
+    if wd_cstr_eq(name_ptr, max_len, &s_stor) { << WINDRV_FN_STORPORT_INIT }
+    << WINDRV_FN_STUB
+}
+
+fn windrv_install_trampoline_page(user_pml4 u64, entry_va u64, data_va u64) bool {
+    frame := pmm.pmm_alloc_frame()
+    if frame == u64(0) { << false }
+    unsafe {
+        tb := frame as *raw u8
+        mem.memset(tb, u8(0xCC), 4096)
+
+        for i in 0:22 {
+            wd_wr_u8(tb, usize(0x800 + i), windrv_common_thunk_bytes[i])
+        }
+        wd_wr_u8(tb, usize(0x800 + 22), u8(0x5F)) // pop rdi
+        wd_wr_u8(tb, usize(0x800 + 23), u8(0xC3)) // ret
+
+        $fid := 0
+        while fid < 64 {
+            off := fid * 16
+            nr := u32(kproc.WINDRV_SYS_CLASS) + u32(fid)
+            wd_wr_u8(tb, usize(off + 0), u8(0xB8))
+            wd_wr_u32(tb, usize(off + 1), nr)
+            rel := i32(0x800 - (off + 10))
+            wd_wr_u8(tb, usize(off + 5), u8(0xE9))
+            *(((tb as usize) + usize(off + 6)) as *raw i32) = rel
+            fid += 1
+        }
+
+        // Ring-3 DriverEntry launcher at +0xE80:
+        // rcx = data_va (DriverObject), rdx = data_va + 0x300 (RegistryPath)
+        // sub rsp, 0x20; mov rax, entry_va; call rax; mov rdi, rax; mov eax, 0x03000000; syscall
+        $p := usize(0xE80)
+        wd_wr_u8(tb, p + usize(0), u8(0x48))
+        wd_wr_u8(tb, p + usize(1), u8(0xB9))
+        wd_wr_u64(tb, p + usize(2), data_va)
+        wd_wr_u8(tb, p + usize(10), u8(0x48))
+        wd_wr_u8(tb, p + usize(11), u8(0xBA))
+        wd_wr_u64(tb, p + usize(12), data_va + u64(0x300))
+        wd_wr_u8(tb, p + usize(20), u8(0x48))
+        wd_wr_u8(tb, p + usize(21), u8(0x83))
+        wd_wr_u8(tb, p + usize(22), u8(0xEC))
+        wd_wr_u8(tb, p + usize(23), u8(0x20))
+        wd_wr_u8(tb, p + usize(24), u8(0x48))
+        wd_wr_u8(tb, p + usize(25), u8(0xB8))
+        wd_wr_u64(tb, p + usize(26), entry_va)
+        wd_wr_u8(tb, p + usize(34), u8(0xFF))
+        wd_wr_u8(tb, p + usize(35), u8(0xD0))
+        wd_wr_u8(tb, p + usize(36), u8(0x48))
+        wd_wr_u8(tb, p + usize(37), u8(0x89))
+        wd_wr_u8(tb, p + usize(38), u8(0xC7))
+        wd_wr_u8(tb, p + usize(39), u8(0xB8))
+        wd_wr_u32(tb, p + usize(40), u32(0x04000001))
+        wd_wr_u8(tb, p + usize(44), u8(0x0F))
+        wd_wr_u8(tb, p + usize(45), u8(0x05))
+        wd_wr_u8(tb, p + usize(46), u8(0xF4))
+    }
+    if !x64.vmm_map_page(user_pml4, USER_WINDRV_TRAMP_VA, frame, u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) {
+        pmm.pmm_free_frame(frame)
+        << false
+    }
+    << true
+}
+
+pub fn load_sys_driver_pe(bin_buf *raw u8, bin_size int, user_pml4 u64, data_va u64, out_entry *raw u64) bool {
+    wd_ensure_init()
+    if (bin_buf as usize) == usize(0) || bin_size < 256 || user_pml4 == u64(0) {
+        << false
+    }
+    if wd_rd_u16(bin_buf, usize(0)) != WD_DOS_MAGIC {
+        << false
+    }
+    pe_off := int(wd_rd_u32(bin_buf, usize(0x3C)))
+    if pe_off < 64 || pe_off + 264 > bin_size {
+        << false
+    }
+    if wd_rd_u32(bin_buf, usize(pe_off)) != WD_NT_SIG {
+        << false
+    }
+    if wd_rd_u16(bin_buf, usize(pe_off + 4)) != WD_MACHINE_AMD64 {
+        << false
+    }
+    nsec := int(wd_rd_u16(bin_buf, usize(pe_off + 6)))
+    opt_sz := int(wd_rd_u16(bin_buf, usize(pe_off + 20)))
+    opt_off := pe_off + 24
+    sec_off := opt_off + opt_sz
+    if nsec <= 0 || nsec > 16 || opt_sz < 160 || sec_off + nsec * 40 > bin_size {
+        << false
+    }
+    if wd_rd_u16(bin_buf, usize(opt_off)) != WD_OPT_MAGIC_64 {
+        << false
+    }
+    subsys := wd_rd_u16(bin_buf, usize(opt_off + 0x44))
+    if subsys != PE_SUBSYSTEM_NATIVE {
+        << false
+    }
+
+    entry_rva := wd_rd_u32(bin_buf, usize(opt_off + 16))
+    img_base := wd_rd_u64(bin_buf, usize(opt_off + 24))
+    sz_image := wd_rd_u32(bin_buf, usize(opt_off + 56))
+    num_dirs := int(wd_rd_u32(bin_buf, usize(opt_off + 108)))
+    if sz_image == u32(0) || sz_image > u32(0x1000000) || num_dirs < 2 {
+        << false
+    }
+    dir_off := opt_off + 112
+    imp_rva := wd_rd_u32(bin_buf, usize(dir_off + 1 * 8))
+    $reloc_rva := u32(0)
+    $reloc_sz := u32(0)
+    if num_dirs > 5 {
+        reloc_rva = wd_rd_u32(bin_buf, usize(dir_off + 5 * 8))
+        reloc_sz = wd_rd_u32(bin_buf, usize(dir_off + 5 * 8 + 4))
+    }
+
+    // Strict W^X verification: reject any section with both WRITE and EXEC
+    $si := 0
+    while si < nsec {
+        sh := ((bin_buf as usize) + usize(sec_off + si * 40)) as *raw u8
+        chars := wd_rd_u32(sh, usize(36))
+        if (chars & WD_SCN_MEM_WRITE) != u32(0) && (chars & WD_SCN_MEM_EXEC) != u32(0) {
+            << false
+        }
+        si += 1
+    }
+
+    load_base := USER_WINDRV_PE_BASE
+    if load_base + u64(sz_image) > kproc.USER_PE_LIMIT {
+        << false
+    }
+    if u64(entry_rva) >= u64(sz_image) {
+        << false
+    }
+    entry_va := load_base + u64(entry_rva)
+
+    if !windrv_install_trampoline_page(user_pml4, entry_va, data_va) {
+        << false
+    }
+
+    nx := x64.vmm_nx_bit()
+    // Map sections with W^X enforcement
+    $sidx := 0
+    while sidx < nsec {
+        sh := ((bin_buf as usize) + usize(sec_off + sidx * 40)) as *raw u8
+        vsz := wd_rd_u32(sh, usize(8))
+        va_rva := wd_rd_u32(sh, usize(12))
+        rsz := wd_rd_u32(sh, usize(16))
+        rptr := wd_rd_u32(sh, usize(20))
+        chars := wd_rd_u32(sh, usize(36))
+        $span := vsz
+        if rsz > span { span = rsz }
+        if span == u32(0) {
+            sidx += 1
+            ->
+        }
+        sec_va := load_base + u64(va_rva)
+        if sec_va < kproc.USER_PE_BASE || sec_va >= kproc.USER_PE_LIMIT || u64(span) > kproc.USER_PE_LIMIT - sec_va {
+            << false
+        }
+        p_start := sec_va - (sec_va & u64(0xFFF))
+        p_end := ((sec_va + u64(span) + u64(4095)) / u64(4096)) * u64(4096)
+        $pflags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+        if (chars & WD_SCN_MEM_WRITE) != u32(0) {
+            pflags = pflags | u64(x64.VMM_PAGE_WRITABLE)
+        }
+        if (chars & WD_SCN_MEM_EXEC) == u32(0) {
+            pflags = pflags | nx
+        }
+        $pva := p_start
+        while pva < p_end {
+            if x64.vmm_translate(user_pml4, pva) == u64(0) {
+                f := pmm.pmm_alloc_frame()
+                if f == u64(0) { << false }
+                unsafe { mem.memset(f as *raw u8, u8(0), 4096) }
+                if !x64.vmm_map_page(user_pml4, pva, f, pflags) {
+                    pmm.pmm_free_frame(f)
+                    << false
+                }
+            }
+            pva += u64(4096)
+        }
+        if rsz > u32(0) {
+            if u64(rptr) > u64(bin_size) || u64(rsz) > u64(bin_size) - u64(rptr) { << false }
+            $copied := u32(0)
+            while copied < rsz {
+                dst_va := sec_va + u64(copied)
+                dst_pa := x64.vmm_translate(user_pml4, dst_va)
+                if dst_pa == u64(0) { << false }
+                $chunk := u32(4096) - u32(dst_va & u64(0xFFF))
+                if chunk > (rsz - copied) { chunk = rsz - copied }
+                unsafe {
+                    src := ((bin_buf as usize) + usize(rptr + copied)) as *raw u8
+                    mem.memcpy(dst_pa as *raw u8, src, int(chunk))
+                }
+                copied += chunk
+            }
+        }
+        sidx += 1
+    }
+
+    // Apply PE base relocations if loaded away from PreferredImageBase
+    if load_base != img_base && reloc_rva != u32(0) && reloc_sz >= u32(8) {
+        delta := i64(load_base) - i64(img_base)
+        $roff := wd_rva_to_off(bin_buf, sec_off, nsec, reloc_rva, bin_size)
+        $done := u32(0)
+        while roff >= 0 && done + u32(8) <= reloc_sz && roff + 8 <= bin_size {
+            blk_rva := wd_rd_u32(bin_buf, usize(roff + 0))
+            blk_sz := wd_rd_u32(bin_buf, usize(roff + 4))
+            if blk_sz < u32(8) || roff + int(blk_sz) > bin_size { <- }
+            n_ent := int((blk_sz - u32(8)) / u32(2))
+            for ei in 0:n_ent {
+                ent := wd_rd_u16(bin_buf, usize(roff + 8 + ei * 2))
+                rtype := (ent >> u16(12)) & u16(0xF)
+                if rtype == WD_REL_BASED_DIR64 {
+                    tva := load_base + u64(blk_rva) + u64(ent & u16(0xFFF))
+                    if tva >= kproc.USER_PE_BASE && tva <= kproc.USER_PE_LIMIT - u64(8) && (tva & u64(0xFFF)) <= u64(4088) {
+                        t_pte := x64.vmm_get_pte(user_pml4, tva)
+                        if (t_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
+                            tpa := x64.vmm_translate(user_pml4, tva)
+                            if tpa != u64(0) {
+                                unsafe {
+                                    old_v := *(tpa as *raw u64)
+                                    *(tpa as *raw u64) = u64(i64(old_v) + delta)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            done += blk_sz
+            roff += int(blk_sz)
+        }
+    }
+
+    unsafe {
+        st := wd_state_ptr()
+        (*st).last_ro_iat = u32(0)
+        (*st).last_iat_pte = u64(0)
+        (*st).last_load_base = load_base
+    }
+
+    // Parse Imports, patch IAT -> USER_WINDRV_TRAMP_VA, then freeze IAT RO+NX
+    if imp_rva != u32(0) {
+        ro_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | nx
+        $desc_off := wd_rva_to_off(bin_buf, sec_off, nsec, imp_rva, bin_size)
+        while desc_off >= 0 && desc_off + 20 <= bin_size {
+            ilt_rva := wd_rd_u32(bin_buf, usize(desc_off + 0))
+            name_rva := wd_rd_u32(bin_buf, usize(desc_off + 12))
+            iat_rva := wd_rd_u32(bin_buf, usize(desc_off + 16))
+            if ilt_rva == u32(0) && name_rva == u32(0) && iat_rva == u32(0) {
+                <-
+            }
+            $lookup_rva := ilt_rva
+            if lookup_rva == u32(0) { lookup_rva = iat_rva }
+            lookup_off := wd_rva_to_off(bin_buf, sec_off, nsec, lookup_rva, bin_size)
+            if lookup_off >= 0 {
+                $idx := 0
+                while idx < 128 && lookup_off + idx * 8 + 8 <= bin_size {
+                    entry := wd_rd_u64(bin_buf, usize(lookup_off + idx * 8))
+                    if entry == u64(0) { <- }
+                    $fid := WINDRV_FN_STUB
+                    if (entry & 0x8000000000000000u64) == u64(0) {
+                        hint_off := wd_rva_to_off(bin_buf, sec_off, nsec, u32(entry & 0xFFFFFFFFu64), bin_size)
+                        if hint_off >= 0 && hint_off + 3 < bin_size {
+                            fn_name_ptr := ((bin_buf as usize) + usize(hint_off + 2)) as *raw u8
+                            fid = wd_resolve_import_id(fn_name_ptr, bin_size - (hint_off + 2))
+                        }
+                    }
+                    iat_va := load_base + u64(iat_rva) + u64(idx * 8)
+                    if iat_va >= kproc.USER_PE_BASE && iat_va <= kproc.USER_PE_LIMIT - u64(8) && (iat_va & u64(0xFFF)) <= u64(4088) {
+                        i_pte := x64.vmm_get_pte(user_pml4, iat_va)
+                        if (i_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) &&
+                           (i_pte & nx) == nx &&
+                           (i_pte & x64.VMM_PAGE_MMIO_BORROWED) == u64(0) {
+                            iat_pa := x64.vmm_translate(user_pml4, iat_va)
+                            if iat_pa != u64(0) {
+                                unsafe { *(iat_pa as *raw u64) = USER_WINDRV_TRAMP_VA + u64(fid * 16) }
+                            }
+                        }
+                    }
+                    idx += 1
+                }
+                if idx > 0 {
+                    iat_start := load_base + u64(iat_rva)
+                    iat_end := iat_start + u64(idx * 8)
+                    $pva := iat_start - (iat_start & u64(0xFFF))
+                    pend := ((iat_end + u64(4095)) / u64(4096)) * u64(4096)
+                    while pva < pend {
+                        if x64.vmm_translate(user_pml4, pva) != u64(0) {
+                            _ := x64.vmm_protect_page(user_pml4, pva, ro_flags)
+                            unsafe {
+                                st := wd_state_ptr()
+                                if (*st).last_ro_iat == u32(0) {
+                                    (*st).last_iat_pte = x64.vmm_get_pte(user_pml4, pva)
+                                    (*st).last_ro_iat = u32(1)
+                                }
+                            }
+                        }
+                        pva += u64(4096)
+                    }
+                }
+            }
+            desc_off += 20
+        }
+    }
+
+    unsafe { *out_entry = entry_va }
+    << true
+}
+
+fn wd_read_unicode_utf8(us_uptr u64, dst_u8 *raw u8, cap int) int {
+    if us_uptr == u64(0) || (dst_u8 as usize) == usize(0) || cap <= 1 { << -1 }
+    $hdr := [16]u8{}
+    if !kproc.user_copy_from_user(($&hdr[0]) as *raw u8, us_uptr, usize(16)) {
+        << -1
+    }
+    byte_len := int(wd_rd_u16(($&hdr[0]) as *raw u8, usize(0)))
+    buf_ptr := wd_rd_u64(($&hdr[0]) as *raw u8, usize(8))
+    if byte_len <= 0 || byte_len > 256 || buf_ptr == u64(0) {
+        << -1
+    }
+    $wbuf := [130]u16{}
+    wcnt := byte_len / 2
+    if wcnt <= 0 || wcnt > 128 { << -1 }
+    if !kproc.user_copy_from_user(($&wbuf[0]) as *raw u8, buf_ptr, usize(wcnt * 2)) {
+        << -1
+    }
+    wbuf[wcnt] = u16(0)
+    << nt_utf16le_to_utf8(($&wbuf[0]) as *raw u16, dst_u8, cap)
+}
+
+fn wd_alloc_user_rw_pages(pml4 u64, byte_len u64) u64 {
+    if pml4 == u64(0) || byte_len == u64(0) || byte_len > u64(1048576) {
+        << u64(0)
+    }
+    aligned := ((byte_len + u64(4095)) / u64(4096)) * u64(4096)
+    va_base := kproc.sys_mmap_anon(aligned)
+    if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {
+        << u64(0)
+    }
+    flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+    pages := int(aligned / u64(4096))
+    $i := 0
+    while i < pages {
+        f := pmm.pmm_alloc_frame()
+        if f == u64(0) {
+            if i > 0 { x64.vmm_unmap_and_free_range(pml4, va_base, u64(i * 4096)) }
+            << u64(0)
+        }
+        unsafe { mem.memset(f as *raw u8, u8(0), 4096) }
+        if !x64.vmm_map_page(pml4, va_base + u64(i * 4096), f, flags) {
+            pmm.pmm_free_frame(f)
+            if i > 0 { x64.vmm_unmap_and_free_range(pml4, va_base, u64(i * 4096)) }
+            << u64(0)
+        }
+        i += 1
+    }
+    << va_base
+}
+
+pub fn windrv_syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+    wd_ensure_init()
+    unsafe {
+        st := wd_state_ptr()
+        (*st).tramp_calls += u64(1)
+    }
+    fid := int(nr - kproc.WINDRV_SYS_CLASS)
+
+    if fid == WINDRV_FN_DBG_PRINT {
+        if a0 != u64(0) {
+            $sbuf := [160]u8{}
+            $k := 0
+            unsafe {
+                if kproc.user_copy_cstr(($&sbuf[0]) as *raw u8, a0, 160, ($&k) as *raw int) {
+                    for bi in 0:k {
+                        x64.serial_putc(sbuf[bi])
+                    }
+                }
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_RTL_INIT_UNICODE {
+        if a0 == u64(0) || a1 == u64(0) { << u64(0) }
+        $wl := 0
+        $wch := u16(0)
+        unsafe {
+            while wl < 128 {
+                if !kproc.user_copy_from_user(($&wch) as *raw u8, a1 + u64(wl * 2), usize(2)) {
+                    << u64(0)
+                }
+                if wch == u16(0) { <- }
+                wl += 1
+            }
+        }
+        $us := [16]u8{}
+        wd_wr_u16(($&us[0]) as *raw u8, usize(0), u16(wl * 2))
+        wd_wr_u16(($&us[0]) as *raw u8, usize(2), u16((wl + 1) * 2))
+        wd_wr_u32(($&us[0]) as *raw u8, usize(4), u32(0))
+        wd_wr_u64(($&us[0]) as *raw u8, usize(8), a1)
+        _ := kproc.user_copy_to_user(a0, ($&us[0]) as *raw u8, usize(16))
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_EX_ALLOC_POOL {
+        // ExAllocatePool2(PoolFlags, NumberOfBytes, Tag) or ExAllocatePoolWithTag(Type, Size, Tag)
+        unsafe {
+            cl := kproc.cpu_local()
+            pml4 := (*cl).active_user_pml4
+            hh := (*wd_state_ptr()).active_host_h
+            if hh <= i32(0) || a1 == u64(0) || a1 > u64(1048576) { << u64(0) }
+            aligned := ((a1 + u64(4095)) / u64(4096)) * u64(4096)
+            va := wd_alloc_user_rw_pages(pml4, aligned)
+            if va != u64(0) {
+                $recorded := false
+                for ti in 0:16 {
+                    if g_wd_pool_allocs[ti].active == u8(0) {
+                        g_wd_pool_allocs[ti] = WindrvTrackAlloc{active: u8(1), kind: u8(1), host_h: hh, pml4: pml4, va: va, len: aligned}
+                        recorded = true
+                        <-
+                    }
+                }
+                if !recorded {
+                    x64.vmm_unmap_and_free_range(pml4, va, aligned)
+                    << u64(0)
+                }
+            }
+            << va
+        }
+    }
+
+    if fid == WINDRV_FN_EX_FREE_POOL {
+        if a0 != u64(0) {
+            unsafe {
+                cl := kproc.cpu_local()
+                pml4 := (*cl).active_user_pml4
+                hh := (*wd_state_ptr()).active_host_h
+                for ti in 0:16 {
+                    if g_wd_pool_allocs[ti].active != u8(0) && g_wd_pool_allocs[ti].host_h == hh && g_wd_pool_allocs[ti].pml4 == pml4 && g_wd_pool_allocs[ti].va == a0 {
+                        alen := g_wd_pool_allocs[ti].len
+                        g_wd_pool_allocs[ti].active = u8(0)
+                        x64.vmm_unmap_and_free_range(pml4, a0, alen)
+                        <-
+                    }
+                }
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_MM_MAP_IO_SPACE {
+        $hh := i32(0)
+        unsafe { hh = (*wd_state_ptr()).active_host_h }
+        if hh <= i32(0) { << u64(0) }
+        rc := kproc.drv_sys_map_mmio(u64(hh), a0, a1, u64(0))
+        if rc >= 0xFFFFFFFFFFFFF000u64 { << u64(0) } // Windows MmMapIoSpace returns NULL on failure
+        << rc
+    }
+
+    if fid == WINDRV_FN_MM_UNMAP_IO_SPACE {
+        $hh := i32(0)
+        unsafe { hh = (*wd_state_ptr()).active_host_h }
+        if hh <= i32(0) || a0 == u64(0) || a1 == u64(0) { << u64(0) }
+        _ := kproc.drv_sys_unmap_mmio(u64(hh), a0, a1)
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_MM_ALLOC_CONTIG {
+        $hh := i32(0)
+        unsafe { hh = (*wd_state_ptr()).active_host_h }
+        if hh <= i32(0) || a0 == u64(0) || a0 > u64(1048576) { << u64(0) }
+        rc := kproc.drv_sys_alloc_dma(u64(hh), a0, u64(0), u64(0))
+        if rc >= 0xFFFFFFFFFFFFF000u64 { << u64(0) }
+        unsafe {
+            cl := kproc.cpu_local()
+            pml4 := (*cl).active_user_pml4
+            aligned := ((a0 + u64(4095)) / u64(4096)) * u64(4096)
+            for ti in 0:16 {
+                if g_wd_dma_allocs[ti].active == u8(0) {
+                    g_wd_dma_allocs[ti] = WindrvTrackAlloc{active: u8(1), kind: u8(2), host_h: hh, pml4: pml4, va: rc, len: aligned}
+                    <-
+                }
+            }
+        }
+        << rc
+    }
+
+    if fid == WINDRV_FN_MM_FREE_CONTIG {
+        $hh := i32(0)
+        unsafe { hh = (*wd_state_ptr()).active_host_h }
+        if hh <= i32(0) || a0 == u64(0) { << u64(0) }
+        $dlen := u64(0)
+        unsafe {
+            cl := kproc.cpu_local()
+            pml4 := (*cl).active_user_pml4
+            for ti in 0:16 {
+                if g_wd_dma_allocs[ti].active != u8(0) && g_wd_dma_allocs[ti].host_h == hh && g_wd_dma_allocs[ti].pml4 == pml4 && g_wd_dma_allocs[ti].va == a0 {
+                    dlen = g_wd_dma_allocs[ti].len
+                    g_wd_dma_allocs[ti].active = u8(0)
+                    <-
+                }
+            }
+        }
+        if dlen > u64(0) {
+            _ := kproc.drv_sys_free_dma(u64(hh), a0, dlen)
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_KE_STALL {
+        $cnt := int(a0)
+        if cnt > 4096 { cnt = 4096 }
+        $i := 0
+        while i < cnt {
+            arch.pause()
+            i += 1
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_IO_CREATE_DEVICE {
+        // IoCreateDevice(DriverObject, DevExtSize, DeviceName, DeviceType, Char, Excl, &DevObj)
+        $nm := [48]u8{}
+        nlen := wd_read_unicode_utf8(a2, ($&nm[0]) as *raw u8, 48)
+        if nlen <= 0 { << u64(0xC000000D) } // STATUS_INVALID_PARAMETER
+        $hid := u16(0)
+        unsafe { hid = (*wd_state_ptr()).active_host_id }
+        didx := nt_create_device_obj_raw(($&nm[0]) as *raw u8, nlen, NT_DEV_WINDRV, i16(-1), i16(-1), hid, u32(a3 & u64(0xFFFFFFFF)), 0 as *raw u8, 0)
+        if didx < 0 { << u64(0xC0000001) }
+        unsafe {
+            st := wd_state_ptr()
+            (*st).dev_created += u32(1)
+            (*st).last_dev_len = u32(nlen)
+            mem.memcpy(wd_dev_name_ptr(), ($&nm[0]) as *raw u8, nlen)
+            wd_wr_u8(wd_dev_name_ptr(), usize(nlen), u8(0))
+        }
+        << u64(0) // STATUS_SUCCESS
+    }
+
+    if fid == WINDRV_FN_IO_CREATE_SYMLINK {
+        // IoCreateSymbolicLink(SymbolicLinkName, DeviceName)
+        $sym := [48]u8{}
+        $dev := [48]u8{}
+        slen := wd_read_unicode_utf8(a0, ($&sym[0]) as *raw u8, 48)
+        dlen := wd_read_unicode_utf8(a1, ($&dev[0]) as *raw u8, 48)
+        if slen <= 0 || dlen <= 0 { << u64(0xC000000D) }
+        $s_ptr := ($&sym[0]) as *raw u8
+        $s_len := slen
+        // Strip `\??\` prefix (4 bytes) for DosDevices key
+        if s_len > 4 && sym[0] == u8(92) && sym[1] == u8(63) && sym[2] == u8(63) && sym[3] == u8(92) {
+            s_ptr = ($&sym[4]) as *raw u8
+            s_len = slen - 4
+        }
+        if !nt_define_dos_device_a(s_ptr, s_len, ($&dev[0]) as *raw u8, dlen, false) {
+            << u64(0xC0000001)
+        }
+        unsafe {
+            st := wd_state_ptr()
+            (*st).last_sym_len = u32(s_len)
+            if s_len < 24 {
+                mem.memcpy(wd_sym_name_ptr(), s_ptr, s_len)
+                wd_wr_u8(wd_sym_name_ptr(), usize(s_len), u8(0))
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_IO_DELETE_DEVICE {
+        unsafe {
+            st := wd_state_ptr()
+            if (*st).last_dev_len > u32(0) {
+                _ := nt_delete_device_obj_raw(wd_dev_name_ptr(), int((*st).last_dev_len))
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_IO_DELETE_SYMLINK {
+        $sym := [48]u8{}
+        slen := wd_read_unicode_utf8(a0, ($&sym[0]) as *raw u8, 48)
+        if slen > 4 && sym[0] == u8(92) && sym[1] == u8(63) && sym[2] == u8(63) && sym[3] == u8(92) {
+            _ := nt_define_dos_device_a(($&sym[4]) as *raw u8, slen - 4, 0 as *raw u8, 0, true)
+        } else if slen > 0 {
+            _ := nt_define_dos_device_a(($&sym[0]) as *raw u8, slen, 0 as *raw u8, 0, true)
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_NDIS_REG_MINIPORT {
+        $hid := u16(0)
+        unsafe {
+            st := wd_state_ptr()
+            (*st).ndis_registered += u32(1)
+            hid = (*st).active_host_id
+        }
+        $nh := 0x4E444953u64 // "NDIS"
+        if a4 != u64(0) {
+            _ := kproc.user_copy_to_user(a4, ($&nh) as *raw u8, usize(8))
+        }
+        if hid != u16(0) {
+            pn := "ndis6-miniport"
+            _ := drivers.global_drvhost_proxy_register(hid, drivers.DRV_CLASS_NET, u32(0x801), &pn)
+        }
+        << u64(0)
+    }
+
+    if fid == WINDRV_FN_STORPORT_INIT {
+        $hid := u16(0)
+        unsafe {
+            st := wd_state_ptr()
+            (*st).storport_registered += u32(1)
+            hid = (*st).active_host_id
+        }
+        if hid != u16(0) {
+            pn := "storport-miniport"
+            _ := drivers.global_drvhost_proxy_register(hid, drivers.DRV_CLASS_STORAGE, u32(0x802), &pn)
+        }
+        << u64(0)
+    }
+
+    << u64(0)
+}
+
+// ===== Synthetic PE32+ .sys Emitter & End-to-End Ring-3 DriverHost Self-Test =====
+
+fn emit_u8(buf *raw u8, pos *raw int, v u8) {
+    unsafe {
+        wd_wr_u8(buf, usize(*pos), v)
+        *pos += 1
+    }
+}
+
+fn emit_u32(buf *raw u8, pos *raw int, v u32) {
+    unsafe {
+        wd_wr_u32(buf, usize(*pos), v)
+        *pos += 4
+    }
+}
+
+fn emit_call_iat(buf *raw u8, pos *raw int, text_rva u32, iat_rva u32) {
+    unsafe {
+        cur_ip := int(text_rva) + *pos + 6
+        disp := i32(int(iat_rva) - cur_ip)
+        emit_u8(buf, pos, u8(0xFF))
+        emit_u8(buf, pos, u8(0x15))
+        emit_u32(buf, pos, u32(disp))
+    }
+}
+
+fn write_cstr_at(buf *raw u8, off usize, s &string) {
+    for i in 0:s.len {
+        wd_wr_u8(buf, off + usize(i), u8(s[i] & 255))
+    }
+    wd_wr_u8(buf, off + usize(s.len), u8(0))
+}
+
+fn write_u16str_at(buf *raw u8, off usize, s &string) {
+    for i in 0:s.len {
+        wd_wr_u16(buf, off + usize(i * 2), u16(s[i] & 255))
+    }
+    wd_wr_u16(buf, off + usize(s.len * 2), u16(0))
+}
+
+fn build_synthetic_sys_pe(pe *raw u8) int {
+    unsafe { mem.memset(pe, u8(0), 4096) }
+
+    // DOS + PE\0\0 + FileHeader + OptionalHeader64 + 2 Sections
+    wd_wr_u16(pe, usize(0x00), WD_DOS_MAGIC)
+    wd_wr_u32(pe, usize(0x3C), u32(0x80))
+    wd_wr_u32(pe, usize(0x80), WD_NT_SIG)
+    wd_wr_u16(pe, usize(0x84), WD_MACHINE_AMD64)
+    wd_wr_u16(pe, usize(0x86), u16(2))
+    wd_wr_u16(pe, usize(0x94), u16(240))
+    wd_wr_u16(pe, usize(0x96), u16(0x2022))
+
+    opt := usize(0x98)
+    wd_wr_u16(pe, opt + usize(0x00), WD_OPT_MAGIC_64)
+    wd_wr_u32(pe, opt + usize(0x10), u32(0x1000)) // EntryPoint RVA (.text)
+    wd_wr_u64(pe, opt + usize(0x18), USER_WINDRV_PE_BASE)
+    wd_wr_u32(pe, opt + usize(0x20), u32(0x1000)) // SectionAlignment
+    wd_wr_u32(pe, opt + usize(0x24), u32(0x200))  // FileAlignment
+    wd_wr_u32(pe, opt + usize(0x38), u32(0x3000)) // SizeOfImage
+    wd_wr_u32(pe, opt + usize(0x3C), u32(0x400))  // SizeOfHeaders
+    wd_wr_u16(pe, opt + usize(0x44), PE_SUBSYSTEM_NATIVE)
+    wd_wr_u32(pe, opt + usize(0x6C), u32(16))     // NumberOfRvaAndSizes
+    wd_wr_u32(pe, opt + usize(0x70 + 8), u32(0x2040)) // Import Dir RVA
+    wd_wr_u32(pe, opt + usize(0x70 + 12), u32(60))
+
+    // Section 0: .text (RX)
+    s0 := usize(0x188)
+    s_text := ".text"
+    write_cstr_at(pe, s0, &s_text)
+    wd_wr_u32(pe, s0 + usize(8), u32(0x400))
+    wd_wr_u32(pe, s0 + usize(12), u32(0x1000))
+    wd_wr_u32(pe, s0 + usize(16), u32(0x400))
+    wd_wr_u32(pe, s0 + usize(20), u32(0x400))
+    wd_wr_u32(pe, s0 + usize(36), u32(0x60000020))
+
+    // Section 1: .rdata (R)
+    s1 := usize(0x188 + 40)
+    s_rdata := ".rdata"
+    write_cstr_at(pe, s1, &s_rdata)
+    wd_wr_u32(pe, s1 + usize(8), u32(0x400))
+    wd_wr_u32(pe, s1 + usize(12), u32(0x2000))
+    wd_wr_u32(pe, s1 + usize(16), u32(0x400))
+    wd_wr_u32(pe, s1 + usize(20), u32(0x800))
+    wd_wr_u32(pe, s1 + usize(36), u32(0x40000040))
+
+    // .rdata at file offset 0x800 (RVA 0x2000): Import Descriptors, ILTs, HintNames
+    rd := ((pe as usize) + usize(0x800)) as *raw u8
+    // Import descriptor 0: ntoskrnl.exe
+    wd_wr_u32(rd, usize(0x40), u32(0x2080))
+    wd_wr_u32(rd, usize(0x4C), u32(0x20E0))
+    wd_wr_u32(rd, usize(0x50), u32(0x2000))
+    // Import descriptor 1: ndis.sys
+    wd_wr_u32(rd, usize(0x54), u32(0x20B0))
+    wd_wr_u32(rd, usize(0x60), u32(0x20F0))
+    wd_wr_u32(rd, usize(0x64), u32(0x2030))
+
+    // ILT0 (ntoskrnl.exe) -> Hint/Name RVAs
+    wd_wr_u64(rd, usize(0x80), u64(0x2100)) // [0] DbgPrint (IAT 0x2000)
+    wd_wr_u64(rd, usize(0x88), u64(0x2110)) // [1] ExAllocatePool2 (IAT 0x2008)
+    wd_wr_u64(rd, usize(0x90), u64(0x2128)) // [2] MmMapIoSpace (IAT 0x2010)
+    wd_wr_u64(rd, usize(0x98), u64(0x2140)) // [3] IoCreateDevice (IAT 0x2018)
+    wd_wr_u64(rd, usize(0xA0), u64(0x2158)) // [4] IoCreateSymbolicLink (IAT 0x2020)
+    wd_wr_u64(rd, usize(0xA8), u64(0))
+    // ILT1 (ndis.sys)
+    wd_wr_u64(rd, usize(0xB0), u64(0x2178)) // [6] NdisMRegisterMiniportDriver (IAT 0x2030)
+    wd_wr_u64(rd, usize(0xB8), u64(0))
+
+    s_d0 := "ntoskrnl.exe"
+    s_d1 := "ndis.sys"
+    s_f0 := "DbgPrint"
+    s_f1 := "ExAllocatePool2"
+    s_f2 := "MmMapIoSpace"
+    s_f3 := "IoCreateDevice"
+    s_f4 := "IoCreateSymbolicLink"
+    s_f5 := "NdisMRegisterMiniportDriver"
+    write_cstr_at(rd, usize(0xE0), &s_d0)
+    write_cstr_at(rd, usize(0xF0), &s_d1)
+    write_cstr_at(rd, usize(0x102), &s_f0)
+    write_cstr_at(rd, usize(0x112), &s_f1)
+    write_cstr_at(rd, usize(0x12A), &s_f2)
+    write_cstr_at(rd, usize(0x142), &s_f3)
+    write_cstr_at(rd, usize(0x15A), &s_f4)
+    write_cstr_at(rd, usize(0x17A), &s_f5)
+
+    // .text at file offset 0x400 (RVA 0x1000): DriverEntry(rbx = USER_WINDRV_DATA_VA)
+    tx := ((pe as usize) + usize(0x400)) as *raw u8
+    $p_val := 0
+    pp := ($&p_val) as *raw int
+    $fail_patches := [8]int{}
+    $fcnt := 0
+
+    // push rbx; push r12; sub rsp, 0x48; mov rbx, rcx
+    emit_u8(tx, pp, u8(0x53))
+    emit_u8(tx, pp, u8(0x41))
+    emit_u8(tx, pp, u8(0x54))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x83))
+    emit_u8(tx, pp, u8(0xEC))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0xCB))
+
+    // 1. DbgPrint([rbx+0x60])
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8D))
+    emit_u8(tx, pp, u8(0x4B))
+    emit_u8(tx, pp, u8(0x60))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2000))
+
+    // 2. ExAllocatePool2(0x40, 0x1000, 'XUWD')
+    emit_u8(tx, pp, u8(0xB9))
+    emit_u32(tx, pp, u32(0x40))
+    emit_u8(tx, pp, u8(0xBA))
+    emit_u32(tx, pp, u32(0x1000))
+    emit_u8(tx, pp, u8(0x41))
+    emit_u8(tx, pp, u8(0xB8))
+    emit_u32(tx, pp, u32(0x58555744))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2008))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x85))
+    emit_u8(tx, pp, u8(0xC0)) // test rax, rax
+    emit_u8(tx, pp, u8(0x0F))
+    emit_u8(tx, pp, u8(0x84)) // jz fail
+    unsafe { fail_patches[fcnt] = *pp }
+    fcnt += 1
+    emit_u32(tx, pp, u32(0))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0x43))
+    emit_u8(tx, pp, u8(0x10))
+    emit_u8(tx, pp, u8(0xC7))
+    emit_u8(tx, pp, u8(0x00))
+    emit_u32(tx, pp, u32(0x13572468))
+
+    // 3a. MmMapIoSpace([rbx+0x00], 0x1000, 0)
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8B))
+    emit_u8(tx, pp, u8(0x4B))
+    emit_u8(tx, pp, u8(0x00))
+    emit_u8(tx, pp, u8(0xBA))
+    emit_u32(tx, pp, u32(0x1000))
+    emit_u8(tx, pp, u8(0x45))
+    emit_u8(tx, pp, u8(0x31))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2010))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x85))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_u8(tx, pp, u8(0x0F))
+    emit_u8(tx, pp, u8(0x84)) // jz fail
+    unsafe { fail_patches[fcnt] = *pp }
+    fcnt += 1
+    emit_u32(tx, pp, u32(0))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0x43))
+    emit_u8(tx, pp, u8(0x38))
+
+    // 3b. MmMapIoSpace([rbx+0x08], 0x1000, 0) -> must return 0 (OOB denied)
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8B))
+    emit_u8(tx, pp, u8(0x4B))
+    emit_u8(tx, pp, u8(0x08))
+    emit_u8(tx, pp, u8(0xBA))
+    emit_u32(tx, pp, u32(0x1000))
+    emit_u8(tx, pp, u8(0x45))
+    emit_u8(tx, pp, u8(0x31))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2010))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0x43))
+    emit_u8(tx, pp, u8(0x30))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x85))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_u8(tx, pp, u8(0x0F))
+    emit_u8(tx, pp, u8(0x85)) // jnz fail
+    unsafe { fail_patches[fcnt] = *pp }
+    fcnt += 1
+    emit_u32(tx, pp, u32(0))
+
+    // 4. IoCreateDevice(rbx, 0, rbx+0x40, 0x12)
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0xD9))
+    emit_u8(tx, pp, u8(0x31))
+    emit_u8(tx, pp, u8(0xD2))
+    emit_u8(tx, pp, u8(0x4C))
+    emit_u8(tx, pp, u8(0x8D))
+    emit_u8(tx, pp, u8(0x43))
+    emit_u8(tx, pp, u8(0x40))
+    emit_u8(tx, pp, u8(0x41))
+    emit_u8(tx, pp, u8(0xB9))
+    emit_u32(tx, pp, u32(0x12))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2018))
+    emit_u8(tx, pp, u8(0x85))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_u8(tx, pp, u8(0x0F))
+    emit_u8(tx, pp, u8(0x85)) // jnz fail
+    unsafe { fail_patches[fcnt] = *pp }
+    fcnt += 1
+    emit_u32(tx, pp, u32(0))
+
+    // 5. IoCreateSymbolicLink(rbx+0x50, rbx+0x40)
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8D))
+    emit_u8(tx, pp, u8(0x4B))
+    emit_u8(tx, pp, u8(0x50))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8D))
+    emit_u8(tx, pp, u8(0x53))
+    emit_u8(tx, pp, u8(0x40))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2020))
+    emit_u8(tx, pp, u8(0x85))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_u8(tx, pp, u8(0x0F))
+    emit_u8(tx, pp, u8(0x85)) // jnz fail
+    unsafe { fail_patches[fcnt] = *pp }
+    fcnt += 1
+    emit_u32(tx, pp, u32(0))
+
+    // 6. NdisMRegisterMiniportDriver(rbx, rbx+0x300, 0, 0, rbx+0x18)
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0xD9))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8D))
+    emit_u8(tx, pp, u8(0x93))
+    emit_u32(tx, pp, u32(0x300))
+    emit_u8(tx, pp, u8(0x45))
+    emit_u8(tx, pp, u8(0x31))
+    emit_u8(tx, pp, u8(0xC0))
+    emit_u8(tx, pp, u8(0x45))
+    emit_u8(tx, pp, u8(0x31))
+    emit_u8(tx, pp, u8(0xC9))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x8D))
+    emit_u8(tx, pp, u8(0x43))
+    emit_u8(tx, pp, u8(0x18))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x89))
+    emit_u8(tx, pp, u8(0x44))
+    emit_u8(tx, pp, u8(0x24))
+    emit_u8(tx, pp, u8(0x20))
+    emit_call_iat(tx, pp, u32(0x1000), u32(0x2030))
+    emit_u8(tx, pp, u8(0xEB)) // jmp done
+    $done_jmp_off := 0
+    unsafe { done_jmp_off = *pp }
+    emit_u8(tx, pp, u8(0))
+
+    // fail:
+    $fail_pos := 0
+    unsafe { fail_pos = *pp }
+    for fi in 0:fcnt {
+        po := fail_patches[fi]
+        wd_wr_u32(tx, usize(po), u32(i32(fail_pos - (po + 4))))
+    }
+    emit_u8(tx, pp, u8(0xB8))
+    emit_u32(tx, pp, u32(0xC0000001))
+
+    // done:
+    $done_pos := 0
+    unsafe { done_pos = *pp }
+    wd_wr_u8(tx, usize(done_jmp_off), u8(done_pos - (done_jmp_off + 1)))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x83))
+    emit_u8(tx, pp, u8(0xC4))
+    emit_u8(tx, pp, u8(0x48))
+    emit_u8(tx, pp, u8(0x41))
+    emit_u8(tx, pp, u8(0x5C))
+    emit_u8(tx, pp, u8(0x5B))
+    emit_u8(tx, pp, u8(0xC3))
+
+    << 0xC00
+}
+
+pub fn windrv_self_test() bool {
+    wd_ensure_init()
+    nt_env_ensure_init()
+    free_before := pmm.pmm_free_frames()
+
+    $pe_sys_ok := false
+    $wx_relro_ok := false
+    $iat_ok := false
+    $mmio_cap_ok := false
+    $nt_dev_ok := false
+
+    // Locate an active PCI MMIO device for DriverHost BAR grant
+    $target_dn := drivers.empty_device_node()
+    $found := false
+    dcnt := drivers.global_devmgr_device_count()
+    $di := 0
+    while di < dcnt {
+        $cand := drivers.empty_device_node()
+        if drivers.global_devmgr_get_device(di, $&cand) {
+            if cand.state == drivers.DEV_STATE_ACTIVE && !cand.is_io_port &&
+               (cand.bus == drivers.BUS_PCI_PCIE || cand.bus == drivers.BUS_VIRTIO) &&
+               cand.res_base != u64(0) && (cand.res_base & u64(0xFFF)) == u64(0) &&
+               cand.res_size >= u64(4096) {
+                target_dn = cand
+                found = true
+                <-
+            }
+        }
+        di += 1
+    }
+
+    pe_buf := WINDRV_SCRATCH_PE_ADDR as *raw u8
+    pe_size := build_synthetic_sys_pe(pe_buf)
+
+    user_pml4 := x64.vmm_create_user_pml4()
+    data_pa := pmm.pmm_alloc_frame()
+    stack_pa := pmm.pmm_alloc_frame()
+    $exit_code := u64(0xFFFFFFFF)
+
+    if found && user_pml4 != u64(0) && data_pa != u64(0) && stack_pa != u64(0) {
+        unsafe {
+            mem.memset(data_pa as *raw u8, u8(0), 4096)
+            mem.memset(stack_pa as *raw u8, u8(0), 4096)
+        }
+        nx := x64.vmm_nx_bit()
+        rw_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | nx
+        user_stack_va := kproc.USER_ELF_STACK_TOP - u64(4096)
+        user_rsp := kproc.USER_ELF_STACK_TOP - u64(8)
+
+        $entry := u64(0)
+        pe_loaded := load_sys_driver_pe(pe_buf, pe_size, user_pml4, USER_WINDRV_DATA_VA, ($&entry) as *raw u64)
+        mapped_data := x64.vmm_map_page(user_pml4, USER_WINDRV_DATA_VA, data_pa, rw_flags)
+        mapped_stk := x64.vmm_map_page(user_pml4, user_stack_va, stack_pa, rw_flags)
+
+        if !mapped_data { pmm.pmm_free_frame(data_pa) }
+        if !mapped_stk { pmm.pmm_free_frame(stack_pa) }
+
+        if pe_loaded && mapped_data && mapped_stk {
+            // Populate USER_WINDRV_DATA_VA (Ring-3 DriverObject / params)
+            dp := data_pa as *raw u8
+            s_msg := "[WINDRV-GUEST] Sample NDIS .sys DriverEntry\n"
+            s_dev := "\\Device\\XuSampleDrv"
+            s_sym := "\\??\\XuSample0"
+            s_reg := "\\Registry\\Machine\\System\\CurrentControlSet\\Services\\XuSampleDrv"
+            wd_wr_u64(dp, usize(0x00), target_dn.res_base)
+            wd_wr_u64(dp, usize(0x08), target_dn.res_base + u64(4096)) // OOB
+            wd_wr_u16(dp, usize(0x40), u16(s_dev.len * 2))
+            wd_wr_u16(dp, usize(0x42), u16((s_dev.len + 1) * 2))
+            wd_wr_u64(dp, usize(0x48), USER_WINDRV_DATA_VA + u64(0x100))
+            wd_wr_u16(dp, usize(0x50), u16(s_sym.len * 2))
+            wd_wr_u16(dp, usize(0x52), u16((s_sym.len + 1) * 2))
+            wd_wr_u64(dp, usize(0x58), USER_WINDRV_DATA_VA + u64(0x160))
+            write_cstr_at(dp, usize(0x60), &s_msg)
+            write_u16str_at(dp, usize(0x100), &s_dev)
+            write_u16str_at(dp, usize(0x160), &s_sym)
+            wd_wr_u16(dp, usize(0x300), u16(s_reg.len * 2))
+            wd_wr_u16(dp, usize(0x302), u16((s_reg.len + 1) * 2))
+            wd_wr_u64(dp, usize(0x308), USER_WINDRV_DATA_VA + u64(0x320))
+            write_u16str_at(dp, usize(0x320), &s_reg)
+
+            $test_vec := target_dn.irq_line
+            if test_vec == u16(0) { test_vec = u16(0x52) }
+            h_name := "host-windrv-st"
+            rights := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_DMA_MAP |
+                      drivers.DRV_CAP_RIGHT_IRQ_WAIT | drivers.DRV_CAP_RIGHT_IPC_SERVE
+            hid := drivers.global_drvhost_register(
+                target_dn.id, &h_name, drivers.DRV_ISOLATION_USER_HOST,
+                u32(88), u32(0x881), rights,
+                target_dn.res_base, u64(4096),
+                target_dn.irq_domain, test_vec, u16(0)
+            )
+            unsafe {
+                st := wd_state_ptr()
+                (*st).active_host_id = hid
+                (*st).active_dev_id = target_dn.id
+                (*st).ndis_registered = u32(0)
+            }
+
+            if hid != u16(0) {
+                $saved_ht := u32(0)
+                $saved_caps := u32(0)
+                $saved_app := [48]u8{}
+                $saved_app_len := 0
+                saved_boot := xkernel.syscall_session_get_boot_h()
+                $host_h := 0
+                unsafe {
+                    xkernel.syscall_session_get_app_id(($&saved_app[0]) as *raw u8, ($&saved_app_len) as *raw int)
+                    xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
+                    host_h = xkernel.syscall_insert_session_drvhost(u32(hid), xkernel.RIGHT_ALL)
+                    (*wd_state_ptr()).active_host_h = i32(host_h)
+                    cl := kproc.cpu_local()
+                    saved_fs := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+                    saved_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
+                    kproc.init_cl_for_abi(cl, user_pml4, u64(3), user_rsp)
+                    arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+                    arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), kproc.USER_TLS_VA)
+                    arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+                    exit_code = kproc.user_enter_ring3_raw(USER_WINDRV_TRAMP_VA + u64(0xE80), user_rsp, cl as u64, user_pml4)
+                    arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), saved_fs)
+                    arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), saved_gs)
+                    arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+                    (*cl).active_user_pml4 = u64(0)
+                    (*cl).mmap_cursor = u64(0)
+                    (*cl).active_syscall_frame = u64(0)
+                    (*kproc.user_proc_state()).mmap_free_count = 0
+
+                    st := wd_state_ptr()
+                    if exit_code == u64(0) && (*cl).fault_vec == u64(0) && arch.read_cr3() == x64.vmm_kernel_pml4() {
+                        pe_sys_ok = true
+                    }
+                    if (*st).last_ro_iat == u32(1) &&
+                       ((*st).last_iat_pte & u64(x64.VMM_PAGE_WRITABLE)) == u64(0) &&
+                       ((*st).last_iat_pte & nx) == nx {
+                        wx_relro_ok = true
+                    }
+                    if (*st).ndis_registered > u32(0) && wd_rd_u64(dp, usize(0x18)) == 0x4E444953u64 {
+                        iat_ok = true
+                    }
+                }
+                kproc.drvhost_cleanup_pml4_dma(user_pml4)
+                unsafe {
+                    for ti in 0:16 {
+                        if g_wd_pool_allocs[ti].pml4 == user_pml4 { g_wd_pool_allocs[ti].active = u8(0) }
+                        if g_wd_dma_allocs[ti].pml4 == user_pml4 { g_wd_dma_allocs[ti].active = u8(0) }
+                    }
+                    xkernel.syscall_session_cleanup()
+                    xkernel.syscall_session_attach(saved_ht, saved_caps)
+                    xkernel.syscall_session_set_boot_h(saved_boot)
+                    xkernel.syscall_session_set_app_id(($&saved_app[0]) as *raw u8, saved_app_len)
+                    (*wd_state_ptr()).active_host_h = i32(0)
+                }
+                oob_va := wd_rd_u64(dp, usize(0x30))
+                mmio_va := wd_rd_u64(dp, usize(0x38))
+                if oob_va == u64(0) && mmio_va >= kproc.USER_MMAP_BASE {
+                    pte := x64.vmm_get_pte(user_pml4, mmio_va)
+                    req := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER | x64.VMM_PAGE_PCD | x64.VMM_PAGE_PWT) | x64.VMM_PAGE_MMIO_BORROWED
+                    if (pte & req) == req && x64.vmm_translate(user_pml4, mmio_va) == target_dn.res_base {
+                        mmio_cap_ok = true
+                    }
+                }
+                // Check \??\XuSample0 symlink -> \Device\XuSampleDrv before cleaning up
+                $qbuf := [64]u8{}
+                $qsym_b := [16]u8{}
+                $sdev_b := [32]u8{}
+                s_qsym := "XuSample0"
+                write_cstr_at(($&qsym_b[0]) as *raw u8, usize(0), &s_qsym)
+                write_cstr_at(($&sdev_b[0]) as *raw u8, usize(0), &s_dev)
+                unsafe {
+                    qlen := nt_query_dos_device_a(($&qsym_b[0]) as *raw u8, s_qsym.len, ($&qbuf[0]) as *raw u8, 64)
+                    if qlen == s_dev.len + 2 {
+                        $m_eq := true
+                        for qi in 0:s_dev.len {
+                            if qbuf[qi] != u8(s_dev[qi] & 255) { m_eq = false }
+                        }
+                        nt_dev_ok = m_eq
+                    }
+                    _ := nt_define_dos_device_a(($&qsym_b[0]) as *raw u8, s_qsym.len, 0 as *raw u8, 0, true)
+                    _ := nt_delete_device_obj_raw(($&sdev_b[0]) as *raw u8, s_dev.len)
+                    (*wd_state_ptr()).active_host_id = u16(0)
+                }
+                _ := drivers.global_drvhost_unregister(hid)
+            }
+        }
+    } else {
+        if data_pa != u64(0) { pmm.pmm_free_frame(data_pa) }
+        if stack_pa != u64(0) { pmm.pmm_free_frame(stack_pa) }
+    }
+    if user_pml4 != u64(0) {
+        x64.vmm_destroy_user_pml4(user_pml4)
+    }
+
+    leak := int(free_before) - int(pmm.pmm_free_frames())
+    x64.serial_puts("[WINDRV] pe_sys=")
+    if pe_sys_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" wx_relro=")
+    if wx_relro_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" iat=")
+    if iat_ok { x64.serial_puts("ntoskrnl+ndis") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" mmio_cap=")
+    if mmio_cap_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" nt_dev=")
+    if nt_dev_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" leak=")
+    x64.serial_put_dec(leak)
+    x64.serial_puts("\n")
+
+    all_ok := pe_sys_ok && wx_relro_ok && iat_ok && mmio_cap_ok && nt_dev_ok && leak == 0
+    if all_ok {
+        x64.serial_puts("[WINDRV] rc=0 PASS\n")
+    } else {
+        x64.serial_puts("[WINDRV] rc=1 FAIL\n")
+    }
+    << all_ok
+}

@@ -1,0 +1,764 @@
+@xuos/net
+$freestanding
+
+#core/arch
+#core/mem
+#xuos/hal
+#xuos/xkernel
+vnet #xuos/drivers/net
+
+const NET_DHCP_CLIENT_PORT = 68
+const NET_DHCP_SERVER_PORT = 67
+const NET_DHCP_XID = 0x58554448
+const NET_DHCP_MAGIC_COOKIE = 0x63825363
+const NET_DHCP_PAYLOAD_LEN = 300
+const NET_DHCP_DISCOVER = 1
+const NET_DHCP_OFFER = 2
+const NET_DHCP_REQUEST = 3
+const NET_DHCP_ACK = 5
+const NET_DNS_IP = 0x0A000203
+const NET_DNS_PORT = 53
+const NET_DNS_CACHE_SLOTS = 16
+
+static $g_dns_cache_names [2048]u8
+static $g_dns_cache_lens [16]int
+static $g_dns_cache_ips [16]u32
+static $g_dns_cache_next int
+struct DhcpReply {
+    pub msg_type u8
+    pub pad0 u8
+    pub pad1 u16
+    pub yiaddr u32
+    pub server_ip u32
+    pub gw u32
+    pub dns u32
+}
+
+fn net_udp_checksum(src_ip u32, dst_ip u32, udp_buf *raw u8, udp_len int) u16 {
+    if (udp_buf as usize) == usize(0) || udp_len < 8 {
+        << u16(0)
+    }
+    $sum := ((src_ip >> u32(16)) & u32(0xFFFF)) + (src_ip & u32(0xFFFF))
+    sum += ((dst_ip >> u32(16)) & u32(0xFFFF)) + (dst_ip & u32(0xFFFF))
+    sum += u32(vnet.NET_IP_PROTO_UDP) + u32(udp_len)
+    $i := 0
+    unsafe {
+        while i + 1 < udp_len {
+            hi := u32(*(((udp_buf as usize) + usize(i)) as *raw u8))
+            lo := u32(*(((udp_buf as usize) + usize(i + 1)) as *raw u8))
+            sum += (hi << u32(8)) | lo
+            i += 2
+        }
+        if i < udp_len {
+            hi := u32(*(((udp_buf as usize) + usize(i)) as *raw u8))
+            sum += hi << u32(8)
+        }
+    }
+    while (sum >> u32(16)) != u32(0) {
+        sum = (sum & u32(0xFFFF)) + (sum >> u32(16))
+    }
+    $csum := u16(u32(0xFFFF) ^ sum)
+    if csum == u16(0) {
+        csum = u16(0xFFFF)
+    }
+    << csum
+}
+
+fn net_put_ipv4(ip u32) {
+    hal.arch_serial_put_dec(int((ip >> u32(24)) & u32(0xFF)))
+    hal.arch_serial_putc(u8(46))
+    hal.arch_serial_put_dec(int((ip >> u32(16)) & u32(0xFF)))
+    hal.arch_serial_putc(u8(46))
+    hal.arch_serial_put_dec(int((ip >> u32(8)) & u32(0xFF)))
+    hal.arch_serial_putc(u8(46))
+    hal.arch_serial_put_dec(int(ip & u32(0xFF)))
+}
+
+fn net_build_dhcp_packet(pkt *raw u8, msg_type u8, req_ip u32, server_ip u32, ip_id u16) int {
+    if (pkt as usize) == usize(0) {
+        << 0
+    }
+    udp_len := 8 + NET_DHCP_PAYLOAD_LEN
+    ip_len := 20 + udp_len
+    total_len := 14 + ip_len
+    unsafe {
+        mem.memset(pkt, u8(0), total_len)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = u8(0xFF)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = vnet.g_net_state.mac[i]
+        }
+        vnet.net_put_be16(pkt, 12, u16(vnet.NET_ETHERTYPE_IPV4))
+
+        *(((pkt as usize) + usize(14)) as *raw u8) = u8(0x45)
+        *(((pkt as usize) + usize(15)) as *raw u8) = u8(0x00)
+        vnet.net_put_be16(pkt, 16, u16(ip_len))
+        vnet.net_put_be16(pkt, 18, ip_id)
+        vnet.net_put_be16(pkt, 20, u16(0x4000))
+        *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
+        *(((pkt as usize) + usize(23)) as *raw u8) = u8(vnet.NET_IP_PROTO_UDP)
+        vnet.net_put_be16(pkt, 24, u16(0))
+        vnet.net_put_be32(pkt, 26, u32(0))
+        vnet.net_put_be32(pkt, 30, u32(0xFFFFFFFF))
+        ip_csum := vnet.net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
+        vnet.net_put_be16(pkt, 24, ip_csum)
+
+        vnet.net_put_be16(pkt, 34, u16(NET_DHCP_CLIENT_PORT))
+        vnet.net_put_be16(pkt, 36, u16(NET_DHCP_SERVER_PORT))
+        vnet.net_put_be16(pkt, 38, u16(udp_len))
+        vnet.net_put_be16(pkt, 40, u16(0))
+
+        d := 42
+        *(((pkt as usize) + usize(d)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(d + 1)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(d + 2)) as *raw u8) = u8(6)
+        *(((pkt as usize) + usize(d + 3)) as *raw u8) = u8(0)
+        vnet.net_put_be32(pkt, d + 4, u32(NET_DHCP_XID))
+        vnet.net_put_be16(pkt, d + 10, u16(0x8000))
+        for i in 0:6 {
+            *(((pkt as usize) + usize(d + 28 + i)) as *raw u8) = vnet.g_net_state.mac[i]
+        }
+        vnet.net_put_be32(pkt, d + 236, u32(NET_DHCP_MAGIC_COOKIE))
+
+        $o := d + 240
+        *(((pkt as usize) + usize(o)) as *raw u8) = u8(53)
+        *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(o + 2)) as *raw u8) = msg_type
+        o += 3
+
+        if msg_type == u8(NET_DHCP_REQUEST) {
+            *(((pkt as usize) + usize(o)) as *raw u8) = u8(50)
+            *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(4)
+            vnet.net_put_be32(pkt, o + 2, req_ip)
+            o += 6
+
+            if server_ip != u32(0) {
+                *(((pkt as usize) + usize(o)) as *raw u8) = u8(54)
+                *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(4)
+                vnet.net_put_be32(pkt, o + 2, server_ip)
+                o += 6
+            }
+        }
+
+        *(((pkt as usize) + usize(o)) as *raw u8) = u8(55)
+        *(((pkt as usize) + usize(o + 1)) as *raw u8) = u8(3)
+        *(((pkt as usize) + usize(o + 2)) as *raw u8) = u8(1)
+        *(((pkt as usize) + usize(o + 3)) as *raw u8) = u8(3)
+        *(((pkt as usize) + usize(o + 4)) as *raw u8) = u8(6)
+        o += 5
+
+        *(((pkt as usize) + usize(o)) as *raw u8) = u8(255)
+
+        udp_csum := net_udp_checksum(u32(0), u32(0xFFFFFFFF), ((pkt as usize) + usize(34)) as *raw u8, udp_len)
+        vnet.net_put_be16(pkt, 40, udp_csum)
+    }
+    << total_len
+}
+
+fn net_check_dhcp_reply(pkt *raw u8, pkt_len int, expected_type u8, out *raw DhcpReply) bool {
+    if (pkt as usize) == usize(0) || (out as usize) == usize(0) || pkt_len < 14 + 20 + 8 + 240 {
+        << false
+    }
+    if vnet.net_get_be16(pkt, 12) != u16(vnet.NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        ver_ihl := *(((pkt as usize) + usize(14)) as *raw u8)
+        if (ver_ihl >> u8(4)) != u8(4) {
+            << false
+        }
+        ihl := int(ver_ihl & u8(0x0F)) * 4
+        ip_total_len := int(vnet.net_get_be16(pkt, 16))
+        if ihl < 20 || ip_total_len < ihl + 8 + 240 || pkt_len < 14 + ihl + 8 + 240 {
+            << false
+        }
+        if *(((pkt as usize) + usize(23)) as *raw u8) != u8(vnet.NET_IP_PROTO_UDP) {
+            << false
+        }
+
+        udp_off := 14 + ihl
+        if vnet.net_get_be16(pkt, udp_off) != u16(NET_DHCP_SERVER_PORT) ||
+           vnet.net_get_be16(pkt, udp_off + 2) != u16(NET_DHCP_CLIENT_PORT) {
+            << false
+        }
+        udp_len := int(vnet.net_get_be16(pkt, udp_off + 4))
+        if udp_len < 8 + 240 {
+            << false
+        }
+
+        $ip_end := 14 + ip_total_len
+        if ip_end > pkt_len {
+            ip_end = pkt_len
+        }
+        $dhcp_end := udp_off + udp_len
+        if dhcp_end > ip_end {
+            dhcp_end = ip_end
+        }
+        dhcp_off := udp_off + 8
+        if dhcp_end - dhcp_off < 240 {
+            << false
+        }
+
+        if *(((pkt as usize) + usize(dhcp_off)) as *raw u8) != u8(2) ||
+           *(((pkt as usize) + usize(dhcp_off + 1)) as *raw u8) != u8(1) ||
+           *(((pkt as usize) + usize(dhcp_off + 2)) as *raw u8) != u8(6) {
+            << false
+        }
+        if vnet.net_get_be32(pkt, dhcp_off + 4) != u32(NET_DHCP_XID) {
+            << false
+        }
+        for i in 0:6 {
+            if *(((pkt as usize) + usize(dhcp_off + 28 + i)) as *raw u8) != vnet.g_net_state.mac[i] {
+                << false
+            }
+        }
+        if vnet.net_get_be32(pkt, dhcp_off + 236) != u32(NET_DHCP_MAGIC_COOKIE) {
+            << false
+        }
+
+        yiaddr := vnet.net_get_be32(pkt, dhcp_off + 16)
+        siaddr := vnet.net_get_be32(pkt, dhcp_off + 20)
+        $msg_type := u8(0)
+        $server_ip := u32(0)
+        $gw := u32(0)
+        $dns := u32(0)
+
+        $opt_off := dhcp_off + 240
+        while opt_off < dhcp_end {
+            code := *(((pkt as usize) + usize(opt_off)) as *raw u8)
+            if code == u8(0) {
+                opt_off += 1
+            } else if code == u8(255) {
+                <-
+            } else {
+                if opt_off + 1 >= dhcp_end {
+                    <-
+                }
+                olen := int(*(((pkt as usize) + usize(opt_off + 1)) as *raw u8))
+                val_off := opt_off + 2
+                if val_off + olen > dhcp_end {
+                    <-
+                }
+                if code == u8(53) && olen >= 1 {
+                    msg_type = *(((pkt as usize) + usize(val_off)) as *raw u8)
+                } else if code == u8(54) && olen >= 4 {
+                    server_ip = vnet.net_get_be32(pkt, val_off)
+                } else if code == u8(3) && olen >= 4 {
+                    gw = vnet.net_get_be32(pkt, val_off)
+                } else if code == u8(6) && olen >= 4 {
+                    dns = vnet.net_get_be32(pkt, val_off)
+                }
+                opt_off = val_off + olen
+            }
+        }
+
+        if server_ip == u32(0) {
+            server_ip = siaddr
+        }
+        if msg_type != expected_type || yiaddr == u32(0) {
+            << false
+        }
+
+        *out = DhcpReply{
+            msg_type: msg_type,
+            pad0: u8(0),
+            pad1: u16(0),
+            yiaddr: yiaddr,
+            server_ip: server_ip,
+            gw: gw,
+            dns: dns
+        }
+    }
+    << true
+}
+
+pub fn net_dhcp_self_test() bool {
+    if !vnet.net_init() {
+        hal.arch_serial_puts("[DHCP] FAIL: VirtIO-Net initialization failed\n")
+        << false
+    }
+
+    $tx_pkt := [512]u8{}
+    $rx_pkt := [1600]u8{}
+    $offer := DhcpReply{ msg_type: u8(0), pad0: u8(0), pad1: u16(0), yiaddr: u32(0), server_ip: u32(0), gw: u32(0), dns: u32(0) }
+    $ack := DhcpReply{ msg_type: u8(0), pad0: u8(0), pad1: u16(0), yiaddr: u32(0), server_ip: u32(0), gw: u32(0), dns: u32(0) }
+    $offer_ok := false
+    $ack_ok := false
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        offer_ptr := ($&offer) as *raw DhcpReply
+        ack_ptr := ($&ack) as *raw DhcpReply
+
+        disc_len := net_build_dhcp_packet(tx_ptr, u8(NET_DHCP_DISCOVER), u32(0), u32(0), u16(1))
+        if disc_len <= 0 || !vnet.net_send_frame(tx_ptr, disc_len) {
+            hal.arch_serial_puts("[DHCP] FAIL: DISCOVER TX failed\n")
+            << false
+        }
+
+        for _ in 0:500000 {
+            n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_dhcp_reply(rx_ptr, n, u8(NET_DHCP_OFFER), offer_ptr) {
+                offer_ok = true
+                <-
+            }
+            arch.pause()
+        }
+        if !offer_ok {
+            hal.arch_serial_puts("[DHCP] FAIL: OFFER timeout\n")
+            << false
+        }
+
+        req_len := net_build_dhcp_packet(tx_ptr, u8(NET_DHCP_REQUEST), offer.yiaddr, offer.server_ip, u16(2))
+        if req_len <= 0 || !vnet.net_send_frame(tx_ptr, req_len) {
+            hal.arch_serial_puts("[DHCP] FAIL: REQUEST TX failed\n")
+            << false
+        }
+
+        for _ in 0:500000 {
+            n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_dhcp_reply(rx_ptr, n, u8(NET_DHCP_ACK), ack_ptr) {
+                ack_ok = true
+                <-
+            }
+            arch.pause()
+        }
+        if !ack_ok {
+            hal.arch_serial_puts("[DHCP] FAIL: ACK timeout\n")
+            << false
+        }
+
+        ack_ip := ack.yiaddr
+        $gw := ack.gw
+        if gw == u32(0) {
+            gw = offer.gw
+        }
+        $dns := ack.dns
+        if dns == u32(0) {
+            dns = offer.dns
+        }
+        if ack_ip == u32(0) || gw == u32(0) || dns == u32(0) {
+            hal.arch_serial_puts("[DHCP] FAIL: incomplete lease parameters\n")
+            << false
+        }
+
+        hal.arch_serial_puts("[DHCP] lease=")
+        net_put_ipv4(ack_ip)
+        hal.arch_serial_puts(" gw=")
+        net_put_ipv4(gw)
+        hal.arch_serial_puts(" dns=")
+        net_put_ipv4(dns)
+        hal.arch_serial_puts(" OK\n")
+    }
+    << true
+}
+
+
+static $g_dns_seq u16
+
+fn net_ascii_lower(c u8) u8 {
+    if c >= u8(65) && c <= u8(90) {
+        << c + u8(32)
+    }
+    << c
+}
+
+fn net_ci_eq_lit(buf *raw u8, len int, lit &string) bool {
+    if len != lit.len {
+        << false
+    }
+    unsafe {
+        for i in 0:128 {
+            if i >= len { <- }
+            a := net_ascii_lower(*(((buf as usize) + usize(i)) as *raw u8))
+            b := net_ascii_lower(u8(lit[i] & 255))
+            if a != b {
+                << false
+            }
+        }
+    }
+    << true
+}
+
+fn net_ci_starts_lit(buf *raw u8, len int, lit &string) bool {
+    if len < lit.len {
+        << false
+    }
+    unsafe {
+        for i in 0:64 {
+            if i >= lit.len { <- }
+            a := net_ascii_lower(*(((buf as usize) + usize(i)) as *raw u8))
+            b := net_ascii_lower(u8(lit[i] & 255))
+            if a != b {
+                << false
+            }
+        }
+    }
+    << true
+}
+
+fn net_parse_ipv4_lit(host *raw u8, host_len int, out_ip *raw u32) bool {
+    if (host as usize) == usize(0) || host_len < 7 || host_len > 15 {
+        << false
+    }
+    $oct := [4]int{}
+    $part := 0
+    $val := 0
+    $digits := 0
+    unsafe {
+        for i in 0:16 {
+            if i >= host_len { <- }
+            ch := *(((host as usize) + usize(i)) as *raw u8)
+            if ch == u8(46) {
+                if digits == 0 || part >= 3 || val > 255 {
+                    << false
+                }
+                oct[part] = val
+                part += 1
+                val = 0
+                digits = 0
+            } else if ch >= u8(48) && ch <= u8(57) {
+                val = val * 10 + int(ch - u8(48))
+                digits += 1
+                if digits > 3 || val > 255 {
+                    << false
+                }
+            } else {
+                << false
+            }
+        }
+        if part != 3 || digits == 0 || val > 255 {
+            << false
+        }
+        oct[3] = val
+        *out_ip = (u32(oct[0]) << u32(24)) | (u32(oct[1]) << u32(16)) | (u32(oct[2]) << u32(8)) | u32(oct[3])
+    }
+    << true
+}
+
+fn net_dns_skip_name(dns *raw u8, dns_len int, start_off int) int {
+    if start_off < 0 || start_off >= dns_len {
+        << -1
+    }
+    $pos := start_off
+    unsafe {
+        for _ in 0:128 {
+            if pos >= dns_len {
+                << -1
+            }
+            b := int(*(((dns as usize) + usize(pos)) as *raw u8))
+            if b == 0 {
+                << pos + 1
+            }
+            if (b & 0xC0) == 0xC0 {
+                if pos + 1 >= dns_len {
+                    << -1
+                }
+                << pos + 2
+            }
+            if (b & 0xC0) != 0 {
+                << -1
+            }
+            pos += 1 + b
+        }
+    }
+    << -1
+}
+
+fn net_build_udp_ipv4(pkt *raw u8, gw_mac *raw u8, src_ip u32, dst_ip u32,
+                      src_port u16, dst_port u16, payload *raw u8, payload_len int, ip_id u16) int {
+    if (pkt as usize) == usize(0) || (gw_mac as usize) == usize(0) || payload_len <= 0 || payload_len > 1400 {
+        << 0
+    }
+    udp_len := 8 + payload_len
+    ip_len := 20 + udp_len
+    total_len := 14 + ip_len
+    unsafe {
+        mem.memset(pkt, u8(0), total_len)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = *(((gw_mac as usize) + usize(i)) as *raw u8)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = vnet.g_net_state.mac[i]
+        }
+        vnet.net_put_be16(pkt, 12, u16(vnet.NET_ETHERTYPE_IPV4))
+        *(((pkt as usize) + usize(14)) as *raw u8) = u8(0x45)
+        *(((pkt as usize) + usize(15)) as *raw u8) = u8(0x00)
+        vnet.net_put_be16(pkt, 16, u16(ip_len))
+        vnet.net_put_be16(pkt, 18, ip_id)
+        vnet.net_put_be16(pkt, 20, u16(0x4000))
+        *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
+        *(((pkt as usize) + usize(23)) as *raw u8) = u8(vnet.NET_IP_PROTO_UDP)
+        vnet.net_put_be16(pkt, 24, u16(0))
+        vnet.net_put_be32(pkt, 26, src_ip)
+        vnet.net_put_be32(pkt, 30, dst_ip)
+        ip_csum := vnet.net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
+        vnet.net_put_be16(pkt, 24, ip_csum)
+
+        vnet.net_put_be16(pkt, 34, src_port)
+        vnet.net_put_be16(pkt, 36, dst_port)
+        vnet.net_put_be16(pkt, 38, u16(udp_len))
+        vnet.net_put_be16(pkt, 40, u16(0))
+        mem.memcpy(((pkt as usize) + usize(42)) as *raw u8, payload, payload_len)
+        udp_csum := net_udp_checksum(src_ip, dst_ip, ((pkt as usize) + usize(34)) as *raw u8, udp_len)
+        vnet.net_put_be16(pkt, 40, udp_csum)
+    }
+    << total_len
+}
+
+fn net_dns_cache_get(host *raw u8, host_len int, out_ip *raw u32) bool {
+    if host_len <= 0 || host_len > 120 { << false }
+    unsafe {
+        for slot in 0:NET_DNS_CACHE_SLOTS {
+            if g_dns_cache_lens[slot] == host_len && g_dns_cache_ips[slot] != u32(0) {
+                base := slot * 128
+                $eq := true
+                for i in 0:124 {
+                    if i >= host_len { <- }
+                    ch := net_ascii_lower(*(((host as usize) + usize(i)) as *raw u8))
+                    if g_dns_cache_names[base + i] != ch {
+                        eq = false
+                        <-
+                    }
+                }
+                if eq {
+                    *out_ip = g_dns_cache_ips[slot]
+                    << true
+                }
+            }
+        }
+    }
+    << false
+}
+
+fn net_dns_cache_put(host *raw u8, host_len int, ip u32) {
+    if host_len <= 0 || host_len > 120 || ip == u32(0) { << }
+    unsafe {
+        $slot := -1
+        for s in 0:NET_DNS_CACHE_SLOTS {
+            if g_dns_cache_lens[s] == host_len {
+                base := s * 128
+                $eq := true
+                for i in 0:124 {
+                    if i >= host_len { <- }
+                    ch := net_ascii_lower(*(((host as usize) + usize(i)) as *raw u8))
+                    if g_dns_cache_names[base + i] != ch {
+                        eq = false
+                        <-
+                    }
+                }
+                if eq {
+                    slot = s
+                    <-
+                }
+            }
+        }
+        if slot < 0 {
+            slot = g_dns_cache_next % NET_DNS_CACHE_SLOTS
+            g_dns_cache_next = (g_dns_cache_next + 1) % NET_DNS_CACHE_SLOTS
+        }
+        base := slot * 128
+        for i in 0:124 {
+            if i >= host_len { <- }
+            g_dns_cache_names[base + i] = net_ascii_lower(*(((host as usize) + usize(i)) as *raw u8))
+        }
+        g_dns_cache_lens[slot] = host_len
+        g_dns_cache_ips[slot] = ip
+    }
+}
+
+pub fn net_dns_lookup4_user(host *raw u8, host_len int, out_ip *raw u32) int {
+    if (host as usize) == usize(0) || (out_ip as usize) == usize(0) || host_len <= 0 || host_len > 120 {
+        << xkernel.KERR_INVALID_ARG
+    }
+    $hlen := host_len
+    unsafe {
+        while hlen > 1 && *(((host as usize) + usize(hlen - 1)) as *raw u8) == u8(46) {
+            hlen -= 1
+        }
+    }
+    s_loc := "localhost"
+    s_loop := "loopback.xuos.local"
+    s_xuos := "xuos.local"
+    s_self := "self.xuos.local"
+    s_gw := "gateway"
+    s_gw2 := "gateway.xuos.local"
+    s_dns := "dns.xuos.local"
+    if net_ci_eq_lit(host, hlen, &s_loc) || net_ci_eq_lit(host, hlen, &s_loop) ||
+       net_ci_eq_lit(host, hlen, &s_xuos) || net_ci_eq_lit(host, hlen, &s_self) {
+        unsafe { *out_ip = u32(NET_LOOPBACK_IP) }
+        << 0
+    }
+    if net_ci_eq_lit(host, hlen, &s_gw) || net_ci_eq_lit(host, hlen, &s_gw2) {
+        unsafe { *out_ip = u32(vnet.NET_GW_IP) }
+        << 0
+    }
+    if net_ci_eq_lit(host, hlen, &s_dns) {
+        unsafe { *out_ip = u32(NET_DNS_IP) }
+        << 0
+    }
+    if net_parse_ipv4_lit(host, hlen, out_ip) {
+        << 0
+    }
+    if net_dns_cache_get(host, hlen, out_ip) {
+        << 0
+    }
+    if net_dns_resolve(host, hlen, out_ip) {
+        << 0
+    }
+    << xkernel.KERR_NOT_FOUND
+}
+
+pub fn net_dns_resolve(host *raw u8, host_len int, out_ip *raw u32) bool {
+    if (host as usize) == usize(0) || (out_ip as usize) == usize(0) || host_len <= 0 || host_len > 120 {
+        << false
+    }
+    s_loc := "localhost"
+    s_gw := "gateway"
+    s_xuos := "xuos.local"
+    if net_ci_eq_lit(host, host_len, &s_loc) || net_ci_eq_lit(host, host_len, &s_gw) || net_ci_eq_lit(host, host_len, &s_xuos) {
+        unsafe { *out_ip = u32(vnet.NET_GW_IP) }
+        << true
+    }
+    if net_parse_ipv4_lit(host, host_len, out_ip) {
+        << true
+    }
+    if net_dns_cache_get(host, host_len, out_ip) {
+        << true
+    }
+    if !vnet.net_init() {
+        << false
+    }
+
+    $tx_pkt := [512]u8{}
+    $rx_pkt := [1600]u8{}
+    $gw_mac := [6]u8{}
+    $dns_q := [256]u8{}
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        gw_ptr := ($&gw_mac[0]) as *raw u8
+        qp := ($&dns_q[0]) as *raw u8
+
+        if !net_tcp_resolve_gw_mac(tx_ptr, rx_ptr, gw_ptr) {
+            << false
+        }
+
+        g_dns_seq = u16((int(g_dns_seq) + 1) % 8000)
+        xid := u16(0x5800 + int(g_dns_seq))
+        lport := u16(51000 + int(g_dns_seq))
+
+        mem.memset(qp, u8(0), 256)
+        vnet.net_put_be16(qp, 0, xid)
+        vnet.net_put_be16(qp, 2, u16(0x0100)) // RD=1 standard query
+        vnet.net_put_be16(qp, 4, u16(1))      // QDCOUNT=1
+
+        $qoff := 12
+        $lbl_len_pos := 12
+        $lbl_len := 0
+        qoff += 1
+        for i in 0:124 {
+            if i >= host_len { <- }
+            ch := *(((host as usize) + usize(i)) as *raw u8)
+            if ch == u8(46) {
+                if lbl_len <= 0 || lbl_len > 63 || qoff >= 240 {
+                    << false
+                }
+                dns_q[lbl_len_pos] = u8(lbl_len)
+                lbl_len_pos = qoff
+                lbl_len = 0
+                qoff += 1
+            } else {
+                if qoff >= 240 { << false }
+                dns_q[qoff] = net_ascii_lower(ch)
+                qoff += 1
+                lbl_len += 1
+            }
+        }
+        if lbl_len > 0 {
+            if lbl_len > 63 || qoff >= 244 { << false }
+            dns_q[lbl_len_pos] = u8(lbl_len)
+            dns_q[qoff] = u8(0)
+            qoff += 1
+        } else {
+            dns_q[lbl_len_pos] = u8(0)
+        }
+        vnet.net_put_be16(qp, qoff, u16(1))     // QTYPE = A (1)
+        vnet.net_put_be16(qp, qoff + 2, u16(1)) // QCLASS = IN (1)
+        qlen := qoff + 4
+
+        for attempt in 0:2 {
+            flen := net_build_udp_ipv4(tx_ptr, gw_ptr, u32(vnet.NET_GUEST_IP), u32(NET_DNS_IP),
+                                       lport, u16(NET_DNS_PORT), qp, qlen, u16(0x2100 + attempt))
+            if flen <= 0 || !vnet.net_send_frame(tx_ptr, flen) {
+                << false
+            }
+
+            for _ in 0:1200000 {
+                n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+                if n >= 14 + 20 + 8 + 12 && vnet.net_get_be16(rx_ptr, 12) == u16(vnet.NET_ETHERTYPE_IPV4) {
+                    ver_ihl := *(((rx_ptr as usize) + usize(14)) as *raw u8)
+                    ihl := int(ver_ihl & u8(0x0F)) * 4
+                    if (ver_ihl >> u8(4)) == u8(4) && ihl >= 20 && n >= 14 + ihl + 8 + 12 &&
+                       *(((rx_ptr as usize) + usize(23)) as *raw u8) == u8(vnet.NET_IP_PROTO_UDP) &&
+                       vnet.net_get_be32(rx_ptr, 26) == u32(NET_DNS_IP) &&
+                       vnet.net_get_be32(rx_ptr, 30) == u32(vnet.NET_GUEST_IP) {
+                        uoff := 14 + ihl
+                        if vnet.net_get_be16(rx_ptr, uoff) == u16(NET_DNS_PORT) &&
+                           vnet.net_get_be16(rx_ptr, uoff + 2) == lport {
+                            ulen := int(vnet.net_get_be16(rx_ptr, uoff + 4))
+                            doff := uoff + 8
+                            $dlen := ulen - 8
+                            if doff + dlen > n {
+                                dlen = n - doff
+                            }
+                            dp := ((rx_ptr as usize) + usize(doff)) as *raw u8
+                            if dlen >= 12 && vnet.net_get_be16(dp, 0) == xid {
+                                dflags := vnet.net_get_be16(dp, 2)
+                                qdc := int(vnet.net_get_be16(dp, 4))
+                                anc := int(vnet.net_get_be16(dp, 6))
+                                if (dflags & u16(0x8000)) != u16(0) {
+                                    if (dflags & u16(0x000F)) != u16(0) || anc <= 0 {
+                                        << false
+                                    }
+                                    $pos := 12
+                                    for qi in 0:4 {
+                                        if qi >= qdc { <- }
+                                        pos = net_dns_skip_name(dp, dlen, pos)
+                                        if pos < 0 || pos + 4 > dlen {
+                                            pos = -1
+                                            <-
+                                        }
+                                        pos += 4
+                                    }
+                                    if pos > 0 {
+                                        for ai in 0:16 {
+                                            if ai >= anc || pos < 0 || pos >= dlen { <- }
+                                            pos = net_dns_skip_name(dp, dlen, pos)
+                                            if pos < 0 || pos + 10 > dlen { <- }
+                                            rtype := vnet.net_get_be16(dp, pos)
+                                            rcls := vnet.net_get_be16(dp, pos + 2)
+                                            rdlen := int(vnet.net_get_be16(dp, pos + 8))
+                                            pos += 10
+                                            if pos + rdlen > dlen { <- }
+                                            if rtype == u16(1) && rcls == u16(1) && rdlen == 4 {
+                                                res_ip := vnet.net_get_be32(dp, pos)
+                                                *out_ip = res_ip
+                                                net_dns_cache_put(host, host_len, res_ip)
+                                                << true
+                                            }
+                                            pos += rdlen
+                                        }
+                                    }
+                                    << false
+                                }
+                            }
+                        }
+                    }
+                }
+                arch.pause()
+            }
+        }
+    }
+    << false
+}
+

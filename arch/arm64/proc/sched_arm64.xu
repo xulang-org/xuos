@@ -1,0 +1,1089 @@
+@xuos/arch/arm64/proc
+$arm64
+$freestanding
+
+// Preemptive Dual-Core SMP AArch64 EL1/EL0 Scheduler:
+// - Separate VBAR EL1 IRQ trap vector (`a64_irq_trap_entry`) dispatching GICv2 PPI 27 (`CNTV`) & SGI 0
+// - 24-slot `A64AsyncTask` pool with 64 KiB PMM-backed EL1 stacks, per-CPU `TTBR0_EL1`,
+//   per-task `xkernel.SyscallSessionState`, and `on_cpu` SMP stack-release protection
+// - Event-driven `xkernel.xtask_*` blocking/wakeup (`WAITSET_WAIT`, `PROC_WAIT`, `SLEEP_NS`)
+
+#core/arch
+#core/mem
+#core/sync
+#core/task
+#xuos/xkernel
+#xuos/hal/pmm
+#xuos/fs
+#xuos/net
+#xuos/xucore
+a64hal #xuos/arch/arm64/hal
+
+pub const A64_MAX_ASYNC_TASKS     = 24
+pub const A64_TASK_KSTACK_PAGES   = 16
+pub const A64_TASK_KSTACK_BYTES   = 65536
+pub const A64_TASK_TRAP_STACK_OFF = 61440
+
+struct A64AsyncTask {
+    state u8
+    on_cpu u8
+    owns_l0 u8
+    owns_ht u8
+    core_affinity u8
+    prio u8
+    is_xex u8
+    pad0 u8
+    slot int
+    pid u32
+    parent_pid u32
+    xtid u32
+    done u32
+    stack_base u64
+    entry u64
+    user_sp u64
+    arg0 u64
+    arg1 u64
+    arg2 u64
+    user_tpidr_el0 u64
+    syscalls u64
+    preempts u64
+    kctx task.TaskContext
+    sys_session xkernel.SyscallSessionState
+    proc_ctx A64ProcCtx
+}
+
+static $g_a64_tasks [A64_MAX_ASYNC_TASKS]A64AsyncTask
+static $g_a64_sched_lock sync.IrqSpinlock
+static $g_a64_idle_ctx [2]task.TaskContext
+static $g_a64_cpu_cur_slot [2]int
+static $g_a64_cpu_cur_proc [2]*raw A64ProcCtx
+static $g_a64_cpu_pending_rel_slot [2]int
+static $g_a64_cpu_pending_rel_xtid [2]u32
+static $g_a64_cpu_dispatch [2][4]u64
+static $g_a64_vbar_addr u64 = u64(0)
+static $g_a64_cpu_user_preempts [2]sync.AtomicU64
+static $g_a64_cpu_syscalls [2]sync.AtomicU64
+static $g_a64_cpu_timer_irqs [2]sync.AtomicU64
+static $g_a64_cpu0_in_wait u32 = u32(0)
+static $g_a64_cpu0_wait_check_tick u64 = u64(0)
+static $g_a64_sqpoll_saved_proc [2]*raw A64ProcCtx
+static $g_a64_sqpoll_entered [2]u8
+
+@naked
+fn a64_irq_trap_entry() {
+    // Exact mirror of core/arch `arm64_trap_entry`, dispatching through `[tpidr_el1, #8]`
+    // (`g_a64_cpu_dispatch[cpu][1]` = `a64_os_irq_handler`) instead of slot 0 (`a64_os_sync_handler`).
+    unsafe {
+        asm!(".u32 0xD10483FF; .u32 0xA90007E0; .u32 0xA9010FE2; .u32 0xA90217E4")
+        asm!(".u32 0xA9031FE6; .u32 0xA90427E8; .u32 0xA9052FEA; .u32 0xA90637EC")
+        asm!(".u32 0xA9073FEE; .u32 0xA90847F0; .u32 0xA9094FF2; .u32 0xA90A57F4")
+        asm!(".u32 0xA90B5FF6; .u32 0xA90C67F8; .u32 0xA90D6FFA; .u32 0xA90E77FC")
+        asm!(".u32 0xF9007BFE; .u32 0xD5384100; .u32 0xF9007FE0; .u32 0xD5384020")
+        asm!(".u32 0xF90083E0; .u32 0xD5384000; .u32 0xF90087E0; .u32 0xD5385200")
+        asm!(".u32 0xF9008BE0; .u32 0xD5386000; .u32 0xF9008FE0; .u32 0x910003F3")
+        asm!(".u32 0xD2800014; .u32 0xD5381041; .u32 0x36A002C1; .u32 0xD10843FF")
+        asm!(".u32 0xD53B4421; .u32 0xD53B4402; .u32 0xA9000BE1; .u32 0xAD0087E0")
+        asm!(".u32 0xAD018FE2; .u32 0xAD0297E4; .u32 0xAD039FE6; .u32 0xAD04A7E8")
+        asm!(".u32 0xAD05AFEA; .u32 0xAD06B7EC; .u32 0xAD07BFEE; .u32 0xAD08C7F0")
+        asm!(".u32 0xAD09CFF2; .u32 0xAD0AD7F4; .u32 0xAD0BDFF6; .u32 0xAD0CE7F8")
+        asm!(".u32 0xAD0DEFFA; .u32 0xAD0EF7FC; .u32 0xAD0FFFFE; .u32 0xD2800034")
+        asm!(".u32 0xD538D081; .u32 0xB40000A1; .u32 0xF9400421; .u32 0xB4000061")
+        asm!(".u32 0xAA1303E0; .u32 0xD63F0020; .u32 0xB40002B4; .u32 0xA9400BE1")
+        asm!(".u32 0xD51B4421; .u32 0xD51B4402; .u32 0xAD4087E0; .u32 0xAD418FE2")
+        asm!(".u32 0xAD4297E4; .u32 0xAD439FE6; .u32 0xAD44A7E8; .u32 0xAD45AFEA")
+        asm!(".u32 0xAD46B7EC; .u32 0xAD47BFEE; .u32 0xAD48C7F0; .u32 0xAD49CFF2")
+        asm!(".u32 0xAD4AD7F4; .u32 0xAD4BDFF6; .u32 0xAD4CE7F8; .u32 0xAD4DEFFA")
+        asm!(".u32 0xAD4EF7FC; .u32 0xAD4FFFFE; .u32 0x910843FF; .u32 0xD50343DF")
+        asm!(".u32 0xF9407FE0; .u32 0xD5184100; .u32 0xF94083E0; .u32 0xD5184020")
+        asm!(".u32 0xF94087E0; .u32 0xD5184000; .u32 0xA94007E0; .u32 0xA9410FE2")
+        asm!(".u32 0xA94217E4; .u32 0xA9431FE6; .u32 0xA94427E8; .u32 0xA9452FEA")
+        asm!(".u32 0xA94637EC; .u32 0xA9473FEE; .u32 0xA94847F0; .u32 0xA9494FF2")
+        asm!(".u32 0xA94A57F4; .u32 0xA94B5FF6; .u32 0xA94C67F8; .u32 0xA94D6FFA")
+        asm!(".u32 0xA94E77FC; .u32 0xF9407BFE; .u32 0x910483FF; .u32 0xD69F03E0")
+    }
+}
+
+@naked
+pub fn a64_os_enter_el0_preempt(ctx_ptr u64, entry u64, user_sp u64, arg0 u64, arg1 u64, arg2 u64, kstack_top u64) {
+    _ := ctx_ptr
+    _ := entry
+    _ := user_sp
+    _ := arg0
+    _ := arg1
+    _ := arg2
+    _ := kstack_top
+    unsafe {
+        // Save x19..x30, sp, d8..d15 into ctx_ptr (x0)
+        asm!(".u32 0xA9005013; .u32 0xA9015815; .u32 0xA9026017; .u32 0xA9036819")
+        asm!(".u32 0xA904701B; .u32 0xA905781D; .u32 0x910003E9; .u32 0xF9003009")
+        asm!(".u32 0x6D06A408; .u32 0x6D07AC0A; .u32 0x6D08B40C; .u32 0x6D09BC0E")
+        // Switch SP_EL1 to dedicated kstack_top (x6); set ELR=x1, SP_EL0=x2, SPSR=0x40 (EL0t, IRQ unmasked), x0=x3, x1=x4, x2=x5; eret
+        asm!(".u32 0x910000DF; .u32 0xD5184021; .u32 0xD5184102")
+        asm!(".u32 0xD2800809; .u32 0xD5184009; .u32 0xAA0303E0; .u32 0xAA0403E1; .u32 0xAA0503E2; .u32 0xD69F03E0")
+    }
+}
+
+pub fn a64_irq_trap_entry_addr() u64 {
+    unsafe { << a64_irq_trap_entry as u64 }
+}
+
+pub fn a64_cur_proc() *raw A64ProcCtx {
+    cpu := a64hal.smp_current_cpu_idx()
+    unsafe { << g_a64_cpu_cur_proc[cpu] }
+}
+
+pub fn a64_set_cur_proc(p *raw A64ProcCtx) *raw A64ProcCtx {
+    cpu := a64hal.smp_current_cpu_idx()
+    unsafe {
+        old := g_a64_cpu_cur_proc[cpu]
+        g_a64_cpu_cur_proc[cpu] = p
+        << old
+    }
+}
+
+pub fn a64_enter_target_aspace(target_l0 u64) bool {
+    if target_l0 == u64(0) {
+        << false
+    }
+    cpu := a64hal.smp_current_cpu_idx()
+    if cpu < 0 || cpu >= 2 {
+        << false
+    }
+    unsafe {
+        cur_p := g_a64_cpu_cur_proc[cpu]
+        if (cur_p as usize) != usize(0) && (*cur_p).user_l0 == target_l0 {
+            g_a64_sqpoll_entered[cpu] = u8(0)
+            << true
+        }
+        $found := 0 as *raw A64ProcCtx
+        for c in 0:2 {
+            p := g_a64_cpu_cur_proc[c]
+            if (p as usize) != usize(0) && (*p).user_l0 == target_l0 {
+                found = p
+                <-
+            }
+        }
+        if (found as usize) == usize(0) {
+            _g := g_a64_sched_lock.acquire()
+            for i in 0:A64_MAX_ASYNC_TASKS {
+                if g_a64_tasks[i].state != u8(task.TASK_UNUSED) && g_a64_tasks[i].proc_ctx.user_l0 == target_l0 {
+                    found = ($&g_a64_tasks[i].proc_ctx) as *raw A64ProcCtx
+                    <-
+                }
+            }
+        }
+        if (found as usize) == usize(0) {
+            << false
+        }
+        g_a64_sqpoll_saved_proc[cpu] = cur_p
+        g_a64_sqpoll_entered[cpu] = u8(1)
+        g_a64_cpu_cur_proc[cpu] = found
+        << true
+    }
+}
+
+pub fn a64_leave_target_aspace() {
+    cpu := a64hal.smp_current_cpu_idx()
+    if cpu < 0 || cpu >= 2 {
+        <<
+    }
+    unsafe {
+        if g_a64_sqpoll_entered[cpu] != u8(0) {
+            g_a64_cpu_cur_proc[cpu] = g_a64_sqpoll_saved_proc[cpu]
+            g_a64_sqpoll_saved_proc[cpu] = 0 as *raw A64ProcCtx
+            g_a64_sqpoll_entered[cpu] = u8(0)
+        }
+    }
+}
+
+pub fn a64_cur_async_slot() int {
+    cpu := a64hal.smp_current_cpu_idx()
+    unsafe { << g_a64_cpu_cur_slot[cpu] }
+}
+
+pub fn a64_cur_xtid() u32 {
+    slot := a64_cur_async_slot()
+    if slot < 0 || slot >= A64_MAX_ASYNC_TASKS {
+        << u32(0)
+    }
+    unsafe { << g_a64_tasks[slot].xtid }
+}
+
+pub fn a64_current_pid() u32 {
+    p := a64_cur_proc()
+    if (p as usize) == usize(0) {
+        << u32(0)
+    }
+    unsafe { << (*p).pid }
+}
+
+pub fn a64_note_cur_syscall() {
+    cpu := a64hal.smp_current_cpu_idx()
+    unsafe {
+        _ := g_a64_cpu_syscalls[cpu].fetch_add(u64(1))
+        slot := g_a64_cpu_cur_slot[cpu]
+        if slot >= 0 && slot < A64_MAX_ASYNC_TASKS {
+            g_a64_tasks[slot].syscalls += u64(1)
+        }
+    }
+}
+
+pub fn a64_cpu_user_preempts(cpu int) u64 {
+    if cpu < 0 || cpu >= 2 { << u64(0) }
+    unsafe { << g_a64_cpu_user_preempts[cpu].load() }
+}
+
+pub fn a64_cpu_syscalls(cpu int) u64 {
+    if cpu < 0 || cpu >= 2 { << u64(0) }
+    unsafe { << g_a64_cpu_syscalls[cpu].load() }
+}
+
+pub fn a64_cpu_timer_irqs(cpu int) u64 {
+    if cpu < 0 || cpu >= 2 { << u64(0) }
+    unsafe { << g_a64_cpu_timer_irqs[cpu].load() }
+}
+
+pub fn a64_sched_init(vbar_al u64, sync_handler u64) {
+    unsafe {
+        g_a64_sched_lock = sync.irq_spinlock_new()
+        g_a64_vbar_addr = vbar_al
+        mem.memset((($&g_a64_tasks[0]) as *raw A64AsyncTask) as *raw u8, u8(0), sizeof([A64_MAX_ASYNC_TASKS]A64AsyncTask))
+        for c in 0:2 {
+            g_a64_cpu_cur_slot[c] = -1
+            g_a64_cpu_cur_proc[c] = 0 as *raw A64ProcCtx
+            g_a64_cpu_pending_rel_slot[c] = -1
+            g_a64_cpu_pending_rel_xtid[c] = u32(0)
+            g_a64_idle_ctx[c] = task.task_context_new()
+            g_a64_cpu_dispatch[c][0] = sync_handler
+            g_a64_cpu_dispatch[c][1] = a64_os_irq_handler as u64
+            g_a64_cpu_dispatch[c][2] = u64(c)
+            g_a64_cpu_dispatch[c][3] = u64(0)
+            g_a64_cpu_user_preempts[c].store(u64(0))
+            g_a64_cpu_syscalls[c].store(u64(0))
+            g_a64_cpu_timer_irqs[c].store(u64(0))
+        }
+        arch.atomic_store_seqcst_u32(($&g_a64_cpu0_in_wait) as *raw u32, u32(0))
+        g_a64_cpu0_wait_check_tick = u64(0)
+        arch.arm64_write_tpidr_el1((($&g_a64_cpu_dispatch[0][0]) as *raw u64) as u64)
+        arch.arm64_isb()
+    }
+}
+
+pub fn a64_ap_cpu_init() {
+    unsafe {
+        if g_a64_vbar_addr != u64(0) {
+            arch.set_vbar(g_a64_vbar_addr)
+        }
+        arch.arm64_write_tpidr_el1((($&g_a64_cpu_dispatch[1][0]) as *raw u64) as u64)
+        arch.arm64_isb()
+    }
+    a64hal.arm64_gic_init_cpu()
+    a64hal.arm64_timer_arm_ms(a64hal.A64_TICK_MS)
+}
+
+fn a64_sched_finish_switch() {
+    cpu := a64hal.smp_current_cpu_idx()
+    $rel_xtid := u32(0)
+    $cur_slot := -1
+    unsafe {
+        if true {
+            _g := g_a64_sched_lock.acquire()
+            rel_slot := g_a64_cpu_pending_rel_slot[cpu]
+            if rel_slot >= 0 && rel_slot < A64_MAX_ASYNC_TASKS {
+                g_a64_tasks[rel_slot].on_cpu = u8(0)
+                g_a64_cpu_pending_rel_slot[cpu] = -1
+            }
+            rel_xtid = g_a64_cpu_pending_rel_xtid[cpu]
+            g_a64_cpu_pending_rel_xtid[cpu] = u32(0)
+            cur_slot = g_a64_cpu_cur_slot[cpu]
+        }
+        if rel_xtid != u32(0) {
+            xkernel.xtask_finish_switch(rel_xtid)
+        }
+        if cur_slot >= 0 && cur_slot < A64_MAX_ASYNC_TASKS {
+            g_a64_cpu_cur_proc[cpu] = ($&g_a64_tasks[cur_slot].proc_ctx) as *raw A64ProcCtx
+            a64hal.vmm_switch_pml4(g_a64_tasks[cur_slot].proc_ctx.user_l0)
+            a64hal.arm64_write_tpidr_el0(g_a64_tasks[cur_slot].user_tpidr_el0)
+            xkernel.syscall_session_restore(($&g_a64_tasks[cur_slot].sys_session) as *raw xkernel.SyscallSessionState)
+        } else {
+            g_a64_cpu_cur_proc[cpu] = 0 as *raw A64ProcCtx
+            a64hal.vmm_switch_pml4(a64hal.vmm_kernel_pml4())
+            a64hal.arm64_write_tpidr_el0(u64(0))
+            xkernel.syscall_session_restore(0 as *raw xkernel.SyscallSessionState)
+        }
+    }
+}
+
+fn a64_sched_pick_slot_for_cpu(cpu int, exclude_xtid u32) int {
+    _ := xkernel.xtask_on_tick(a64hal.trap_ticks())
+    unsafe {
+        if cpu == 0 && arch.atomic_load_u32(($&g_a64_cpu0_in_wait) as *raw u32) != u32(0) {
+            if a64hal.trap_ticks() >= g_a64_cpu0_wait_check_tick {
+                << -1
+            }
+        }
+    }
+    next_xtid := xkernel.xtask_pick_next_smp(u8(cpu), exclude_xtid, true)
+    if next_xtid == u32(0) {
+        << -1
+    }
+    $chosen := -1
+    unsafe {
+        _g := g_a64_sched_lock.acquire()
+        $i := 0
+        while i < A64_MAX_ASYNC_TASKS {
+            if g_a64_tasks[i].state != u8(task.TASK_UNUSED) &&
+               g_a64_tasks[i].state != u8(task.TASK_DEAD) &&
+               g_a64_tasks[i].done == u32(0) &&
+               g_a64_tasks[i].on_cpu == u8(0) &&
+               g_a64_tasks[i].xtid == next_xtid {
+                g_a64_tasks[i].state = u8(task.TASK_RUNNING)
+                g_a64_tasks[i].on_cpu = u8(1)
+                chosen = i
+                <-
+            }
+            i += 1
+        }
+    }
+    if chosen < 0 {
+        xkernel.xtask_finish_switch(next_xtid)
+    }
+    << chosen
+}
+
+fn a64_sched_switch_away(next_state u8, requeue_xtask bool, from_preempt bool) {
+    cpu := a64hal.smp_current_cpu_idx()
+    unsafe {
+        cur_slot := g_a64_cpu_cur_slot[cpu]
+        if cur_slot < 0 || cur_slot >= A64_MAX_ASYNC_TASKS {
+            <<
+        }
+        cur := ($&g_a64_tasks[cur_slot]) as *raw A64AsyncTask
+        cur_xtid := (*cur).xtid
+
+        $excl := u32(0)
+        if next_state == u8(task.TASK_READY) {
+            excl = cur_xtid
+        }
+        $next_slot := a64_sched_pick_slot_for_cpu(cpu, excl)
+
+        $force_idle := false
+        if next_slot < 0 && cpu == 0 && arch.atomic_load_u32(($&g_a64_cpu0_in_wait) as *raw u32) != u32(0) {
+            if a64hal.trap_ticks() >= g_a64_cpu0_wait_check_tick {
+                force_idle = true
+            }
+        }
+        if next_state == u8(task.TASK_READY) && next_slot < 0 && !force_idle {
+            <<
+        }
+
+        if next_state != u8(task.TASK_DEAD) {
+            (*cur).user_tpidr_el0 = a64hal.arm64_read_tpidr_el0()
+            xkernel.syscall_session_save(($&g_a64_tasks[cur_slot].sys_session) as *raw xkernel.SyscallSessionState)
+            if requeue_xtask && cur_xtid != u32(0) {
+                _ := xkernel.xtask_requeue_preempted(cur_xtid)
+            }
+        }
+        if from_preempt {
+            (*cur).preempts += u64(1)
+            _ := g_a64_cpu_user_preempts[cpu].fetch_add(u64(1))
+        }
+
+        if true {
+            _g := g_a64_sched_lock.acquire()
+            (*cur).state = next_state
+            g_a64_cpu_pending_rel_slot[cpu] = cur_slot
+            if next_state == u8(task.TASK_DEAD) {
+                g_a64_cpu_pending_rel_xtid[cpu] = u32(0)
+            } else {
+                g_a64_cpu_pending_rel_xtid[cpu] = cur_xtid
+            }
+            g_a64_cpu_cur_slot[cpu] = next_slot
+        }
+
+        $next_kctx := ($&g_a64_idle_ctx[cpu]) as *raw task.TaskContext
+        if next_slot >= 0 && next_slot < A64_MAX_ASYNC_TASKS {
+            next_kctx = ($&g_a64_tasks[next_slot].kctx) as *raw task.TaskContext
+        }
+        task.switch_context(($&g_a64_tasks[cur_slot].kctx) as *raw task.TaskContext, next_kctx)
+        a64_sched_finish_switch()
+    }
+}
+
+pub fn a64_sched_block_current() {
+    a64_sched_switch_away(u8(task.TASK_BLOCKED), false, false)
+}
+
+pub fn a64_sched_yield_current() {
+    a64_sched_switch_away(u8(task.TASK_READY), true, false)
+}
+
+fn a64_sched_try_run_on_cpu(cpu int) bool {
+    next_slot := a64_sched_pick_slot_for_cpu(cpu, u32(0))
+    if next_slot < 0 {
+        << false
+    }
+    unsafe {
+        if true {
+            _g := g_a64_sched_lock.acquire()
+            g_a64_cpu_pending_rel_slot[cpu] = -1
+            g_a64_cpu_pending_rel_xtid[cpu] = u32(0)
+            g_a64_cpu_cur_slot[cpu] = next_slot
+        }
+        task.switch_context(($&g_a64_idle_ctx[cpu]) as *raw task.TaskContext, ($&g_a64_tasks[next_slot].kctx) as *raw task.TaskContext)
+        a64_sched_finish_switch()
+    }
+    << true
+}
+
+pub fn a64_ap_sched_step() bool {
+    << a64_sched_try_run_on_cpu(1)
+}
+
+pub fn a64_sched_drive_once() {
+    _ := a64_sched_gc_dead()
+    _ := xkernel.xtask_on_tick(a64hal.trap_ticks())
+    unsafe {
+        g_a64_cpu0_wait_check_tick = a64hal.trap_ticks() + u64(10)
+    }
+    _ := a64_sched_try_run_on_cpu(0)
+}
+
+@noreturn
+fn a64_async_task_trampoline() {
+    a64_sched_finish_switch()
+    cpu := a64hal.smp_current_cpu_idx()
+    unsafe {
+        slot := g_a64_cpu_cur_slot[cpu]
+        if slot < 0 || slot >= A64_MAX_ASYNC_TASKS {
+            while true { arch.wfi() }
+        }
+        t := ($&g_a64_tasks[slot]) as *raw A64AsyncTask
+        a64hal.arm64_timer_arm_ms(a64hal.A64_TICK_MS)
+
+        a64_os_enter_el0_preempt(
+            (($&g_a64_tasks[slot].proc_ctx.el1_ctx[0]) as *raw u64) as u64,
+            (*t).entry,
+            (*t).user_sp,
+            (*t).arg0,
+            (*t).arg1,
+            (*t).arg2,
+            (*t).stack_base + u64(A64_TASK_TRAP_STACK_OFF)
+        )
+
+        cur_cpu := a64hal.smp_current_cpu_idx()
+        l0 := (*t).proc_ctx.user_l0
+        a64_drvhost_cleanup_l0(l0)
+        if (*t).owns_ht != u8(0) {
+            xkernel.syscall_session_cleanup()
+        }
+        a64hal.vmm_switch_pml4(a64hal.vmm_kernel_pml4())
+        a64hal.arm64_write_tpidr_el0(u64(0))
+        g_a64_cpu_cur_proc[cur_cpu] = 0 as *raw A64ProcCtx
+
+        xpid := (*t).pid
+        xtid := (*t).xtid
+        ec := (*t).proc_ctx.exit_code
+        owns_l0 := (*t).owns_l0 != u8(0)
+
+        if true {
+            _g := g_a64_sched_lock.acquire()
+            (*t).state = u8(task.TASK_DEAD)
+            (*t).xtid = u32(0)
+            (*t).done = u32(1)
+        }
+        if xpid != u32(0) {
+            if owns_l0 {
+                _ := xkernel.proc_mark_exited(xpid, i64(ec))
+            } else {
+                _ := xkernel.proc_detach_and_reap(xpid, i64(ec))
+            }
+        }
+        if xtid != u32(0) {
+            _ := xkernel.xtask_exit(xtid)
+        }
+        g_a64_cpu0_wait_check_tick = u64(0)
+        a64hal.arm64_gic_send_sgi(cur_cpu ^ 1, a64hal.A64_IRQ_SGI_RESCHED)
+
+        a64_sched_switch_away(u8(task.TASK_DEAD), false, false)
+        while true { arch.wfi() }
+    }
+}
+
+pub fn a64_os_irq_handler(frame *raw task.Arm64TrapFrame) {
+    iar := arch.gicv2_ack(a64hal.GICC_BASE_PA)
+    intid := iar & u32(0x3FF)
+    if intid >= u32(1020) {
+        <<
+    }
+    cpu := a64hal.smp_current_cpu_idx()
+    if intid == a64hal.A64_IRQ_CNTV_PPI {
+        unsafe {
+            _ := g_a64_cpu_timer_irqs[cpu].fetch_add(u64(1))
+        }
+        a64hal.arm64_timer_arm_ms(a64hal.A64_TICK_MS)
+    }
+    arch.gicv2_eoi(a64hal.GICC_BASE_PA, iar)
+    if intid == a64hal.A64_IRQ_CNTV_PPI {
+        _ := xkernel.xtask_on_tick_irq(a64hal.trap_ticks())
+    }
+    unsafe {
+        if ((*frame).spsr_el1 & u64(0xF)) != u64(0) {
+            <<
+        }
+        slot := g_a64_cpu_cur_slot[cpu]
+        if slot < 0 || slot >= A64_MAX_ASYNC_TASKS {
+            <<
+        }
+        t := ($&g_a64_tasks[slot]) as *raw A64AsyncTask
+        $kcode := u64(0)
+        if (*t).pid != u32(0) && xkernel.proc_take_kill((*t).pid, ($&kcode) as *raw u64) {
+            (*t).proc_ctx.exited = true
+            (*t).proc_ctx.exit_code = kcode
+            a64_redirect_exit_ctx(frame, ($&g_a64_tasks[slot].proc_ctx) as *raw A64ProcCtx)
+            <<
+        }
+        $need_preempt := false
+        if intid == a64hal.A64_IRQ_CNTV_PPI {
+            need_preempt = xkernel.xtask_tick_preempt(u8(cpu), a64hal.trap_ticks(), (*t).xtid)
+            if !need_preempt && cpu == 0 && arch.atomic_load_u32(($&g_a64_cpu0_in_wait) as *raw u32) != u32(0) {
+                if a64hal.trap_ticks() >= g_a64_cpu0_wait_check_tick {
+                    need_preempt = true
+                }
+            }
+        } else if intid == a64hal.A64_IRQ_SGI_RESCHED {
+            need_preempt = xkernel.xtask_has_higher_ready(u8(cpu), (*t).xtid)
+            if !need_preempt && cpu == 0 && arch.atomic_load_u32(($&g_a64_cpu0_in_wait) as *raw u32) != u32(0) {
+                if a64hal.trap_ticks() >= g_a64_cpu0_wait_check_tick {
+                    need_preempt = true
+                }
+            }
+        }
+        if need_preempt {
+            a64_sched_switch_away(u8(task.TASK_READY), true, true)
+            // After resuming (possibly on the opposite CPU), re-check slot & pending kill
+            rcpu := a64hal.smp_current_cpu_idx()
+            rslot := g_a64_cpu_cur_slot[rcpu]
+            if rslot >= 0 && rslot < A64_MAX_ASYNC_TASKS {
+                rt := ($&g_a64_tasks[rslot]) as *raw A64AsyncTask
+                $rkc := u64(0)
+                if (*rt).pid != u32(0) && xkernel.proc_take_kill((*rt).pid, ($&rkc) as *raw u64) {
+                    (*rt).proc_ctx.exited = true
+                    (*rt).proc_ctx.exit_code = rkc
+                    a64_redirect_exit_ctx(frame, ($&g_a64_tasks[rslot].proc_ctx) as *raw A64ProcCtx)
+                }
+            }
+        }
+    }
+}
+
+pub fn a64_sched_gc_dead() int {
+    $freed := 0
+    $i := 0
+    while i < A64_MAX_ASYNC_TASKS {
+        $l0 := u64(0)
+        $sbase := u64(0)
+        $xpid := u32(0)
+        unsafe {
+            if true {
+                _g := g_a64_sched_lock.acquire()
+                if g_a64_tasks[i].state == u8(task.TASK_DEAD) &&
+                   g_a64_tasks[i].done != u32(0) &&
+                   g_a64_tasks[i].on_cpu == u8(0) &&
+                   g_a64_tasks[i].owns_l0 != u8(0) {
+                    l0 = g_a64_tasks[i].proc_ctx.user_l0
+                    sbase = g_a64_tasks[i].stack_base
+                    xpid = g_a64_tasks[i].pid
+                    mem.memset((($&g_a64_tasks[i]) as *raw A64AsyncTask) as *raw u8, u8(0), sizeof(A64AsyncTask))
+                }
+            }
+            if sbase != u64(0) || l0 != u64(0) {
+                if xpid != u32(0) {
+                    xkernel.proc_set_sched_ids(xpid, i32(0), u32(0))
+                }
+                if l0 != u64(0) {
+                    a64hal.vmm_destroy_user_pml4(l0)
+                }
+                if sbase != u64(0) {
+                    pmm.pmm_free_contiguous(sbase, A64_TASK_KSTACK_PAGES)
+                }
+                freed += 1
+            }
+        }
+        i += 1
+    }
+    << freed
+}
+
+pub fn a64_sched_spawn_user_raw(
+    name string,
+    user_l0 u64,
+    entry u64,
+    user_sp u64,
+    arg0 u64,
+    arg1 u64,
+    core_affinity u8,
+    prio u8,
+    prio_sub u8
+) int {
+    if user_l0 == u64(0) || entry == u64(0) {
+        << -1
+    }
+    stack_base := pmm.pmm_alloc_contiguous(A64_TASK_KSTACK_PAGES)
+    if stack_base == u64(0) {
+        << -1
+    }
+    unsafe {
+        mem.memset(usize(stack_base) as *raw u8, u8(0), A64_TASK_KSTACK_BYTES)
+        $xpid := u32(0)
+        $nm_buf := [32]u8{}
+        $nlen := name.len
+        if nlen > 31 { nlen = 31 }
+        for ni in 0:nlen { nm_buf[ni] = u8(name[ni] & 255) }
+        _ := xkernel.proc_attach_existing(
+            u32(0), xkernel.PERSONALITY_LINUX, user_l0, u32(0),
+            ($&nm_buf[0]) as *raw u8, nlen, ($&xpid) as *raw u32
+        )
+
+        $slot := -1
+        if true {
+            _g := g_a64_sched_lock.acquire()
+            for i in 0:A64_MAX_ASYNC_TASKS {
+                if g_a64_tasks[i].state == u8(task.TASK_UNUSED) {
+                    slot = i
+                    <-
+                }
+            }
+            if slot >= 0 {
+                t := ($&g_a64_tasks[slot]) as *raw A64AsyncTask
+                mem.memset(t as *raw u8, u8(0), sizeof(A64AsyncTask))
+                $xtid := u32(0)
+                stack_top := (stack_base + u64(A64_TASK_KSTACK_BYTES)) & 0xFFFFFFFFFFFFFFF0u64
+                if xkernel.xtask_spawn_pinned(xpid, prio, prio_sub, core_affinity, true, entry, stack_top, ($&xtid) as *raw u32) == xkernel.KERR_OK {
+                    (*t).state = u8(task.TASK_READY)
+                    (*t).on_cpu = u8(0)
+                    (*t).owns_l0 = u8(0)
+                    (*t).owns_ht = u8(0)
+                    (*t).core_affinity = core_affinity
+                    (*t).prio = prio
+                    (*t).slot = slot
+                    (*t).pid = xpid
+                    (*t).xtid = xtid
+                    (*t).done = u32(0)
+                    (*t).stack_base = stack_base
+                    (*t).entry = entry
+                    (*t).user_sp = user_sp
+                    (*t).arg0 = arg0
+                    (*t).arg1 = arg1
+                    (*t).user_tpidr_el0 = u64(0)
+                    g_a64_tasks[slot].kctx = task.task_context_new()
+                    g_a64_tasks[slot].kctx.init(a64_async_task_trampoline as u64, stack_top)
+                    g_a64_tasks[slot].proc_ctx.user_l0 = user_l0
+                    g_a64_tasks[slot].proc_ctx.pid = xpid
+                    g_a64_tasks[slot].proc_ctx.mmap_cursor = a64hal.USER_MMAP_BASE
+                    g_a64_tasks[slot].proc_ctx.cwd[0] = u8(47)
+                    g_a64_tasks[slot].proc_ctx.cwd[1] = u8(0)
+                    g_a64_tasks[slot].proc_ctx.cwd_len = 1
+                } else {
+                    slot = -1
+                }
+            }
+        }
+        if slot < 0 {
+            if xpid != u32(0) {
+                _ := xkernel.proc_detach_and_reap(xpid, i64(-1))
+            }
+            pmm.pmm_free_contiguous(stack_base, A64_TASK_KSTACK_PAGES)
+            << -1
+        }
+        a64hal.arm64_gic_send_sgi(a64hal.smp_current_cpu_idx() ^ 1, a64hal.A64_IRQ_SGI_RESCHED)
+        << slot
+    }
+}
+
+pub fn a64_sched_wait_user(slot int, timeout_ticks u64, out_exit *raw u64, out_syscalls *raw u64, out_fault_ec *raw u64) bool {
+    if slot < 0 || slot >= A64_MAX_ASYNC_TASKS {
+        << false
+    }
+    deadline := a64hal.trap_ticks() + timeout_ticks
+    $ready := false
+    $exit_v := u64(0)
+    $sys_v := u64(0)
+    $fec_v := u64(0)
+    $sbase := u64(0)
+    unsafe {
+        t := ($&g_a64_tasks[slot]) as *raw A64AsyncTask
+        arch.atomic_store_seqcst_u32(($&g_a64_cpu0_in_wait) as *raw u32, u32(1))
+        while !ready {
+            a64_sched_drive_once()
+            if true {
+                _g := g_a64_sched_lock.acquire()
+                if (*t).done != u32(0) && (*t).on_cpu == u8(0) {
+                    exit_v = (*t).proc_ctx.exit_code
+                    sys_v = (*t).syscalls
+                    fec_v = (*t).proc_ctx.fault_ec
+                    sbase = (*t).stack_base
+                    mem.memset(t as *raw u8, u8(0), sizeof(A64AsyncTask))
+                    ready = true
+                    <-
+                }
+            }
+            if a64hal.trap_ticks() >= deadline {
+                <-
+            }
+            arch.pause()
+        }
+        arch.atomic_store_seqcst_u32(($&g_a64_cpu0_in_wait) as *raw u32, u32(0))
+        if !ready {
+            << false
+        }
+        if (out_exit as usize) != usize(0) { *out_exit = exit_v }
+        if (out_syscalls as usize) != usize(0) { *out_syscalls = sys_v }
+        if (out_fault_ec as usize) != usize(0) { *out_fault_ec = fec_v }
+        if sbase != u64(0) {
+            pmm.pmm_free_contiguous(sbase, A64_TASK_KSTACK_PAGES)
+        }
+    }
+    << true
+}
+
+pub fn a64_sched_spawn_user_async(
+    name_ptr *raw u8,
+    name_len int,
+    user_l0 u64,
+    entry u64,
+    user_sp u64,
+    arg0 u64,
+    arg1 u64,
+    arg2 u64,
+    guest_abi u64,
+    personality u8,
+    parent_pid u32,
+    child_ht_id u32,
+    child_cap_mask u32,
+    child_boot_h u32,
+    app_id_ptr *raw u8,
+    app_id_len int,
+    core_affinity u8,
+    prio u8,
+    hold_initial_cap_ref bool,
+    out_pid *raw u32
+) int {
+    _ := a64_sched_gc_dead()
+    if user_l0 == u64(0) || entry == u64(0) || (out_pid as usize) == usize(0) {
+        << -1
+    }
+    $eff_ht := child_ht_id
+    $created_ht := false
+    if eff_ht == u32(0) {
+        $ht := xkernel.handle_table_create()
+        if !ht.is_valid() {
+            << -1
+        }
+        eff_ht = ht.into_raw()
+        created_ht = true
+    }
+    stack_base := pmm.pmm_alloc_contiguous(A64_TASK_KSTACK_PAGES)
+    if stack_base == u64(0) {
+        if created_ht {
+            _ht_drop := xkernel.HandleTable{id: u64(eff_ht)}
+            _ := _ht_drop.is_valid()
+        }
+        << -1
+    }
+    unsafe {
+        mem.memset(usize(stack_base) as *raw u8, u8(0), A64_TASK_KSTACK_BYTES)
+        $xpid := u32(0)
+        if xkernel.proc_attach_existing(parent_pid, personality, user_l0, eff_ht, name_ptr, name_len, ($&xpid) as *raw u32) != xkernel.KERR_OK {
+            pmm.pmm_free_contiguous(stack_base, A64_TASK_KSTACK_PAGES)
+            if created_ht {
+                _ht_drop := xkernel.HandleTable{id: u64(eff_ht)}
+                _ := _ht_drop.is_valid()
+            }
+            << -1
+        }
+        if guest_abi == u64(0) {
+            si_pa := a64hal.vmm_translate(user_l0, a64hal.USER_XEX_STARTINFO_VA)
+            if si_pa != u64(0) {
+                si := usize(si_pa) as *raw xkernel.XexStartInfo
+                (*si).pid = xpid
+                (*si).bootstrap_chan_h = u64(child_boot_h)
+                // Async preemptive tasks execute across CPU0+CPU1; clear SQPOLL so EL0
+                // uses direct syscalls instead of expecting dedicated AP1 SQPOLL polling.
+                (*si).co_flags = (*si).co_flags & (xkernel.XEX_CO_FLAG_SQPOLL ^ u32(0xFFFFFFFF))
+            }
+        }
+        $sess := xkernel.SyscallSessionState{
+            ht_id: eff_ht,
+            cap_mask: child_cap_mask,
+            boot_chan_h: child_boot_h,
+            app_id_len: 0,
+            app_id: [48]u8{}
+        }
+        if (app_id_ptr as usize) != usize(0) && app_id_len > 0 {
+            $al := app_id_len
+            if al > 47 { al = 47 }
+            for ai in 0:al {
+                sess.app_id[ai] = *(((app_id_ptr as usize) + usize(ai)) as *raw u8)
+            }
+            sess.app_id[al] = u8(0)
+            sess.app_id_len = al
+        }
+
+        $slot := -1
+        if true {
+            _g := g_a64_sched_lock.acquire()
+            for i in 0:A64_MAX_ASYNC_TASKS {
+                if g_a64_tasks[i].state == u8(task.TASK_UNUSED) {
+                    slot = i
+                    <-
+                }
+            }
+            if slot >= 0 {
+                t := ($&g_a64_tasks[slot]) as *raw A64AsyncTask
+                mem.memset(t as *raw u8, u8(0), sizeof(A64AsyncTask))
+                $xtid := u32(0)
+                stack_top := (stack_base + u64(A64_TASK_KSTACK_BYTES)) & 0xFFFFFFFFFFFFFFF0u64
+                if xkernel.xtask_spawn_pinned(xpid, prio, u8(0), core_affinity, true, entry, stack_top, ($&xtid) as *raw u32) == xkernel.KERR_OK {
+                    _ := xkernel.proc_enable_cap_managed(xpid, i32(slot + 1), xtid, hold_initial_cap_ref)
+                    (*t).state = u8(task.TASK_READY)
+                    (*t).on_cpu = u8(0)
+                    (*t).owns_l0 = u8(1)
+                    (*t).owns_ht = u8(1)
+                    (*t).core_affinity = core_affinity
+                    (*t).prio = prio
+                    (*t).is_xex = u8(1)
+                    (*t).slot = slot
+                    (*t).pid = xpid
+                    (*t).parent_pid = parent_pid
+                    (*t).xtid = xtid
+                    (*t).done = u32(0)
+                    (*t).stack_base = stack_base
+                    (*t).entry = entry
+                    (*t).user_sp = user_sp
+                    (*t).arg0 = arg0
+                    (*t).arg1 = arg1
+                    (*t).arg2 = arg2
+                    (*t).user_tpidr_el0 = a64hal.USER_TLS_VA
+                    (*t).sys_session = sess
+                    g_a64_tasks[slot].kctx = task.task_context_new()
+                    g_a64_tasks[slot].kctx.init(a64_async_task_trampoline as u64, stack_top)
+                    g_a64_tasks[slot].proc_ctx.user_l0 = user_l0
+                    g_a64_tasks[slot].proc_ctx.pid = xpid
+                    g_a64_tasks[slot].proc_ctx.mmap_cursor = a64hal.USER_MMAP_BASE
+                    g_a64_tasks[slot].proc_ctx.guest_abi = guest_abi
+                    g_a64_tasks[slot].proc_ctx.brk_cur = a64hal.USER_MMAP_BASE
+                    g_a64_tasks[slot].proc_ctx.win_cur_drive = u8(67)
+                    g_a64_tasks[slot].proc_ctx.cwd[0] = u8(47)
+                    g_a64_tasks[slot].proc_ctx.cwd[1] = u8(0)
+                    g_a64_tasks[slot].proc_ctx.cwd_len = 1
+                } else {
+                    slot = -1
+                }
+            }
+        }
+        if slot < 0 {
+            _ := xkernel.proc_detach_and_reap(xpid, i64(-1))
+            pmm.pmm_free_contiguous(stack_base, A64_TASK_KSTACK_PAGES)
+            if created_ht {
+                _ht_drop := xkernel.HandleTable{id: u64(eff_ht)}
+                _ := _ht_drop.is_valid()
+            }
+            << -1
+        }
+        *out_pid = xpid
+        a64hal.arm64_gic_send_sgi(a64hal.smp_current_cpu_idx() ^ 1, a64hal.A64_IRQ_SGI_RESCHED)
+        << slot + 1
+    }
+}
+
+pub fn a64_sched_reap_user_by_pid(pid u32, wait_ticks u64, from_syscall bool, out_exit *raw u64, out_syscalls *raw u64, out_fault_ec *raw u64) bool {
+    if pid == u32(0) {
+        << false
+    }
+    sched_id := int(xkernel.proc_sched_tid(pid))
+    if sched_id <= 0 || sched_id > A64_MAX_ASYNC_TASKS {
+        _ := a64_sched_gc_dead()
+        << true
+    }
+    slot := sched_id - 1
+    deadline := a64hal.trap_ticks() + wait_ticks
+    $already_reaped := false
+    $ready := false
+    unsafe {
+        t := ($&g_a64_tasks[slot]) as *raw A64AsyncTask
+        while true {
+            if true {
+                _g := g_a64_sched_lock.acquire()
+                if (*t).pid != pid || (*t).owns_l0 == u8(0) {
+                    already_reaped = true
+                    <-
+                }
+                if (*t).done != u32(0) && (*t).on_cpu == u8(0) {
+                    if (out_exit as usize) != usize(0) { *out_exit = (*t).proc_ctx.exit_code }
+                    if (out_syscalls as usize) != usize(0) { *out_syscalls = (*t).syscalls }
+                    if (out_fault_ec as usize) != usize(0) { *out_fault_ec = (*t).proc_ctx.fault_ec }
+                    ready = true
+                    <-
+                }
+            }
+            if a64hal.trap_ticks() >= deadline {
+                <-
+            }
+            if from_syscall {
+                if a64_cur_async_slot() >= 0 {
+                    cur_xtid := a64_cur_xtid()
+                    if cur_xtid != u32(0) {
+                        dl1 := a64hal.trap_ticks() + u64(1)
+                        if xkernel.xtask_block_wait(cur_xtid, u32(0), dl1) == xkernel.KERR_OK {
+                            a64_sched_block_current()
+                            _ := xkernel.xtask_set_running(cur_xtid, u8(a64hal.smp_current_cpu_idx()))
+                        } else {
+                            a64_sched_yield_current()
+                        }
+                    } else {
+                        a64_sched_yield_current()
+                    }
+                } else {
+                    a64_sched_drive_once()
+                }
+            } else {
+                a64_sched_drive_once()
+            }
+        }
+    }
+    if !ready && !already_reaped {
+        << false
+    }
+    _ := a64_sched_gc_dead()
+    << true
+}
+
+pub fn a64_user_spawn_xapp_async_root(
+    bundle_ptr *raw u8,
+    bundle_len int,
+    boot_msg_ptr *raw u8,
+    boot_msg_len int,
+    out_pid *raw u32
+) int {
+    if (bundle_ptr as usize) == usize(0) || bundle_len <= 0 || bundle_len >= 128 || (out_pid as usize) == usize(0) {
+        << -1
+    }
+    $epath := [112]u8{}
+    $elen := 0
+    $cap_mask := u32(0)
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&cap_mask) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+            << -1
+        }
+    }
+    $entry := u64(0)
+    $bias := u64(0)
+    $user_l0 := u64(0)
+    unsafe {
+        user_l0 = a64_prepare_xex_from_fs(($&epath[0]) as *raw u8, elen, ($&entry) as *raw u64, ($&bias) as *raw u64)
+    }
+    if user_l0 == u64(0) {
+        << -1
+    }
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        a64hal.vmm_destroy_user_pml4(user_l0)
+        << -1
+    }
+    $child_boot_h := u32(0)
+    if (boot_msg_ptr as usize) != usize(0) && boot_msg_len > 0 && boot_msg_len <= xkernel.CHAN_INLINE_MAX {
+        $ep_parent := u32(0)
+        $ep_child := u32(0)
+        unsafe {
+            if xkernel.chan_create_pair_raw(($&ep_parent) as *raw u32, ($&ep_child) as *raw u32) != xkernel.KERR_OK {
+                a64hal.vmm_destroy_user_pml4(user_l0)
+                << -1
+            }
+            if xkernel.chan_send_raw(ep_parent, u32(0x58424F4F), boot_msg_ptr, boot_msg_len, u32(0)) != xkernel.KERR_OK {
+                xkernel.chan_release_ep(ep_parent)
+                xkernel.chan_release_ep(ep_child)
+                a64hal.vmm_destroy_user_pml4(user_l0)
+                << -1
+            }
+        }
+        xkernel.chan_release_ep(ep_parent)
+        bh := child_ht.insert(xkernel.OBJ_CHANNEL, ep_child, xkernel.RIGHT_ALL)
+        if bh < 0 {
+            xkernel.chan_release_ep(ep_child)
+            a64hal.vmm_destroy_user_pml4(user_l0)
+            << -1
+        }
+        child_boot_h = u32(bh)
+    }
+    child_ht_id := child_ht.into_raw()
+    $tid := -1
+    unsafe {
+        tid = a64_sched_spawn_user_async(
+            ($&epath[0]) as *raw u8, elen, user_l0, entry, a64hal.USER_ELF_STACK_TOP - u64(16),
+            a64hal.USER_XEX_STARTINFO_VA, u64(child_boot_h), u64(0), u64(0), xkernel.PERSONALITY_XUCORE,
+            u32(0), child_ht_id, cap_mask, child_boot_h,
+            ($&app_id[0]) as *raw u8, app_id_len, xkernel.CORE_ANY, xkernel.PRIO_NORMAL, true,
+            out_pid
+        )
+    }
+    if tid < 0 {
+        a64hal.vmm_destroy_user_pml4(user_l0)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << -1
+    }
+    << tid
+}
+
+pub fn a64_user_wait_pid_reap(pid u32, timeout_ticks u64, out_exit_code *raw u64, out_syscalls *raw u64, out_fault_ec *raw u64) bool {
+    if pid == u32(0) {
+        << false
+    }
+    deadline := a64hal.trap_ticks() + timeout_ticks
+    $info := xkernel.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    $exited := false
+    unsafe {
+        arch.atomic_store_seqcst_u32(($&g_a64_cpu0_in_wait) as *raw u32, u32(1))
+        while a64hal.trap_ticks() < deadline {
+            if xkernel.proc_query_status(pid, ($&info) as *raw xkernel.ProcStatusInfo) == xkernel.KERR_OK {
+                if info.state == xkernel.PROC_EXITED {
+                    exited = true
+                    <-
+                }
+            }
+            a64_sched_drive_once()
+            if xkernel.proc_query_status(pid, ($&info) as *raw xkernel.ProcStatusInfo) == xkernel.KERR_OK {
+                if info.state == xkernel.PROC_EXITED {
+                    exited = true
+                    <-
+                }
+            }
+            if !exited {
+                // Idle briefly until CNTV PPI 27 or SGI 0 from CPU1 wakes CPU0
+                a64hal.arm64_irq_enable()
+                arch.wfi()
+                a64hal.arm64_irq_disable()
+            }
+        }
+        arch.atomic_store_seqcst_u32(($&g_a64_cpu0_in_wait) as *raw u32, u32(0))
+    }
+    if !exited {
+        xkernel.cap_release_object(xkernel.OBJ_PROC, pid)
+        << false
+    }
+    unsafe {
+        if (out_exit_code as usize) != usize(0) {
+            *out_exit_code = u64(info.exit_code)
+        }
+    }
+    res := a64_sched_reap_user_by_pid(pid, u64(200), false, out_exit_code, out_syscalls, out_fault_ec)
+    xkernel.cap_release_object(xkernel.OBJ_PROC, pid)
+    << res
+}

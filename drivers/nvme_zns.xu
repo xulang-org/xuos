@@ -1,0 +1,459 @@
+@xuos/drivers
+$freestanding
+$!cfg(release)
+
+// NVMe 2.0 Zoned Namespaces (ZNS) Command Set Controller:
+// Sequential-Write-Required (SWR) Zone State Machine, Max Open / Max Active
+// Resource Accounting, Atomic Zone Append Write-Pointer Engine & Wear-Tracked Zone Reset.
+// Zero-heap, freestanding, and strictly decoupled from ISA/MMU layers.
+
+pub const MAX_ZNS_NAMESPACES = 4
+pub const MAX_ZNS_ZONES_PER_NS = 16
+
+pub const ZS_EMPTY = u8(1)
+pub const ZS_IMPLICIT_OPEN = u8(2)
+pub const ZS_EXPLICIT_OPEN = u8(3)
+pub const ZS_CLOSED = u8(4)
+pub const ZS_FULL = u8(5)
+pub const ZS_READ_ONLY = u8(6)
+pub const ZS_OFFLINE = u8(7)
+
+pub struct NvmeZnsZone {
+    pub state u8
+    pub pad0 u8
+    pub zone_idx u16
+    pub reset_wear_count u32
+    pub zslba u64
+    pub wp_lba u64
+}
+
+pub struct NvmeZnsNamespace {
+    pub active bool
+    pub max_open_zones u8
+    pub max_active_zones u8
+    pub open_zones u8
+    pub active_zones u8
+    pub zone_count u8
+    pub drv_id u16
+    pub nsid u32
+    pub zone_size_blocks u32
+    pub zone_cap_blocks u32
+    pub append_cmds u32
+    pub total_resets u32
+    pub wp_violation_errors u32
+    pub resource_limit_errors u32
+    pub written_blocks u64
+    pub zones [16]NvmeZnsZone
+}
+
+pub struct NvmeZnsTable {
+    pub active_ns int
+    pub namespaces [4]NvmeZnsNamespace
+}
+
+fn zns_zero_zone(idx u16, zslba u64) NvmeZnsZone {
+    << NvmeZnsZone{
+        state: ZS_EMPTY,
+        pad0: u8(0),
+        zone_idx: idx,
+        reset_wear_count: u32(0),
+        zslba: zslba,
+        wp_lba: zslba
+    }
+}
+
+fn zns_zero_ns() NvmeZnsNamespace {
+    $ns := NvmeZnsNamespace{
+        active: false,
+        max_open_zones: u8(0),
+        max_active_zones: u8(0),
+        open_zones: u8(0),
+        active_zones: u8(0),
+        zone_count: u8(0),
+        drv_id: u16(0),
+        nsid: u32(0),
+        zone_size_blocks: u32(0),
+        zone_cap_blocks: u32(0),
+        append_cmds: u32(0),
+        total_resets: u32(0),
+        wp_violation_errors: u32(0),
+        resource_limit_errors: u32(0),
+        written_blocks: u64(0),
+        zones: [16]NvmeZnsZone{}
+    }
+    for i in 0:MAX_ZNS_ZONES_PER_NS {
+        ns.zones[i] = zns_zero_zone(u16(i), u64(0))
+    }
+    << ns
+}
+
+pub fn nvme_zns_table_new() NvmeZnsTable {
+    $t := NvmeZnsTable{
+        active_ns: 0,
+        namespaces: [4]NvmeZnsNamespace{}
+    }
+    for i in 0:MAX_ZNS_NAMESPACES {
+        t.namespaces[i] = zns_zero_ns()
+    }
+    << t
+}
+
+fn zns_is_open_state(st u8) bool {
+    << st == ZS_IMPLICIT_OPEN || st == ZS_EXPLICIT_OPEN
+}
+
+fn zns_is_active_state(st u8) bool {
+    << st == ZS_IMPLICIT_OPEN || st == ZS_EXPLICIT_OPEN || st == ZS_CLOSED
+}
+
+pub fn nvme_zns_register_ns(tbl $&NvmeZnsTable, drv_id u16, nsid u32, zone_count u8, zone_size_blocks u32, zone_cap_blocks u32, max_open u8, max_active u8) int {
+    if nsid == u32(0) || zone_count == u8(0) || int(zone_count) > MAX_ZNS_ZONES_PER_NS ||
+       zone_size_blocks < u32(64) || (zone_size_blocks & (zone_size_blocks - u32(1))) != u32(0) ||
+       zone_cap_blocks == u32(0) || zone_cap_blocks > zone_size_blocks ||
+       max_open == u8(0) || max_open > zone_count || max_active < max_open || max_active > zone_count {
+        << -1
+    }
+    for i in 0:MAX_ZNS_NAMESPACES {
+        if tbl.namespaces[i].active && tbl.namespaces[i].drv_id == drv_id && tbl.namespaces[i].nsid == nsid {
+            << -1
+        }
+    }
+    for i in 0:MAX_ZNS_NAMESPACES {
+        if !tbl.namespaces[i].active {
+            tbl.namespaces[i] = zns_zero_ns()
+            tbl.namespaces[i].active = true
+            tbl.namespaces[i].drv_id = drv_id
+            tbl.namespaces[i].nsid = nsid
+            tbl.namespaces[i].zone_count = zone_count
+            tbl.namespaces[i].zone_size_blocks = zone_size_blocks
+            tbl.namespaces[i].zone_cap_blocks = zone_cap_blocks
+            tbl.namespaces[i].max_open_zones = max_open
+            tbl.namespaces[i].max_active_zones = max_active
+            for z in 0:int(zone_count) {
+                base_lba := u64(z) * u64(zone_size_blocks)
+                tbl.namespaces[i].zones[z] = zns_zero_zone(u16(z), base_lba)
+            }
+            tbl.active_ns += 1
+            << i
+        }
+    }
+    << -1
+}
+
+fn zns_ensure_open_for_write(tbl $&NvmeZnsTable, ns_idx int, zidx int, explicit_req bool) bool {
+    st := tbl.namespaces[ns_idx].zones[zidx].state
+    if st == ZS_READ_ONLY || st == ZS_OFFLINE || st == ZS_FULL {
+        << false
+    }
+    if st == ZS_EXPLICIT_OPEN {
+        << true
+    }
+    if st == ZS_IMPLICIT_OPEN {
+        if explicit_req {
+            tbl.namespaces[ns_idx].zones[zidx].state = ZS_EXPLICIT_OPEN
+        }
+        << true
+    }
+    need_active := st == ZS_EMPTY
+    if tbl.namespaces[ns_idx].open_zones >= tbl.namespaces[ns_idx].max_open_zones ||
+       (need_active && tbl.namespaces[ns_idx].active_zones >= tbl.namespaces[ns_idx].max_active_zones) {
+        tbl.namespaces[ns_idx].resource_limit_errors += u32(1)
+        << false
+    }
+    tbl.namespaces[ns_idx].open_zones += u8(1)
+    if need_active {
+        tbl.namespaces[ns_idx].active_zones += u8(1)
+    }
+    if explicit_req {
+        tbl.namespaces[ns_idx].zones[zidx].state = ZS_EXPLICIT_OPEN
+    } else {
+        tbl.namespaces[ns_idx].zones[zidx].state = ZS_IMPLICIT_OPEN
+    }
+    << true
+}
+
+pub fn nvme_zns_open_zone(tbl $&NvmeZnsTable, ns_idx int, zidx int) bool {
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active ||
+       zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) {
+        << false
+    }
+    << zns_ensure_open_for_write(tbl, ns_idx, zidx, true)
+}
+
+pub fn nvme_zns_close_zone(tbl $&NvmeZnsTable, ns_idx int, zidx int) bool {
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active ||
+       zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) {
+        << false
+    }
+    st := tbl.namespaces[ns_idx].zones[zidx].state
+    if !zns_is_open_state(st) {
+        << false
+    }
+    tbl.namespaces[ns_idx].zones[zidx].state = ZS_CLOSED
+    if tbl.namespaces[ns_idx].open_zones > u8(0) {
+        tbl.namespaces[ns_idx].open_zones -= u8(1)
+    }
+    << true
+}
+
+pub fn nvme_zns_finish_zone(tbl $&NvmeZnsTable, ns_idx int, zidx int) bool {
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active ||
+       zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) {
+        << false
+    }
+    st := tbl.namespaces[ns_idx].zones[zidx].state
+    if st == ZS_READ_ONLY || st == ZS_OFFLINE || st == ZS_FULL {
+        << false
+    }
+    if st == ZS_EMPTY {
+        // Finishing an empty zone transitions directly to FULL without holding open/active resources
+        tbl.namespaces[ns_idx].zones[zidx].wp_lba = tbl.namespaces[ns_idx].zones[zidx].zslba + u64(tbl.namespaces[ns_idx].zone_cap_blocks)
+        tbl.namespaces[ns_idx].zones[zidx].state = ZS_FULL
+        << true
+    }
+    if zns_is_open_state(st) && tbl.namespaces[ns_idx].open_zones > u8(0) {
+        tbl.namespaces[ns_idx].open_zones -= u8(1)
+    }
+    if zns_is_active_state(st) && tbl.namespaces[ns_idx].active_zones > u8(0) {
+        tbl.namespaces[ns_idx].active_zones -= u8(1)
+    }
+    tbl.namespaces[ns_idx].zones[zidx].wp_lba = tbl.namespaces[ns_idx].zones[zidx].zslba + u64(tbl.namespaces[ns_idx].zone_cap_blocks)
+    tbl.namespaces[ns_idx].zones[zidx].state = ZS_FULL
+    << true
+}
+
+pub fn nvme_zns_reset_zone(tbl $&NvmeZnsTable, ns_idx int, zidx int) bool {
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active ||
+       zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) {
+        << false
+    }
+    st := tbl.namespaces[ns_idx].zones[zidx].state
+    if st == ZS_READ_ONLY || st == ZS_OFFLINE {
+        << false
+    }
+    if st == ZS_EMPTY {
+        << true
+    }
+    if zns_is_open_state(st) && tbl.namespaces[ns_idx].open_zones > u8(0) {
+        tbl.namespaces[ns_idx].open_zones -= u8(1)
+    }
+    if zns_is_active_state(st) && tbl.namespaces[ns_idx].active_zones > u8(0) {
+        tbl.namespaces[ns_idx].active_zones -= u8(1)
+    }
+    tbl.namespaces[ns_idx].zones[zidx].wp_lba = tbl.namespaces[ns_idx].zones[zidx].zslba
+    tbl.namespaces[ns_idx].zones[zidx].state = ZS_EMPTY
+    tbl.namespaces[ns_idx].zones[zidx].reset_wear_count += u32(1)
+    tbl.namespaces[ns_idx].total_resets += u32(1)
+    << true
+}
+
+pub fn nvme_zns_mark_read_only(tbl $&NvmeZnsTable, ns_idx int, zidx int) bool {
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active ||
+       zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) {
+        << false
+    }
+    st := tbl.namespaces[ns_idx].zones[zidx].state
+    if st == ZS_OFFLINE {
+        << false
+    }
+    if zns_is_open_state(st) && tbl.namespaces[ns_idx].open_zones > u8(0) {
+        tbl.namespaces[ns_idx].open_zones -= u8(1)
+    }
+    if zns_is_active_state(st) && tbl.namespaces[ns_idx].active_zones > u8(0) {
+        tbl.namespaces[ns_idx].active_zones -= u8(1)
+    }
+    tbl.namespaces[ns_idx].zones[zidx].state = ZS_READ_ONLY
+    << true
+}
+
+pub fn nvme_zns_seq_write(tbl $&NvmeZnsTable, ns_idx int, zidx int, req_lba u64, blocks u32) bool {
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active ||
+       zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) || blocks == u32(0) {
+        << false
+    }
+    st := tbl.namespaces[ns_idx].zones[zidx].state
+    if st == ZS_FULL || st == ZS_READ_ONLY || st == ZS_OFFLINE {
+        tbl.namespaces[ns_idx].wp_violation_errors += u32(1)
+        << false
+    }
+    cur_wp := tbl.namespaces[ns_idx].zones[zidx].wp_lba
+    zslba := tbl.namespaces[ns_idx].zones[zidx].zslba
+    cap_end := zslba + u64(tbl.namespaces[ns_idx].zone_cap_blocks)
+    if req_lba != cur_wp || cur_wp + u64(blocks) > cap_end {
+        tbl.namespaces[ns_idx].wp_violation_errors += u32(1)
+        << false
+    }
+    if !zns_ensure_open_for_write(tbl, ns_idx, zidx, false) {
+        << false
+    }
+    new_wp := cur_wp + u64(blocks)
+    tbl.namespaces[ns_idx].zones[zidx].wp_lba = new_wp
+    tbl.namespaces[ns_idx].written_blocks += u64(blocks)
+    if new_wp == cap_end {
+        if tbl.namespaces[ns_idx].open_zones > u8(0) {
+            tbl.namespaces[ns_idx].open_zones -= u8(1)
+        }
+        if tbl.namespaces[ns_idx].active_zones > u8(0) {
+            tbl.namespaces[ns_idx].active_zones -= u8(1)
+        }
+        tbl.namespaces[ns_idx].zones[zidx].state = ZS_FULL
+    }
+    << true
+}
+
+pub fn nvme_zns_zone_append(tbl $&NvmeZnsTable, ns_idx int, zslba_arg u64, blocks u32, out_assigned_lba $&u64) bool {
+    *out_assigned_lba = u64(0)
+    if ns_idx < 0 || ns_idx >= MAX_ZNS_NAMESPACES || !tbl.namespaces[ns_idx].active || blocks == u32(0) {
+        << false
+    }
+    zsze := u64(tbl.namespaces[ns_idx].zone_size_blocks)
+    if zsze == u64(0) || (zslba_arg % zsze) != u64(0) {
+        tbl.namespaces[ns_idx].wp_violation_errors += u32(1)
+        << false
+    }
+    zidx := int(zslba_arg / zsze)
+    if zidx < 0 || zidx >= int(tbl.namespaces[ns_idx].zone_count) ||
+       tbl.namespaces[ns_idx].zones[zidx].zslba != zslba_arg {
+        tbl.namespaces[ns_idx].wp_violation_errors += u32(1)
+        << false
+    }
+    cur_wp := tbl.namespaces[ns_idx].zones[zidx].wp_lba
+    if !nvme_zns_seq_write(tbl, ns_idx, zidx, cur_wp, blocks) {
+        << false
+    }
+    tbl.namespaces[ns_idx].append_cmds += u32(1)
+    *out_assigned_lba = cur_wp
+    << true
+}
+
+static $g_zns_inited bool = false
+
+fn ensure_global_zns() {
+    unsafe {
+        tbl := drv_zns_tbl()
+        if (tbl as usize) != usize(0) && !g_zns_inited {
+            *tbl = nvme_zns_table_new()
+            g_zns_inited = true
+        }
+    }
+}
+
+pub fn global_zns_reset() {
+    unsafe {
+        tbl := drv_zns_tbl()
+        if (tbl as usize) == usize(0) {
+            g_zns_inited = false
+            <<
+        }
+        *tbl = nvme_zns_table_new()
+        g_zns_inited = true
+    }
+}
+
+pub fn global_zns_register_ns(drv_id u16, nsid u32, zone_count u8, zone_size_blocks u32, zone_cap_blocks u32, max_open u8, max_active u8) int {
+    ensure_global_zns()
+    tbl := drv_zns_tbl()
+    if (tbl as usize) == usize(0) { << -1 }
+    $idx := -1
+    unsafe {
+        idx = nvme_zns_register_ns(tbl as $&NvmeZnsTable, drv_id, nsid, zone_count, zone_size_blocks, zone_cap_blocks, max_open, max_active)
+    }
+    << idx
+}
+
+pub fn global_zns_open_zone(ns_idx int, zidx int) bool {
+    ensure_global_zns()
+    tbl := drv_zns_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        ok = nvme_zns_open_zone(tbl as $&NvmeZnsTable, ns_idx, zidx)
+    }
+    << ok
+}
+
+pub fn global_zns_zone_append(ns_idx int, zslba_arg u64, blocks u32, out_assigned_lba $&u64) bool {
+    ensure_global_zns()
+    tbl := drv_zns_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        ok = nvme_zns_zone_append(tbl as $&NvmeZnsTable, ns_idx, zslba_arg, blocks, out_assigned_lba)
+    }
+    << ok
+}
+
+pub fn global_zns_active_namespaces() int {
+    ensure_global_zns()
+    tbl := drv_zns_tbl()
+    if (tbl as usize) == usize(0) { << 0 }
+    $n := 0
+    unsafe {
+        n = (*tbl).active_ns
+    }
+    << n
+}
+
+pub fn nvme_zns_self_test() bool {
+    $tbl := nvme_zns_table_new()
+    // Reject non-power-of-two zone_size (100), zone_cap > zone_size, or max_active < max_open
+    if nvme_zns_register_ns($&tbl, u16(1), u32(1), u8(8), u32(100), u32(96), u8(2), u8(4)) >= 0 ||
+       nvme_zns_register_ns($&tbl, u16(1), u32(1), u8(8), u32(256), u32(300), u8(2), u8(4)) >= 0 ||
+       nvme_zns_register_ns($&tbl, u16(1), u32(1), u8(8), u32(256), u32(240), u8(4), u8(2)) >= 0 {
+        << false
+    }
+    // Register ZNS namespace: 8 zones, ZSZE=256 blocks, ZCAP=240 blocks, MAR/MOR: max_open=2, max_active=3
+    ns0 := nvme_zns_register_ns($&tbl, u16(1), u32(1), u8(8), u32(256), u32(240), u8(2), u8(3))
+    if ns0 != 0 || tbl.active_ns != 1 ||
+       nvme_zns_register_ns($&tbl, u16(1), u32(1), u8(8), u32(256), u32(240), u8(2), u8(3)) >= 0 {
+        << false
+    }
+    // Out-of-order write at LBA 4 (when WP is 0) MUST fail-closed and record wp_violation_errors!
+    if nvme_zns_seq_write($&tbl, ns0, 0, u64(4), u32(8)) || tbl.namespaces[ns0].wp_violation_errors != u32(1) {
+        << false
+    }
+    // Sequential write on zone 0 implicitly opens it (wp: 0 -> 100)
+    if !nvme_zns_seq_write($&tbl, ns0, 0, u64(0), u32(100)) ||
+       tbl.namespaces[ns0].zones[0].state != ZS_IMPLICIT_OPEN ||
+       tbl.namespaces[ns0].open_zones != u8(1) || tbl.namespaces[ns0].active_zones != u8(1) {
+        << false
+    }
+    // Explicit open on zone 1 -> open=2, active=2; opening zone 2 MUST fail max_open_zones=2!
+    if !nvme_zns_open_zone($&tbl, ns0, 1) ||
+       nvme_zns_open_zone($&tbl, ns0, 2) ||
+       tbl.namespaces[ns0].resource_limit_errors != u32(1) {
+        << false
+    }
+    // Close zone 0 -> open=1, active=2; now Zone Append on zone 2 (zslba=512) succeeds -> open=2, active=3!
+    $alba0 := u64(0)
+    $alba1 := u64(0)
+    if !nvme_zns_close_zone($&tbl, ns0, 0) ||
+       tbl.namespaces[ns0].open_zones != u8(1) || tbl.namespaces[ns0].active_zones != u8(2) ||
+       !nvme_zns_zone_append($&tbl, ns0, u64(512), u32(60), $&alba0) ||
+       !nvme_zns_zone_append($&tbl, ns0, u64(512), u32(180), $&alba1) ||
+       alba0 != u64(512) || alba1 != u64(572) {
+        << false
+    }
+    // Zone 2 wrote 60+180 == ZCAP (240): auto-transitioned to ZS_FULL and released both open & active slots!
+    if tbl.namespaces[ns0].zones[2].state != ZS_FULL ||
+       tbl.namespaces[ns0].open_zones != u8(1) || tbl.namespaces[ns0].active_zones != u8(2) ||
+       nvme_zns_zone_append($&tbl, ns0, u64(512), u32(1), $&alba0) {
+        << false
+    }
+    // Resetting FULL zone 2 returns it to EMPTY (wp=512) and increments reset_wear_count
+    if !nvme_zns_reset_zone($&tbl, ns0, 2) ||
+       tbl.namespaces[ns0].zones[2].state != ZS_EMPTY ||
+       tbl.namespaces[ns0].zones[2].wp_lba != u64(512) ||
+       tbl.namespaces[ns0].zones[2].reset_wear_count != u32(1) {
+        << false
+    }
+    // Finish zone 1 -> FULL; mark zone 3 READ_ONLY -> writes and resets on READ_ONLY MUST fail-closed!
+    if !nvme_zns_finish_zone($&tbl, ns0, 1) ||
+       tbl.namespaces[ns0].zones[1].state != ZS_FULL ||
+       !nvme_zns_mark_read_only($&tbl, ns0, 3) ||
+       nvme_zns_reset_zone($&tbl, ns0, 3) ||
+       nvme_zns_seq_write($&tbl, ns0, 3, u64(768), u32(4)) {
+        << false
+    }
+    << true
+}

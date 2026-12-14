@@ -1,0 +1,434 @@
+@xuos/drivers
+$freestanding
+$!cfg(release)
+
+// v0.37.0 Pillar 4A: Unified Zero-Heap Device Suspend/Hibernate Register-Context Snapshots
+// & 64-Page-Per-Window IOMMU DMA Dirty-Page Bitmap Tracking (`#xuos/drivers`).
+// Seals device MMIO control/configuration & DMA queue head/tail cursors with Castagnoli
+// CRC-32C for lossless D0 -> D3off -> D0 power-cut recovery, and tracks 4 KiB DMA write
+// dirty pages in zero-heap 64-bit bitmaps for live migration / suspend-to-storage —
+// strictly freestanding, zero-heap, and zero-coupled to `hal/` or `surfaces/*`.
+
+pub const MAX_SUSPEND_SNAPSHOTS = 8
+pub const MAX_DIRTY_BITMAPS = 8
+pub const DIRTY_PAGE_GRAN_BYTES = u64(4096)
+pub const DIRTY_MAX_WINDOW_BYTES = u64(262144)
+
+pub struct DriverSuspendSnapshot {
+    pub active bool
+    pub sealed bool
+    pub power_target u8
+    pub pad0 u8
+    pub drv_id u16
+    pub irq_vec u16
+    pub mmio_ctrl_reg u32
+    pub mmio_cfg_reg u32
+    pub dma_head_cursor u32
+    pub dma_tail_cursor u32
+    pub resume_epoch u32
+    pub crc32c u32
+}
+
+pub struct IommuDirtyBitmap {
+    pub active bool
+    pub domain_id u8
+    pub pad0 u16
+    pub drv_id u16
+    pub dirty_count u16
+    pub vmo_h u32
+    pub flush_epochs u32
+    pub base_iova u64
+    pub window_bytes u64
+    pub page_bits u64
+}
+
+pub struct DriverSuspendDirtyTable {
+    pub snapshot_count int
+    pub bitmap_count int
+    pub total_resumes u32
+    pub total_dirty_flushes u32
+    pub snapshots [8]DriverSuspendSnapshot
+    pub bitmaps [8]IommuDirtyBitmap
+}
+
+static $g_susp_inited bool = false
+static $g_susp_tbl DriverSuspendDirtyTable
+
+fn empty_suspend_snapshot() DriverSuspendSnapshot {
+    << DriverSuspendSnapshot{
+        active: false,
+        sealed: false,
+        power_target: PWR_D0_ACTIVE,
+        pad0: u8(0),
+        drv_id: u16(0),
+        irq_vec: u16(0),
+        mmio_ctrl_reg: u32(0),
+        mmio_cfg_reg: u32(0),
+        dma_head_cursor: u32(0),
+        dma_tail_cursor: u32(0),
+        resume_epoch: u32(0),
+        crc32c: u32(0)
+    }
+}
+
+fn empty_dirty_bitmap() IommuDirtyBitmap {
+    << IommuDirtyBitmap{
+        active: false,
+        domain_id: u8(0),
+        pad0: u16(0),
+        drv_id: u16(0),
+        dirty_count: u16(0),
+        vmo_h: u32(0),
+        flush_epochs: u32(0),
+        base_iova: u64(0),
+        window_bytes: u64(0),
+        page_bits: u64(0)
+    }
+}
+
+pub fn suspend_dirty_table_new() DriverSuspendDirtyTable {
+    << DriverSuspendDirtyTable{
+        snapshot_count: 0,
+        bitmap_count: 0,
+        total_resumes: u32(0),
+        total_dirty_flushes: u32(0),
+        snapshots: [8]DriverSuspendSnapshot{
+            empty_suspend_snapshot(), empty_suspend_snapshot(), empty_suspend_snapshot(), empty_suspend_snapshot(),
+            empty_suspend_snapshot(), empty_suspend_snapshot(), empty_suspend_snapshot(), empty_suspend_snapshot()
+        },
+        bitmaps: [8]IommuDirtyBitmap{
+            empty_dirty_bitmap(), empty_dirty_bitmap(), empty_dirty_bitmap(), empty_dirty_bitmap(),
+            empty_dirty_bitmap(), empty_dirty_bitmap(), empty_dirty_bitmap(), empty_dirty_bitmap()
+        }
+    }
+}
+
+fn susp_crc32c_u8(crc_in u32, b u8) u32 {
+    $crc := crc_in ^ u32(b)
+    for _ in 0:8 {
+        if (crc & u32(1)) != u32(0) {
+            crc = (crc >> u32(1)) ^ u32(0x82F63B78)
+        } else {
+            crc = crc >> u32(1)
+        }
+    }
+    << crc
+}
+
+fn susp_crc32c_u32(crc_in u32, v u32) u32 {
+    $c := susp_crc32c_u8(crc_in, u8(v & u32(0xFF)))
+    c = susp_crc32c_u8(c, u8((v >> u32(8)) & u32(0xFF)))
+    c = susp_crc32c_u8(c, u8((v >> u32(16)) & u32(0xFF)))
+    << susp_crc32c_u8(c, u8((v >> u32(24)) & u32(0xFF)))
+}
+
+fn susp_compute_crc32c(drv_id u16, irq_vec u16, power_target u8, ctrl u32, cfg u32, head u32, tail u32) u32 {
+    $crc := u32(0xFFFFFFFF)
+    crc = susp_crc32c_u32(crc, u32(drv_id) | (u32(irq_vec) << u32(16)))
+    crc = susp_crc32c_u8(crc, power_target)
+    crc = susp_crc32c_u32(crc, ctrl)
+    crc = susp_crc32c_u32(crc, cfg)
+    crc = susp_crc32c_u32(crc, head)
+    crc = susp_crc32c_u32(crc, tail)
+    << crc ^ u32(0xFFFFFFFF)
+}
+
+fn dirty_popcount64(bits u64) u16 {
+    $v := bits
+    $cnt := u16(0)
+    while v != u64(0) {
+        v = v & (v - u64(1))
+        cnt += u16(1)
+    }
+    << cnt
+}
+
+pub fn suspend_capture_snapshot(reg &DriverRegistry, tbl $&DriverSuspendDirtyTable, drv_id int, power_target u8, ctrl_reg u32, cfg_reg u32, dma_head u32, dma_tail u32) int {
+    if drv_id <= 0 || drv_id > reg.count || (power_target != PWR_D2_SLEEP && power_target != PWR_D3_OFF) {
+        << -1
+    }
+    d_idx := drv_id - 1
+    d := &reg.entries[d_idx]
+    if d.state != DRV_STATE_ACTIVE && d.state != DRV_STATE_SUSPENDED {
+        << -1
+    }
+    $slot := -1
+    for i in 0:MAX_SUSPEND_SNAPSHOTS {
+        if tbl.snapshots[i].active && int(tbl.snapshots[i].drv_id) == drv_id {
+            slot = i
+            <-
+        }
+    }
+    if slot < 0 {
+        for i in 0:MAX_SUSPEND_SNAPSHOTS {
+            if !tbl.snapshots[i].active {
+                slot = i
+                tbl.snapshot_count += 1
+                <-
+            }
+        }
+    }
+    if slot < 0 {
+        << -1
+    }
+    prev_ep := tbl.snapshots[slot].resume_epoch
+    crc := susp_compute_crc32c(u16(drv_id), d.irq_vec, power_target, ctrl_reg, cfg_reg, dma_head, dma_tail)
+    tbl.snapshots[slot].active = true
+    tbl.snapshots[slot].sealed = true
+    tbl.snapshots[slot].power_target = power_target
+    tbl.snapshots[slot].drv_id = u16(drv_id)
+    tbl.snapshots[slot].irq_vec = d.irq_vec
+    tbl.snapshots[slot].mmio_ctrl_reg = ctrl_reg
+    tbl.snapshots[slot].mmio_cfg_reg = cfg_reg
+    tbl.snapshots[slot].dma_head_cursor = dma_head
+    tbl.snapshots[slot].dma_tail_cursor = dma_tail
+    tbl.snapshots[slot].resume_epoch = prev_ep
+    tbl.snapshots[slot].crc32c = crc
+    << slot
+}
+
+pub fn suspend_restore_snapshot(reg &DriverRegistry, tbl $&DriverSuspendDirtyTable, drv_id int, out_ctrl $&u32, out_cfg $&u32, out_head $&u32, out_tail $&u32) bool {
+    *out_ctrl = u32(0)
+    *out_cfg = u32(0)
+    *out_head = u32(0)
+    *out_tail = u32(0)
+    if drv_id <= 0 || drv_id > reg.count {
+        << false
+    }
+    d_idx := drv_id - 1
+    d := &reg.entries[d_idx]
+    if d.state == DRV_STATE_UNBOUND || d.state == DRV_STATE_FAULTED {
+        << false
+    }
+    for i in 0:MAX_SUSPEND_SNAPSHOTS {
+        if tbl.snapshots[i].active && tbl.snapshots[i].sealed && int(tbl.snapshots[i].drv_id) == drv_id {
+            sn := &tbl.snapshots[i]
+            exp_crc := susp_compute_crc32c(sn.drv_id, sn.irq_vec, sn.power_target, sn.mmio_ctrl_reg, sn.mmio_cfg_reg, sn.dma_head_cursor, sn.dma_tail_cursor)
+            if exp_crc != sn.crc32c || sn.irq_vec != d.irq_vec {
+                << false
+            }
+            *out_ctrl = sn.mmio_ctrl_reg
+            *out_cfg = sn.mmio_cfg_reg
+            *out_head = sn.dma_head_cursor
+            *out_tail = sn.dma_tail_cursor
+            tbl.snapshots[i].sealed = false
+            tbl.snapshots[i].power_target = PWR_D0_ACTIVE
+            tbl.snapshots[i].resume_epoch += u32(1)
+            tbl.total_resumes += u32(1)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn dirty_attach_window(reg &DriverRegistry, tbl $&DriverSuspendDirtyTable, drv_id int, domain_id u8, vmo_h u32, base_iova u64, window_bytes u64) int {
+    if drv_id <= 0 || drv_id > reg.count || domain_id == u8(0) || vmo_h == u32(0) ||
+       window_bytes == u64(0) || window_bytes > DIRTY_MAX_WINDOW_BYTES ||
+       (base_iova & u64(4095)) != u64(0) || (window_bytes & u64(4095)) != u64(0) {
+        << -1
+    }
+    d_idx := drv_id - 1
+    d := &reg.entries[d_idx]
+    if d.state == DRV_STATE_UNBOUND || ((d.caps & DRV_CAP_DMA) == u32(0) && (d.caps & DRV_CAP_ZERO_COPY_VMO) == u32(0)) {
+        << -1
+    }
+    for i in 0:MAX_DIRTY_BITMAPS {
+        if tbl.bitmaps[i].active && int(tbl.bitmaps[i].drv_id) == drv_id && tbl.bitmaps[i].vmo_h == vmo_h {
+            << -1
+        }
+    }
+    for i in 0:MAX_DIRTY_BITMAPS {
+        if !tbl.bitmaps[i].active {
+            tbl.bitmaps[i].active = true
+            tbl.bitmaps[i].domain_id = domain_id
+            tbl.bitmaps[i].drv_id = u16(drv_id)
+            tbl.bitmaps[i].dirty_count = u16(0)
+            tbl.bitmaps[i].vmo_h = vmo_h
+            tbl.bitmaps[i].flush_epochs = u32(0)
+            tbl.bitmaps[i].base_iova = base_iova
+            tbl.bitmaps[i].window_bytes = window_bytes
+            tbl.bitmaps[i].page_bits = u64(0)
+            tbl.bitmap_count += 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn dirty_record_dma_write(tbl $&DriverSuspendDirtyTable, slot int, write_iova u64, write_bytes u64) bool {
+    if slot < 0 || slot >= MAX_DIRTY_BITMAPS || !tbl.bitmaps[slot].active || write_bytes == u64(0) {
+        << false
+    }
+    base := tbl.bitmaps[slot].base_iova
+    win_end := base + tbl.bitmaps[slot].window_bytes
+    write_end := write_iova + write_bytes
+    if write_iova < base || write_end < write_iova || write_end > win_end {
+        << false
+    }
+    first_pg := int((write_iova - base) >> u64(12))
+    last_pg := int(((write_end - u64(1)) - base) >> u64(12))
+    if first_pg < 0 || last_pg >= 64 || first_pg > last_pg {
+        << false
+    }
+    $mask := tbl.bitmaps[slot].page_bits
+    for pg in first_pg:(last_pg + 1) {
+        mask = mask | (u64(1) << u64(pg))
+    }
+    tbl.bitmaps[slot].page_bits = mask
+    tbl.bitmaps[slot].dirty_count = dirty_popcount64(mask)
+    << true
+}
+
+pub fn dirty_harvest_and_clear(tbl $&DriverSuspendDirtyTable, slot int, out_bits $&u64, out_pages $&u16) bool {
+    *out_bits = u64(0)
+    *out_pages = u16(0)
+    if slot < 0 || slot >= MAX_DIRTY_BITMAPS || !tbl.bitmaps[slot].active {
+        << false
+    }
+    *out_bits = tbl.bitmaps[slot].page_bits
+    *out_pages = tbl.bitmaps[slot].dirty_count
+    tbl.bitmaps[slot].page_bits = u64(0)
+    tbl.bitmaps[slot].dirty_count = u16(0)
+    tbl.bitmaps[slot].flush_epochs += u32(1)
+    tbl.total_dirty_flushes += u32(1)
+    << true
+}
+
+pub fn suspend_dirty_detach_driver(tbl $&DriverSuspendDirtyTable, drv_id int) int {
+    $removed := 0
+    for i in 0:MAX_SUSPEND_SNAPSHOTS {
+        if tbl.snapshots[i].active && int(tbl.snapshots[i].drv_id) == drv_id {
+            tbl.snapshots[i] = empty_suspend_snapshot()
+            tbl.snapshot_count -= 1
+            removed += 1
+        }
+    }
+    for i in 0:MAX_DIRTY_BITMAPS {
+        if tbl.bitmaps[i].active && int(tbl.bitmaps[i].drv_id) == drv_id {
+            tbl.bitmaps[i] = empty_dirty_bitmap()
+            tbl.bitmap_count -= 1
+            removed += 1
+        }
+    }
+    << removed
+}
+
+pub fn global_suspend_dirty_reset() {
+    unsafe {
+        g_susp_tbl = suspend_dirty_table_new()
+        g_susp_inited = true
+    }
+}
+
+fn ensure_global_susp() {
+    unsafe {
+        if !g_susp_inited {
+            g_susp_tbl = suspend_dirty_table_new()
+            g_susp_inited = true
+        }
+    }
+}
+
+pub fn global_capture_suspend_snapshot(drv_id int, power_target u8, ctrl_reg u32, cfg_reg u32, dma_head u32, dma_tail u32) int {
+    ensure_global_susp()
+    unsafe {
+        if !g_drv_inited {
+            << -1
+        }
+        << suspend_capture_snapshot(&g_drv_reg, $&g_susp_tbl, drv_id, power_target, ctrl_reg, cfg_reg, dma_head, dma_tail)
+    }
+}
+
+pub fn global_attach_dirty_bitmap(drv_id int, domain_id u8, vmo_h u32, base_iova u64, window_bytes u64) int {
+    ensure_global_susp()
+    unsafe {
+        if !g_drv_inited {
+            << -1
+        }
+        << dirty_attach_window(&g_drv_reg, $&g_susp_tbl, drv_id, domain_id, vmo_h, base_iova, window_bytes)
+    }
+}
+
+pub fn global_record_dirty_dma_write(slot int, write_iova u64, write_bytes u64) bool {
+    ensure_global_susp()
+    unsafe {
+        << dirty_record_dma_write($&g_susp_tbl, slot, write_iova, write_bytes)
+    }
+}
+
+pub fn global_suspend_snapshot_count() int {
+    unsafe {
+        if !g_susp_inited {
+            << 0
+        }
+        << g_susp_tbl.snapshot_count
+    }
+}
+
+pub fn global_dirty_bitmap_count() int {
+    unsafe {
+        if !g_susp_inited {
+            << 0
+        }
+        << g_susp_tbl.bitmap_count
+    }
+}
+
+pub fn suspend_dirty_self_test(reg &DriverRegistry, id_blk int, id_dsi int, id_tch int, id_net int) bool {
+    _ := id_tch
+    $tbl := suspend_dirty_table_new()
+    // Reject invalid power target D0 or out-of-range driver ID
+    if suspend_capture_snapshot(reg, $&tbl, id_blk, PWR_D0_ACTIVE, u32(1), u32(2), u32(3), u32(4)) >= 0 ||
+       suspend_capture_snapshot(reg, $&tbl, 99, PWR_D3_OFF, u32(1), u32(2), u32(3), u32(4)) >= 0 {
+        << false
+    }
+    s_blk := suspend_capture_snapshot(reg, $&tbl, id_blk, PWR_D3_OFF, u32(0xA5010003), u32(0x00400010), u32(128), u32(112))
+    s_dsi := suspend_capture_snapshot(reg, $&tbl, id_dsi, PWR_D2_SLEEP, u32(0xD5100001), u32(0x03200500), u32(16), u32(16))
+    if s_blk < 0 || s_dsi < 0 || tbl.snapshot_count != 2 {
+        << false
+    }
+    // Tamper CRC-32C -> restore MUST fail closed!
+    tbl.snapshots[s_blk].crc32c = tbl.snapshots[s_blk].crc32c ^ u32(0x10)
+    $r_ctrl := u32(0)
+    $r_cfg := u32(0)
+    $r_head := u32(0)
+    $r_tail := u32(0)
+    if suspend_restore_snapshot(reg, $&tbl, id_blk, $&r_ctrl, $&r_cfg, $&r_head, $&r_tail) {
+        << false
+    }
+    // Repair CRC-32C -> lossless D3off -> D0 recovery succeeds & unseals snapshot against double-replay
+    tbl.snapshots[s_blk].crc32c = tbl.snapshots[s_blk].crc32c ^ u32(0x10)
+    if !suspend_restore_snapshot(reg, $&tbl, id_blk, $&r_ctrl, $&r_cfg, $&r_head, $&r_tail) ||
+       r_ctrl != u32(0xA5010003) || r_cfg != u32(0x00400010) || r_head != u32(128) || r_tail != u32(112) ||
+       tbl.total_resumes != u32(1) {
+        << false
+    }
+    if suspend_restore_snapshot(reg, $&tbl, id_blk, $&r_ctrl, $&r_cfg, $&r_head, $&r_tail) {
+        << false
+    }
+    // Non-DMA UART (#1) or unaligned window rejected for IOMMU dirty-page bitmap
+    if dirty_attach_window(reg, $&tbl, 1, u8(1), u32(0x100), u64(0x80000000), u64(65536)) >= 0 ||
+       dirty_attach_window(reg, $&tbl, id_blk, u8(1), u32(0xB101), u64(0x80000100), u64(65536)) >= 0 {
+        << false
+    }
+    b_blk := dirty_attach_window(reg, $&tbl, id_blk, u8(1), u32(0xB101), u64(0x80000000), u64(0x40000))
+    b_net := dirty_attach_window(reg, $&tbl, id_net, u8(2), u32(0xC501), u64(0xC0000000), u64(0x20000))
+    if b_blk < 0 || b_net < 0 || tbl.bitmap_count != 2 {
+        << false
+    }
+    // Record two disjoint DMA writes: pages 0..1 (8 KiB @ +0) and page 63 (4 KiB @ +0x3F000) -> 3 dirty pages
+    if !dirty_record_dma_write($&tbl, b_blk, u64(0x80000000), u64(8192)) ||
+       !dirty_record_dma_write($&tbl, b_blk, u64(0x8003F000), u64(4096)) ||
+       dirty_record_dma_write($&tbl, b_blk, u64(0x8003F000), u64(8192)) {
+        << false
+    }
+    $h_bits := u64(0)
+    $h_pages := u16(0)
+    exp_bits := u64(3) | (u64(1) << u64(63))
+    if !dirty_harvest_and_clear($&tbl, b_blk, $&h_bits, $&h_pages) ||
+       h_pages != u16(3) || h_bits != exp_bits || tbl.bitmaps[b_blk].dirty_count != u16(0) ||
+       tbl.total_dirty_flushes != u32(1) {
+        << false
+    }
+    << suspend_dirty_detach_driver($&tbl, id_net) == 1 && tbl.bitmap_count == 1
+}

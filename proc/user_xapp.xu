@@ -1,0 +1,387 @@
+@xuos/proc
+$freestanding
+$x64
+
+#core/arch
+#core/mem
+#xuos/xkernel
+#xuos/hal
+#xuos/hal/pmm
+#xuos/fs
+#xuos/xucore
+#xuos/hal/x64
+
+static $g_last_nested_syscalls u64 = u64(0)
+
+pub fn user_last_nested_syscalls() u64 {
+    unsafe {
+        << g_last_nested_syscalls
+    }
+}
+
+pub fn load_xex_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64, out_load_bias *raw u64) bool {
+    $parsed := xkernel.XexParsed{
+        arch: u16(0), flags: u32(0), entry_rva: u64(0), stack_pages: u32(0),
+        tls_size: u32(0), tls_align: u32(0), seg_off: u32(0), seg_count: u16(0),
+        cap_off: u32(0), cap_count: u16(0), reloc_off: u32(0), reloc_count: u32(0),
+        hash_off: u32(0), hash_page_count: u32(0), max_vaddr_rva: u64(0)
+    }
+    unsafe {
+        if !xkernel.xex_parse_and_validate(bin_buf, bin_size, xkernel.XEX_ARCH_X86_64, ($&parsed) as *raw xkernel.XexParsed) {
+            << false
+        }
+    }
+    // 16-bit page-aligned ASLR slide inside [USER_PIE_BASE, USER_PIE_LIMIT)
+    $tsc := u64(0)
+    unsafe {
+        tsc = arch.rdtsc()
+    }
+    slide := (tsc & u64(0xFFFF)) << u64(12)
+    load_bias := USER_PIE_BASE + slide
+    if parsed.max_vaddr_rva == u64(0) || parsed.max_vaddr_rva > (USER_PIE_LIMIT - load_bias) {
+        << false
+    }
+
+    $page_hash_idx := 0
+    $digest := [32]u8{
+        u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0),
+        u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0),
+        u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0),
+        u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)
+    }
+    signed := (parsed.flags & xkernel.XEX_FLAG_SIGNED) != u32(0)
+
+    $si := 0
+    while si < int(parsed.seg_count) {
+        $seg := xkernel.XexSegment{
+            kind: u32(0), flags: u32(0), vaddr_rva: u64(0),
+            memsz: u64(0), file_off: u64(0), filesz: u64(0), align: u64(0)
+        }
+        unsafe {
+            xkernel.xex_read_segment(bin_buf, parsed.seg_off, si, ($&seg) as *raw xkernel.XexSegment)
+        }
+        $pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+        if (seg.flags & xkernel.XEX_PERM_X) != u32(0) {
+            // RX (strict W^X: writable bit cleared, NX cleared)
+        } else if (seg.flags & xkernel.XEX_PERM_W) != u32(0) || seg.kind == xkernel.XEX_SEG_RELRO {
+            // RW + NX (RELRO frozen to RO+NX after relocs)
+            pte_flags = pte_flags | u64(x64.VMM_PAGE_WRITABLE) | x64.vmm_nx_bit()
+        } else {
+            // RO + NX
+            pte_flags = pte_flags | x64.vmm_nx_bit()
+        }
+
+        mem_pages := int((seg.memsz + u64(4095)) / u64(4096))
+        $file_pages := int((seg.filesz + u64(4095)) / u64(4096))
+        if seg.filesz == u64(0) && seg.kind == xkernel.XEX_SEG_TEXT {
+            file_pages = 1
+        }
+
+        $pi := 0
+        while pi < mem_pages {
+            frame := pmm.pmm_alloc_frame()
+            if frame == u64(0) {
+                << false
+            }
+            unsafe {
+                mem.memset(frame as *raw u8, u8(0), 4096)
+            }
+            off_in_seg := u64(pi * 4096)
+            if off_in_seg < seg.filesz {
+                $copy_len := seg.filesz - off_in_seg
+                if copy_len > u64(4096) {
+                    copy_len = u64(4096)
+                }
+                src_off := seg.file_off + off_in_seg
+                unsafe {
+                    mem.memcpy(frame as *raw u8, ((bin_buf as usize) + usize(src_off)) as *raw u8, int(copy_len))
+                }
+            }
+            if signed && pi < file_pages {
+                unsafe {
+                    ksha256(frame as *raw u8, 4096, ($&digest[0]) as *raw u8)
+                    exp_ptr := ((bin_buf as usize) + usize(parsed.hash_off) + usize(page_hash_idx * 32)) as *raw u8
+                    $hi := 0
+                    while hi < 32 {
+                        if digest[hi] != *(((exp_ptr as usize) + usize(hi)) as *raw u8) {
+                            pmm.pmm_free_frame(frame)
+                            << false
+                        }
+                        hi += 1
+                    }
+                }
+                page_hash_idx += 1
+            }
+            va := load_bias + seg.vaddr_rva + u64(pi * 4096)
+            if !x64.vmm_map_page(user_pml4, va, frame, pte_flags) {
+                pmm.pmm_free_frame(frame)
+                << false
+            }
+            pi += 1
+        }
+        si += 1
+    }
+
+    // Apply PIE relocations: *(load_bias + rva) = load_bias + addend
+    $ri := 0
+    while ri < int(parsed.reloc_count) {
+        $rel := xkernel.XexReloc{rva: u64(0), addend: u64(0)}
+        unsafe {
+            xkernel.xex_read_reloc(bin_buf, parsed.reloc_off, ri, ($&rel) as *raw xkernel.XexReloc)
+        }
+        if (rel.rva & u64(0xFFF)) > u64(4088) || rel.rva >= parsed.max_vaddr_rva || parsed.max_vaddr_rva - rel.rva < u64(8) {
+            << false
+        }
+        target_va := load_bias + rel.rva
+        pte := x64.vmm_get_pte(user_pml4, target_va)
+        req_pte := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)
+        if (pte & req_pte) != req_pte || (x64.vmm_nx_bit() != u64(0) && (pte & x64.vmm_nx_bit()) == u64(0)) {
+            << false
+        }
+        pa := x64.vmm_translate(user_pml4, target_va)
+        if pa == u64(0) {
+            << false
+        }
+        unsafe {
+            *(pa as *raw u64) = load_bias + rel.addend
+        }
+        ri += 1
+    }
+
+    // Freeze RELRO segments to RO+NX after relocation patching
+    $fsi := 0
+    while fsi < int(parsed.seg_count) {
+        $seg := xkernel.XexSegment{
+            kind: u32(0), flags: u32(0), vaddr_rva: u64(0),
+            memsz: u64(0), file_off: u64(0), filesz: u64(0), align: u64(0)
+        }
+        unsafe {
+            xkernel.xex_read_segment(bin_buf, parsed.seg_off, fsi, ($&seg) as *raw xkernel.XexSegment)
+        }
+        if seg.kind == xkernel.XEX_SEG_RELRO {
+            ro_nx := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+            relro_pages := int((seg.memsz + u64(4095)) / u64(4096))
+            $rpi := 0
+            while rpi < relro_pages {
+                _ := x64.vmm_protect_page(user_pml4, load_bias + seg.vaddr_rva + u64(rpi * 4096), ro_nx)
+                rpi += 1
+            }
+        }
+        fsi += 1
+    }
+
+    unsafe {
+        *out_entry = load_bias + parsed.entry_rva
+        *out_load_bias = load_bias
+    }
+    << true
+}
+
+
+pub fn user_load_locale_conf() {
+    p := "/etc/locale.conf"
+    $pbuf := [24]u8{}
+    for i in 0:p.len { pbuf[i] = u8(p[i] & 255) }
+    $lbuf := [32]u8{}
+    unsafe {
+        n := fs.fs_read(($&pbuf[0]) as *raw u8, p.len, ($&lbuf[0]) as *raw u8, 31)
+        if n > 0 {
+            _ := xkernel.syscall_locale_set_raw(($&lbuf[0]) as *raw u8, n)
+        }
+        $cur := [16]u8{}
+        clen := xkernel.syscall_locale_get_raw(($&cur[0]) as *raw u8, 15)
+        x64.serial_puts("[BOOT] System locale: ")
+        x64.serial_put_buf(($&cur[0]) as *raw u8, clen)
+        x64.serial_puts("\n")
+    }
+}
+
+pub fn user_save_locale_conf() {
+    p := "/etc/locale.conf"
+    $pbuf := [24]u8{}
+    for i in 0:p.len { pbuf[i] = u8(p[i] & 255) }
+    $lbuf := [20]u8{}
+    unsafe {
+        n := xkernel.syscall_locale_get_raw(($&lbuf[0]) as *raw u8, 15)
+        if n > 0 {
+            lbuf[n] = u8(10)
+            _ := fs.fs_write(($&pbuf[0]) as *raw u8, p.len, ($&lbuf[0]) as *raw u8, n + 1)
+        }
+    }
+}
+
+pub fn user_arch_spawn_xapp(args *raw hal.ArchSpawnXappArgs) u64 {
+    unsafe {
+        << user_exec_xapp_nested_msg((*args).bundle_ptr, (*args).bundle_len, (*args).msg_ptr, (*args).msg_len, true, (*args).capture_out != u8(0))
+    }
+}
+
+pub fn user_run_xapp(bundle &string) u64 {
+    if bundle.len <= 0 || bundle.len >= 48 {
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    $bbuf := [48]u8{}
+    for i in 0:bundle.len {
+        bbuf[i] = u8(bundle[i] & 255)
+    }
+    unsafe {
+        << user_run_xapp_raw(($&bbuf[0]) as *raw u8, bundle.len)
+    }
+}
+
+pub fn user_run_xapp_nested(bundle &string, from_ring3 bool, capture_out bool) u64 {
+    if bundle.len <= 0 || bundle.len >= 48 {
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    $bbuf := [48]u8{}
+    for i in 0:bundle.len {
+        bbuf[i] = u8(bundle[i] & 255)
+    }
+    unsafe {
+        << user_exec_xapp_nested(($&bbuf[0]) as *raw u8, bundle.len, from_ring3, capture_out)
+    }
+}
+
+// xucore_parse_xapp_bundle now lives in proc/xucore_sys.xu.
+
+pub fn user_run_xapp_raw(bundle_ptr *raw u8, bundle_len int) u64 {
+    if user_is_active() {
+        << user_exec_xapp_nested(bundle_ptr, bundle_len, true, false)
+    }
+    $epath := [112]u8{}
+    $elen := 0
+    $caps := u32(0)
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        << user_run_binary_caps(($&epath[0]) as *raw u8, elen, caps, ($&app_id[0]) as *raw u8, app_id_len)
+    }
+}
+
+pub fn user_exec_xapp_nested(bundle_ptr *raw u8, bundle_len int, from_ring3 bool, capture_out bool) u64 {
+    << user_exec_xapp_nested_msg(bundle_ptr, bundle_len, 0 as *raw u8, 0, from_ring3, capture_out)
+}
+
+// xapp_bundle_is_trusted now lives in proc/xucore_sys.xu.
+
+fn xapp_apply_id(app_id *raw u8, app_id_len int, saved_id *raw u8, saved_id_len int) {
+    if app_id_len > 0 {
+        xkernel.syscall_session_set_app_id(app_id, app_id_len)
+        <<
+    }
+    if saved_id_len > 0 {
+        xkernel.syscall_session_set_app_id(saved_id, saved_id_len)
+        <<
+    }
+    anon_s := "xapp.anonymous"
+    $anon_buf := [16]u8{}
+    for ai in 0:anon_s.len {
+        anon_buf[ai] = u8(anon_s[ai] & 255)
+    }
+    unsafe {
+        xkernel.syscall_session_set_app_id(($&anon_buf[0]) as *raw u8, anon_s.len)
+    }
+}
+
+pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *raw u8, msg_len int, from_ring3 bool, capture_out bool) u64 {
+    $epath := [112]u8{}
+    $elen := 0
+    $cap_mask := u32(0)
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&cap_mask) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        $entry := u64(0)
+        $abi := u64(0)
+        $user_rsp := u64(0)
+        child_pml4 := prepare_user_binary(($&epath[0]) as *raw u8, elen, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+        if child_pml4 == u64(0) {
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+
+        pers := proc_infer_personality(abi, ($&epath[0]) as *raw u8, elen)
+        ctx := proc_ctx_push(child_pml4, pers, ($&epath[0]) as *raw u8, elen, from_ring3)
+        if (ctx as usize) == usize(0) {
+            x64.vmm_destroy_user_pml4(child_pml4)
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        saved_aid_ptr := ((ctx as usize) + usize(offsetof(ProcContext, saved_app_id))) as *raw u8
+        if (*ctx).saved_app_id_len > 0 && !xucore.xapp_bundle_is_trusted(bundle_ptr, bundle_len) {
+            cap_mask = cap_mask & (*ctx).saved_caps
+        }
+
+        x64.harden_reset_pkru()
+        $peer_ep := u32(0)
+        if abi == u64(4) {
+            si_pa := x64.vmm_translate(child_pml4, USER_XEX_STARTINFO_VA)
+            if si_pa != u64(0) {
+                $boot_h := u64(0)
+                $cap_cnt := u32(0)
+                $caps_arr := [16]u64{}
+                if xkernel.syscall_session_seed_xex_ipc(cap_mask, msg_ptr, msg_len, ($&boot_h) as *raw u64, ($&caps_arr[0]) as *raw u64, ($&cap_cnt) as *raw u32, ($&peer_ep) as *raw u32) {
+                    xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, saved_aid_ptr, (*ctx).saved_app_id_len)
+                    si := si_pa as *raw xkernel.XexStartInfo
+                    (*si).pid = (*ctx).pid
+                    (*si).bootstrap_chan_h = boot_h
+                    (*si).cap_count = cap_cnt
+                    (*si).cap_handles = caps_arr
+                }
+            }
+        }
+        if !xkernel.syscall_session_is_sandboxed() {
+            xkernel.syscall_session_attach(u32(0), cap_mask)
+            xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, saved_aid_ptr, (*ctx).saved_app_id_len)
+        }
+
+        cl := cpu_local()
+        (*cl).ui_smoke_mode = (*ctx).saved_cl.ui_smoke_mode
+        init_cl_for_abi(cl, child_pml4, abi, user_rsp)
+        if abi == u64(4) {
+            si_pw := x64.vmm_translate(child_pml4, USER_XEX_STARTINFO_VA)
+            if si_pw != u64(0) {
+                xucore.xucore_prewarm_xex_session(child_pml4, si_pw as *raw xkernel.XexStartInfo)
+            }
+        }
+
+        if capture_out {
+            app_cap_len = 0
+            app_cap_active = 1
+        }
+        if abi == u64(1) || abi == u64(4) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        } else if abi == u64(2) || abi == u64(3) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), USER_TLS_VA)
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        }
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+
+        rc := user_enter_ring3_raw(entry, user_rsp, cl as u64, child_pml4)
+
+        arch.cli()
+        g_last_nested_syscalls = (*cl).syscall_count
+        xkernel.syscall_drain_peer_reply(peer_ep)
+        if capture_out {
+            app_last_rc = rc
+        }
+
+        proc_ctx_pop(ctx, i64(rc), true)
+        x64.vmm_destroy_user_pml4(child_pml4)
+        if !from_ring3 {
+            arch.sti()
+        }
+        << rc
+    }
+}
+
+
+// xucore_prewarm_xex_session now lives in proc/xucore_sys.xu.
+

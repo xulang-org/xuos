@@ -1,0 +1,627 @@
+@xuos/drivers
+
+$freestanding
+$!cfg(release)
+
+// ===== v0.54.0 Pillar 4A: VirtIO 1.3 CAN Controller (VIRTIO_ID_CAN = 36) =====
+// Freestanding, zero-heap, zero-HAL, architecture-independent OASIS VirtIO 1.2/1.3 CAN
+// (txq / rxq / controlq) controller:
+//   - 4 VirtIO-CAN controller instances (can0..can3) x 8 hardware acceptance filter slots
+//     and 8-deep zero-heap RX ring buffer per controller,
+//   - Classic CAN 2.0A/2.0B (11-bit 0..0x7FF / 29-bit 0..0x1FFFFFFF, 0..8 B, optional RTR)
+//     and CAN-FD (0..64 B with BRS/ESI, strictly rejecting RTR on CAN-FD fail-closed),
+//   - controlq STOPPED / STARTED / BUS_OFF state machine with TEC >= 256 automatic Bus-Off
+//     fault isolation and explicit recovery guard,
+//   - Fail-closed hot-detach rejection while txq descriptors remain in flight.
+
+pub const VIRTIO_ID_CAN = u16(36)
+pub const VIRTIO_CAN_MAX_INSTANCES = 4
+pub const VIRTIO_CAN_MAX_FILTERS = 8
+pub const VIRTIO_CAN_RX_RING_CAP = 8
+
+pub const VIRTIO_CAN_F_CAN_CLASSIC = u32(1)
+pub const VIRTIO_CAN_F_CAN_FD = u32(2)
+pub const VIRTIO_CAN_F_RTR_FRAMES = u32(4)
+pub const VIRTIO_CAN_F_LATE_TX_ACK = u32(8)
+
+pub const VIRTIO_CAN_TX = u16(0x0001)
+pub const VIRTIO_CAN_RX = u16(0x0101)
+pub const VIRTIO_CAN_SET_CTRL_MODE_START = u16(0x0201)
+pub const VIRTIO_CAN_SET_CTRL_MODE_STOP = u16(0x0202)
+
+pub const VIRTIO_CAN_RESULT_OK = u8(0)
+pub const VIRTIO_CAN_RESULT_NOT_OK = u8(1)
+
+pub const VIRTIO_CAN_STATE_STOPPED = u8(0)
+pub const VIRTIO_CAN_STATE_STARTED = u8(1)
+pub const VIRTIO_CAN_STATE_BUS_OFF = u8(2)
+
+pub const VIRTIO_CAN_FLAGS_EXTENDED = u32(0x8000)
+pub const VIRTIO_CAN_FLAGS_FD = u32(0x4000)
+pub const VIRTIO_CAN_FLAGS_RTR = u32(0x2000)
+pub const VIRTIO_CAN_FLAGS_BRS = u32(0x1000)
+pub const VIRTIO_CAN_FLAGS_ESI = u32(0x0800)
+
+const VIRTIO_CAN_VALID_FLAGS_MASK = u32(0xf800)
+
+pub struct VirtioCanFilter {
+    pub active bool
+    pub is_ext bool
+    pub pad0 u16
+    pub can_id u32
+    pub can_mask u32
+    pub match_hits u32
+}
+
+pub struct VirtioCanFrame {
+    pub msg_type u16
+    pub length u16
+    pub can_id u32
+    pub flags u32
+    pub data [64]u8
+}
+
+pub struct VirtioCanInstance {
+    pub active bool
+    pub state u8
+    pub filter_count u8
+    pub in_flight_tx u8
+    pub rx_head u8
+    pub rx_count u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub vq_depth u16
+    pub tec u16
+    pub rec u16
+    pub features u32
+    pub tx_frames_ok u32
+    pub rx_frames_ok u32
+    pub filter_drops u32
+    pub guard_rejects u32
+    pub bus_off_events u32
+    pub detach_rejects u32
+    pub filters [8]VirtioCanFilter
+    pub rx_ring [8]VirtioCanFrame
+}
+
+pub struct VirtioCanTable {
+    pub instances [4]VirtioCanInstance
+    pub active_count int
+}
+
+static $g_vcan_inited bool = false
+
+fn vcan_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+pub fn virtio_can_valid_id(can_id u32, is_ext bool) bool {
+    if is_ext {
+        << can_id <= u32(0x1fffffff)
+    }
+    << can_id <= u32(0x7ff)
+}
+
+pub fn virtio_can_frame_zero() VirtioCanFrame {
+    << VirtioCanFrame{
+        msg_type: VIRTIO_CAN_TX,
+        length: u16(0),
+        can_id: u32(0),
+        flags: u32(0),
+        data: [64]u8{}
+    }
+}
+
+fn vcan_inst_init(inst $&VirtioCanInstance, active bool, drv_id u16, vq_depth u16, features u32) {
+    inst.active = active
+    inst.state = VIRTIO_CAN_STATE_STOPPED
+    inst.filter_count = u8(0)
+    inst.in_flight_tx = u8(0)
+    inst.rx_head = u8(0)
+    inst.rx_count = u8(0)
+    inst.drv_id = drv_id
+    inst.virtio_dev_id = VIRTIO_ID_CAN
+    inst.vq_depth = vq_depth
+    inst.tec = u16(0)
+    inst.rec = u16(0)
+    inst.features = features
+    inst.tx_frames_ok = u32(0)
+    inst.rx_frames_ok = u32(0)
+    inst.filter_drops = u32(0)
+    inst.guard_rejects = u32(0)
+    inst.bus_off_events = u32(0)
+    inst.detach_rejects = u32(0)
+    for fi in 0:VIRTIO_CAN_MAX_FILTERS {
+        inst.filters[fi].active = false
+        inst.filters[fi].is_ext = false
+        inst.filters[fi].pad0 = u16(0)
+        inst.filters[fi].can_id = u32(0)
+        inst.filters[fi].can_mask = u32(0)
+        inst.filters[fi].match_hits = u32(0)
+    }
+    for ri in 0:VIRTIO_CAN_RX_RING_CAP {
+        inst.rx_ring[ri].msg_type = VIRTIO_CAN_TX
+        inst.rx_ring[ri].length = u16(0)
+        inst.rx_ring[ri].can_id = u32(0)
+        inst.rx_ring[ri].flags = u32(0)
+        for b in 0:64 {
+            inst.rx_ring[ri].data[b] = u8(0)
+        }
+    }
+}
+
+pub fn virtio_can_table_init(tbl $&VirtioCanTable) {
+    tbl.active_count = 0
+    for i in 0:VIRTIO_CAN_MAX_INSTANCES {
+        vcan_inst_init($&tbl.instances[i], false, u16(0), u16(0), u32(0))
+    }
+}
+
+pub fn virtio_can_register(tbl $&VirtioCanTable, drv_id u16, vq_depth u16, features u32) int {
+    req_f := features & (VIRTIO_CAN_F_CAN_CLASSIC | VIRTIO_CAN_F_CAN_FD)
+    if drv_id == u16(0) || !vcan_valid_vq_depth(vq_depth) || req_f == u32(0) {
+        << -1
+    }
+    for i in 0:VIRTIO_CAN_MAX_INSTANCES {
+        if tbl.instances[i].active && tbl.instances[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_CAN_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            vcan_inst_init($&tbl.instances[i], true, drv_id, vq_depth, features)
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn virtio_can_ctrl_mode(tbl $&VirtioCanTable, idx int, cmd u16) u8 {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_CAN_RESULT_NOT_OK
+    }
+    if cmd == VIRTIO_CAN_SET_CTRL_MODE_START {
+        if tbl.instances[idx].state == VIRTIO_CAN_STATE_BUS_OFF {
+            tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+            << VIRTIO_CAN_RESULT_NOT_OK
+        }
+        tbl.instances[idx].state = VIRTIO_CAN_STATE_STARTED
+        << VIRTIO_CAN_RESULT_OK
+    }
+    if cmd == VIRTIO_CAN_SET_CTRL_MODE_STOP {
+        if tbl.instances[idx].in_flight_tx > u8(0) {
+            tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+            << VIRTIO_CAN_RESULT_NOT_OK
+        }
+        if tbl.instances[idx].state != VIRTIO_CAN_STATE_BUS_OFF {
+            tbl.instances[idx].state = VIRTIO_CAN_STATE_STOPPED
+        }
+        << VIRTIO_CAN_RESULT_OK
+    }
+    tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+    << VIRTIO_CAN_RESULT_NOT_OK
+}
+
+pub fn virtio_can_recover_bus_off(tbl $&VirtioCanTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].state != VIRTIO_CAN_STATE_BUS_OFF || tbl.instances[idx].in_flight_tx > u8(0) {
+        << false
+    }
+    tbl.instances[idx].tec = u16(0)
+    tbl.instances[idx].rec = u16(0)
+    tbl.instances[idx].state = VIRTIO_CAN_STATE_STOPPED
+    << true
+}
+
+pub fn virtio_can_set_filter(tbl $&VirtioCanTable, idx int, slot u8, can_id u32, can_mask u32, is_ext bool) bool {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    si := int(slot)
+    if si < 0 || si >= VIRTIO_CAN_MAX_FILTERS || !virtio_can_valid_id(can_id, is_ext) || !virtio_can_valid_id(can_mask, is_ext) {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << false
+    }
+    was_active := tbl.instances[idx].filters[si].active
+    tbl.instances[idx].filters[si] = VirtioCanFilter{
+        active: true,
+        is_ext: is_ext,
+        pad0: u16(0),
+        can_id: can_id,
+        can_mask: can_mask,
+        match_hits: u32(0)
+    }
+    if !was_active {
+        tbl.instances[idx].filter_count = tbl.instances[idx].filter_count + u8(1)
+    }
+    << true
+}
+
+fn vcan_validate_frame(inst &VirtioCanInstance, fr &VirtioCanFrame) bool {
+    if (fr.flags & (u32(0xffffffff) ^ VIRTIO_CAN_VALID_FLAGS_MASK)) != u32(0) {
+        << false
+    }
+    is_ext := (fr.flags & VIRTIO_CAN_FLAGS_EXTENDED) != u32(0)
+    if !virtio_can_valid_id(fr.can_id, is_ext) {
+        << false
+    }
+    is_fd := (fr.flags & VIRTIO_CAN_FLAGS_FD) != u32(0)
+    is_rtr := (fr.flags & VIRTIO_CAN_FLAGS_RTR) != u32(0)
+    has_brs_esi := (fr.flags & (VIRTIO_CAN_FLAGS_BRS | VIRTIO_CAN_FLAGS_ESI)) != u32(0)
+    if is_fd {
+        if (inst.features & VIRTIO_CAN_F_CAN_FD) == u32(0) {
+            << false
+        }
+        // ISO 11898-1 & OASIS VirtIO-CAN: RTR strictly prohibited on CAN-FD frames
+        if is_rtr || fr.length > u16(64) {
+            << false
+        }
+    } else {
+        if (inst.features & VIRTIO_CAN_F_CAN_CLASSIC) == u32(0) {
+            << false
+        }
+        if has_brs_esi || fr.length > u16(8) {
+            << false
+        }
+        if is_rtr && (inst.features & VIRTIO_CAN_F_RTR_FRAMES) == u32(0) {
+            << false
+        }
+    }
+    << true
+}
+
+fn vcan_accept_rx(tbl $&VirtioCanTable, idx int, fr &VirtioCanFrame) bool {
+    if tbl.instances[idx].filter_count == u8(0) {
+        << true
+    }
+    is_ext := (fr.flags & VIRTIO_CAN_FLAGS_EXTENDED) != u32(0)
+    for fi in 0:VIRTIO_CAN_MAX_FILTERS {
+        if tbl.instances[idx].filters[fi].active && tbl.instances[idx].filters[fi].is_ext == is_ext {
+            msk := tbl.instances[idx].filters[fi].can_mask
+            fid := tbl.instances[idx].filters[fi].can_id
+            if (fr.can_id & msk) == (fid & msk) {
+                tbl.instances[idx].filters[fi].match_hits = tbl.instances[idx].filters[fi].match_hits + u32(1)
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn vcan_enqueue_rx(tbl $&VirtioCanTable, idx int, fr &VirtioCanFrame) bool {
+    if int(tbl.instances[idx].rx_count) >= VIRTIO_CAN_RX_RING_CAP {
+        << false
+    }
+    slot := (int(tbl.instances[idx].rx_head) + int(tbl.instances[idx].rx_count)) % VIRTIO_CAN_RX_RING_CAP
+    $rx_copy := virtio_can_frame_zero()
+    rx_copy.msg_type = VIRTIO_CAN_RX
+    rx_copy.length = fr.length
+    rx_copy.can_id = fr.can_id
+    rx_copy.flags = fr.flags
+    n := int(fr.length)
+    for b in 0:n {
+        rx_copy.data[b] = fr.data[b]
+    }
+    tbl.instances[idx].rx_ring[slot] = rx_copy
+    tbl.instances[idx].rx_count = tbl.instances[idx].rx_count + u8(1)
+    tbl.instances[idx].rx_frames_ok = tbl.instances[idx].rx_frames_ok + u32(1)
+    << true
+}
+
+pub fn virtio_can_tx(tbl $&VirtioCanTable, idx int, fr $&VirtioCanFrame, loopback_rx bool) u8 {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_CAN_RESULT_NOT_OK
+    }
+    if tbl.instances[idx].state != VIRTIO_CAN_STATE_STARTED || fr.msg_type != VIRTIO_CAN_TX {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_CAN_RESULT_NOT_OK
+    }
+    if !vcan_validate_frame(&tbl.instances[idx], fr) {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_CAN_RESULT_NOT_OK
+    }
+    tbl.instances[idx].tx_frames_ok = tbl.instances[idx].tx_frames_ok + u32(1)
+    if loopback_rx {
+        if vcan_accept_rx(tbl, idx, fr) {
+            _ := vcan_enqueue_rx(tbl, idx, fr)
+        } else {
+            tbl.instances[idx].filter_drops = tbl.instances[idx].filter_drops + u32(1)
+        }
+    }
+    << VIRTIO_CAN_RESULT_OK
+}
+
+pub fn virtio_can_rx_pop(tbl $&VirtioCanTable, idx int, out_fr $&VirtioCanFrame) bool {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].rx_count == u8(0) {
+        << false
+    }
+    hd := int(tbl.instances[idx].rx_head)
+    out_fr.msg_type = tbl.instances[idx].rx_ring[hd].msg_type
+    out_fr.length = tbl.instances[idx].rx_ring[hd].length
+    out_fr.can_id = tbl.instances[idx].rx_ring[hd].can_id
+    out_fr.flags = tbl.instances[idx].rx_ring[hd].flags
+    for b in 0:64 {
+        out_fr.data[b] = tbl.instances[idx].rx_ring[hd].data[b]
+    }
+    tbl.instances[idx].rx_head = u8((hd + 1) % VIRTIO_CAN_RX_RING_CAP)
+    tbl.instances[idx].rx_count = tbl.instances[idx].rx_count - u8(1)
+    << true
+}
+
+pub fn virtio_can_inject_error(tbl $&VirtioCanTable, idx int, tec_delta u16, rec_delta u16) u8 {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_CAN_STATE_STOPPED
+    }
+    ntec := int(tbl.instances[idx].tec) + int(tec_delta)
+    nrec := int(tbl.instances[idx].rec) + int(rec_delta)
+    if ntec > 512 {
+        tbl.instances[idx].tec = u16(512)
+    } else {
+        tbl.instances[idx].tec = u16(ntec)
+    }
+    if nrec > 512 {
+        tbl.instances[idx].rec = u16(512)
+    } else {
+        tbl.instances[idx].rec = u16(nrec)
+    }
+    if tbl.instances[idx].tec >= u16(256) && tbl.instances[idx].state != VIRTIO_CAN_STATE_BUS_OFF {
+        tbl.instances[idx].state = VIRTIO_CAN_STATE_BUS_OFF
+        tbl.instances[idx].bus_off_events = tbl.instances[idx].bus_off_events + u32(1)
+    }
+    << tbl.instances[idx].state
+}
+
+pub fn virtio_can_set_inflight(tbl $&VirtioCanTable, idx int, inflight u8) bool {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if int(inflight) > int(tbl.instances[idx].vq_depth) {
+        << false
+    }
+    tbl.instances[idx].in_flight_tx = inflight
+    << true
+}
+
+pub fn virtio_can_detach(tbl $&VirtioCanTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_CAN_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].in_flight_tx > u8(0) {
+        tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].active = false
+    tbl.instances[idx].state = VIRTIO_CAN_STATE_STOPPED
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_can() {
+    unsafe {
+        tbl := drv_vcan_tbl()
+        if (tbl as usize) != usize(0) && !g_vcan_inited {
+            virtio_can_table_init(tbl as $&VirtioCanTable)
+            g_vcan_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_can_reset() {
+    unsafe {
+        tbl := drv_vcan_tbl()
+        if (tbl as usize) == usize(0) {
+            g_vcan_inited = false
+            <<
+        }
+        virtio_can_table_init(tbl as $&VirtioCanTable)
+        g_vcan_inited = true
+    }
+}
+
+pub fn global_virtio_can_register(drv_id u16, vq_depth u16, features u32) int {
+    ensure_global_virtio_can()
+    tbl := drv_vcan_tbl()
+    if (tbl as usize) == usize(0) { << -1 }
+    $idx := -1
+    unsafe {
+        idx = virtio_can_register(tbl as $&VirtioCanTable, drv_id, vq_depth, features)
+    }
+    << idx
+}
+
+pub fn global_virtio_can_seed_bus(idx int) bool {
+    ensure_global_virtio_can()
+    tbl := drv_vcan_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        if virtio_can_set_filter(tbl as $&VirtioCanTable, idx, u8(0), u32(0x120), u32(0x7f0), false) &&
+           virtio_can_set_filter(tbl as $&VirtioCanTable, idx, u8(1), u32(0x18ff50e5), u32(0x1fffff00), true) &&
+           virtio_can_ctrl_mode(tbl as $&VirtioCanTable, idx, VIRTIO_CAN_SET_CTRL_MODE_START) == VIRTIO_CAN_RESULT_OK {
+            $fr := virtio_can_frame_zero()
+            fr.can_id = u32(0x123)
+            fr.length = u16(4)
+            fr.data[0] = u8(0x58)
+            fr.data[1] = u8(0x75)
+            fr.data[2] = u8(0x4f)
+            fr.data[3] = u8(0x53)
+            if virtio_can_tx(tbl as $&VirtioCanTable, idx, $&fr, true) == VIRTIO_CAN_RESULT_OK {
+                ok = true
+            }
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_can_active_instances() int {
+    ensure_global_virtio_can()
+    tbl := drv_vcan_tbl()
+    if (tbl as usize) == usize(0) { << 0 }
+    $n := 0
+    unsafe {
+        n = (*tbl).active_count
+    }
+    << n
+}
+
+pub fn global_virtio_can_total_tx() u32 {
+    ensure_global_virtio_can()
+    tbl := drv_vcan_tbl()
+    if (tbl as usize) == usize(0) { << u32(0) }
+    $tot := u32(0)
+    unsafe {
+        for i in 0:VIRTIO_CAN_MAX_INSTANCES {
+            if (*tbl).instances[i].active {
+                tot = tot + (*tbl).instances[i].tx_frames_ok
+            }
+        }
+    }
+    << tot
+}
+
+static_assert(sizeof(VirtioCanTable) <= 8192, "VirtioCanTable exceeds shared selftest scratch")
+
+pub fn virtio_can_self_test() bool {
+    $ok := false
+    unsafe {
+        st := drv_virtio_st_scratch() as *raw VirtioCanTable
+        virtio_can_table_init(st as $&VirtioCanTable)
+        ok = virtio_can_self_test_on(st as $&VirtioCanTable)
+    }
+    << ok
+}
+
+fn virtio_can_self_test_on(tbl $&VirtioCanTable) bool {
+    all_feat := VIRTIO_CAN_F_CAN_CLASSIC | VIRTIO_CAN_F_CAN_FD | VIRTIO_CAN_F_RTR_FRAMES | VIRTIO_CAN_F_LATE_TX_ACK
+    classic_only := VIRTIO_CAN_F_CAN_CLASSIC
+
+    // 1. Reject invalid registration parameters and duplicate drv_id
+    if virtio_can_register(tbl, u16(0), u16(64), all_feat) >= 0 ||
+       virtio_can_register(tbl, u16(90), u16(24), all_feat) >= 0 ||
+       virtio_can_register(tbl, u16(90), u16(512), all_feat) >= 0 ||
+       virtio_can_register(tbl, u16(90), u16(64), u32(0)) >= 0 {
+        << false
+    }
+    c0 := virtio_can_register(tbl, u16(90), u16(64), all_feat)
+    c1 := virtio_can_register(tbl, u16(91), u16(32), classic_only)
+    if c0 != 0 || c1 != 1 || virtio_can_register(tbl, u16(90), u16(32), all_feat) >= 0 {
+        << false
+    }
+
+    // 2. Reject TX while STOPPED; start both controllers via controlq
+    $fr := virtio_can_frame_zero()
+    fr.can_id = u32(0x123)
+    fr.length = u16(4)
+    fr.data[0] = u8(0xde)
+    fr.data[1] = u8(0xad)
+    fr.data[2] = u8(0xbe)
+    fr.data[3] = u8(0xef)
+    if virtio_can_tx(tbl, c0, $&fr, true) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+    if virtio_can_ctrl_mode(tbl, c0, VIRTIO_CAN_SET_CTRL_MODE_START) != VIRTIO_CAN_RESULT_OK ||
+       virtio_can_ctrl_mode(tbl, c1, VIRTIO_CAN_SET_CTRL_MODE_START) != VIRTIO_CAN_RESULT_OK {
+        << false
+    }
+
+    // 3. Configure acceptance filter on c0 (0x120/0x7F0 standard + 0x18FF5000/0x1FFFFF00 extended)
+    if virtio_can_set_filter(tbl, c0, u8(0), u32(0x800), u32(0x7ff), false) ||
+       virtio_can_set_filter(tbl, c0, u8(8), u32(0x100), u32(0x7ff), false) ||
+       !virtio_can_set_filter(tbl, c0, u8(0), u32(0x120), u32(0x7f0), false) ||
+       !virtio_can_set_filter(tbl, c0, u8(1), u32(0x18ff5000), u32(0x1fffff00), true) {
+        << false
+    }
+
+    // 4. Reject out-of-range IDs, classic >8B, FD >64B, RTR-on-FD, and FD on classic-only controller
+    $bad := virtio_can_frame_zero()
+    bad.can_id = u32(0x800)
+    bad.length = u16(2)
+    if virtio_can_tx(tbl, c0, $&bad, false) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+    bad = virtio_can_frame_zero()
+    bad.can_id = u32(0x123)
+    bad.length = u16(9)
+    if virtio_can_tx(tbl, c0, $&bad, false) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+    bad = virtio_can_frame_zero()
+    bad.can_id = u32(0x123)
+    bad.flags = VIRTIO_CAN_FLAGS_FD | VIRTIO_CAN_FLAGS_RTR
+    bad.length = u16(8)
+    if virtio_can_tx(tbl, c0, $&bad, false) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+    bad = virtio_can_frame_zero()
+    bad.can_id = u32(0x123)
+    bad.flags = VIRTIO_CAN_FLAGS_FD
+    bad.length = u16(65)
+    if virtio_can_tx(tbl, c0, $&bad, false) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+    bad.length = u16(16)
+    if virtio_can_tx(tbl, c1, $&bad, false) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+
+    // 5. Valid Classic + 24B CAN-FD + non-matching filtered frame on c0
+    if virtio_can_tx(tbl, c0, $&fr, true) != VIRTIO_CAN_RESULT_OK {
+        << false
+    }
+    $fd_fr := virtio_can_frame_zero()
+    fd_fr.can_id = u32(0x18ff50a5)
+    fd_fr.flags = VIRTIO_CAN_FLAGS_EXTENDED | VIRTIO_CAN_FLAGS_FD | VIRTIO_CAN_FLAGS_BRS
+    fd_fr.length = u16(24)
+    for b in 0:24 {
+        fd_fr.data[b] = u8(0x30 + b)
+    }
+    if virtio_can_tx(tbl, c0, $&fd_fr, true) != VIRTIO_CAN_RESULT_OK {
+        << false
+    }
+    $drop_fr := virtio_can_frame_zero()
+    drop_fr.can_id = u32(0x333)
+    drop_fr.length = u16(2)
+    if virtio_can_tx(tbl, c0, $&drop_fr, true) != VIRTIO_CAN_RESULT_OK ||
+       tbl.instances[c0].filter_drops != u32(1) ||
+       tbl.instances[c0].rx_count != u8(2) {
+        << false
+    }
+    $rx0 := virtio_can_frame_zero()
+    $rx1 := virtio_can_frame_zero()
+    if !virtio_can_rx_pop(tbl, c0, $&rx0) || rx0.can_id != u32(0x123) || rx0.data[0] != u8(0xde) ||
+       !virtio_can_rx_pop(tbl, c0, $&rx1) || rx1.can_id != u32(0x18ff50a5) || rx1.length != u16(24) || rx1.data[23] != u8(0x47) {
+        << false
+    }
+
+    // 6. Bus-Off fault isolation at TEC >= 256 and explicit recovery
+    if virtio_can_inject_error(tbl, c0, u16(200), u16(10)) != VIRTIO_CAN_STATE_STARTED ||
+       virtio_can_inject_error(tbl, c0, u16(60), u16(5)) != VIRTIO_CAN_STATE_BUS_OFF ||
+       tbl.instances[c0].bus_off_events != u32(1) {
+        << false
+    }
+    if virtio_can_tx(tbl, c0, $&fr, false) != VIRTIO_CAN_RESULT_NOT_OK ||
+       virtio_can_ctrl_mode(tbl, c0, VIRTIO_CAN_SET_CTRL_MODE_START) != VIRTIO_CAN_RESULT_NOT_OK {
+        << false
+    }
+    if !virtio_can_recover_bus_off(tbl, c0) ||
+       virtio_can_ctrl_mode(tbl, c0, VIRTIO_CAN_SET_CTRL_MODE_START) != VIRTIO_CAN_RESULT_OK ||
+       virtio_can_tx(tbl, c0, $&fr, false) != VIRTIO_CAN_RESULT_OK {
+        << false
+    }
+
+    // 7. Hot-detach inflight guard
+    if !virtio_can_set_inflight(tbl, c0, u8(3)) ||
+       virtio_can_detach(tbl, c0) || tbl.instances[c0].detach_rejects != u32(1) ||
+       !virtio_can_set_inflight(tbl, c0, u8(0)) ||
+       !virtio_can_detach(tbl, c0) || tbl.active_count != 1 {
+        << false
+    }
+    << true
+}

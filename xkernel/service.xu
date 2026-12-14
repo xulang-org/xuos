@@ -1,0 +1,434 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Capability Service Bus (`#xuos/xkernel`):
+// Cross-architecture, zero-heap named capability rendezvous table linking
+// `XuChannel` servers and clients with `XAPP_SURF_*` hardware-profile checks
+// and least-privilege `XAPP_CAP_*` ACL enforcement.
+// Lock ordering invariant: never hold `g_svc_lock` across `channel.xu` calls.
+
+#core/mem
+#core/sync
+
+pub const SVC_MAX = 16
+pub const SVC_NAME_MAX = 48
+pub const SVC_STATE_UNUSED = u8(0)
+pub const SVC_STATE_ACTIVE = u8(1)
+pub const SVC_CONN_DEFAULT_TAG = u32(0x53564343) // "SVCC"
+
+@repr("C")
+pub struct XuSvcInfo {
+    pub owner_pid u32
+    pub profile_mask u32
+    pub req_caps u32
+    pub connects u32
+    pub state u8
+    pub pad0 u8
+    pub pad1 u16
+    pub reserved u32
+}
+
+static_assert(sizeof(XuSvcInfo) == 24, "XuSvcInfo ABI layout mismatch")
+
+struct ServiceSlot {
+    active u8
+    name_len u8
+    pad0 u16
+    owner_pid u32
+    owner_ht_id u32
+    reg_ep_id u32
+    profile_mask u32
+    req_caps u32
+    connects u32
+    name [SVC_NAME_MAX]u8
+}
+
+static $g_svc_lock sync.IrqSpinlock
+static $g_svcs [SVC_MAX]ServiceSlot
+static $g_svc_active_count u32 = u32(0)
+static $g_svc_active_profile u8 = SURFACE_PROFILE_DESKTOP
+
+pub fn svc_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_svcs[0]) as *raw ServiceSlot) as *raw u8, u8(0), int(sizeof([SVC_MAX]ServiceSlot)))
+        g_svc_lock = sync.irq_spinlock_new()
+        g_svc_active_count = u32(0)
+        g_svc_active_profile = SURFACE_PROFILE_DESKTOP
+    }
+}
+
+pub fn svc_set_active_profile(p u8) {
+    unsafe {
+        if p >= SURFACE_PROFILE_EMBEDDED && p <= SURFACE_PROFILE_SERVER {
+            g_svc_active_profile = p
+        }
+    }
+}
+
+pub fn svc_active_profile() u8 {
+    unsafe {
+        << g_svc_active_profile
+    }
+}
+
+pub fn svc_active_count() u32 {
+    unsafe {
+        _g := g_svc_lock.acquire()
+        << g_svc_active_count
+    }
+}
+
+fn svc_name_valid(name_ptr *raw u8, name_len int) bool {
+    if (name_ptr as usize) == usize(0) || name_len <= 0 || name_len >= SVC_NAME_MAX {
+        << false
+    }
+    $i := 0
+    while i < name_len {
+        unsafe {
+            c := *(((name_ptr as usize) + usize(i)) as *raw u8)
+            if c < u8(0x21) || c > u8(0x7E) {
+                << false
+            }
+        }
+        i += 1
+    }
+    << true
+}
+
+fn svc_name_match_slot(slot int, name_ptr *raw u8, name_len int) bool {
+    unsafe {
+        if g_svcs[slot].active == u8(0) || int(g_svcs[slot].name_len) != name_len {
+            << false
+        }
+        $i := 0
+        while i < name_len {
+            if g_svcs[slot].name[i] != *(((name_ptr as usize) + usize(i)) as *raw u8) {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn svc_find_slot_locked(name_ptr *raw u8, name_len int) int {
+    $i := 0
+    while i < SVC_MAX {
+        if svc_name_match_slot(i, name_ptr, name_len) {
+            << i
+        }
+        i += 1
+    }
+    << -1
+}
+
+/// Registers a named service endpoint in the kernel Service Registry.
+/// Outputs the server's accept `XuChannel` endpoint ID in `*out_accept_ep`.
+pub fn svc_register_raw(name_ptr *raw u8, name_len int, owner_pid u32, owner_ht_id u32,
+                        profile_mask u32, req_caps u32, out_accept_ep *raw u32) int {
+    if !svc_name_valid(name_ptr, name_len) || (out_accept_ep as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    $eff_prof := profile_mask
+    if eff_prof == u32(0) {
+        eff_prof = XAPP_SURF_ALL
+    }
+
+    $ep_srv := u32(0)
+    $ep_reg := u32(0)
+    unsafe {
+        crc := chan_create_pair_raw(($&ep_srv) as *raw u32, ($&ep_reg) as *raw u32)
+        if crc != KERR_OK {
+            << crc
+        }
+    }
+
+    $reg_err := KERR_OK
+    unsafe {
+        if true {
+            _g := g_svc_lock.acquire()
+            if svc_find_slot_locked(name_ptr, name_len) >= 0 {
+                reg_err = KERR_ALREADY_EXISTS
+            } else {
+                $slot := -1
+                $i := 0
+                while i < SVC_MAX {
+                    if g_svcs[i].active == u8(0) {
+                        slot = i
+                        <-
+                    }
+                    i += 1
+                }
+                if slot < 0 {
+                    reg_err = KERR_NO_SPACE
+                } else {
+                    mem.memset((($&g_svcs[slot]) as *raw ServiceSlot) as *raw u8, u8(0), int(sizeof(ServiceSlot)))
+                    g_svcs[slot].active = SVC_STATE_ACTIVE
+                    g_svcs[slot].name_len = u8(name_len)
+                    g_svcs[slot].owner_pid = owner_pid
+                    g_svcs[slot].owner_ht_id = owner_ht_id
+                    g_svcs[slot].reg_ep_id = ep_reg
+                    g_svcs[slot].profile_mask = eff_prof
+                    g_svcs[slot].req_caps = req_caps
+                    g_svcs[slot].connects = u32(0)
+                    $k := 0
+                    while k < name_len {
+                        g_svcs[slot].name[k] = *(((name_ptr as usize) + usize(k)) as *raw u8)
+                        k += 1
+                    }
+                    g_svc_active_count += u32(1)
+                }
+            }
+        }
+    }
+    if reg_err != KERR_OK {
+        chan_release_ep(ep_srv)
+        chan_release_ep(ep_reg)
+        << reg_err
+    }
+    unsafe {
+        *out_accept_ep = ep_srv
+    }
+    << KERR_OK
+}
+
+/// Connects to a registered named service after enforcing profile & capability ACL checks.
+/// Creates a fresh 1-to-1 `XuChannel` pair, transfers the server peer into the service's
+/// accept queue with authenticated caller metadata, and outputs `*out_cli_ep`.
+pub fn svc_connect_raw(name_ptr *raw u8, name_len int, tag u32,
+                       caller_id *raw u8, caller_id_len int,
+                       caller_sandboxed bool, caller_caps u32,
+                       out_cli_ep *raw u32) int {
+    if !svc_name_valid(name_ptr, name_len) || (out_cli_ep as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+
+    $slot_idx := -1
+    $reg_ep := u32(0)
+    $deny_cap_bit := u32(0)
+    $pre_err := KERR_OK
+
+    unsafe {
+        if true {
+            _g := g_svc_lock.acquire()
+            slot := svc_find_slot_locked(name_ptr, name_len)
+            if slot < 0 {
+                pre_err = KERR_NOT_FOUND
+            } else if !surface_is_manifest_compatible(g_svcs[slot].profile_mask, g_svc_active_profile) {
+                pre_err = KERR_ACCESS_DENIED
+            } else if caller_sandboxed && g_svcs[slot].req_caps != u32(0) &&
+                      (caller_caps & g_svcs[slot].req_caps) != g_svcs[slot].req_caps {
+                deny_cap_bit = g_svcs[slot].req_caps & (caller_caps ^ u32(0xFFFFFFFF))
+                pre_err = KERR_ACCESS_DENIED
+            } else {
+                rep := g_svcs[slot].reg_ep_id
+                if rep == u32(0) || !chan_retain_ep(rep) {
+                    mem.memset((($&g_svcs[slot]) as *raw ServiceSlot) as *raw u8, u8(0), int(sizeof(ServiceSlot)))
+                    if g_svc_active_count > u32(0) {
+                        g_svc_active_count -= u32(1)
+                    }
+                    pre_err = KERR_NOT_FOUND
+                } else {
+                    slot_idx = slot
+                    reg_ep = rep
+                }
+            }
+        }
+    }
+
+    if pre_err != KERR_OK {
+        if deny_cap_bit != u32(0) {
+            syscall_record_cap_deny(deny_cap_bit)
+        }
+        << pre_err
+    }
+
+    $ep_cli := u32(0)
+    $ep_peer := u32(0)
+    unsafe {
+        crc := chan_create_pair_raw(($&ep_cli) as *raw u32, ($&ep_peer) as *raw u32)
+        if crc != KERR_OK {
+            chan_release_ep(reg_ep)
+            << crc
+        }
+    }
+
+    $meta := [48]u8{}
+    $meta_len := 0
+    if (caller_id as usize) != usize(0) && caller_id_len > 0 {
+        $ml := caller_id_len
+        if ml > 47 { ml = 47 }
+        $mi := 0
+        while mi < ml {
+            unsafe {
+                meta[mi] = *(((caller_id as usize) + usize(mi)) as *raw u8)
+            }
+            mi += 1
+        }
+        meta_len = ml
+    } else {
+        def_id := "xuos.client"
+        for di in 0:def_id.len {
+            meta[di] = u8(def_id[di] & 255)
+        }
+        meta_len = def_id.len
+    }
+
+    $eff_tag := tag
+    if eff_tag == u32(0) {
+        eff_tag = SVC_CONN_DEFAULT_TAG
+    }
+
+    $send_rc := KERR_OK
+    unsafe {
+        send_rc = chan_send_cap_raw(reg_ep, eff_tag, ($&meta[0]) as *raw u8, meta_len, OBJ_CHANNEL, RIGHT_ALL, ep_peer)
+    }
+    chan_release_ep(reg_ep)
+
+    if send_rc != KERR_OK {
+        chan_release_ep(ep_cli)
+        chan_release_ep(ep_peer)
+        if send_rc == KERR_PEER_CLOSED {
+            $drop_reg_ep := u32(0)
+            unsafe {
+                if true {
+                    _g := g_svc_lock.acquire()
+                    if slot_idx >= 0 && slot_idx < SVC_MAX &&
+                       g_svcs[slot_idx].active != u8(0) &&
+                       g_svcs[slot_idx].reg_ep_id == reg_ep {
+                        drop_reg_ep = g_svcs[slot_idx].reg_ep_id
+                        mem.memset((($&g_svcs[slot_idx]) as *raw ServiceSlot) as *raw u8, u8(0), int(sizeof(ServiceSlot)))
+                        if g_svc_active_count > u32(0) {
+                            g_svc_active_count -= u32(1)
+                        }
+                    }
+                }
+            }
+            if drop_reg_ep != u32(0) {
+                chan_release_ep(drop_reg_ep)
+            }
+            << KERR_NOT_FOUND
+        }
+        << send_rc
+    }
+
+    unsafe {
+        if true {
+            _g := g_svc_lock.acquire()
+            if slot_idx >= 0 && slot_idx < SVC_MAX &&
+               g_svcs[slot_idx].active != u8(0) &&
+               g_svcs[slot_idx].reg_ep_id == reg_ep {
+                g_svcs[slot_idx].connects += u32(1)
+            }
+        }
+        *out_cli_ep = ep_cli
+    }
+    << KERR_OK
+}
+
+/// Unregisters a named service owned by the caller (or any service when `is_root` is true).
+pub fn svc_unregister_raw(name_ptr *raw u8, name_len int, caller_pid u32, caller_ht_id u32, is_root bool) int {
+    if !svc_name_valid(name_ptr, name_len) {
+        << KERR_INVALID_ARG
+    }
+    $ep_to_drop := u32(0)
+    $err := KERR_OK
+    unsafe {
+        if true {
+            _g := g_svc_lock.acquire()
+            slot := svc_find_slot_locked(name_ptr, name_len)
+            if slot < 0 {
+                err = KERR_NOT_FOUND
+            } else {
+                owns := is_root ||
+                        (caller_pid != u32(0) && g_svcs[slot].owner_pid == caller_pid) ||
+                        (caller_ht_id != u32(0) && g_svcs[slot].owner_ht_id == caller_ht_id)
+                if !owns {
+                    err = KERR_ACCESS_DENIED
+                } else {
+                    ep_to_drop = g_svcs[slot].reg_ep_id
+                    mem.memset((($&g_svcs[slot]) as *raw ServiceSlot) as *raw u8, u8(0), int(sizeof(ServiceSlot)))
+                    if g_svc_active_count > u32(0) {
+                        g_svc_active_count -= u32(1)
+                    }
+                }
+            }
+        }
+    }
+    if err != KERR_OK {
+        << err
+    }
+    if ep_to_drop != u32(0) {
+        chan_release_ep(ep_to_drop)
+    }
+    << KERR_OK
+}
+
+fn svc_unregister_matching(match_by_pid bool, match_id u32) int {
+    if match_id == u32(0) {
+        << 0
+    }
+    $drops := [16]u32{}
+    $dcnt := 0
+    unsafe {
+        if true {
+            _g := g_svc_lock.acquire()
+            $i := 0
+            while i < SVC_MAX {
+                if g_svcs[i].active != u8(0) {
+                    hit := (match_by_pid && g_svcs[i].owner_pid == match_id) ||
+                           (!match_by_pid && g_svcs[i].owner_ht_id == match_id)
+                    if hit {
+                        if g_svcs[i].reg_ep_id != u32(0) && dcnt < SVC_MAX {
+                            drops[dcnt] = g_svcs[i].reg_ep_id
+                            dcnt += 1
+                        }
+                        mem.memset((($&g_svcs[i]) as *raw ServiceSlot) as *raw u8, u8(0), int(sizeof(ServiceSlot)))
+                        if g_svc_active_count > u32(0) {
+                            g_svc_active_count -= u32(1)
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    $k := 0
+    while k < dcnt {
+        chan_release_ep(drops[k])
+        k += 1
+    }
+    << dcnt
+}
+
+pub fn svc_unregister_by_pid(pid u32) int {
+    << svc_unregister_matching(true, pid)
+}
+
+pub fn svc_unregister_by_ht(ht_id u32) int {
+    << svc_unregister_matching(false, ht_id)
+}
+
+pub fn svc_query_raw(name_ptr *raw u8, name_len int, out_info *raw XuSvcInfo) int {
+    if !svc_name_valid(name_ptr, name_len) || (out_info as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_svc_lock.acquire()
+        slot := svc_find_slot_locked(name_ptr, name_len)
+        if slot < 0 {
+            << KERR_NOT_FOUND
+        }
+        *out_info = XuSvcInfo{
+            owner_pid: g_svcs[slot].owner_pid,
+            profile_mask: g_svcs[slot].profile_mask,
+            req_caps: g_svcs[slot].req_caps,
+            connects: g_svcs[slot].connects,
+            state: g_svcs[slot].active,
+            pad0: u8(0),
+            pad1: u16(0),
+            reserved: u32(0)
+        }
+    }
+    << KERR_OK
+}

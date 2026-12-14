@@ -1,59 +1,132 @@
-# XUOS (`xuos`)
+<p align="center">
+  <a href="https://os.xulang.org"><img src="https://xulang.org/xu_classic.svg" alt="XUOS Logo" width="88" height="88"></a>
+</p>
 
-A freestanding x86_64 Long Mode hybrid microkernel written in **Xu (`--profile=freestanding --target=x64-none --no-sse`, Xu v0.16.2+)**, modeled after **Apple's XNU / Darwin architecture (Mach + BSD + IOKit + Security + SkyLight)** alongside full Linux/POSIX compatibility and featuring **60 hardware-verified subsystems**:
-- **Apple XNU / Darwin Hybrid Core (`#49–#60`)**:
-  - **XNU Mach IPC & Zero-Copy OOL CoW (`mach.xu`, `machtest`)**: Capability-counted Mach ports & rights (`RECEIVE`, `SEND`, single-use `SEND_ONCE`), `SYSCALL_CLASS_MACH` (`0x01000000`) fast traps (`mach_reply_port`, `task_self_trap`, `thread_self_trap`, `host_self_trap`, `mach_msg_trap`, `mach_port_alloc`, `mach_port_deallocate_trap`, `mach_timebase_info_trap`), and 4 KiB Out-of-Line Copy-on-Write descriptors (`MACH_MSG_OOL_DESCRIPTOR` + `MACH_MSG_VIRTUAL_COPY`) verified across genuine Ring 3 `#PF` CoW page splits.
-  - **Darwin BSD `kqueue` / `kevent64` (`kqueue.xu`, `kqueuetest`)**: 48-byte `kevent64_s` event notification multiplexer (`0x0200016A` / `0x02000171`) supporting `EV_ADD`, `EV_ENABLE`, `EV_DISABLE`, `EV_DELETE`, `EV_ONESHOT`, `EV_CLEAR`, and filters `EVFILT_READ` (wired to real user pipes & `XuFS`), `EVFILT_WRITE`, `EVFILT_TIMER` (TSC-calibrated deadlines), and `EVFILT_USER` (`NOTE_TRIGGER` + `NOTE_FFAND`/`NOTE_FFOR`/`NOTE_FFCOPY`).
-  - **Grand Central Dispatch & QoS Workqueues (`gcd.xu`, `gcdtest`)**: 4-band Apple QoS priority scheduler (`QOS_CLASS_USER_INTERACTIVE` `0x21` > `USER_INITIATED` `0x19` > `UTILITY` `0x11` > `BACKGROUND` `0x09`) executing concurrently across dual-core SMP (BSP + AP), serial queue FIFO mutual exclusion across 2 cores, `DispatchGroup` (`enter`/`leave`/`notify`), and 64-way parallel `dispatch_apply`.
-  - **XNU 64-bit CommPage & Darwin `sysctl` (`commpage.xu`, `commpagetest`)**: Canonical Read-Only user-shared page at `0x00007FFFFFE00000` (`U=1, W=0, NX=1`, `"commpage 64-bit"`, version `14`, CPU capability bits, SeqLock-protected HPET-calibrated TSC timebase for **0-syscall Ring 3 `mach_absolute_time()`**, and `#PF` write-fault containment), paired with Darwin `sysctl` (`0x020000CA`) `CTL_KERN` / `CTL_HW` MIB tree.
-  - **Apple IOKit `IORegistry` & `IOSharedDataQueue` (`iokit.xu`, `iokittest`)**: Live `IOService` plane populated from ACPI (`RSDP`/`MADT`/`HPET`) and PCI bus enumeration (`MacPro7,1` -> `AppleACPIPlatformExpert` -> `AppleHPET`, `AppleACPICPU`, `AppleACPIPCI` -> score-matched `VirtIOBlockStorage`, `VirtIONetwork`, `VirtIOGPU2D`, `VirtIO9PShare`, `VirtIOEntropyRNG`, `IONVMeController`, `AppleAHCI`, `AppleUSBXHCI`, `AppleBochsFramebuffer`) plus lock-free SPSC `IOSharedDataQueue` wrap-around transport.
-  - **Apple File System (`apfs.xu`, `apfstest`)**: APFS Container (`NXSB` `0x4253584E`) & Volume (`APSB` `0x42535041`, `"Macintosh HD"`) with 32-byte `obj_phys_t` **Fletcher-64** block checksums over 4 KiB blocks, monotonic transaction IDs (`xid`), Copy-on-Write Object Map (`omap`) + Catalog B-Tree, **O(1) CoW Snapshots** (`pinned_bitmap` isolation across live overwrite + unlink + snapshot mount recovery), and single-bit corruption detection.
-  - **Apple Code Signing & Hardened Runtime (`codesign.xu`, `codesigntest`)**: FIPS 180-4 SHA-256 (`"abc"` NIST vector verified), Apple `CS_SuperBlob` (`0xFADE0CC0`) + `CodeDirectory` (`0xFADE0C02`) + XML `Entitlements` (`0xFADE7171`), per-4KiB code-page SHA-256 verification, single-bit tamper detection with `CS_HARD | CS_KILL -> CS_KILLED`, and Darwin `SYS_csops` (`0x020000A9`).
-  - **Apple Seatbelt / TrustedBSD MAC Sandbox (`sandbox.xu`, `sandboxtest`)**: Ordered rule-based MAC policy engine supporting `kSBXProfileNoInternet`, `kSBXProfileNoWriteExceptTemporary` (allowing `/tmp/*` writes while denying `/etc/*` and `com.apple.private*` Mach lookups with `-EPERM`), `kSBXProfilePureComputation`, and Darwin `SYS___mac_syscall` (`0x0200017D` with `CF=1` errno delivery).
-  - **Apple XNU `WKdm` In-Memory VM Page Compressor (`vm_compress.xu`, `vmcomptest`)**: Genuine 16-entry direct-mapped dictionary + 2-bit tag (`ZERO`/`EXACT`/`PARTIAL`/`MISS`) + packed 4-bit index + 10-bit low-residual page compressor compressing `4 × 4 KiB = 16384 B` pages into `< 4096 B` (`> 4:1` ratio) with bit-exact decompression roundtrip and live `vm_stat` accounting.
-  - **Apple `launchd` PID-1 Bootstrap & On-Demand Daemons (`launchd.xu`, `launchdtest`, `launchctl`)**: Hierarchical Mach bootstrap service registry (`com.apple.launchd`, `com.apple.WindowServer`, `com.apple.Finder`, `com.apple.notifyd`, `com.apple.syslogd`, `com.apple.securityd`, `com.apple.apfsd`), Seatbelt `mach-lookup` enforcement, and lazy XPC on-demand service activation (`IDLE -> RUN`) via `MACH_RPC_BOOTSTRAP_LOOKUP`.
-  - **Darwin `libnotify` 0-Syscall CommPage Center (`darwin_notify.xu`, `notifytest`)**: Publishes 32-bit generation counters and 64-bit state words directly into Read-Only CommPage slots (`0x00007FFFFFE00200..+0x387`) for **0-syscall userland `notify_check()`**, paired with bound `kqueue` `EVFILT_USER` push wakeups.
-  - **Apple `os_unfair_lock` QoS Boost & Unified Logging (`oslog.xu`, `oslogtest`, `log`)**: Owner-tracking lock with QoS priority-inheritance boost (`BACKGROUND 9 -> USER_INTERACTIVE 33`), verified under real dual-core BSP+AP 500-round contention (`sum == 2500`), plus structured `os_log` ringbuffer exposed via `/proc/oslog` and `log` CLI.
-- **CPU & Memory Hardening**: Kernel `W^X` (4 KiB `.text`/`.rodata`/`.data`) + `CR0.WP` + `CR4.SMEP` + `CR4.SMAP` (`FMASK.AC` + `STAC`/`CLAC` safe user copy, `smaptest`) + `CR4.UMIP` (`sgdt`/`sidt` Ring 3 `#GP` containment) + `CR4.FSGSBASE` + `CR4.PKE` (`PKRU` Memory Protection Keys `#PF` violation, `umippkutest`) + `CR4.OSXSAVE` (`XCR0=0x7` 256-bit AVX/AVX2 `XSAVE64`/`XRSTOR64` on BSP & AP, `xsavetest`) + TSS `IST1` (`#DF`/`#NMI`) & Guard Page (`isttest`) + Frame-Pointer Backtrace (`kwxtest`).
-- **Allocators, VMM & CoW**: Physical frame bitmap + refcounting (`pmm.xu`), `#core/alloc.BuddyAllocator` (Orders `0..6` XOR coalescing) + 8-class `SlabAllocator` (`16B..2048B` with salted double-free guard, `slabtest`), kernel Copy-on-Write `#PF` (`cowtest`), and real `sys_mprotect` & cross-`CR3` Ring 3 CoW clone (`ucowtest`).
-- **Dual-ABI Ring 3 Userland, Signals & POSIX VFS/IPC**: Ring 3 POSIX signal delivery & recovery (`rt_sigaction`/`rt_sigprocmask`/pending queue/`SA_SIGINFO`/512B `FXSAVE` sigframe/`rt_sigreturn`, `sigtest`), Ring 3 POSIX `pipe2`/`dup2`, `uname`, and seekable/writable `XuFS` regular file descriptors (`upipetest`), Static-PIE (`ET_DYN` + strict `W^X` + Full RELRO + 20-bit randomized ASLR & `R_X86_64_RELATIVE`, `pietest`/`aslrtest`), and unmodified Linux ELF64 & macOS `__DATA_CONST` (`SG_READ_ONLY`) Mach-O Dual-ABI execution with per-process TLS (`FS_BASE`/`GS_BASE`).
-- **PCIe Storage, Host Share, Graphics, USB & Network Drivers**: VirtIO 1.0 Modern PCI MMIO block storage with real MSI-X hardware interrupt delivery (`vec=0x50`, `msixtest`) and `XuFS` Castagnoli CRC32C / `truncate` / `unlink` reclamation (`fscrctest`), `virtio-9p-pci` Modern 1.0 + **9P2000.L** host directory mount/read/create/write (`v9ptest`), PCIe NVMe controller + GPT CRC32 + multi-cluster FAT32 reader (`nvmetest`), PCIe SATA AHCI controller + ext2 reader (`ahcitest`), `virtio-rng-pci` hardware entropy (`rngtest`), `virtio-gpu-pci` 2D scanout & flush (`vgputest`), PCIe USB 3.0 xHCI controller (`xhcitest`) + Boot HID Keyboard enumeration (`usbhidtest`), CMOS RTC UTC wall-clock (`CLOCK_REALTIME`, `rtctest`), and `virtio-net-pci` Modern 1.0 driver with zero-heap Ethernet/ARP/IPv4/ICMP ping (`nettest`), live DHCPv4 client (`dhcptest`), and live TCPv4 client (`tcptest`).
-- **Ring 3 XUOS Studio & XUUI — 0ms IRQ12 Hardware Cursor + PIT 1000Hz + Official XU VI v2.6.0 Compositor (`userprog/desktop/aqua_wm.xu`, `userprog/desktop/aqua_ux.xu`, `userprog/desktop/xdf_sw.xu`, `userprog/desktop/main.xu`, `gui.xu`, `idt.xu`, `fb.xu`)**: Full-screen `1280×800×32` Ring 3 vector desktop compositor & `#ui/widgets` studio running identically as `/bin/desktop_macos` (`x86_64` Mach-O) and `/bin/desktop_linux` (`x86_64` ELF64) with one-click live ABI hot-swap:
-  - **0.00 ms Interrupt-Time Single Cursor, PIT 1000Hz & Q4 Fixed-Point Dirty-Rect Compositor**: Direct `IRQ12` (`vec 44` -> `fb_irq_sync_cursor` with `presenting` re-entrancy guard in `fb.xu`) syncs the hardware cursor inside VBE VRAM at interrupt time alongside `PIT 1000 Hz` (`1 ms` tick) and QEMU `-accel tcg,thread=multi -global VGA.refresh_rate=120 -display cocoa,show-cursor=off` (zero double-cursor chasing, `8.3 ms` 120 Hz refresh). Paired with Q4 fixed-point integer geometry (`aq_isqrt_q4` / `sw_isqrt_q4`) replacing per-pixel floating-point `sqrt`, `16.16` fixed-point bilinear Dock scaling, per-window frosted-glass caches (`win_glass_0..3`), `menubar_cache`, `menu_box_cache` (`render_dropdown_cached_at`), and 64-bit FNV-1a block-hashed `render_xdf_dirty` incremental redraws in `#ui/widgets` (`set_reduced_motion(true)`).
-  - **100% Official `XU` Brand Master Manual (`VI_MANUAL.md` v2.6.0) Compliance**: Seamless Ring 0 `XUOS` Cyber-Oracle Boot Splash & Ring 0 Cyber-Oracle Console (`make gui-console`), canonical uppercase **`XU`** / **`XUOS`** / **`XUUI`** & **`ROCK-SOLID · ZERO GC · SUPERSONIC`** brand lockups, `2×2`/`4×4` supersampled Official `xu_app_logo.svg` (`96×96` hero, `64×64` Dock `#1`, `34×34` `XUUI Studio` header, `22×22` Menu Bar totem), Official `.xu` (`xu_file_icon.svg`) & `xubin` (`xu_file_xubin_icon.svg`) file icons in Finder & Quick Look, and `xu_cyber_dark_styles()` / `xu_stone_light_styles()` in `#ui/widgets`.
-  - **Half-Resolution 2-Pass Real-Time Vibrancy Blur (`aq_blur_rect` / `aq_blur_rrect`)**: 4× faster `2×2` downsample + horizontal/vertical O(1) sliding-window box blur + bilinear upsample with exact Q4 fixed-point rounded-corner masking across Menu Bar, Finder sidebar, About XUOS Studio, Terminal, Activity Monitor, Quick Look modal, Control Center, Menu Bar dropdowns, Context Menu, Spotlight, HUD pills, and Floating Dock.
-  - **Complete Interactive Desktop & 10-Token `.xu` Syntax Editor**:
-    - **Kernel Input & Scroll Wheel (`input.xu`)**: PS/2 extended `0xE0` key state machine (`Up`/`Down`/`Left`/`Right`/`Home`/`End`/`PageUp`/`PageDown`/`Delete`/`F1..F5`), full `Shift`/`Ctrl`/`Alt`/`Command` modifier flags, and live mouse/trackpad scroll wheel (`vmmouse` + IntelliMouse 4-byte protocol).
-    - **Unified Top System Menu Bar & Frosted Dropdowns Across All 3 Surfaces**: Full interactive Top Menu Bar with hover pills, active state dots (`●`), right-aligned shortcuts, group dividers, hover-to-switch, click-to-open, and press-drag-release across **Ring 3 `XUOS Studio` Desktop** (8 menus: `XU`, dynamic Active App `Finder`/`XUOS`/`Terminal`/`Monitor`, `File`, `Edit`, `View`, `Go`, `Window`, `Help`), **`XUUI Studio` (`#ui/widgets`)** (7 menus: `XU`, `XUUI Studio`, `File`, `Tabs`, `Theme`, `Verify`, `Window` + `<- XUOS Desktop` pill), and **Ring 0 Cyber-Oracle Console** (8 menus: `XU`, `Console`/`Monitor`/`XUOS HD`, `File`, `Edit`, `View`, `Go`, `Window`, `Help`).
-    - **Window Management**: Smooth live right/bottom/corner window resizing, double-click titlebar Zoom/Restore, **drag-to-edge split-screen snap preview & tiling**, and Dock click minimize/restore toggle.
-    - **Finder, `+ .xu` & 10-Token Optical Syntax Quick Look (`VI_MANUAL.md` §5.2)**: Folder filtering (`XUOS HD`, `Applications`, `System /etc`, `Temp /tmp`), Back/Forward (`<` / `>`) history, `+ .xu` (`Cmd+E`) & `+ Note` (`Cmd+N`) creation, **Live 10-Token Dual-Mode `XU` Syntax Highlighting** inside Quick Look (`#module/path` rendered with bold `#FF385C` `#` + `#38BDF8` path — never gray comment — alongside keywords, flow operators `>>`/`>>>`/`<<`, `$`/`$&` ownership, types, functions, strings, numbers, and `//` comments), real `XuFS` persistence (`Cmd+S`), and `/tmp/*` Trash unlink (`Del`).
-    - **zsh Terminal, Spotlight Calculator & Control Center**: Inline cursor editing (`←`/`→`/`Home`/`End`/`Del`), `↑`/`↓` command history, `Tab` auto-completion, mouse-wheel scrollback, **Spotlight live math calculator** (`64*64 = 4096`), **Activity Monitor** segmented tabs (`CPU & QoS`, `Memory`, `os_log`), and **Control Center** live drag sliders (`Display Brightness` with real dimming + `System Sound`).
+<h1 align="center">XUOS</h1>
 
-## Build, Run & Verify
+<p align="center">
+  <b>Freestanding Zero-GC Capability Microkernel Operating System Written in Xu</b><br>
+  <sub>One 6-layer codebase targeting Desktop, Mobile, Server, and Embedded hardware — x86_64, AArch64, ESP32-P4, RISC-V 32, and Cortex-M4.</sub>
+</p>
+
+<p align="center">
+  <b>English</b> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/xulang-org/xuos/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xuos?label=Release&color=0284c7" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-emerald.svg" alt="License"></a>
+  <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
+  <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.18.4%2B-amber" alt="Xu v0.18.4+"></a>
+  <a href="#supported-targets--profiles"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
+</p>
+
+---
+
+**XUOS** (`xuos`, `v0.64.0`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.18.4+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
+
+The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provides capability-scoped objects (`HandleTable`, `Vmo`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `DmaFence`, `IommuDomain`), while 9 isolated userspace `.xapp` system daemons governed by **PID-1 `XuHerald`** host compositing, networking, cross-device XUNP transport, package lifecycle, audio mixing, power, and portal policy enforcement outside Ring 0 / EL1.
+
+## Supported Targets & Profiles
+
+| Target | Architecture & Mode | Runtime Highlights | Verification Command |
+| :--- | :--- | :--- | :--- |
+| **`x64-none`** | x86_64 Long Mode (SMP 2, `128M`) | 14 MiB kernel window (`[18M, 32M)`), SMEP/SMAP/UMIP/PKU/XSAVE, MSI-X, VirtIO 1.0 + NVMe + AHCI + xHCI, 60-subsystem QEMU suite + release build | `make verify` / `make verify-release` |
+| **`arm64-none`** | AArch64 EL1/EL0 (`virt`, SMP 2, `512M`) | 48-bit 4 KiB MMU, GICv2/CNTV preemption, per-CPU `TTBR0` & kernel stack, SMMUv3 proxy, EL0 `.xex`/`.xapp` + Linux/macOS/Windows ARM64 guests (`desktop` & `mobile` profiles) | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
+| **`esp32p4`** | Dual-Core RISC-V (`esp32p4`, rev 3.x) | CLIC interrupts, 1 ms `SYSTIMER` preemption, CPU1 SMP wakeup, optional ESP-IDF `xuos_kernel` + `freertos` replacement components | `make check-esp32p4` / `make esp32p4` |
+| **`rv32-none`** | 32-bit RISC-V (`virt`) | Cooperative & preemptive scheduler, PMP hardware domain table compilation, `xkernel` core self-tests | `make verify-embedded` |
+| **`thumb-none`** | ARM Cortex-M4 (`mps2-an386`) | MPU domain compilation (`<= 8` regions), `xkernel` core self-tests | `make verify-embedded` |
+
+## 6-Layer Architecture & Package Layout
+
+Dependency direction flows strictly top-down (`Layer 5 -> Layer 0`) and is enforced at build time by [`scripts/check_layering.py`](scripts/check_layering.py) (`0` cycles, `0` lower-layer inversions, `0` cross-arch leaks, `0` shell leaks):
+
+| Layer | Paths & Packages | Responsibilities |
+| :--- | :--- | :--- |
+| **Layer 0: Boot & Entry** | `main.xu`, `arch/{x86_64,arm64,esp32p4,qemu32,embedded}/` | Architecture boot glue, linker scripts, assembly traps, AArch64 EL1/EL0 & embedded board runners |
+| **Layer 1: HAL Substrate** | `hal/{arch.xu,pmm/,x64/}` | `ArchPlatformOps`/`ArchUserOps` contract, shared 2 GiB frame allocator (`pmm`), x64 IDT/APIC/VMM/XSAVE/PKU/WKdm |
+| **Layer 2: Unified Drivers (`XuDF`)** | `drivers/`, `libxudf/` | 42 freestanding zero-heap modules (`0` `#hal` imports): `DevMgr`, `ClassOps`, `DriverHost` registry, VirtIO 1.0/1.2/1.3, NVMe, AHCI, xHCI, IOMMU/SMMU, CXL, SR-IOV; C ABI `libxudf` for Ring 3 / EL0 DriverHosts |
+| **Layer 3: Microkernel & Process** | `xkernel/`, `fs/`, `net/`, `xucore/`, `proc/` | Capability objects (`OwnedFrame`, `Vmo`, `HandleTable`, `XuChannel`, `WaitSet`, `XuRing`, `DmaFence`), `XuFS` CRC32C FS, sockets, cross-arch syscall dispatch (`#xuos/xucore`), SMP Ring 3 scheduler & loaders |
+| **Layer 4: Bridges & Userspace SDKs** | `bridge/{macos,windows}/`, `surfaces/`, `sys/`, `sysd/`, `xdf/`, `compositor/`, `netstack/`, `pkg/`, `audio/`, `xunp/` | Darwin/XNU & Windows/NT execution bridges, test/negotiation surface contract (`surfaces/` stripped in release builds), and domain userspace packages (`#xuos/sys`, `#xuos/xdf`, `#xuos/netstack`, `#xuos/xunp`, etc.) |
+| **Layer 5: Daemons, Shells & Apps** | `services/`, `shells/`, `apps/`, `shell/` | 9 `.xapp` system daemons, `XuMobile` & `XuEmbedded` form-factor shells, native desktop `.xapp` studio apps, and Ring 0/EL1 diagnostic shell (`shell/diag_cmds.xu` stripped in release builds) |
+
+## Userspace Services, Shells & Compatibility
+
+### 9 Isolated `.xapp` Daemons (`services/`)
+
+Supervised by **PID-1 `XuHerald`** (`services/herald/`) with ACL-enforced Service Bus lookups, backoff restart supervision, and automatic resource/mastership reclamation on crash:
+
+- **`XuDisplayD`** (`services/displayd/`): Holds the exclusive Display Master and exclusive Input Master, composites multi-client VMO surfaces synchronized via `DmaFence`, and routes encrypted/MAC-authenticated keyboard, mouse, and touch events by visible Z-order focus.
+- **`XuNetD`** (`services/netd/`): Holds the exclusive Net Master over raw VirtIO-Net frames, providing ARP, ICMP, DHCPv4 lease/renewal, RFC 1035 DNS caching, TCPv4, and UDPv4 sockets for userspace clients.
+- **`XuXunpD`** (`services/xunpd/`): Cross-device XUNP v1 transport daemon supporting frame CRC-16 validation, device capability routing, and authenticated/encrypted tunnels (ML-KEM-768 + ChaCha20-Poly1305 AEAD).
+- **`XuPkgD`** (`services/pkgd/`): Verifies signed `.xapp` bundles (`manifest.xun` + SHA-256), manages AppID-isolated persistent `/data/apps/<id>/` storage, and collects hardware crash dumps under `XAPP_CAP_CRASH_ADMIN`.
+- **`XuAudioD`** (`services/audiod/`): Holds the exclusive Audio Master (`XU_SYS_AUD_CTL`), mixes per-client Read-Only VMO PCM streams with CRC verification, and drives AC97 / VirtIO-Snd hardware output.
+- **`XuLifecycleD`**, **`XuPowerD`**, **`XuPortalD`**: Advisory memory/pressure lifecycle governance, thermal/OPP sleep state arbitration, and session-scoped storage/hardware capability portal brokerage.
+
+### Native `.xapp` Applications & Guest Personalities
+
+- **Native `.xapp` Suite (`apps/`, `shells/`)**: `XuDesktop` (1280×800 Ring 3 compositor studio), `XuAtelier` (`#ui/widgets` showcase), `XuFolio`, `XuForge`, `XuHallmark`, `XuPrompt`, `XuScope`, `XuNative`, `XuHosted`, plus mobile (`XuMobile`) and scanline-DMA embedded (`XuEmbedded`) shells.
+- **Cross-OS Guest Execution (`proc/`, `bridge/`)**: Runs unmodified Static-PIE **Linux ELF64** binaries (`x86_64` and `arm64`), **macOS Mach-O** (`__DATA_CONST`, XNU Mach IPC, BSD `kqueue`/`kevent64`, GCD, CommPage, APFS, Seatbelt, Code Signing, `launchd`), and **Windows PE32+** apps & `.sys` miniport `WinDrvHost` drivers inside isolated per-OS/per-arch roots with capability-enforced VFS scopes.
+
+## Security & Isolation
+
+- **Kernel & Hardware Hardening**: Strict 4 KiB `W^X` (`CR0.WP`), `CR4.SMEP`, `CR4.SMAP` (`STAC`/`CLAC`), `CR4.UMIP`, `CR4.PKU`/`PKRU`, `CR4.OSXSAVE` (256-bit AVX/AVX2), TSS `IST1` guard pages, and AArch64 EL1/EL0 48-bit page table separation with `RO_LOCKED` and `DMA_PINNED` PTE invariants.
+- **Atomic Handle & Concurrency Safety**: Lock-protected `HandleTable` slot/generation validation paired with atomic `resolve_and_retain` / `cap_release_object` object lifetime retention across blocking syscalls (`WaitSet`, `Proc`, `DrvHost`), IRQ-safe spinlocks across SMP cores, and batched page-table teardown bounds guards (`l3_batch_64`).
+- **Userspace Least Privilege**: Signed `.xex` per-page SHA-256 integrity (`CS_HARD | CS_KILL`), capability-bit VFS & Service Bus ACLs with audit ring logging, exclusive mastership objects (`Display`/`Net`/`Input`/`Audio`), and isolated Ring 3 / EL0 DriverHosts via `libxudf` + IOMMU/SMMUv3 boundaries.
+
+## Quick Start
+
+### Prerequisites
+
+- **Xu compiler toolchain**: `Xu v0.18.4+` checked out at `../xu` (or set `XU=/path/to/xu` and `XU_ROOT=/path/to/xu`)
+- **QEMU**: `qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv32`, `qemu-system-arm`
+- **Cross binutils & tools**: `x86_64-elf-ld`, `x86_64-elf-objcopy`, `aarch64-elf-ld`, `riscv32-esp-elf-*` / `clang` (embedded), Python 3.10+
+
+### Build, Inspect & Verify
 
 ```bash
-# Static & infinite-loop safety check across kernel + Ring 3 binaries
+# Static checks, layering DAG, single-source versions, and 0-literal verification audit
 make check
+python3 scripts/check_layering.py
+python3 scripts/check_versions.py
+python3 scripts/audit_verify_literals.py --max-literal-hits 0
 
-# Build kernel (build/os.elf), VirtIO disk (build/disk.img), NVMe FAT32 (build/nvme.img), and AHCI ext2 (build/sata.img)
+# Build x86_64 kernel + VirtIO/NVMe/AHCI disk images
 make
 
-# Build debug symbol ELF (build/os64_dbg.elf)
-make debug
+# Run full QEMU verification suites
+make verify                  # x86_64 SMP + 60 subsystems + live daemons + sechardentest
+make verify-release          # x86_64 stripped release kernel
+make verify-arm64            # AArch64 virt SMP + live daemons + EL0 .xapp + A64-SECHARDEN
+make verify-arm64-release    # AArch64 stripped release kernel
+make verify-arm64-mobile     # AArch64 mobile profile release kernel
+make verify-embedded         # RV32 virt + Cortex-M4 mps2-an386
+make check-esp32p4           # ESP32-P4 dual-core RISC-V type/freestanding check
 
-# Run automated 60-check full QEMU verification suite (incl. Darwin XNU/Security/WKdm/launchd/CLI + VirtIO-Blk, XuFS & VirtIO-9P persistence)
-make verify
-
-# Launch interactive 1280x800 120Hz single-cursor QEMU Cocoa GUI (Ring 3 XUOS Studio desktop)
-make gui
-
-# Launch 1280x800 120Hz single-cursor QEMU Cocoa GUI in Ring 0 Cyber-Oracle console mode
-make gui-console
-
-# Launch headless UART shell in QEMU
-make qemu
+# Launch interactive environments (x86_64)
+make gui                     # 1280x800 120Hz Cocoa GUI (Ring 3 XUOS Studio)
+make qemu                    # Headless UART shell
 ```
 
-## Assets & License
+> **Note**: When building with a compiler newer than `v0.18.3` whose UI widgets are staged separately, you can prebuild `#ui/` GUI `.xex` targets with `XU=/path/to/xu.xin` and build/verify all kernels, daemons, hosted `.xex`, and QEMU suites with default `../xu/bin/xu`.
 
-- `assets/font.ttf`: **Lato Regular** by Łukasz Dziedzic, licensed under the **SIL Open Font License 1.1** (see `assets/FONT_LICENSE.txt`).
+## Embedded & ESP-IDF Integration
+
+- `make verify-embedded` validates `@xuos/xkernel`, the cooperative task dispatcher (`arch/embedded/scheduler.xu`), and the preemptive scheduler (`arch/embedded/preempt_sched.xu`) on both `RV32` QEMU `virt` and `Cortex-M4` `mps2-an386`.
+- `make esp32p4` builds standalone `build/esp32p4/xuos.bin` for ESP32-P4 rev. 3.x (with ESP-IDF 6.1.1 active).
+- `idf/components/` provides drop-in `xuos_kernel` and FreeRTOS compatibility shim (`freertos`) components used by [`idf/examples/p4_xuos_idf`](idf/examples/p4_xuos_idf).
+
+## Documentation
+
+- [Kernel Architecture](docs/XU_KERNEL_ARCHITECTURE.md)
+- [Executable Format (`.xex`)](docs/XU_EXECUTABLE_FORMAT.md)
+- [Application Naming & Capabilities](docs/APP_NAMING.md)
+- [Driver & Multi-Surface Architecture](docs/DRIVER_AND_SURFACE_ARCHITECTURE.md)
+- [Driver Management Architecture](docs/DRIVER_MANAGEMENT_ARCHITECTURE.md)
+- [`libxudf` C ABI Contract](docs/LIBXUDF_C_ABI.md)
+- [Foreign Driver & Windows Environment Architecture](docs/FOREIGN_DRIVER_AND_WIN_ENV_ARCHITECTURE.md)
+
+## License & Assets
+
+- **Code**: Licensed under the [MIT License](LICENSE).
+- **Fonts**: `assets/font.ttf` includes **Lato Regular** by Łukasz Dziedzic under the SIL Open Font License 1.1 (see [`assets/FONT_LICENSE.txt`](assets/FONT_LICENSE.txt)).

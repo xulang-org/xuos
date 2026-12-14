@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Generate a deterministic 1 MiB (2048 * 512) ext2 filesystem image."""
+"""Generate a deterministic single-group (1 MiB) or multi-block-group (> 8 MiB) ext2 image."""
 
 import os
 import struct
 import sys
 
 SECTOR_SIZE = 512
-TOTAL_SECTORS = 2048
 BLOCK_SIZE = 1024
-TOTAL_BLOCKS = 1024
-IMAGE_SIZE = TOTAL_BLOCKS * BLOCK_SIZE  # 1 MiB (2048 * 512 bytes)
 
 EXT2_MAGIC = 0xEF53
 EXT2_VALID_FS = 1
@@ -17,15 +14,12 @@ EXT2_ERRORS_CONTINUE = 1
 EXT2_GOOD_OLD_REV = 0
 EXT2_DYNAMIC_REV = 1
 EXT2_FEATURE_INCOMPAT_FILETYPE = 0x0002
+EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER = 0x0001
 
-EXT2_INODES_COUNT = 128
 EXT2_BLOCKS_PER_GROUP = 8192
 EXT2_INODES_PER_GROUP = 128
 EXT2_INODE_SIZE = 128
 EXT2_FIRST_INO = 11
-
-EXT2_FREE_BLOCKS = 1000
-EXT2_FREE_INODES = 116
 
 BLK_SUPERBLOCK = 1
 BLK_GROUP_DESC = 2
@@ -55,17 +49,18 @@ def set_bitmap_range(buf: bytearray, base_off: int, count: int) -> None:
         buf[base_off + (bit // 8)] |= 1 << (bit % 8)
 
 
-def write_inode(
+def write_inode_at(
     buf: bytearray,
-    inode_num: int,
+    itable_blk: int,
+    local_idx: int,
     mode: int,
     size: int,
     links_count: int,
     blocks_512: int,
     block0: int,
 ) -> None:
-    """Write a 128-byte ext2 inode into the inode table (1-based inode_num)."""
-    off = BLK_INODE_TABLE * BLOCK_SIZE + (inode_num - 1) * EXT2_INODE_SIZE
+    """Write a 128-byte ext2 inode at `local_idx` (0-based within group's inode table)."""
+    off = itable_blk * BLOCK_SIZE + local_idx * EXT2_INODE_SIZE
     struct.pack_into("<HHIIIIIHHIII", buf, off, mode, 0, size, 0, 0, 0, 0, 0, links_count, blocks_512, 0, 0)
     struct.pack_into("<I", buf, off + 40, block0)
 
@@ -83,21 +78,26 @@ def write_dir_entry(
     buf[off + 8 : off + 8 + len(name)] = name
 
 
-def build_image(out_path: str) -> None:
-    """Construct the deterministic 1 MiB ext2 image and write it to out_path."""
-    img = bytearray(IMAGE_SIZE)
-
-    # 1. Superblock at byte offset 1024 (Block 1)
-    sb_off = BLK_SUPERBLOCK * BLOCK_SIZE
+def pack_superblock(
+    img: bytearray,
+    blk_num: int,
+    total_inodes: int,
+    total_blocks: int,
+    free_blocks: int,
+    free_inodes: int,
+    block_group_nr: int,
+    ro_compat: int,
+) -> None:
+    sb_off = blk_num * BLOCK_SIZE
     struct.pack_into(
         "<13I6H4I2HI2H3I",
         img,
         sb_off,
-        EXT2_INODES_COUNT,       # 0x00: s_inodes_count
-        TOTAL_BLOCKS,            # 0x04: s_blocks_count
+        total_inodes,            # 0x00: s_inodes_count
+        total_blocks,            # 0x04: s_blocks_count
         0,                       # 0x08: s_r_blocks_count
-        EXT2_FREE_BLOCKS,        # 0x0C: s_free_blocks_count
-        EXT2_FREE_INODES,        # 0x10: s_free_inodes_count
+        free_blocks,             # 0x0C: s_free_blocks_count
+        free_inodes,             # 0x10: s_free_inodes_count
         1,                       # 0x14: s_first_data_block
         0,                       # 0x18: s_log_block_size (1024B)
         0,                       # 0x1C: s_log_frag_size
@@ -120,60 +120,142 @@ def build_image(out_path: str) -> None:
         0,                       # 0x52: s_def_resgid
         EXT2_FIRST_INO,          # 0x54: s_first_ino
         EXT2_INODE_SIZE,         # 0x58: s_inode_size
-        0,                       # 0x5A: s_block_group_nr
+        block_group_nr,          # 0x5A: s_block_group_nr
         0,                       # 0x5C: s_feature_compat
         EXT2_FEATURE_INCOMPAT_FILETYPE,  # 0x60: s_feature_incompat
-        0,                       # 0x64: s_feature_ro_compat
+        ro_compat,               # 0x64: s_feature_ro_compat
     )
     img[sb_off + 0x68 : sb_off + 0x78] = FS_UUID
     vol_padded = VOLUME_NAME.ljust(16, b"\x00")
     img[sb_off + 0x78 : sb_off + 0x88] = vol_padded
 
-    # 2. Block Group Descriptor at byte offset 2048 (Block 2)
-    bg_off = BLK_GROUP_DESC * BLOCK_SIZE
-    struct.pack_into(
-        "<IIIHHH",
-        img,
-        bg_off,
-        BLK_BLOCK_BITMAP,        # 0x00: bg_block_bitmap
-        BLK_INODE_BITMAP,        # 0x04: bg_inode_bitmap
-        BLK_INODE_TABLE,         # 0x08: bg_inode_table
-        EXT2_FREE_BLOCKS,        # 0x0C: bg_free_blocks_count
-        EXT2_FREE_INODES,        # 0x0E: bg_free_inodes_count
-        1,                       # 0x10: bg_used_dirs_count
-    )
 
-    # 3. Block Bitmap (Block 3): bits 0..22 set; Inode Bitmap (Block 4): bits 0..11 set
-    set_bitmap_range(img, BLK_BLOCK_BITMAP * BLOCK_SIZE, 23)
-    set_bitmap_range(img, BLK_INODE_BITMAP * BLOCK_SIZE, 12)
+def is_sparse_backup_group(grp: int) -> bool:
+    if grp <= 0:
+        return False
+    if grp == 1:
+        return True
+    for base in (3, 5, 7):
+        v = grp
+        while v % base == 0:
+            v //= base
+        if v == 1:
+            return True
+    return False
 
-    # 4. Inode Table (Blocks 5..20)
-    write_inode(
-        img,
-        INO_ROOT,
-        mode=0x41ED,
-        size=BLOCK_SIZE,
-        links_count=2,
-        blocks_512=2,
-        block0=BLK_ROOT_DIR,
-    )
-    write_inode(
-        img,
-        INO_HELLO,
-        mode=0x81A4,
-        size=len(HELLO_PAYLOAD),
-        links_count=1,
-        blocks_512=2,
-        block0=BLK_HELLO_DATA,
-    )
 
-    # 5. Root Directory (Block 21)
+def build_image(out_path: str, size_mib: int = 1) -> None:
+    """Construct a deterministic ext2 image (`1 MiB` single-BG default or `> 8 MiB` multi-BG)."""
+    total_blocks = size_mib * 1024
+    image_size = total_blocks * BLOCK_SIZE
+    img = bytearray(image_size)
+
+    if size_mib == 1:
+        # Preserve exact 1 MiB (2048 sectors, 1000 free blocks, 116 free inodes) layout for x86_64 ahcitest
+        pack_superblock(img, BLK_SUPERBLOCK, 128, 1024, 1000, 116, 0, 0)
+        struct.pack_into(
+            "<IIIHHH",
+            img,
+            BLK_GROUP_DESC * BLOCK_SIZE,
+            BLK_BLOCK_BITMAP,
+            BLK_INODE_BITMAP,
+            BLK_INODE_TABLE,
+            1000,
+            116,
+            1,
+        )
+        set_bitmap_range(img, BLK_BLOCK_BITMAP * BLOCK_SIZE, 23)
+        set_bitmap_range(img, BLK_INODE_BITMAP * BLOCK_SIZE, 12)
+        write_inode_at(img, BLK_INODE_TABLE, INO_ROOT - 1, 0x41ED, BLOCK_SIZE, 2, 2, BLK_ROOT_DIR)
+        write_inode_at(img, BLK_INODE_TABLE, INO_HELLO - 1, 0x81A4, len(HELLO_PAYLOAD), 1, 2, BLK_HELLO_DATA)
+    else:
+        tracked_blocks = total_blocks - 1
+        num_groups = (tracked_blocks + EXT2_BLOCKS_PER_GROUP - 1) // EXT2_BLOCKS_PER_GROUP
+        total_inodes = num_groups * EXT2_INODES_PER_GROUP
+        bgd_blocks = (num_groups * 32 + BLOCK_SIZE - 1) // BLOCK_SIZE
+        itable_blocks = (EXT2_INODES_PER_GROUP * EXT2_INODE_SIZE + BLOCK_SIZE - 1) // BLOCK_SIZE
+
+        bg_records: list[tuple[int, int, int, int, int, int]] = []
+        total_free_blocks = 0
+        total_free_inodes = 0
+
+        for grp in range(num_groups):
+            grp_start = 1 + grp * EXT2_BLOCKS_PER_GROUP
+            grp_blks = min(EXT2_BLOCKS_PER_GROUP, total_blocks - grp_start)
+            has_sb = (grp == 0) or is_sparse_backup_group(grp)
+            cur = grp_start
+            if has_sb:
+                cur += 1 + bgd_blocks
+            bbmp = cur
+            ibmp = cur + 1
+            itab = cur + 2
+            meta_end = itab + itable_blocks
+            if grp == 0:
+                root_dir_blk = meta_end
+                hello_blk = meta_end + 1
+                used_blks = (hello_blk + 1) - grp_start
+                used_inos = 12
+                used_dirs = 1
+            else:
+                used_blks = meta_end - grp_start
+                used_inos = 0
+                used_dirs = 0
+
+            free_blks_g = grp_blks - used_blks
+            free_inos_g = EXT2_INODES_PER_GROUP - used_inos
+            set_bitmap_range(img, bbmp * BLOCK_SIZE, used_blks)
+            if grp_blks < EXT2_BLOCKS_PER_GROUP:
+                for pad_bit in range(grp_blks, EXT2_BLOCKS_PER_GROUP):
+                    img[bbmp * BLOCK_SIZE + (pad_bit // 8)] |= 1 << (pad_bit % 8)
+            if used_inos > 0:
+                set_bitmap_range(img, ibmp * BLOCK_SIZE, used_inos)
+
+            if grp == 0:
+                write_inode_at(img, itab, INO_ROOT - 1, 0x41ED, BLOCK_SIZE, 2, 2, root_dir_blk)
+                write_inode_at(img, itab, INO_HELLO - 1, 0x81A4, len(HELLO_PAYLOAD), 1, 2, hello_blk)
+                dir_off = root_dir_blk * BLOCK_SIZE
+                write_dir_entry(img, dir_off + 0, INO_ROOT, 12, EXT2_FT_DIR, b".")
+                write_dir_entry(img, dir_off + 12, INO_ROOT, 12, EXT2_FT_DIR, b"..")
+                write_dir_entry(img, dir_off + 24, INO_HELLO, 1000, EXT2_FT_REG_FILE, HELLO_NAME)
+                img[hello_blk * BLOCK_SIZE : hello_blk * BLOCK_SIZE + len(HELLO_PAYLOAD)] = HELLO_PAYLOAD
+
+            bg_records.append((bbmp, ibmp, itab, free_blks_g, free_inos_g, used_dirs))
+            total_free_blocks += free_blks_g
+            total_free_inodes += free_inos_g
+
+        bgd_bytes = bytearray(bgd_blocks * BLOCK_SIZE)
+        for grp, rec in enumerate(bg_records):
+            struct.pack_into("<IIIHHH", bgd_bytes, grp * 32, *rec)
+
+        for grp in range(num_groups):
+            if grp == 0 or is_sparse_backup_group(grp):
+                sb_blk = 1 + grp * EXT2_BLOCKS_PER_GROUP
+                pack_superblock(
+                    img,
+                    sb_blk,
+                    total_inodes,
+                    total_blocks,
+                    total_free_blocks,
+                    total_free_inodes,
+                    grp,
+                    EXT2_FEATURE_RO_COMPAT_SPARSE_SUPER,
+                )
+                bgd_off = (sb_blk + 1) * BLOCK_SIZE
+                img[bgd_off : bgd_off + len(bgd_bytes)] = bgd_bytes
+
+        parent = os.path.dirname(os.path.abspath(out_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(img)
+        return
+
+    # 5. Root Directory (Block 21) & Data block for 1 MiB default
     dir_off = BLK_ROOT_DIR * BLOCK_SIZE
     write_dir_entry(img, dir_off + 0, INO_ROOT, 12, EXT2_FT_DIR, b".")
     write_dir_entry(img, dir_off + 12, INO_ROOT, 12, EXT2_FT_DIR, b"..")
     write_dir_entry(img, dir_off + 24, INO_HELLO, 1000, EXT2_FT_REG_FILE, HELLO_NAME)
 
-    # 6. Data block for hello.txt (Block 22)
     data_off = BLK_HELLO_DATA * BLOCK_SIZE
     img[data_off : data_off + len(HELLO_PAYLOAD)] = HELLO_PAYLOAD
 
@@ -185,10 +267,20 @@ def build_image(out_path: str) -> None:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(f"usage: {sys.argv[0]} <out_img>", file=sys.stderr)
+    args = sys.argv[1:]
+    size_mib = 1
+    if len(args) == 3 and args[0] == "--size-mib":
+        size_mib = int(args[1])
+        out_path = args[2]
+    elif len(args) == 1:
+        out_path = args[0]
+    else:
+        print(f"usage: {sys.argv[0]} [--size-mib <MiB>] <out_img>", file=sys.stderr)
         return 1
-    build_image(sys.argv[1])
+    if size_mib < 1:
+        print("size_mib must be >= 1", file=sys.stderr)
+        return 1
+    build_image(out_path, size_mib=size_mib)
     return 0
 
 
