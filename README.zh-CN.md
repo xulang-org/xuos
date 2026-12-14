@@ -108,6 +108,21 @@ make gui                     # 1280x800 120Hz Cocoa 图形桌面（Ring 3 XUOS S
 make qemu                    # 无头 UART 命令行 Shell
 ```
 
+### 预构建 QEMU 镜像
+
+每次标签发布均由 GitHub Actions CI 自动构建并全量验证多架构 QEMU 镜像包（`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` 与 `SHA256SUMS`），可直接在 [GitHub Releases](https://github.com/xulang-org/xuos/releases) 下载运行：
+
+```bash
+tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu
+./run-qemu.sh          # shell | release | gui
+
+tar -xzf xuos-v0.64.0-arm64-qemu.tar.gz && cd xuos-v0.64.0-arm64-qemu
+./run-qemu-arm64.sh    # shell | release | mobile | gui
+
+tar -xzf xuos-v0.64.0-embedded-qemu.tar.gz && cd xuos-v0.64.0-embedded-qemu
+./run-qemu-embedded.sh # rv32 | thumb
+```
+
 ## 嵌入式与 ESP-IDF 集成
 
 - `make verify-embedded` 在 `RV32` QEMU `virt` 与 `Cortex-M4` `mps2-an386` 上验证 `@xuos/xkernel`、协作式任务调度器（`arch/embedded/scheduler.xu`）与抢占式调度器（`arch/embedded/preempt_sched.xu`）。

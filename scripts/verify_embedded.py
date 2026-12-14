@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-from verify_helpers import parse_kv_tokens
+from verify_helpers import parse_kv_tokens, scaled_timeout
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,7 +48,7 @@ def verify(machine):
     elf = ROOT / "build" / "qemu32" / f"{target}.elf"
     args = [*command, "-display", "none", "-serial", "stdio", "-monitor", "none", "-kernel", str(elf)]
     try:
-        completed = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=12)
+        completed = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(12))
     except subprocess.TimeoutExpired as error:
         output = error.stdout or b""
         text = output.decode("utf-8", errors="replace")

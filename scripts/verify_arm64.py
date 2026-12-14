@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 
-from verify_helpers import must_match_regex, must_parse_int, must_parse_kv, parse_kv_tokens
+from verify_helpers import must_match_regex, must_parse_int, must_parse_kv, parse_kv_tokens, scaled_timeout
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -569,7 +569,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "virtio-net-device,netdev=n0",
         ]
         try:
-            completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+            completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(90))
         except subprocess.TimeoutExpired as exc:
             for w in workers:
                 w.stop()
@@ -1033,7 +1033,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             ),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=20,
+            timeout=scaled_timeout(20),
         )
         sh_out = shell_run.stdout.decode("utf-8", errors="replace")
         must_match_regex(sh_out, r"xuos-arm64>", "arm64_sh_prompt")

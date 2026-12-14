@@ -108,7 +108,20 @@ make gui                     # 1280x800 120Hz Cocoa GUI (Ring 3 XUOS Studio)
 make qemu                    # Headless UART shell
 ```
 
-> **Note**: When building with a compiler newer than `v0.18.3` whose UI widgets are staged separately, you can prebuild `#ui/` GUI `.xex` targets with `XU=/path/to/xu.xin` and build/verify all kernels, daemons, hosted `.xex`, and QEMU suites with default `../xu/bin/xu`.
+### Prebuilt QEMU Images
+
+CI builds and verifies QEMU image bundles for every tagged release (`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` + `SHA256SUMS`) on [GitHub Releases](https://github.com/xulang-org/xuos/releases):
+
+```bash
+tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu
+./run-qemu.sh          # shell | release | gui
+
+tar -xzf xuos-v0.64.0-arm64-qemu.tar.gz && cd xuos-v0.64.0-arm64-qemu
+./run-qemu-arm64.sh    # shell | release | mobile | gui
+
+tar -xzf xuos-v0.64.0-embedded-qemu.tar.gz && cd xuos-v0.64.0-embedded-qemu
+./run-qemu-embedded.sh # rv32 | thumb
+```
 
 ## Embedded & ESP-IDF Integration
 
