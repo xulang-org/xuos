@@ -10,6 +10,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -340,9 +341,347 @@ def build_x86_64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> i
     return 0
 
 
+def encode_sparse_xus(raw_bytes: bytes, block_size: int = 4096) -> bytes:
+    if len(raw_bytes) % block_size != 0:
+        pad = block_size - (len(raw_bytes) % block_size)
+        raw_bytes = raw_bytes + (b"\x00" * pad)
+    num_blocks = len(raw_bytes) // block_size
+    mv = memoryview(raw_bytes)
+    non_zero: list[tuple[int, bytes]] = []
+    for idx in range(num_blocks):
+        chunk = mv[idx * block_size : (idx + 1) * block_size]
+        if any(chunk):
+            non_zero.append((idx, bytes(chunk)))
+    out = bytearray()
+    out += struct.pack("<8sQII", b"XUSPARSE", len(raw_bytes), block_size, len(non_zero))
+    for idx, chunk in non_zero:
+        out += struct.pack("<I", idx)
+        out += chunk
+    return bytes(out)
+
+
+def _fat_entry_83(name83: bytes, attr: int, first_clus: int, size: int) -> bytes:
+    assert len(name83) == 11
+    return struct.pack(
+        "<11sBBBHHHHHHHI",
+        name83,
+        attr,
+        0,
+        0,
+        0,
+        0x598E,
+        0x598E,
+        (first_clus >> 16) & 0xFFFF,
+        0,
+        0x598E,
+        first_clus & 0xFFFF,
+        size,
+    )
+
+
+def _fat_name83(filename: str) -> bytes:
+    if "." in filename:
+        stem, ext = filename.split(".", 1)
+    else:
+        stem, ext = filename, ""
+    assert len(stem) <= 8 and len(ext) <= 3, f"expected 8.3 name, got {filename}"
+    return (stem.upper().ljust(8) + ext.upper().ljust(3)).encode("ascii")
+
+
+def build_fat32_esp(
+    efi_boot_bytes: bytes,
+    arm64_img: bytes,
+    release_img: bytes,
+    mobile_img: bytes,
+    disk_xus: bytes,
+) -> bytes:
+    payloads = [
+        ("BOOTAA64.EFI", efi_boot_bytes, "efiboot"),
+        ("ARM64.IMG", arm64_img, "boot"),
+        ("RELEASE.IMG", release_img, "boot"),
+        ("MOBILE.IMG", mobile_img, "boot"),
+        ("DISK.XUS", disk_xus, "boot"),
+    ]
+    data_file_clusters = sum((len(data) + 511) // 512 for _, data, _ in payloads if len(data) > 0)
+    min_clus = max(66560, 4 + data_file_clusters + 512)
+    rsvd_secs = 32
+    num_fats = 2
+    fat_secs = ((min_clus + 2) * 4 + 511) // 512
+    total_secs = rsvd_secs + num_fats * fat_secs + min_clus
+    # Align whole image to 2048-byte CD-ROM sector size
+    if total_secs % 4 != 0:
+        total_secs += 4 - (total_secs % 4)
+    data_clus = total_secs - rsvd_secs - num_fats * fat_secs
+    assert data_clus >= 65525, f"FAT32 requires >=65525 clusters, got {data_clus}"
+    assert fat_secs * 128 >= data_clus + 2
+
+    img = bytearray(total_secs * 512)
+    fat_offset = rsvd_secs * 512
+    data_offset = (rsvd_secs + num_fats * fat_secs) * 512
+
+    def clus_off(c: int) -> int:
+        return data_offset + (c - 2) * 512
+
+    # Boot Sector (sector 0) and Backup Boot Sector (sector 6)
+    bpb = bytearray(512)
+    bpb[0:3] = b"\xEB\x58\x90"
+    bpb[3:11] = b"MSDOS5.0"
+    struct.pack_into("<HBHBHHBHHHII", bpb, 11, 512, 1, rsvd_secs, num_fats, 0, 0, 0xF8, 0, 32, 64, 0, total_secs)
+    struct.pack_into("<IHHIHH", bpb, 36, fat_secs, 0, 0, 2, 1, 6)
+    bpb[64] = 0x80
+    bpb[66] = 0x29
+    struct.pack_into("<I11s8s", bpb, 67, 0x58554136, b"XUOS_EFI   ", b"FAT32   ")
+    bpb[510:512] = b"\x55\xAA"
+
+    fsi = bytearray(512)
+    struct.pack_into("<I", fsi, 0, 0x41615252)
+    struct.pack_into("<I", fsi, 484, 0x61417272)
+    struct.pack_into("<II", fsi, 488, data_clus - (4 + data_file_clusters), 6 + data_file_clusters)
+    struct.pack_into("<I", fsi, 508, 0xAA550000)
+
+    img[0:512] = bpb
+    img[512:1024] = fsi
+    img[6 * 512 : 7 * 512] = bpb
+    img[7 * 512 : 8 * 512] = fsi
+
+    def fat_set(clus: int, val: int) -> None:
+        val32 = val & 0xFFFFFFFF
+        struct.pack_into("<I", img, fat_offset + clus * 4, val32)
+        struct.pack_into("<I", img, fat_offset + fat_secs * 512 + clus * 4, val32)
+
+    fat_set(0, 0x0FFFFFF8)
+    fat_set(1, 0x0FFFFFFF)
+    for dclus in (2, 3, 4, 5):
+        fat_set(dclus, 0x0FFFFFFF)
+
+    # Cluster 2: / -> EFI (3), BOOT (5)
+    root_dir = bytearray(512)
+    root_dir[0:32] = _fat_entry_83(b"XUOS_EFI   ", 0x08, 0, 0)
+    root_dir[32:64] = _fat_entry_83(_fat_name83("EFI"), 0x10, 3, 0)
+    root_dir[64:96] = _fat_entry_83(_fat_name83("BOOT"), 0x10, 5, 0)
+    img[clus_off(2) : clus_off(2) + 512] = root_dir
+
+    # Cluster 3: /EFI -> ., .., BOOT (4)
+    efi_dir = bytearray(512)
+    efi_dir[0:32] = _fat_entry_83(b".          ", 0x10, 3, 0)
+    efi_dir[32:64] = _fat_entry_83(b"..         ", 0x10, 0, 0)
+    efi_dir[64:96] = _fat_entry_83(_fat_name83("BOOT"), 0x10, 4, 0)
+    img[clus_off(3) : clus_off(3) + 512] = efi_dir
+
+    efiboot_entries: list[bytes] = [
+        _fat_entry_83(b".          ", 0x10, 4, 0),
+        _fat_entry_83(b"..         ", 0x10, 3, 0),
+    ]
+    boot_entries: list[bytes] = [
+        _fat_entry_83(b".          ", 0x10, 5, 0),
+        _fat_entry_83(b"..         ", 0x10, 0, 0),
+    ]
+
+    next_clus = 6
+    for fname, data, target_dir in payloads:
+        cnt = max(1, (len(data) + 511) // 512)
+        first_c = next_clus
+        for i in range(cnt):
+            c = first_c + i
+            fat_set(c, (c + 1) if (i + 1 < cnt) else 0x0FFFFFFF)
+            chunk = data[i * 512 : (i + 1) * 512]
+            if chunk:
+                off = clus_off(c)
+                img[off : off + len(chunk)] = chunk
+        next_clus += cnt
+        ent = _fat_entry_83(_fat_name83(fname), 0x20, first_c, len(data))
+        if target_dir == "efiboot":
+            efiboot_entries.append(ent)
+        else:
+            boot_entries.append(ent)
+
+    for idx, ent in enumerate(efiboot_entries):
+        img[clus_off(4) + idx * 32 : clus_off(4) + (idx + 1) * 32] = ent
+    for idx, ent in enumerate(boot_entries):
+        img[clus_off(5) + idx * 32 : clus_off(5) + (idx + 1) * 32] = ent
+
+    return bytes(img)
+
+
+def _both32(v: int) -> bytes:
+    return struct.pack("<II", v, v)
+
+
+def _both16(v: int) -> bytes:
+    return struct.pack("<HH", v, v)
+
+
+def _iso_dir_rec(lba: int, size: int, flags: int, ident: bytes) -> bytes:
+    rec_len = 33 + len(ident)
+    if rec_len % 2 != 0:
+        rec_len += 1
+    out = bytearray(rec_len)
+    out[0] = rec_len
+    out[1] = 0
+    out[2:10] = _both32(lba)
+    out[10:18] = _both32(size)
+    out[18:25] = bytes([126, 12, 14, 12, 0, 0, 0])
+    out[25] = flags
+    out[28:32] = _both16(1)
+    out[32] = len(ident)
+    out[33 : 33 + len(ident)] = ident
+    return bytes(out)
+
+
+def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path) -> None:
+    if len(esp_bytes) % 2048 != 0:
+        esp_bytes = esp_bytes + (b"\x00" * (2048 - (len(esp_bytes) % 2048)))
+    esp_secs = len(esp_bytes) // 2048
+    load_rba = 22
+    total_secs = load_rba + esp_secs
+
+    hdr = bytearray(load_rba * 2048)
+
+    # Sector 16: Primary Volume Descriptor
+    pvd = hdr[16 * 2048 : 17 * 2048]
+    pvd[0] = 1
+    pvd[1:6] = b"CD001"
+    pvd[6] = 1
+    pvd[8:40] = b"XUOS ARM64".ljust(32)
+    pvd[40:72] = b"XUOS_ARM64".ljust(32)
+    pvd[80:88] = _both32(total_secs)
+    pvd[120:124] = _both16(1)
+    pvd[124:128] = _both16(1)
+    pvd[128:132] = _both16(2048)
+    pvd[132:140] = _both32(10)
+    struct.pack_into("<I", pvd, 140, 21)
+    struct.pack_into(">I", pvd, 148, 21)
+    root_rec = _iso_dir_rec(20, 2048, 0x02, b"\x00")
+    pvd[156 : 156 + len(root_rec)] = root_rec
+    pvd[881] = 1
+    hdr[16 * 2048 : 17 * 2048] = pvd
+
+    # Sector 17: El Torito Boot Record Volume Descriptor
+    br = bytearray(2048)
+    br[0] = 0
+    br[1:6] = b"CD001"
+    br[6] = 1
+    br[7:39] = b"EL TORITO SPECIFICATION".ljust(32, b"\x00")
+    struct.pack_into("<I", br, 0x47, 19)
+    hdr[17 * 2048 : 18 * 2048] = br
+
+    # Sector 18: Volume Descriptor Set Terminator
+    term = bytearray(2048)
+    term[0] = 255
+    term[1:6] = b"CD001"
+    term[6] = 1
+    hdr[18 * 2048 : 19 * 2048] = term
+
+    # Sector 19: El Torito Boot Catalog (Platform ID 0xEF = EFI, Boot Media 0 = No Emul)
+    cat = bytearray(2048)
+    val = bytearray(32)
+    struct.pack_into("<BBH24sHBB", val, 0, 0x01, 0xEF, 0, b"XUOS_ARM64".ljust(24, b"\x00"), 0, 0x55, 0xAA)
+    words = struct.unpack_from("<16H", val, 0)
+    chk = (-sum(words)) & 0xFFFF
+    struct.pack_into("<H", val, 28, chk)
+    cat[0:32] = val
+    ent = bytearray(32)
+    struct.pack_into("<BBHBBHI", ent, 0, 0x88, 0x00, 0x0000, 0x00, 0, 0, load_rba)
+    cat[32:64] = ent
+    hdr[19 * 2048 : 20 * 2048] = cat
+
+    # Sector 20: Root Directory
+    rdir = bytearray(2048)
+    pos = 0
+    for rec in (
+        _iso_dir_rec(20, 2048, 0x02, b"\x00"),
+        _iso_dir_rec(20, 2048, 0x02, b"\x01"),
+        _iso_dir_rec(load_rba, len(esp_bytes), 0x00, b"EFIBOOT.IMG;1"),
+    ):
+        rdir[pos : pos + len(rec)] = rec
+        pos += len(rec)
+    hdr[20 * 2048 : 21 * 2048] = rdir
+
+    # Sector 21: Minimal Path Table
+    hdr[21 * 2048 : 21 * 2048 + 10] = struct.pack("<BBHIH", 1, 0, 20, 1, 0)
+
+    with iso_path.open("wb") as fh:
+        fh.write(hdr)
+        fh.write(esp_bytes)
+
+
+def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> int:
+    _ = commit
+    a64 = build_dir / "arm64"
+    efi_bin = a64 / "BOOTAA64.EFI"
+    arm64_img = a64 / "arm64.img"
+    rel_img = a64 / "arm64_release.img"
+    mob_img = a64 / "arm64_mobile_release.img"
+    disk_img = a64 / "disk.img"
+    for req in (efi_bin, arm64_img, rel_img, mob_img, disk_img):
+        if not req.is_file() or req.stat().st_size <= 0:
+            raise FileNotFoundError(f"missing or empty required build artifact: {req}")
+
+    disk_xus = encode_sparse_xus(disk_img.read_bytes())
+    esp_bytes = build_fat32_esp(
+        efi_bin.read_bytes(),
+        arm64_img.read_bytes(),
+        rel_img.read_bytes(),
+        mob_img.read_bytes(),
+        disk_xus,
+    )
+
+    iso_path = out_dir / f"xuos-{ver}-arm64.iso"
+    xorriso = shutil.which("xorriso")
+    if xorriso:
+        with tempfile.TemporaryDirectory(prefix="xuos-arm64-iso-") as tmp:
+            stage = Path(tmp) / "iso_root"
+            (stage / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
+            (stage / "boot").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(efi_bin, stage / "EFI" / "BOOT" / "BOOTAA64.EFI")
+            shutil.copy2(arm64_img, stage / "boot" / "ARM64.IMG")
+            shutil.copy2(rel_img, stage / "boot" / "RELEASE.IMG")
+            shutil.copy2(mob_img, stage / "boot" / "MOBILE.IMG")
+            (stage / "boot" / "DISK.XUS").write_bytes(disk_xus)
+            (stage / "efiboot.img").write_bytes(esp_bytes)
+            subprocess.run(
+                [
+                    xorriso,
+                    "-as",
+                    "mkisofs",
+                    "-R",
+                    "-J",
+                    "-V",
+                    "XUOS_ARM64",
+                    "-e",
+                    "efiboot.img",
+                    "-no-emul-boot",
+                    "-isohybrid-gpt-basdat",
+                    "-o",
+                    str(iso_path),
+                    str(stage),
+                ],
+                check=True,
+            )
+    else:
+        write_pure_uefi_iso(esp_bytes, iso_path)
+
+    size = iso_path.stat().st_size
+    if size <= 1024 * 1024:
+        raise ValueError(f"generated ARM64 ISO looks unexpectedly small ({size} bytes): {iso_path}")
+    with iso_path.open("rb") as fh:
+        fh.seek(0x8001)
+        pvd_sig = fh.read(5)
+        fh.seek(0x8807)
+        eltorito_sig = fh.read(23)
+    if pvd_sig != b"CD001":
+        raise ValueError(f"invalid ISO9660 primary volume descriptor signature: {pvd_sig!r}")
+    if eltorito_sig != b"EL TORITO SPECIFICATION":
+        raise ValueError(f"invalid El Torito signature: {eltorito_sig!r}")
+
+    digest = hashlib.sha256(iso_path.read_bytes()).hexdigest()
+    print(f"PACKAGED {iso_path} ({size} bytes) sha256={digest}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Package XuOS QEMU image release bundles and ISO.")
-    ap.add_argument("--arch", required=True, choices=("x86_64", "x86_64-iso", "arm64", "embedded"))
+    ap.add_argument("--arch", required=True, choices=("x86_64", "x86_64-iso", "arm64", "arm64-iso", "embedded"))
     ap.add_argument("--version", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--build-dir", default="build")
@@ -356,6 +695,8 @@ def main() -> int:
 
     if args.arch == "x86_64-iso":
         return build_x86_64_iso(ver, args.commit, build_dir, out_dir)
+    if args.arch == "arm64-iso":
+        return build_arm64_iso(ver, args.commit, build_dir, out_dir)
 
     bundle_name = f"xuos-{ver}-{args.arch}-qemu"
     archive_path = out_dir / f"{bundle_name}.tar.gz"

@@ -349,9 +349,170 @@ def run_iso_checks(iso_path: Path, require_uefi: bool) -> None:
         print("[VERIFY-ISO] UEFI OVMF CD-ROM Serial Shell + Multiboot RAM-disk: OK")
 
 
+def find_aavmf_firmware() -> tuple[str, list[str]] | None:
+    split_pairs = [
+        ("/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/AAVMF/AAVMF_VARS.fd"),
+    ]
+    for code, vars_tmpl in split_pairs:
+        if os.path.isfile(code) and os.path.isfile(vars_tmpl):
+            return ("split", [code, vars_tmpl])
+    unified = [
+        "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
+        "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+        "/usr/share/AAVMF/AAVMF_CODE.fd",
+    ]
+    for path in unified:
+        if os.path.isfile(path):
+            return ("bios", [path])
+    return None
+
+
+def verify_arm64_shell_session(sess: QemuIsoSession, ctx: str) -> None:
+    boot_log, _ = sess.read_until_regex(r"xuos-arm64>\s*$", timeout=35.0)
+    must_match_regex(boot_log, r"XUOS-ARM64 BOOT: EL1", f"{ctx}:boot")
+    must_match_regex(
+        boot_log,
+        r"XuFS mounted on UEFI RAM-disk \(\d+ files, \d+ sectors\)",
+        ctx,
+    )
+    must_parse_int(
+        boot_log,
+        r"XuFS mounted on UEFI RAM-disk \((\d+) files, \d+ sectors\)",
+        f"{ctx}:files",
+        min_val=40,
+    )
+    must_parse_int(
+        boot_log,
+        r"XuFS mounted on UEFI RAM-disk \(\d+ files, (\d+) sectors\)",
+        f"{ctx}:sectors",
+        eq_val=131072,
+    )
+
+    sess.send_cmd("ls")
+    ls_out, _ = sess.read_until_regex(r"xuos-arm64>\s*$", timeout=10.0)
+    must_match_regex(ls_out, r"XuDesktop\.xapp", f"{ctx}:ls")
+
+    sess.send_cmd("uname")
+    uname_out, _ = sess.read_until_regex(r"xuos-arm64>\s*$", timeout=10.0)
+    must_match_regex(uname_out, r"XUOS v\d+\.\d+\.\d+ aarch64", f"{ctx}:uname")
+
+    sess.send_cmd("free")
+    free_out, _ = sess.read_until_regex(r"xuos-arm64>\s*$", timeout=10.0)
+    must_match_regex(free_out, r"PMM free frames", f"{ctx}:free")
+
+    sess.send_cmd("poweroff")
+    rc = sess.drain_until_exit(timeout=10.0)
+    if rc != 0:
+        raise AssertionError(f"[{ctx}] Expected QEMU exit 0 on poweroff, got {rc}")
+
+
+def run_arm64_iso_checks(iso_path: Path, require_uefi: bool) -> None:
+    if not iso_path.is_file() or iso_path.stat().st_size <= 1024 * 1024:
+        raise FileNotFoundError(f"missing or invalid ARM64 ISO image: {iso_path}")
+
+    aavmf = find_aavmf_firmware()
+    if aavmf is None:
+        if require_uefi:
+            raise FileNotFoundError("AAVMF/EDK2 AArch64 UEFI firmware not found for --require-uefi check")
+        print("[VERIFY-ARM64-ISO] AArch64 UEFI firmware not present; skipping.")
+        return
+
+    kind, paths = aavmf
+    with tempfile.TemporaryDirectory(prefix="xuos-aavmf-") as tmpdir:
+        fw_args: list[str]
+        if kind == "split":
+            vars_copy = Path(tmpdir) / "AAVMF_VARS.fd"
+            shutil.copy2(paths[1], vars_copy)
+            fw_args = [
+                "-drive",
+                f"if=pflash,format=raw,readonly=on,file={paths[0]}",
+                "-drive",
+                f"if=pflash,format=raw,file={vars_copy}",
+            ]
+        else:
+            fw_args = ["-bios", paths[0]]
+
+        def make_cmd(smp: str, extra: list[str]) -> list[str]:
+            return [
+                "qemu-system-aarch64",
+                "-M",
+                "virt",
+                "-cpu",
+                "max",
+                "-m",
+                "512M",
+                "-smp",
+                smp,
+                *fw_args,
+                *extra,
+                "-device",
+                "virtio-scsi-pci",
+                "-device",
+                "scsi-cd,drive=cd0",
+                "-drive",
+                f"if=none,id=cd0,media=cdrom,readonly=on,file={iso_path}",
+                "-serial",
+                "stdio",
+                "-display",
+                "none",
+                "-no-reboot",
+            ]
+
+        # 1. ARM64 UEFI CD-ROM Serial Shell + RAM-disk (SMP=2)
+        sess_sh = QemuIsoSession(make_cmd("2", []), timeout=40.0)
+        try:
+            sess_sh.read_until_regex(r"XUOS AArch64 UEFI Bootloader", timeout=35.0)
+            time.sleep(0.2)
+            sess_sh.send_raw(b"2")
+            verify_arm64_shell_session(sess_sh, "arm64-iso-shell")
+        finally:
+            sess_sh.terminate_cleanly()
+        print("[VERIFY-ARM64-ISO] UEFI CD-ROM Serial Shell + RAM-disk (SMP=2): OK")
+
+        # 2. ARM64 UEFI CD-ROM Desktop GUI + ramfb UEFI GOP LFB
+        sess_gui = QemuIsoSession(make_cmd("2", ["-device", "ramfb"]), timeout=40.0)
+        try:
+            sess_gui.read_until_regex(r"XUOS AArch64 UEFI Bootloader", timeout=35.0)
+            time.sleep(0.2)
+            sess_gui.send_raw(b"1")
+            gui_log, _ = sess_gui.read_until_regex(r"\[UI\] Launching EL0 Desktop", timeout=35.0)
+            must_parse_int(
+                gui_log,
+                r"Framebuffer (\d+)x\d+x32 \(UEFI GOP LFB\) ready",
+                "arm64-iso-gui:fb_w",
+                min_val=640,
+            )
+            must_parse_int(
+                gui_log,
+                r"Framebuffer \d+x(\d+)x32 \(UEFI GOP LFB\) ready",
+                "arm64-iso-gui:fb_h",
+                min_val=480,
+            )
+            must_parse_int(
+                gui_log,
+                r"XuFS mounted on UEFI RAM-disk \((\d+) files, \d+ sectors\)",
+                "arm64-iso-gui:files",
+                min_val=40,
+            )
+        finally:
+            sess_gui.terminate_cleanly()
+        print("[VERIFY-ARM64-ISO] UEFI CD-ROM Default Desktop (ramfb GOP LFB + RAM-disk): OK")
+
+        # 3. ARM64 UEFI CD-ROM Release Console (SMP=1)
+        sess_rel = QemuIsoSession(make_cmd("1", []), timeout=40.0)
+        try:
+            sess_rel.read_until_regex(r"XUOS AArch64 UEFI Bootloader", timeout=35.0)
+            time.sleep(0.2)
+            sess_rel.send_raw(b"3")
+            verify_arm64_shell_session(sess_rel, "arm64-iso-release-smp1")
+        finally:
+            sess_rel.terminate_cleanly()
+        print("[VERIFY-ARM64-ISO] UEFI CD-ROM Release Console (SMP=1 + RAM-disk): OK")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify Multiboot RAM-disk and ISO booting.")
-    ap.add_argument("--mode", required=True, choices=("initrd", "iso"))
+    ap.add_argument("--mode", required=True, choices=("initrd", "iso", "arm64-iso"))
     ap.add_argument("--build-dir", default="build")
     ap.add_argument("--iso", default="")
     ap.add_argument("--require-uefi", action="store_true")
@@ -359,10 +520,14 @@ def main() -> int:
 
     if args.mode == "initrd":
         run_initrd_checks(Path(args.build_dir).resolve())
-    else:
+    elif args.mode == "iso":
         if not args.iso:
             raise ValueError("--iso is required when --mode iso")
         run_iso_checks(Path(args.iso).resolve(), args.require_uefi)
+    else:
+        if not args.iso:
+            raise ValueError("--iso is required when --mode arm64-iso")
+        run_arm64_iso_checks(Path(args.iso).resolve(), args.require_uefi)
     return 0
 
 

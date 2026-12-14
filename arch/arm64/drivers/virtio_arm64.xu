@@ -96,6 +96,12 @@ struct Arm64GpuDev {
     cur_x int
     cur_y int
     cur_shape int
+    is_gop int
+    hw_fb_pa u64
+    hw_w int
+    hw_h int
+    hw_pitch int
+    hw_fmt int
     lock sync.IrqSpinlock
 }
 
@@ -130,6 +136,8 @@ struct Arm64RngDev {
 static $g_a64_blks [MAX_A64_BLK_DEVS]Arm64BlkSlot
 static $g_a64_blk_count int = 0
 static $g_a64_primary_blk int = -1
+static $g_a64_ramdisk_base u64 = u64(0)
+static $g_a64_ramdisk_sectors u64 = u64(0)
 static $g_a64_blk_lock sync.IrqSpinlock
 static $g_a64_gpu Arm64GpuDev
 static $g_a64_rng Arm64RngDev
@@ -534,8 +542,21 @@ fn blk_select_primary_root_disk() {
 
 pub fn blk_is_ready() bool {
     unsafe {
-        << g_a64_primary_blk >= 0 && g_a64_primary_blk < g_a64_blk_count && g_a64_blks[g_a64_primary_blk].ready != 0
+        if g_a64_primary_blk >= 0 && g_a64_primary_blk < g_a64_blk_count && g_a64_blks[g_a64_primary_blk].ready != 0 {
+            << true
+        }
+        << g_a64_ramdisk_base != u64(0) && g_a64_ramdisk_sectors > u64(0)
     }
+}
+
+pub fn blk_is_ramdisk() bool {
+    unsafe {
+        << (g_a64_primary_blk < 0 || g_a64_primary_blk >= g_a64_blk_count) && g_a64_ramdisk_base != u64(0) && g_a64_ramdisk_sectors > u64(0)
+    }
+}
+
+pub fn blk_ramdisk_sectors() u64 {
+    unsafe { << g_a64_ramdisk_sectors }
 }
 
 pub fn blk_capacity_sectors() u64 {
@@ -580,6 +601,28 @@ pub fn arm64_ext_blk_count() int {
         if g_a64_blk_count <= 1 { << 0 }
         << g_a64_blk_count - 1
     }
+}
+
+fn a64_ramdisk_read_cb(dev_id u32, lba u64, count int, dst *raw u8) int {
+    _ := dev_id
+    unsafe {
+        if count <= 0 || (dst as usize) == usize(0) || g_a64_ramdisk_base == u64(0) { << 0 }
+        if lba >= g_a64_ramdisk_sectors || u64(count) > g_a64_ramdisk_sectors - lba { << 0 }
+        src := usize(g_a64_ramdisk_base + lba * u64(512)) as *raw u8
+        mem.memcpy(dst, src, count * 512)
+    }
+    << 1
+}
+
+fn a64_ramdisk_write_cb(dev_id u32, lba u64, count int, src *raw u8) int {
+    _ := dev_id
+    unsafe {
+        if count <= 0 || (src as usize) == usize(0) || g_a64_ramdisk_base == u64(0) { << 0 }
+        if lba >= g_a64_ramdisk_sectors || u64(count) > g_a64_ramdisk_sectors - lba { << 0 }
+        dst := usize(g_a64_ramdisk_base + lba * u64(512)) as *raw u8
+        mem.memcpy(dst, src, count * 512)
+    }
+    << 1
 }
 
 fn a64_ext_blk_read_cb(dev_id u32, lba u64, count int, dst *raw u8) int {
@@ -780,6 +823,12 @@ fn gpu_init_one(mmio_base u64) bool {
             cur_x: 640,
             cur_y: 400,
             cur_shape: 0,
+            is_gop: 0,
+            hw_fb_pa: u64(0),
+            hw_w: hal.FB_WIDTH,
+            hw_h: hal.FB_HEIGHT,
+            hw_pitch: hal.FB_PITCH,
+            hw_fmt: 0,
             lock: sync.irq_spinlock_new()
         }
 
@@ -904,6 +953,122 @@ pub fn fb_is_ready() bool {
     unsafe { << g_a64_gpu.ready != 0 }
 }
 
+pub fn fb_is_gop() bool {
+    unsafe { << g_a64_gpu.ready != 0 && g_a64_gpu.is_gop != 0 }
+}
+
+pub fn fb_hw_width() int {
+    unsafe { << g_a64_gpu.hw_w }
+}
+
+pub fn fb_hw_height() int {
+    unsafe { << g_a64_gpu.hw_h }
+}
+
+pub fn a64_fb_init_gop() bool {
+    if fb_is_ready() {
+        << true
+    }
+    fb_pa := a64hal.efi_fb_addr()
+    hw_w := a64hal.efi_fb_width()
+    hw_h := a64hal.efi_fb_height()
+    hw_pitch := a64hal.efi_fb_pitch()
+    bpp := a64hal.efi_fb_bpp()
+    hw_fmt := a64hal.efi_fb_pixel_fmt()
+    if fb_pa == u64(0) || bpp != 32 || hw_w < 320 || hw_w > 4096 || hw_h < 200 || hw_h > 4096 {
+        << false
+    }
+    if hw_pitch < hw_w * 4 || hw_pitch > 32768 {
+        << false
+    }
+    back_pa := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    if back_pa == u64(0) {
+        << false
+    }
+    scanout_pa := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    if scanout_pa == u64(0) {
+        pmm.pmm_free_contiguous(back_pa, hal.FB_PAGES)
+        << false
+    }
+    unsafe {
+        mem.memset(usize(back_pa) as *raw u8, u8(0), hal.FB_BYTES)
+        mem.memset(usize(scanout_pa) as *raw u8, u8(0), hal.FB_BYTES)
+        $py := 0
+        while py < hw_h {
+            row_pa := fb_pa + u64(py) * u64(hw_pitch)
+            $px := 0
+            while px < hw_w {
+                *(usize(row_pa + u64(px * 4)) as *raw u32) = u32(0)
+                px += 1
+            }
+            py += 1
+        }
+        arch.arm64_dsb_sy()
+        g_a64_gpu = Arm64GpuDev{
+            ready: 1,
+            ver: 0,
+            mmio_base: u64(0),
+            q_size: u32(0),
+            avail_idx: u16(0),
+            last_used: u16(0),
+            desc_pa: u64(0),
+            avail_pa: u64(0),
+            used_pa: u64(0),
+            cmd_pa: u64(0),
+            resp_pa: u64(0),
+            back_pa: back_pa,
+            scanout_pa: scanout_pa,
+            cur_x: 640,
+            cur_y: 400,
+            cur_shape: 0,
+            is_gop: 1,
+            hw_fb_pa: fb_pa,
+            hw_w: hw_w,
+            hw_h: hw_h,
+            hw_pitch: hw_pitch,
+            hw_fmt: hw_fmt,
+            lock: sync.irq_spinlock_new()
+        }
+    }
+    << true
+}
+
+fn gop_blit_rows_locked(y0 int, y1 int) {
+    unsafe {
+        $ry0 := y0
+        $ry1 := y1
+        if ry0 < 0 { ry0 = 0 }
+        if ry1 > hal.FB_HEIGHT { ry1 = hal.FB_HEIGHT }
+        if ry1 > g_a64_gpu.hw_h { ry1 = g_a64_gpu.hw_h }
+        if ry0 >= ry1 { << }
+        $vis_w := hal.FB_WIDTH
+        if g_a64_gpu.hw_w < vis_w { vis_w = g_a64_gpu.hw_w }
+        if vis_w <= 0 { << }
+        hw_pitch := g_a64_gpu.hw_pitch
+        fb_base := g_a64_gpu.hw_fb_pa
+        sc_base := g_a64_gpu.scanout_pa
+        swap_rb := g_a64_gpu.hw_fmt == 1
+        $py := ry0
+        while py < ry1 {
+            src_row := sc_base + u64(py * hal.FB_PITCH)
+            dst_row := fb_base + u64(py * hw_pitch)
+            if !swap_rb {
+                mem.memcpy(usize(dst_row) as *raw u8, usize(src_row) as *raw u8, vis_w * 4)
+            } else {
+                $px := 0
+                while px < vis_w {
+                    v := *(usize(src_row + u64(px * 4)) as *raw u32)
+                    rgbx := (v & u32(0xFF00FF00)) | ((v & u32(0x000000FF)) << u32(16)) | ((v >> u32(16)) & u32(0x000000FF))
+                    *(usize(dst_row + u64(px * 4)) as *raw u32) = rgbx
+                    px += 1
+                }
+            }
+            py += 1
+        }
+        arch.arm64_dsb_sy()
+    }
+}
+
 pub fn fb_back_addr() u64 {
     unsafe { << g_a64_gpu.back_pa }
 }
@@ -927,6 +1092,10 @@ pub fn fb_present_back_rows(y0 int, y1 int) bool {
         nbytes := (ry1 - ry0) * hal.FB_PITCH
         mem.memcpy(usize(g_a64_gpu.scanout_pa + off) as *raw u8, usize(g_a64_gpu.back_pa + off) as *raw u8, nbytes)
         gpu_overlay_cursor_rows(ry0, ry1, g_a64_gpu.cur_x, g_a64_gpu.cur_y)
+        if g_a64_gpu.is_gop != 0 {
+            gop_blit_rows_locked(ry0, ry1)
+            << true
+        }
         << gpu_transfer_and_flush_locked(ry0, ry1)
     }
 }
@@ -955,7 +1124,11 @@ pub fn fb_sync_hw_cursor(mx int, my int) {
             nbytes := (max_y - min_y) * hal.FB_PITCH
             mem.memcpy(usize(g_a64_gpu.scanout_pa + off) as *raw u8, usize(g_a64_gpu.back_pa + off) as *raw u8, nbytes)
             gpu_overlay_cursor_rows(min_y, max_y, mx, my)
-            _ := gpu_transfer_and_flush_locked(min_y, max_y)
+            if g_a64_gpu.is_gop != 0 {
+                gop_blit_rows_locked(min_y, max_y)
+            } else {
+                _ := gpu_transfer_and_flush_locked(min_y, max_y)
+            }
         }
     }
 }
@@ -2019,11 +2192,29 @@ pub fn arm64_init_hardware_drivers() {
 
     _ := drivers.global_devmgr_probe_all()
     blk_select_primary_root_disk()
+    unsafe {
+        if g_a64_primary_blk < 0 && a64hal.efi_ramdisk_pa() != u64(0) && a64hal.efi_ramdisk_size() >= u64(512) {
+            g_a64_ramdisk_base = a64hal.efi_ramdisk_pa()
+            g_a64_ramdisk_sectors = a64hal.efi_ramdisk_size() / u64(512)
+        }
+    }
+    if !fb_is_ready() && a64hal.efi_fb_addr() != u64(0) {
+        _ := a64_fb_init_gop()
+    }
 }
 
 pub fn arm64_root_blk_dev_ops_value() xkernel.BlkDevOps {
     unsafe {
         pidx := g_a64_primary_blk
+        if pidx < 0 && g_a64_ramdisk_base != u64(0) && g_a64_ramdisk_sectors > u64(0) {
+            << xkernel.BlkDevOps{
+                dev_id: u32(0),
+                sector_bytes: u32(512),
+                total_sectors: g_a64_ramdisk_sectors,
+                read_sectors: a64_ramdisk_read_cb,
+                write_sectors: a64_ramdisk_write_cb
+            }
+        }
         $secs := u64(131072)
         if pidx >= 0 && pidx < g_a64_blk_count {
             secs = g_a64_blks[pidx].capacity_sectors

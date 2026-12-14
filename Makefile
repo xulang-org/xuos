@@ -19,6 +19,7 @@ CROSS_OBJCOPY ?= x86_64-elf-objcopy
 AARCH64_CC ?= aarch64-linux-gnu-gcc
 AARCH64_AR ?= aarch64-linux-gnu-ar
 AARCH64_LD ?= aarch64-linux-gnu-ld
+AARCH64_OBJCOPY ?= aarch64-linux-gnu-objcopy
 LIBXUDF_CFLAGS := -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -mno-red-zone -mno-sse -mno-mmx -fPIE -fvisibility=hidden -fno-tree-loop-distribute-patterns -O2 -Wall -Wextra -Werror -Ilibxudf/include
 LIBXUDF_ARM64_CFLAGS := -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fPIE -fvisibility=hidden -fno-tree-loop-distribute-patterns -mgeneral-regs-only -O2 -Wall -Wextra -Werror -Ilibxudf/include
 QEMU ?= qemu-system-x86_64
@@ -109,7 +110,7 @@ ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(
 HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS)
 CPU_FLAGS := max
 
-.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf iso verify-initrd
+.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf iso iso-arm64 verify-initrd
 
 all: build/os.elf build/disk.img build/nvme.img build/sata.img build/libxudf.a
 
@@ -811,6 +812,23 @@ build/arm64/arm64_mobile_release.elf: $(ARM64_RELEASE_XU_SRCS) $(ARM64_PKG_MOBIL
 build/arm64/arm64_mobile_release.img: build/arm64/arm64_mobile_release.elf scripts/mkarm64img.py | build/arm64
 	$(PYTHON) scripts/mkarm64img.py build/arm64/arm64_mobile_release.elf $@
 
+EFI_A64_CFLAGS := -ffreestanding -fno-stack-protector -fPIE -mno-outline-atomics -mgeneral-regs-only -O2 -Wall -Wextra -Werror
+
+build/arm64/crt0_efi.o: arch/arm64/efi/crt0_efi.S | build/arm64
+	$(AARCH64_CC) $(EFI_A64_CFLAGS) -c $< -o $@
+
+build/arm64/bootaa64.o: arch/arm64/efi/bootaa64.c | build/arm64
+	$(AARCH64_CC) $(EFI_A64_CFLAGS) -c $< -o $@
+
+build/arm64/bootaa64.so: arch/arm64/efi/efi.lds build/arm64/crt0_efi.o build/arm64/bootaa64.o | build/arm64
+	$(AARCH64_LD) -T arch/arm64/efi/efi.lds -shared -Bsymbolic --no-undefined -nostdlib -znocombreloc build/arm64/crt0_efi.o build/arm64/bootaa64.o -o $@
+
+build/arm64/BOOTAA64.EFI: build/arm64/bootaa64.so | build/arm64
+	$(AARCH64_OBJCOPY) -O binary $< $@
+
+iso-arm64: build/arm64/BOOTAA64.EFI build/arm64/arm64.img build/arm64/arm64_release.img build/arm64/arm64_mobile_release.img build/arm64/disk.img
+	$(PYTHON) scripts/package_images.py --arch arm64-iso --version "v$$(python3 -c 'import re; print(re.search(r"^version:\s*!ver\s+(\S+)", open("xu.xun", encoding="utf-8").read(), re.M).group(1))')" --out-dir dist
+
 check-arm64: build/arm64/gen_xex_arm64.xu
 	$(XU) check --target=arm64-none $(ARM64_XU_SRCS)
 	$(XU) check --target=arm64-none --cfg=release $(ARM64_RELEASE_XU_SRCS)
@@ -862,3 +880,8 @@ verify-arm64-release: arm64-release build/arm64/disk.img build/nvme.img build/sa
 verify-arm64-mobile: arm64-mobile-release build/arm64/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_arm64_mobile.py
 
+.PHONY: site site-serve
+site:
+	python3 ../xulang-org/site-kit/build.py --repo . --output site/dist
+site-serve: site
+	python3 -m http.server 8090 --bind 127.0.0.1 --directory site/dist

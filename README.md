@@ -108,14 +108,20 @@ make gui                     # 1280x800 120Hz Cocoa GUI (Ring 3 XUOS Studio)
 make qemu                    # Headless UART shell
 ```
 
-### Prebuilt Bootable ISO & QEMU Images
+### Prebuilt Bootable ISOs & QEMU Images
 
-Every tagged release publishes a verified hybrid BIOS + UEFI bootable live ISO (`xuos-<tag>-x86_64.iso` for VMware, VirtualBox, UTM, Proxmox, and QEMU `-cdrom`) along with QEMU image bundles (`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` + `SHA256SUMS`) on [GitHub Releases](https://github.com/xulang-org/xuos/releases):
+Every tagged release publishes verified bootable live ISOs (`xuos-<tag>-x86_64.iso` for BIOS + UEFI x86_64 VMs, and `xuos-<tag>-arm64.iso` for UEFI AArch64 VMs — UTM on Apple Silicon, VMware Fusion ARM, Parallels, Proxmox ARM64, and QEMU) along with QEMU image bundles (`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` + `SHA256SUMS`) on [GitHub Releases](https://github.com/xulang-org/xuos/releases):
 
 ```bash
-# Universal x86_64 Bootable Live ISO (BIOS + UEFI, Desktop GUI & Serial Console GRUB menu)
+# x86_64 Bootable Live ISO (BIOS + UEFI, Desktop GUI & Serial Console GRUB menu)
 qemu-system-x86_64 -cdrom xuos-v0.64.0-x86_64.iso -m 512M -smp 2 -vga std
-# Or attach xuos-v0.64.0-x86_64.iso directly as the CD/DVD optical drive in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
+# Or attach xuos-v0.64.0-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
+
+# AArch64 UEFI Bootable Live ISO (BOOTAA64.EFI + sparse XuFS RAM-disk + UEFI GOP / ramfb)
+qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
+  -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.64.0-arm64.iso
+# Or attach xuos-v0.64.0-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
 
 # Direct QEMU multi-arch bundles (kernel + XuFS/NVMe/AHCI/9P images)
 tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu

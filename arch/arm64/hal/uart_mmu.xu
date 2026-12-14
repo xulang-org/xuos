@@ -39,6 +39,9 @@ pub const L2_KERN_ONLY_PA    = 0x42003000u64
 pub const L3_BASE_PA         = 0x42010000u64
 pub const L3_TABLE_COUNT     = 16
 
+pub const A64_EFI_BOOTINFO_PA    = 0x4007F000u64
+pub const A64_EFI_BOOTINFO_MAGIC = 0x5855413634454649u64
+
 pub const HAL_FRAME_POOL_PA  = 0x42100000u64
 pub const XEX_STAGE_PA       = 0x43000000u64
 pub const XEX_STAGE_MAX      = 0x00200000u64
@@ -106,6 +109,25 @@ const L2_KERN_RAM_FLAGS      = 0x0040000000000701u64
 const KERN_RAM_BASE          = 0x40000000u64
 const L2_RAM_BLOCKS_MAX      = 256 // 512 MiB (0x4000_0000..0x5FFF_FFFF)
 
+@repr("C")
+pub struct Arm64EfiBootInfo {
+    pub magic u64
+    pub ram_end_pa u64
+    pub ramdisk_pa u64
+    pub ramdisk_size u64
+    pub fb_pa u64
+    pub fb_width u32
+    pub fb_height u32
+    pub fb_pitch u32
+    pub fb_bpp u32
+    pub fb_pixel_fmt u32
+    pub flags u32
+    pub dtb_pa u64
+    pub bootargs [128]u8
+}
+
+static_assert(sizeof(Arm64EfiBootInfo) == 200 && offsetof(Arm64EfiBootInfo, bootargs) == 72, "Arm64EfiBootInfo ABI mismatch")
+
 static $g_boot_cntpct u64 = u64(0)
 static $g_cntfrq_hz u64 = u64(62500000)
 static $g_ticks_per_ms u64 = u64(62500)
@@ -113,6 +135,15 @@ static $g_boot_rtc_sec u64 = u64(1765411200)
 static $g_ram_end_pa u64 = 0x50000000u64
 static $g_bootargs [128]u8
 static $g_bootargs_len int = 0
+static $g_efi_boot_active bool = false
+static $g_efi_ramdisk_pa u64 = u64(0)
+static $g_efi_ramdisk_size u64 = u64(0)
+static $g_efi_fb_pa u64 = u64(0)
+static $g_efi_fb_width int = 0
+static $g_efi_fb_height int = 0
+static $g_efi_fb_pitch int = 0
+static $g_efi_fb_bpp int = 0
+static $g_efi_fb_fmt int = 0
 
 static $g_serial_lock sync.IrqSpinlock
 static $g_vmm_lock sync.IrqSpinlock
@@ -592,7 +623,69 @@ pub fn arm64_discover_fdt(dtb_pa u64) {
                 <-
             }
         }
+        efi := usize(A64_EFI_BOOTINFO_PA) as *raw Arm64EfiBootInfo
+        if (*efi).magic == A64_EFI_BOOTINFO_MAGIC {
+            g_efi_boot_active = true
+            g_efi_ramdisk_pa = (*efi).ramdisk_pa
+            g_efi_ramdisk_size = (*efi).ramdisk_size
+            g_efi_fb_pa = (*efi).fb_pa
+            g_efi_fb_width = int((*efi).fb_width)
+            g_efi_fb_height = int((*efi).fb_height)
+            g_efi_fb_pitch = int((*efi).fb_pitch)
+            g_efi_fb_bpp = int((*efi).fb_bpp)
+            g_efi_fb_fmt = int((*efi).fb_pixel_fmt)
+            if (*efi).ram_end_pa >= 0x50000000u64 {
+                $re := (*efi).ram_end_pa
+                if re > 0x60000000u64 { re = 0x60000000u64 }
+                g_ram_end_pa = re
+            }
+            $ei := 0
+            while ei < 127 {
+                ch := (*efi).bootargs[ei]
+                if ch == u8(0) { <- }
+                g_bootargs[ei] = ch
+                ei += 1
+            }
+            g_bootargs[ei] = u8(0)
+            g_bootargs_len = ei
+        }
     }
+}
+
+pub fn efi_boot_active() bool {
+    unsafe { << g_efi_boot_active }
+}
+
+pub fn efi_ramdisk_pa() u64 {
+    unsafe { << g_efi_ramdisk_pa }
+}
+
+pub fn efi_ramdisk_size() u64 {
+    unsafe { << g_efi_ramdisk_size }
+}
+
+pub fn efi_fb_addr() u64 {
+    unsafe { << g_efi_fb_pa }
+}
+
+pub fn efi_fb_width() int {
+    unsafe { << g_efi_fb_width }
+}
+
+pub fn efi_fb_height() int {
+    unsafe { << g_efi_fb_height }
+}
+
+pub fn efi_fb_pitch() int {
+    unsafe { << g_efi_fb_pitch }
+}
+
+pub fn efi_fb_bpp() int {
+    unsafe { << g_efi_fb_bpp }
+}
+
+pub fn efi_fb_pixel_fmt() int {
+    unsafe { << g_efi_fb_fmt }
 }
 
 pub fn arm64_ram_end_pa() u64 {
@@ -660,6 +753,12 @@ pub fn pmm_init() {
             pad0: u32(0)
         }
         pmm.pmm_init_region(($&cfg) as *raw pmm.PmmRegionConfig)
+        if g_efi_ramdisk_pa != u64(0) && g_efi_ramdisk_size > u64(0) {
+            pmm.pmm_reserve_range(g_efi_ramdisk_pa, g_efi_ramdisk_size)
+        }
+        if g_efi_fb_pa >= PMM_POOL_BASE && g_efi_fb_pa < end_pa && g_efi_fb_pitch > 0 && g_efi_fb_height > 0 {
+            pmm.pmm_reserve_range(g_efi_fb_pa, u64(g_efi_fb_pitch) * u64(g_efi_fb_height))
+        }
     }
 }
 
@@ -1248,6 +1347,10 @@ pub fn mmu_init_and_enable() bool {
         *(usize(L0_PA) as *raw u64) = L1_PA | PTE_TABLE
         *(usize(L1_PA) as *raw u64) = L1_DEV_BLOCK
         *(usize(L1_PA + u64(8)) as *raw u64) = L2_PA | PTE_TABLE
+        if g_efi_fb_pa >= 0x80000000u64 && g_efi_fb_pa < 0x100000000u64 {
+            fb_l1_idx := int(g_efi_fb_pa >> u64(30))
+            *(usize(L1_PA + u64(fb_l1_idx * 8)) as *raw u64) = (u64(fb_l1_idx) * 0x40000000u64) | L1_DEV_BLOCK
+        }
 
         $blocks := int((g_ram_end_pa - KERN_RAM_BASE) / u64(0x200000))
         if blocks < 128 { blocks = 128 }
