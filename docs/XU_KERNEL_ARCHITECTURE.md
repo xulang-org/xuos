@@ -405,3 +405,17 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
 4. **端到端多 PID 实时验证（`pkgtest`）**：
    - `XuHerald.xapp` `"PKG"` 模式调度 `XuPkgD.xapp` 完成：篡改签名包拒收、真实签名包 `/apps/XuPkgDemo.xapp` 安装与重读校验、跨 PID `/data/apps/org.xulang.pkgdemo` 持久化读写与跨应用越权拦截、故意触发真实 `#PF` (`0xDEAD`) 异常后由 `XuPkgD` 采集写入 `/var/crash/pkgd-last.crash`（验证无 `xuos.sys.crash` 权限的 `XuHerald` 读取被拒 `-4`）、干净卸载与零文件/帧泄漏回收。
 
+
+## 26. P11.4 真实用户态网络栈（`XuNetD`）与跨端 XUNP 硬件传输闭环
+
+1. **独占 Net Master 与受控 VirtIO-Net L2 硬件收发面（`xkernel/net_master.xu`, `XU_SYS_NET_CTL 0x030000C9`）**：
+   - 引入细粒度权限 `XAPP_CAP_NET_ADMIN`（`8192` / `"xuos.net.admin"`）与 48 B `XuNetInfo` C-ABI 结构体；仅同时拥有 `xuos.net.admin` 与 `xuos.sys.service` 的守护进程可抢占硬件 NIC 主控权（`NET_CTL_ACQUIRE / RELEASE / QUERY / TX_FRAME / RX_FRAME`），直通底层 VirtIO-Net PCI（x86_64）与 VirtIO-Net MMIO（ARM64）L2 帧收发。
+   - **旁路封锁与崩溃自动释放**：当 Net Master 被认领后，来自非主控句柄表的内核直连网络调用（`XU_SYS_NET_TCP_*` / `UDP_*` / `DNS_RESOLVE`、`XURING_OP_NET_TCP` 与 POSIX/VFD 25）一律返回 `KERR_ACCESS_DENIED (-4)`；`HandleTable.drop()` 与 `proc_exit_internal()` 在进程终止时自动销毁主控占领并解除注册。
+2. **纯 Xu Ring-3 协议栈 `#xuos/netstack` 与守护进程 `services/netd/`（`/apps/XuNetD.xapp`）**：
+   - 新增平台无关用户态网络栈 `#xuos/netstack`（`netstack/{protocol,wire,runtime_xuos,runtime_host}.xu`），完整实现以太网帧、ARP 请求/应答、ICMP Echo/Reply、RFC 768 UDPv4 校验和及 RFC 793 TCPv4 三次握手（SYN/SYN-ACK/ACK）、分片收发、ACK 推进与 FIN 挥手状态机，并引入 128 B Castagnoli CRC-32C 校准的控制协议 `NetdMsg`。
+   - `/apps/XuNetD.xapp` 支持独立烟雾自检（`[NETD]`）与 `"SERVE"` 守护模式（注册 `org.xulang.netd`，要求客户端持有 `xuos.net.tcp` 权限），并在三端内核自检与 `check_layering.py` DAG 门禁下维持内核零引用用户包（`shell_leaks=0, cycles=0`）。
+3. **真实跨 PID XUNP 网络协同闭环（`XuHerald -> XuXunpD -> XuNetD -> VirtIO-Net SLIRP`, `netdtest`）**：
+   - `xunp/protocol.xu` 新增 `XUNP_OP_NET_RELAY (0x66)`；`XuXunpD` 在持 `xuos.net.tcp`（无 `xuos.net.admin`）时验证直调内核 `XU_SYS_NET_TCP_HANDLE` 被 Net Master 拒收、直调 `XU_SYS_NET_CTL` 被内核能力拒收，随后通过服务总线将真实 `XUNP_OP_CONTINUITY` 与 `XUNP_OP_DISP_STRIP` 帧委托 `XuNetD` 经 VirtIO-Net L2（ARP `10.0.2.2`、ICMP、SLIRP `10.0.2.100:8082` TCP 回环与 RFC 768 UDP + 1-bit 篡改拒收）往返传回并解包确认。
+   - `XuHerald.xapp` `"NET"` 集群模式实测 `distinct_pids=3`、无 `xuos.net.tcp` 越权连接被拒、强杀 `XuNetD` #1 触发内核 Net Master + Service Bus 即时自动回收、拉起新 PID `XuNetD` #2 恢复中继及 `"STOP"` 优雅停机零泄漏回收（x86_64 `netdtest` 与 ARM64 `SYSD (6/6)` 全通）。
+
+

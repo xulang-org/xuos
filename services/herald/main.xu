@@ -5,6 +5,7 @@
 #xuos/compositor
 #xuos/xunp
 #xuos/pkg
+#xuos/netstack
 
 static $g_pkg_stage_buf [65536]u8
 
@@ -722,6 +723,182 @@ fn herald_run_live_pkg() int {
     << rc
 }
 
+fn herald_xunp_net_relay(svc_name &string, seq u16, mode u8, task_id u32, out_resp $&xunp.XunpNetRelayResp) bool {
+    out_resp.checks_mask = u32(0)
+    out_resp.netd_pid = u32(0)
+    out_resp.tx_frames = u32(0)
+    out_resp.rx_frames = u32(0)
+    xch := sysd.rt_svc_connect(svc_name, u32(seq))
+    if xch <= 0 { << false }
+    req := xunp.xunp_pack_net_relay_req(seq, &xunp.XunpNetRelayReq{
+        mode: mode,
+        dst_port: netstack.NET_SLIRP_ECHO_PORT,
+        dst_ip: netstack.NET_SLIRP_ECHO_IP,
+        task_id: task_id
+    })
+    $ok := false
+    if xunp.xunp_chan_send_frame(xch, &req) {
+        $xrep := xunp.empty_wire_frame()
+        if xunp.xunp_chan_recv_frame_wait(xch, $&xrep, 1500) {
+            xdec := xunp.xunp_unpack_frame(&xrep)
+            if xdec.valid && xdec.seq == seq && xunp.xunp_decode_net_relay_resp(&xdec, out_resp) {
+                ok = true
+            }
+        }
+    }
+    _ := sysd.rt_handle_close(xch)
+    << ok
+}
+
+fn herald_run_live_net() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    netd_bundle := "/apps/XuNetD.xapp"
+    xunpd_bundle := "/apps/XuXunpD.xapp"
+    netd_svc := netstack.NETD_SVC_NAME
+    xunpd_svc := "org.xulang.xunpd"
+
+    $netd_ph := 0
+    $netd_bh := 0
+    $netd_pid1 := u32(0)
+    if !herald_spawn_daemon(&netd_bundle, $&netd_ph, $&netd_bh, $&netd_pid1) {
+        << 41
+    }
+    $xunpd_ph := 0
+    $xunpd_bh := 0
+    $xunpd_pid := u32(0)
+    if !herald_spawn_daemon(&xunpd_bundle, $&xunpd_ph, $&xunpd_bh, $&xunpd_pid) {
+        _ := sysd.rt_proc_kill(netd_ph, i64(-9))
+        $ec_k := i64(0)
+        _ := sysd.rt_proc_wait(netd_ph, $&ec_k, u64(200))
+        _ := sysd.rt_handle_close(netd_ph)
+        _ := sysd.rt_handle_close(netd_bh)
+        << 42
+    }
+
+    netd_ready := herald_wait_service_pid(&netd_svc, netd_pid1, 600)
+    xunpd_ready := herald_wait_service_pid(&xunpd_svc, xunpd_pid, 600)
+
+    $ninfo1 := sys.XuNetInfo{
+        master_pid: u32(0), master_ht: u32(0), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    master_ok := netd_ready && netstack.rt_net_ctl_query($&ninfo1) == 0 &&
+                 ninfo1.master_pid == netd_pid1 && ninfo1.master_ht != u32(0) &&
+                 ninfo1.backend != sys.NET_BACKEND_NONE
+
+    // Verify unprivileged ACL denial (XuHerald lacks xuos.net.tcp & xuos.net.admin)
+    deny_conn := sysd.rt_svc_connect(&netd_svc, u32(1))
+    deny_acq := netstack.rt_net_ctl_acquire()
+    acl_deny_ok := deny_conn == sys.KERR_ACCESS_DENIED && deny_acq == sys.KERR_ACCESS_DENIED
+    if deny_conn > 0 { _ := sysd.rt_handle_close(deny_conn) }
+
+    // Execute full cross-PID XUNP relay: XuHerald -> XuXunpD -> XuNetD -> VirtIO-Net L2 -> SLIRP -> RX
+    $r1 := xunp.XunpNetRelayResp{checks_mask: u32(0), netd_pid: u32(0), tx_frames: u32(0), rx_frames: u32(0)}
+    relay1_ok := netd_ready && xunpd_ready && herald_xunp_net_relay(&xunpd_svc, u16(51), u8(0), u32(411), $&r1)
+
+    bypass_deny_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_BYPASS_DENY) != u32(0)
+    raw_deny_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_RAW_DENY) != u32(0)
+    arp_icmp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_ARP_ICMP) != u32(0)
+    tcp_xunp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_TCP_XUNP) != u32(0)
+    udp_xunp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_UDP_XUNP) != u32(0)
+    tamper_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_TAMPER) != u32(0)
+    pid_match1 := relay1_ok && r1.netd_pid == netd_pid1
+
+    // Force-kill XuNetD #1 -> verify Net Master & Service Bus auto-reclaim -> respawn #2 -> re-verify relay
+    _ := sysd.rt_proc_kill(netd_ph, i64(-9))
+    $ec_kill := i64(0)
+    _ := sysd.rt_proc_wait(netd_ph, $&ec_kill, u64(400))
+    _ := sysd.rt_handle_close(netd_ph)
+    _ := sysd.rt_handle_close(netd_bh)
+
+    $ninfo_dead := sys.XuNetInfo{
+        master_pid: u32(99), master_ht: u32(99), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    $q_dead := sys.XuSvcInfo{
+        owner_pid: u32(99), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    crash_reclaim_ok := netstack.rt_net_ctl_query($&ninfo_dead) == 0 &&
+                       ninfo_dead.master_pid == u32(0) && ninfo_dead.master_ht == u32(0) &&
+                       sysd.rt_svc_query(&netd_svc, $&q_dead) == sys.KERR_NOT_FOUND
+
+    $netd_ph2 := 0
+    $netd_bh2 := 0
+    $netd_pid2 := u32(0)
+    $restart_ok := false
+    if herald_spawn_daemon(&netd_bundle, $&netd_ph2, $&netd_bh2, $&netd_pid2) {
+        ready2 := herald_wait_service_pid(&netd_svc, netd_pid2, 600)
+        $r2 := xunp.XunpNetRelayResp{checks_mask: u32(0), netd_pid: u32(0), tx_frames: u32(0), rx_frames: u32(0)}
+        relay2_ok := ready2 && herald_xunp_net_relay(&xunpd_svc, u16(52), u8(1), u32(412), $&r2)
+        req_bits := xunp.XUNP_RELAY_BIT_BYPASS_DENY | xunp.XUNP_RELAY_BIT_RAW_DENY |
+                    xunp.XUNP_RELAY_BIT_ARP_ICMP | xunp.XUNP_RELAY_BIT_TCP_XUNP
+        restart_ok = netd_pid2 != u32(0) && netd_pid2 != netd_pid1 && relay2_ok &&
+                     r2.netd_pid == netd_pid2 && (r2.checks_mask & req_bits) == req_bits
+    }
+
+    stop_s := "STOP"
+    _ := sys.chan_send(xunpd_bh, 0x58535450, &stop_s, 0)
+    if netd_bh2 > 0 { _ := sys.chan_send(netd_bh2, 0x58535450, &stop_s, 0) }
+    $ec_xunpd := i64(-1)
+    if sysd.rt_proc_wait(xunpd_ph, $&ec_xunpd, u64(400)) != 0 {
+        _ := sysd.rt_proc_kill(xunpd_ph, i64(-9))
+        _ := sysd.rt_proc_wait(xunpd_ph, $&ec_xunpd, u64(200))
+    }
+    _ := sysd.rt_handle_close(xunpd_ph)
+    _ := sysd.rt_handle_close(xunpd_bh)
+
+    $ec_netd2 := i64(-1)
+    if netd_ph2 > 0 {
+        if sysd.rt_proc_wait(netd_ph2, $&ec_netd2, u64(400)) != 0 {
+            _ := sysd.rt_proc_kill(netd_ph2, i64(-9))
+            _ := sysd.rt_proc_wait(netd_ph2, $&ec_netd2, u64(200))
+        }
+        _ := sysd.rt_handle_close(netd_ph2)
+        _ := sysd.rt_handle_close(netd_bh2)
+    }
+
+    $ninfo_end := sys.XuNetInfo{
+        master_pid: u32(99), master_ht: u32(99), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    clean_end := netstack.rt_net_ctl_query($&ninfo_end) == 0 &&
+                 ninfo_end.master_pid == u32(0) && ninfo_end.master_ht == u32(0) &&
+                 ec_xunpd == i64(0) && ec_netd2 == i64(0)
+
+    $distinct_pids := 0
+    if netd_pid1 != u32(0) && xunpd_pid != u32(0) && netd_pid2 != u32(0) &&
+       netd_pid1 != xunpd_pid && netd_pid2 != netd_pid1 && netd_pid2 != xunpd_pid {
+        distinct_pids = 3
+    }
+
+    all_ok := master_ok && acl_deny_ok && pid_match1 && bypass_deny_ok && raw_deny_ok &&
+              arp_icmp_ok && tcp_xunp_ok && udp_xunp_ok && tamper_ok && crash_reclaim_ok &&
+              restart_ok && clean_end && distinct_pids == 3 &&
+              r1.tx_frames >= u32(4) && r1.rx_frames >= u32(4)
+    $rc := 43
+    if all_ok { rc = 0 }
+
+    println("[NET-LIVE] ABI=xuos profile=" + tel.profile +
+            " distinct_pids=" + str(distinct_pids) +
+            " master=" + sysd.flag_str(master_ok, "OK", "FAIL") +
+            " acl_deny=" + sysd.flag_str(acl_deny_ok, "OK", "FAIL") +
+            " bypass_deny=" + sysd.flag_str(bypass_deny_ok, "OK", "FAIL") +
+            " raw_deny=" + sysd.flag_str(raw_deny_ok, "OK", "FAIL") +
+            " arp_icmp=" + sysd.flag_str(arp_icmp_ok, "OK", "FAIL") +
+            " tcp_xunp=" + sysd.flag_str(tcp_xunp_ok, "OK", "FAIL") +
+            " udp_xunp=" + sysd.flag_str(udp_xunp_ok, "OK", "FAIL") +
+            " tamper_reject=" + sysd.flag_str(tamper_ok, "OK", "FAIL") +
+            " crash_reclaim=" + sysd.flag_str(crash_reclaim_ok, "OK", "FAIL") +
+            " restart=" + sysd.flag_str(restart_ok, "OK", "FAIL") +
+            " tx=" + str(int(r1.tx_frames)) +
+            " rx=" + str(int(r1.rx_frames)) +
+            " rc=" + str(rc))
+    << rc
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := sysd.rt_bootstrap_recv($&btag)
@@ -733,6 +910,9 @@ fn main() int {
     }
     if bmsg == "PKG" {
         << herald_run_live_pkg()
+    }
+    if bmsg == "NET" {
+        << herald_run_live_net()
     }
     raw := sysd.rt_profile_telemetry()
     tel := sysd.parse_sys_telemetry(&raw)

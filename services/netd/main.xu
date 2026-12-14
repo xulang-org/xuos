@@ -1,0 +1,328 @@
+@main
+
+#xuos/sys
+#xuos/sysd
+#xuos/xunp
+#xuos/netstack
+
+static $g_netd_tx [1600]u8
+static $g_netd_rx [1600]u8
+
+fn ok_str(v bool) string {
+    if v { << "OK" }
+    << "FAIL"
+}
+
+fn backend_name(b u32) string {
+    if b == sys.NET_BACKEND_VIRTIO_PCI { << "virtio-pci" }
+    if b == sys.NET_BACKEND_VIRTIO_MMIO { << "virtio-mmio" }
+    << "loopback"
+}
+
+fn copy_wire_from_msg(req &netstack.NetdMsg, dst $&xunp.WireFrame256) int {
+    n := int(req.pay_len)
+    if n <= 0 || n > netstack.NETD_MAX_PAYLOAD { << 0 }
+    $i := 0
+    while i < n {
+        dst.data[i] = req.payload[i]
+        i += 1
+    }
+    dst.len = n
+    << n
+}
+
+fn copy_wire_to_bytes(f &xunp.WireFrame256, dst_ptr u64) int {
+    if f.len <= 0 || f.len > netstack.NETD_MAX_PAYLOAD { << 0 }
+    $i := 0
+    while i < f.len {
+        netstack.wire_wr8(dst_ptr, i, f.data[i])
+        i += 1
+    }
+    << f.len
+}
+
+fn netd_serve_loop() int {
+    if netstack.rt_net_ctl_acquire() != 0 {
+        << 10
+    }
+    $ninfo := sys.XuNetInfo{
+        master_pid: u32(0), master_ht: u32(0), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    if netstack.rt_net_ctl_query($&ninfo) != 0 || ninfo.master_pid == u32(0) {
+        _ := netstack.rt_net_ctl_release()
+        << 11
+    }
+
+    $st := netstack.netstack_state_new(&ninfo)
+    unsafe {
+        tx_ptr := (($&g_netd_tx[0]) as *raw u8) as u64
+        rx_ptr := (($&g_netd_rx[0]) as *raw u8) as u64
+        _ := netstack.netstack_resolve_arp($&st, tx_ptr, rx_ptr)
+        _ := netstack.netstack_icmp_ping($&st, tx_ptr, rx_ptr)
+    }
+
+    svc_name := netstack.NETD_SVC_NAME
+    acc_h := netstack.rt_svc_register(&svc_name, sys.XAPP_SURF_ALL, sys.XAPP_CAP_NET)
+    if acc_h <= 0 {
+        _ := netstack.rt_net_ctl_release()
+        << 12
+    }
+    ws_h := sysd.rt_waitset_create()
+    if ws_h <= 0 {
+        _ := netstack.rt_svc_unregister(&svc_name)
+        _ := netstack.rt_handle_close(acc_h)
+        _ := netstack.rt_net_ctl_release()
+        << 13
+    }
+    _ := sysd.rt_waitset_bind(ws_h, acc_h, sys.SIG_READABLE, u64(1))
+
+    own_pid := ninfo.master_pid
+    $running := true
+    while running {
+        $bt := u64(0)
+        bcmd := sysd.rt_bootstrap_recv($&bt)
+        if bcmd == "STOP" { <- }
+
+        $ev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+        wrc := sysd.rt_waitset_wait(ws_h, $&ev, u64(5))
+        if wrc == sys.KERR_CANCELED { <- }
+        if wrc > 0 {
+            $ctag := 0
+            $cli_h := 0
+            $cid := ""
+            if sysd.rt_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
+                $rx_buf := [128]u8{}
+                $tx_buf := [128]u8{}
+                $pay_tx := [96]u8{}
+                $pay_rx := [96]u8{}
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                $got_msg := false
+                $t := 0
+                unsafe {
+                    rptr := (($&rx_buf[0]) as *raw u8) as u64
+                    tptr := (($&tx_buf[0]) as *raw u8) as u64
+                    ptx := (($&pay_tx[0]) as *raw u8) as u64
+                    prx := (($&pay_rx[0]) as *raw u8) as u64
+                    pkt_tx := (($&g_netd_tx[0]) as *raw u8) as u64
+                    pkt_rx := (($&g_netd_rx[0]) as *raw u8) as u64
+                    while t < 300 {
+                        crc := netstack.rt_chan_recv_bytes(cli_h, $&rtag, $&rcap, rptr, netstack.NETD_MSG_BYTES, $&rlen)
+                        if crc == 0 {
+                            if rcap > 0 { _ := netstack.rt_handle_close(rcap) }
+                            got_msg = true
+                            <-
+                        }
+                        if crc != sys.KERR_WOULD_BLOCK { <- }
+                        netstack.rt_sleep_tick()
+                        t += 1
+                    }
+                    if got_msg {
+                        $req := netstack.netd_msg_init(u8(0), u8(0), u32(0), u32(0), u16(0))
+                        if netstack.netd_msg_decode(rptr, rlen, $&req) {
+                            $rep := netstack.netd_msg_init(req.op, netstack.NETD_OK, req.seq, req.dst_ip, req.dst_port)
+                            if req.op == netstack.NETD_OP_PING {
+                                rep.arg0 = own_pid
+                                $fl_st := st.backend << u32(16)
+                                if st.arp_ok { fl_st = fl_st | u32(1) }
+                                if st.icmp_ok { fl_st = fl_st | u32(2) }
+                                rep.arg1 = fl_st
+                            } else if req.op == netstack.NETD_OP_TCP_XUNP_ECHO {
+                                plen := int(req.pay_len)
+                                if plen <= 0 || plen > netstack.NETD_MAX_PAYLOAD {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    for i in 0:plen { pay_tx[i] = req.payload[i] }
+                                    $got_n := 0
+                                    if netstack.netstack_tcp_echo($&st, req.dst_ip, req.dst_port, ptx, plen, prx, netstack.NETD_MAX_PAYLOAD, $&got_n, pkt_tx, pkt_rx) && got_n == plen {
+                                        _ := netstack.netd_msg_set_payload($&rep, prx, got_n)
+                                    } else {
+                                        rep.status = netstack.NETD_ERR_IO
+                                    }
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_UDP_XUNP_LOOP {
+                                plen := int(req.pay_len)
+                                if plen <= 0 || plen > netstack.NETD_MAX_PAYLOAD {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    for i in 0:plen { pay_tx[i] = req.payload[i] }
+                                    $got_u := 0
+                                    $udp_tamper := false
+                                    $xunp_tamper := false
+                                    if netstack.netstack_udp_xunp_verify($&st, req.dst_ip, req.dst_port, ptx, plen, prx, netstack.NETD_MAX_PAYLOAD, $&got_u, $&udp_tamper, pkt_tx, pkt_rx) && got_u == plen {
+                                        $wf_bad := xunp.empty_wire_frame()
+                                        for k in 0:got_u { wf_bad.data[k] = pay_rx[k] }
+                                        wf_bad.len = got_u
+                                        wf_bad.data[xunp.XUNP_HDR_BYTES] = wf_bad.data[xunp.XUNP_HDR_BYTES] ^ u8(0x20)
+                                        if !xunp.xunp_unpack_frame(&wf_bad).valid {
+                                            xunp_tamper = true
+                                        }
+                                        if udp_tamper && xunp_tamper {
+                                            rep.aux = u16(1)
+                                        }
+                                        _ := netstack.netd_msg_set_payload($&rep, prx, got_u)
+                                    } else {
+                                        rep.status = netstack.NETD_ERR_IO
+                                    }
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_STATS {
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_SHUTDOWN {
+                                running = false
+                            } else {
+                                rep.status = netstack.NETD_ERR
+                            }
+                            _ := netstack.netd_msg_encode(&rep, tptr)
+                            _ := netstack.rt_chan_send_bytes(cli_h, rtag, tptr, netstack.NETD_MSG_BYTES, 0)
+                        }
+                    }
+                }
+                _ := netstack.rt_handle_close(cli_h)
+            }
+        }
+    }
+
+    _ := netstack.rt_svc_unregister(&svc_name)
+    _ := netstack.rt_handle_close(acc_h)
+    _ := netstack.rt_handle_close(ws_h)
+    _ := netstack.rt_net_ctl_release()
+    << 0
+}
+
+fn netd_smoke_check() int {
+    prof_name := xunp.xunp_detect_profile()
+    local_prof := xunp.xunp_profile_from_str(&prof_name)
+
+    acq_ok := netstack.rt_net_ctl_acquire() == 0
+    $ninfo := sys.XuNetInfo{
+        master_pid: u32(0), master_ht: u32(0), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    query_ok := netstack.rt_net_ctl_query($&ninfo) == 0 && ninfo.master_ht != u32(0)
+    $mac_nz := u8(0)
+    for mi in 0:6 { mac_nz = mac_nz | ninfo.mac[mi] }
+    mac_ok := ninfo.backend == sys.NET_BACKEND_NONE || mac_nz != u8(0)
+
+    $st := netstack.netstack_state_new(&ninfo)
+    $arp_ok := false
+    $icmp_ok := false
+    $tcp_ok := false
+    $udp_ok := false
+    $tamper_ok := false
+
+    $cf_tx := [96]u8{}
+    $cf_rx := [96]u8{}
+    $uf_tx := [96]u8{}
+    $uf_rx := [96]u8{}
+
+    unsafe {
+        pkt_tx := (($&g_netd_tx[0]) as *raw u8) as u64
+        pkt_rx := (($&g_netd_rx[0]) as *raw u8) as u64
+        cf_tx_p := (($&cf_tx[0]) as *raw u8) as u64
+        cf_rx_p := (($&cf_rx[0]) as *raw u8) as u64
+        uf_tx_p := (($&uf_tx[0]) as *raw u8) as u64
+        uf_rx_p := (($&uf_rx[0]) as *raw u8) as u64
+
+        if acq_ok && query_ok {
+            arp_ok = netstack.netstack_resolve_arp($&st, pkt_tx, pkt_rx)
+            icmp_ok = netstack.netstack_icmp_ping($&st, pkt_tx, pkt_rx)
+
+            // Carry a real XUNP continuity frame over VirtIO-Net L2 TCPv4 echo (10.0.2.100:8082)
+            cf := xunp.xunp_pack_continuity(u16(21), &xunp.XunpContinuityState{
+                src_profile: local_prof,
+                dst_profile: xunp.XUNP_PROFILE_EMBEDDED,
+                task_id: u32(901),
+                cursor_off: u32(768),
+                flags: u16(1),
+                state_crc32c: u32(0)
+            })
+            clen := copy_wire_to_bytes(&cf, cf_tx_p)
+            $tcp_got := 0
+            if clen > 0 && netstack.netstack_tcp_echo($&st, netstack.NET_SLIRP_ECHO_IP, netstack.NET_SLIRP_ECHO_PORT, cf_tx_p, clen, cf_rx_p, 96, $&tcp_got, pkt_tx, pkt_rx) && tcp_got == clen {
+                $echo_wf := xunp.empty_wire_frame()
+                for i in 0:tcp_got { echo_wf.data[i] = cf_rx[i] }
+                echo_wf.len = tcp_got
+                dec := xunp.xunp_unpack_frame(&echo_wf)
+                $cst := xunp.XunpContinuityState{
+                    src_profile: u8(0), dst_profile: u8(0), task_id: u32(0), cursor_off: u32(0), flags: u16(0), state_crc32c: u32(0)
+                }
+                if dec.valid && xunp.xunp_decode_continuity(&dec, $&cst) && cst.task_id == u32(901) {
+                    tcp_ok = true
+                }
+            }
+
+            // Carry a real XUNP display strip frame over UDPv4 + verify 1-bit tamper rejection
+            sf := xunp.xunp_pack_disp_strip(u16(22), &xunp.XunpStripHdr{
+                y0: u16(0), rows: u16(32), width: u16(480), bpp: u8(16), fmt: u8(1), byte_len: u32(30720), crc32c: u32(0)
+            })
+            slen := copy_wire_to_bytes(&sf, uf_tx_p)
+            $udp_got := 0
+            $udp_tamper := false
+            if slen > 0 && netstack.netstack_udp_xunp_verify($&st, netstack.NET_SLIRP_ECHO_IP, netstack.NET_XUNP_UDP_PORT, uf_tx_p, slen, uf_rx_p, 96, $&udp_got, $&udp_tamper, pkt_tx, pkt_rx) && udp_got == slen {
+                $echo_u := xunp.empty_wire_frame()
+                for i in 0:udp_got { echo_u.data[i] = uf_rx[i] }
+                echo_u.len = udp_got
+                udec := xunp.xunp_unpack_frame(&echo_u)
+                $shdr := xunp.XunpStripHdr{
+                    y0: u16(0), rows: u16(0), width: u16(0), bpp: u8(0), fmt: u8(0), byte_len: u32(0), crc32c: u32(0)
+                }
+                if udec.valid && xunp.xunp_decode_disp_strip(&udec, $&shdr) && shdr.rows == u16(32) {
+                    udp_ok = true
+                }
+                echo_u.data[xunp.XUNP_HDR_BYTES] = echo_u.data[xunp.XUNP_HDR_BYTES] ^ u8(0x04)
+                if udp_tamper && !xunp.xunp_unpack_frame(&echo_u).valid {
+                    tamper_ok = true
+                }
+            }
+        }
+    }
+
+    $stats_info := sys.XuNetInfo{
+        master_pid: u32(0), master_ht: u32(0), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    _ := netstack.rt_net_ctl_query($&stats_info)
+    rel_ok := netstack.rt_net_ctl_release() == 0
+    $after_info := sys.XuNetInfo{
+        master_pid: u32(0), master_ht: u32(0), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    rel_clean := netstack.rt_net_ctl_query($&after_info) == 0 && after_info.master_ht == u32(0)
+
+    master_ok := acq_ok && query_ok && mac_ok && rel_ok && rel_clean
+    all_ok := master_ok && arp_ok && icmp_ok && tcp_ok && udp_ok && tamper_ok
+
+    line := "[NETD] ABI=xuos profile=" + prof_name +
+            " backend=" + backend_name(ninfo.backend) +
+            " arp=" + ok_str(arp_ok) +
+            " icmp=" + ok_str(icmp_ok) +
+            " tcp_xunp=" + ok_str(tcp_ok) +
+            " udp_xunp=" + ok_str(udp_ok) +
+            " tamper_reject=" + ok_str(tamper_ok) +
+            " master=" + ok_str(master_ok) +
+            " tx=" + str(int(stats_info.tx_frames)) +
+            " rx=" + str(int(stats_info.rx_frames))
+    println(line)
+    xunp.xunp_send_reply(&line)
+    if all_ok { << 0 }
+    << 1
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := xunp.xunp_bootstrap_recv($&btag)
+    if bmsg == "SERVE" {
+        << netd_serve_loop()
+    }
+    << netd_smoke_check()
+}

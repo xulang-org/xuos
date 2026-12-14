@@ -245,6 +245,7 @@ def main() -> int:
     xuportald_xex = os.path.join(build_dir, "xuportald.xex")
     xuxunpd_xex = os.path.join(build_dir, "xuxunpd.xex")
     xupkgd_xex = os.path.join(build_dir, "xupkgd.xex")
+    xunetd_xex = os.path.join(build_dir, "xunetd.xex")
     xumobile_xex = os.path.join(build_dir, "xumobile.xex")
     xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
@@ -265,6 +266,7 @@ def main() -> int:
     xuportald_manifest = os.path.join(root_dir, "services", "portald", "manifest.xun")
     xuxunpd_manifest = os.path.join(root_dir, "services", "xunpd", "manifest.xun")
     xupkgd_manifest = os.path.join(root_dir, "services", "pkgd", "manifest.xun")
+    xunetd_manifest = os.path.join(root_dir, "services", "netd", "manifest.xun")
     xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
     xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
@@ -306,6 +308,7 @@ def main() -> int:
         xuportald_xex,
         xuxunpd_xex,
         xupkgd_xex,
+        xunetd_xex,
         xumobile_xex,
         xuembedded_xex,
         xunative_manifest,
@@ -324,6 +327,7 @@ def main() -> int:
         xuportald_manifest,
         xuxunpd_manifest,
         xupkgd_manifest,
+        xunetd_manifest,
         xumobile_manifest,
         xuembedded_manifest,
         linux_app,
@@ -393,6 +397,8 @@ def main() -> int:
             f"/apps/XuXunpD.xapp/bin/main-x64.xex={xuxunpd_xex}",
             f"/apps/XuPkgD.xapp/manifest.xun={xupkgd_manifest}",
             f"/apps/XuPkgD.xapp/bin/main-x64.xex={xupkgd_xex}",
+            f"/apps/XuNetD.xapp/manifest.xun={xunetd_manifest}",
+            f"/apps/XuNetD.xapp/bin/main-x64.xex={xunetd_xex}",
             f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
             f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
             f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
@@ -1234,6 +1240,59 @@ def main() -> int:
                 min_ints={"syscalls": 20},
             )
             must_pass(out_pkg, "PKGTEST", "pkgtest")
+
+            out_netd = sess.send_cmd("netdtest")
+            must_parse_kv(
+                out_netd,
+                "NETD",
+                "netdtest:smoke",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "backend": "virtio-pci",
+                    "arp": "OK",
+                    "icmp": "OK",
+                    "tcp_xunp": "OK",
+                    "udp_xunp": "OK",
+                    "tamper_reject": "OK",
+                    "master": "OK",
+                },
+                min_ints={"tx": 4, "rx": 4},
+            )
+            must_parse_kv(
+                out_netd,
+                "NET-LIVE",
+                "netdtest:live",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "master": "OK",
+                    "acl_deny": "OK",
+                    "bypass_deny": "OK",
+                    "raw_deny": "OK",
+                    "arp_icmp": "OK",
+                    "tcp_xunp": "OK",
+                    "udp_xunp": "OK",
+                    "tamper_reject": "OK",
+                    "crash_reclaim": "OK",
+                    "restart": "OK",
+                },
+                eq_ints={"distinct_pids": 3, "rc": 0},
+                min_ints={"tx": 4, "rx": 4},
+            )
+            must_parse_kv(
+                out_netd,
+                "NETDTEST",
+                "netdtest",
+                eq={
+                    "ktest": "OK",
+                    "smoke": "OK",
+                    "live": "OK",
+                },
+                eq_ints={"leak": 0, "rc": 0},
+                min_ints={"syscalls": 20},
+            )
+            must_pass(out_netd, "NETDTEST", "netdtest")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})

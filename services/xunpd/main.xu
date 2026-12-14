@@ -2,10 +2,124 @@
 
 #xuos/sys
 #xuos/xunp
+#xuos/netstack
 
 fn ok_str(v bool) string {
     if v { << "OK" }
     << "FAIL"
+}
+
+fn xunpd_handle_net_relay(sess $&xunp.XunpFrontendSession, dec &xunp.XunpDecoded) xunp.WireFrame256 {
+    $req := xunp.XunpNetRelayReq{mode: u8(0), dst_port: u16(0), dst_ip: u32(0), task_id: u32(0)}
+    if !xunp.xunp_decode_net_relay_req(dec, $&req) {
+        << xunp.xunp_pack_resp(dec.op, dec.seq, xunp.XUNP_ERR_INVAL)
+    }
+
+    $checks := u32(0)
+    $netd_pid := u32(0)
+    $tx_frames := u32(0)
+    $rx_frames := u32(0)
+
+    // 1. Direct kernel TCP bypass must be denied while XuNetD holds exclusive Net Master
+    if netstack.rt_net_tcp_handle_direct() == sys.KERR_ACCESS_DENIED {
+        checks = checks | xunp.XUNP_RELAY_BIT_BYPASS_DENY
+    }
+
+    // 2. Direct raw NIC L2 plane must be denied (XuXunpD lacks xuos.net.admin)
+    $dummy_frame := [42]u8{}
+    $raw_tx_rc := 0
+    unsafe {
+        raw_tx_rc = netstack.rt_net_ctl_tx_frame((($&dummy_frame[0]) as *raw u8) as u64, 42)
+    }
+    if netstack.rt_net_ctl_acquire() == sys.KERR_ACCESS_DENIED && raw_tx_rc == sys.KERR_ACCESS_DENIED {
+        checks = checks | xunp.XUNP_RELAY_BIT_RAW_DENY
+    }
+
+    // 3. Query live XuNetD daemon status (ARP/ICMP + PID)
+    $ping_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_PING, u32(dec.seq), u32(0), u16(0), u64(0), 0, $&ping_rep) &&
+       ping_rep.status == netstack.NETD_OK && ping_rep.arg0 != u32(0) {
+        netd_pid = ping_rep.arg0
+        if (ping_rep.arg1 & u32(3)) == u32(3) {
+            checks = checks | xunp.XUNP_RELAY_BIT_ARP_ICMP
+        }
+    }
+
+    // 4. Carry real XUNP continuity frame through XuNetD -> VirtIO-Net L2 TCPv4 echo
+    cf := xunp.xunp_pack_continuity(dec.seq, &xunp.XunpContinuityState{
+        src_profile: sess.local_profile,
+        dst_profile: xunp.XUNP_PROFILE_EMBEDDED,
+        task_id: req.task_id,
+        cursor_off: u32(512),
+        flags: u16(1),
+        state_crc32c: u32(0)
+    })
+    $tcp_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $pay_cf := [96]u8{}
+    for i in 0:cf.len { pay_cf[i] = cf.data[i] }
+    $tcp_rpc_ok := false
+    unsafe {
+        p_cf := (($&pay_cf[0]) as *raw u8) as u64
+        tcp_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_TCP_XUNP_ECHO, u32(dec.seq) + u32(100), req.dst_ip, req.dst_port, p_cf, cf.len, $&tcp_rep)
+    }
+    if tcp_rpc_ok && tcp_rep.status == netstack.NETD_OK && int(tcp_rep.pay_len) == cf.len {
+        tx_frames = tcp_rep.arg0
+        rx_frames = tcp_rep.arg1
+        $echo_cf := xunp.empty_wire_frame()
+        $eq_cf := true
+        for i in 0:cf.len {
+            echo_cf.data[i] = tcp_rep.payload[i]
+            if echo_cf.data[i] != cf.data[i] { eq_cf = false }
+        }
+        echo_cf.len = cf.len
+        hrep := xunp.xunp_handle_frame(sess, &echo_cf)
+        hdec := xunp.xunp_unpack_frame(&hrep)
+        if eq_cf && hdec.valid && hdec.flags == u16(xunp.XUNP_OK) {
+            checks = checks | xunp.XUNP_RELAY_BIT_TCP_XUNP
+        }
+    }
+
+    // 5. Carry real XUNP strip frame over UDPv4 + verify RFC 768 & XUNP tamper rejection
+    if req.mode == u8(0) {
+        sf := xunp.xunp_pack_disp_strip(dec.seq + u16(1), &xunp.XunpStripHdr{
+            y0: u16(0), rows: u16(32), width: u16(480), bpp: u8(16), fmt: u8(1), byte_len: u32(30720), crc32c: u32(0)
+        })
+        $udp_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+        $pay_sf := [96]u8{}
+        for i in 0:sf.len { pay_sf[i] = sf.data[i] }
+        $udp_rpc_ok := false
+        unsafe {
+            p_sf := (($&pay_sf[0]) as *raw u8) as u64
+            udp_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_UDP_XUNP_LOOP, u32(dec.seq) + u32(200), req.dst_ip, netstack.NET_XUNP_UDP_PORT, p_sf, sf.len, $&udp_rep)
+        }
+        if udp_rpc_ok && udp_rep.status == netstack.NETD_OK && int(udp_rep.pay_len) == sf.len {
+            tx_frames = udp_rep.arg0
+            rx_frames = udp_rep.arg1
+            $echo_sf := xunp.empty_wire_frame()
+            $eq_sf := true
+            for i in 0:sf.len {
+                echo_sf.data[i] = udp_rep.payload[i]
+                if echo_sf.data[i] != sf.data[i] { eq_sf = false }
+            }
+            echo_sf.len = sf.len
+            urep := xunp.xunp_handle_frame(sess, &echo_sf)
+            udec := xunp.xunp_unpack_frame(&urep)
+            if eq_sf && udec.valid && udec.flags == u16(xunp.XUNP_OK) {
+                checks = checks | xunp.XUNP_RELAY_BIT_UDP_XUNP
+            }
+            if udp_rep.aux == u16(1) {
+                checks = checks | xunp.XUNP_RELAY_BIT_TAMPER
+            }
+        }
+    }
+
+    rresp := xunp.XunpNetRelayResp{
+        checks_mask: checks,
+        netd_pid: netd_pid,
+        tx_frames: tx_frames,
+        rx_frames: rx_frames
+    }
+    << xunp.xunp_pack_net_relay_resp(dec.seq, xunp.XUNP_OK, &rresp)
 }
 
 fn xunpd_serve_loop() int {
@@ -41,8 +155,14 @@ fn xunpd_serve_loop() int {
             if xunp.xunp_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
                 $rx_req := xunp.empty_wire_frame()
                 if xunp.xunp_chan_recv_frame_wait(cli_h, $&rx_req, 100) {
-                    resp := xunp.xunp_handle_frame($&sess, &rx_req)
-                    _ := xunp.xunp_chan_send_frame(cli_h, &resp)
+                    $pdec := xunp.xunp_unpack_frame(&rx_req)
+                    if pdec.valid && pdec.op == xunp.XUNP_OP_NET_RELAY {
+                        rresp := xunpd_handle_net_relay($&sess, &pdec)
+                        _ := xunp.xunp_chan_send_frame(cli_h, &rresp)
+                    } else {
+                        resp := xunp.xunp_handle_frame($&sess, &rx_req)
+                        _ := xunp.xunp_chan_send_frame(cli_h, &resp)
+                    }
                 }
                 xunp.xunp_chan_close(cli_h)
             }
