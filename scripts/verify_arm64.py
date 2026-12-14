@@ -907,6 +907,14 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         if (int(m_lc.group(1)), int(m_lc.group(2))) != (6, 6):
             raise AssertionError(f"[arm64_live_clusters] Expected 6/6 live clusters, got {m_lc.groups()}")
 
+        must_parse_kv(
+            out,
+            "A64-SECHARDEN",
+            "arm64_secharden",
+            eq={"konly_l2": "OK", "ro_lock": "OK", "dma_pin": "OK", "aspace_iso": "OK", "ubuf_pte": "OK"},
+            eq_ints={"leak": 0},
+        )
+
         must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 
         # Verify on-disk persistence written into VirtIO-Blk XuFS during run

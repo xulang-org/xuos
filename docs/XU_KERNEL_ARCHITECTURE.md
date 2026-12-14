@@ -477,5 +477,29 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
 4. **跨架构构建、静态门禁与 QEMU 闭环验证**：
    - 新增内核诊断命令 `audiotest`（`audio_daemon_self_test()`，`NUM_DIAG_SHELL_CMDS = 149`）、ARM64 `arm64_audio_daemon_live_test()`（`LIVE-CLUSTERS (6/6): PASS`）与三端 `audio_master_self_test()`（ARM64 `<< 35`、Embedded `<< 42`），x64 QEMU 自动挂载 `AC97` 声卡，全部静态门禁（`check_layering.py`、`check_versions.py`、`audit_verify_literals.py --max-literal-hits 0`、`module_versions.py`、`check_git_hygiene.py`）与 6 套 QEMU 端到端验证通过。
 
+## 31. 全栈内存安全与隔离加固（P0/P1/P2）
+
+1. **锁序 DAG 与并发无死锁不变量**：
+   - 建立全内核单调锁序有向无环图：`Driver/Object -> HandleTable -> VMM -> PMM`（严禁逆序获取，严禁持有自旋锁发起跨核 SMP TLB shootdown IPI 或阻塞等待），并在 ARM64（`g_vmm_lock`）与 x86_64（`VmmState.lock` / `g_pmm_lock`）统一采用先摘链/清 PTE、解锁后再执行核间 TLB 失效与延迟帧释放。
+   - `drivers/storage/blk.xu`、`drivers/storage/nvme.xu`、`drivers/entropy/rng.xu`、`drivers/net/virtio_net.xu`、`drivers/display/vgpu.xu`、`drivers/fs/v9p.xu` 与 `arch/arm64/drivers/virtio_arm64.xu` 对 MMIO 传输、描述符环与状态查询补齐锁保护、范围裁剪（`used.len <= chunk`）、BAR/MMIO 物理窗口边界校验以及销毁前 DMA 静默（quiesce）。
+2. **双架构页表硬约束与 PTE 软件保护位**：
+   - **x86_64（`hal/x64/vmm.xu`, `proc/core_user.xu`, `hal/x64/harden.xu`）**：
+     - 启用 `VMM_PAGE_RO_LOCKED (bit 11)`（禁止经 `vmm_protect_page` 提权为可写）、`VMM_PAGE_DMA_PINNED (bit 52)`（阻止普通 `vmm_unmap_and_free_range` 释放正在 DMA 的物理页，仅允许清理路径 `vmm_unmap_and_free_range_force` 回收）与 `VMM_PAGE_MMIO_BORROWED`；
+     - 低 2 MiB（含页 0）默认置 Supervisor + `VMM_PAGE_NX`，AP 启动完成后立即调用 `vmm_lock_ap_trampoline_nx()` 将 `0x8000` 锁为 `NX`；
+     - `#PF` CoW 分裂严格按 `(err & 0x3B) != 3` 拒绝 `PK`/`ID`/`RSVD` 违规并在页表项更新时保留 PKU 键位（`0x7800000000000000`）；`harden_rdpkru` / `harden_wrpkru` 先检查 `vmm_pku_enabled()`。
+   - **ARM64（`arch/arm64/hal/uart_mmu.xu`, `arch/arm64/shell/xex_arm64.xu`）**：
+     - 用户态进程页表切换使用不含遗留 L3 表的 `L2_KERN_ONLY_PA`，隔离引导期页表与 EL0 私有 `L0[1..511]`；
+     - 软件位 `PTE_SW_RO_LOCKED (bit 58)` 与 `PTE_SW_DMA_PINNED (bit 57)` 实施与 x64 对等的 `protect`/`unmap` 防护；
+     - `is_valid_user_buf_ex(addr, len, for_write)` 逐页校验 active TTBR0 PTE 存在位、EL0 权限与可写标志。
+3. **批处理 TLB Shootdown 与延迟 PMM 物理帧回收**：
+   - `vmm_unmap_take_batch` + `vmm_flush_tlb_and_free_batch` 严格执行“清空 PTE -> 本核 `invlpg`/ASID 刷新 + SMP 核间 TLB shootdown IPI -> 归还 `pmm_free_frame`”三段式协议，消除释放后仍被核内或他核 TLB 缓存的悬空物理帧风险。
+4. **SQPOLL 跨核上下文隔离与句柄生命周期加固**：
+   - `XuRingSlot` 快照记录绑定进程的 `owner_aspace` 与 `owner_session`（`syscall_session_snapshot`），`xuring_poll_sqpoll_once` 在 AP 轮询前校验并切换/恢复目标地址空间（`user_arch_enter_target_aspace` / `a64_enter_target_aspace` 对未知物理地址返回 `KERR_ACCESS_DENIED`）与 capability 会话，`xuring_drain_claimed` 先拷贝 SQE 至内核栈再校验操作码与保留字段以消除 TOCTOU；
+   - `xkernel/syscall.xu` 全路径采用 `HandleTable` 原子 `retain`/`release` 引用计数（防止并发关闭引起 UAF），`xucore_export_vmar_ctl_for` / `xuring` / `nt_env` / `block_fs` / `http_client` / `commpage` / `esp32p4`（`psram_p4`、`hw_sys_psram_p4`、`util_p4`）均补齐 `u64`/`i32` 算术溢出、截断与缓冲区边界检查。
+5. **回归测试与静态门禁闭环**：
+   - x86_64 `sechardentest` 扩展至 14 项（输出 `[SECHARDEN-MM] klow_nx=OK ro_lock=OK dma_pin=OK aspace_iso=OK leak=0` 与 `[SECHARDEN] checks=14/14`）；ARM64 新增 `arm64_sec_harden_test()`（输出 `[A64-SECHARDEN] konly_l2=OK ro_lock=OK dma_pin=OK aspace_iso=OK ubuf_pte=OK leak=0`）；
+   - `verify_qemu.py` 与 `verify_arm64.py` 使用纯结构化 `must_parse_kv` 校验，维持 `audit_verify_literals.py --max-literal-hits 0` 零字面量命中及 7 项全量门禁通过。
+
+
 
 
