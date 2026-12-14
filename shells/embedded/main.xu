@@ -4,6 +4,7 @@
 #time
 #xuos/sys
 #xuos/compositor
+#xuos/audio
 
 const HMI_SCREEN_W = 1280
 const HMI_SCREEN_H = 800
@@ -465,6 +466,118 @@ fn embedded_run_session_client(mode &string) int {
     << 0
 }
 
+fn embedded_run_audio_client(mode_s &string) int {
+    is_cli2 := *mode_s == "AUD-CLI:2"
+
+    // 1. Verify direct kernel bypass (raw audio write & ctl) is denied while XuAudioD holds master
+    $bypass_tmp := [16]u8{}
+    $bypass_deny := false
+    unsafe {
+        bp := (($&bypass_tmp[0]) as *raw u8) as u64
+        w_den := audio.audio_native_write_raw_try(bp, 16) == sys.KERR_ACCESS_DENIED
+        c_den := audio.audio_native_ctl_try(1, 40) == sys.KERR_ACCESS_DENIED
+        bypass_deny = w_den && c_den
+    }
+
+    // 2. Create 1-page VMO, fill 256 B (128 stereo i16 samples) with +20000, duplicate RO
+    vh := audio.audio_vmo_create(1)
+    if vh <= 0 { << 2 }
+    va := audio.audio_vmo_map(vh, 1, true)
+    if va == u64(0) {
+        _ := audio.audio_handle_close(vh)
+        << 3
+    }
+    $i := 0
+    while i < 128 {
+        audio.write_i16_le(va, i * 2, i32(20000))
+        i += 1
+    }
+    v_ro := audio.audio_handle_dup(vh, sys.RIGHT_READ | sys.RIGHT_MAP | sys.RIGHT_TRANSFER)
+    if v_ro <= 0 {
+        _ := audio.audio_vmar_free(va, u64(4096))
+        _ := audio.audio_handle_close(vh)
+        << 4
+    }
+
+    // 3. Connect to org.xulang.audiod & open RO-VMO stream
+    svc := audio.AUDIO_SVC_NAME
+    $ch := 0
+    $ctry := 0
+    while ctry < 200 {
+        ch = audio.audio_svc_connect(&svc, u32(1))
+        if ch > 0 { <- }
+        audio.audio_sleep_tick()
+        ctry += 1
+    }
+    if ch <= 0 {
+        _ := audio.audio_handle_close(v_ro)
+        _ := audio.audio_vmar_free(va, u64(4096))
+        _ := audio.audio_handle_close(vh)
+        << 5
+    }
+
+    $open_req := audio.aud_msg_new(audio.AUD_OP_OPEN_STREAM, u32(1))
+    open_req.vmo_pages = u32(1)
+    open_req.byte_len = u32(256)
+    open_req.gain_pct = u8(100)
+    $open_rep := audio.aud_msg_new(u16(0), u32(0))
+    open_ok := audio.aud_rpc_call(ch, $&open_req, v_ro, $&open_rep, 400) &&
+               open_rep.status == audio.AUD_OK && open_rep.stream_id != u32(0)
+    if !open_ok {
+        _ := audio.audio_handle_close(ch)
+        _ := audio.audio_vmar_free(va, u64(4096))
+        _ := audio.audio_handle_close(vh)
+        << 6
+    }
+    sid := open_rep.stream_id
+
+    ready_s := "READY:" + *mode_s
+    audio.audio_bootstrap_send(&ready_s)
+
+    $submit_ok := !is_cli2
+    $stop_seen := false
+    $ticks := 0
+    while ticks < 2000 && !stop_seen {
+        $btag := u64(0)
+        bcmd := audio.audio_bootstrap_recv($&btag)
+        if bcmd == "SUBMIT" {
+            $sreq := audio.aud_msg_new(audio.AUD_OP_SUBMIT_MIX, u32(2))
+            sreq.stream_id = sid
+            sreq.byte_len = u32(256)
+            $srep := audio.aud_msg_new(u16(0), u32(0))
+            if audio.aud_rpc_call(ch, $&sreq, 0, $&srep, 400) &&
+               srep.status == audio.AUD_OK && srep.arg1 >= u64(2) {
+                submit_ok = true
+                rep_sub := "SUBMIT:OK"
+                audio.audio_bootstrap_send(&rep_sub)
+            } else {
+                rep_sub := "SUBMIT:FAIL"
+                audio.audio_bootstrap_send(&rep_sub)
+            }
+        } else if bcmd == "STOP" {
+            stop_seen = true
+            <-
+        } else {
+            audio.audio_sleep_tick()
+            ticks += 1
+        }
+    }
+
+    $creq := audio.aud_msg_new(audio.AUD_OP_CLOSE_STREAM, u32(3))
+    creq.stream_id = sid
+    $crep := audio.aud_msg_new(u16(0), u32(0))
+    close_ok := audio.aud_rpc_call(ch, $&creq, 0, $&crep, 400) && crep.status == audio.AUD_OK
+
+    _ := audio.audio_handle_close(ch)
+    _ := audio.audio_vmar_free(va, u64(4096))
+    _ := audio.audio_handle_close(vh)
+
+    if !bypass_deny || !submit_ok || !close_ok {
+        << 7
+    }
+    << 0
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := compositor.display_bootstrap_recv($&btag)
@@ -473,6 +586,9 @@ fn main() int {
     }
     if bmsg == "SESS-BG" || bmsg == "SESS-SHELL1" || bmsg == "SESS-SHELL2" {
         << embedded_run_session_client(&bmsg)
+    }
+    if bmsg == "AUD-CLI:1" || bmsg == "AUD-CLI:2" {
+        << embedded_run_audio_client(&bmsg)
     }
 
     mode_s := compositor.display_mode_str()

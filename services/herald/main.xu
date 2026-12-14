@@ -6,6 +6,7 @@
 #xuos/xunp
 #xuos/pkg
 #xuos/netstack
+#xuos/audio
 
 static $g_pkg_stage_buf [65536]u8
 
@@ -1156,6 +1157,243 @@ fn herald_run_live_session() int {
     << rc
 }
 
+fn empty_aud_info() sys.XuAudioInfo {
+    << sys.XuAudioInfo{
+        owner_pid: u32(0), owner_ht_id: u32(0), backend: u32(0), sample_rate: u32(0),
+        channels: u8(0), bits_per_sample: u8(0), volume_pct: u8(0), paused: u8(0),
+        pcm_writes: u32(0), pcm_bytes: u64(0), denied_count: u64(0), pcm_hash: u64(0)
+    }
+}
+
+fn herald_run_live_audio() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    aud_bundle := "/apps/XuAudioD.xapp"
+    cli_bundle := "/apps/XuEmbedded.xapp"
+    serve_cmd := "SERVE"
+    aud_svc := audio.AUDIO_SVC_NAME
+
+    $aud_ph := 0
+    $aud_bh := 0
+    $aud_pid := u32(0)
+    if !herald_spawn_daemon_cmd(&aud_bundle, &serve_cmd, $&aud_ph, $&aud_bh, $&aud_pid) {
+        << 40
+    }
+
+    $aud_ready := false
+    $w := 0
+    $ainfo := empty_aud_info()
+    while w < 400 {
+        spid := audio.audio_svc_query_pid(&aud_svc)
+        if spid == aud_pid && audio.audio_master_query($&ainfo) == 0 && ainfo.owner_pid == aud_pid {
+            aud_ready = true
+            <-
+        }
+        sysd.rt_sleep_tick()
+        w += 1
+    }
+
+    // Exclusive master check: second acquire from Herald must fail while XuAudioD owns master
+    master_excl_ok := aud_ready && audio.audio_master_acquire() < 0 &&
+                      audio.audio_native_write_raw_try(u64(0), 0) == sys.KERR_ACCESS_DENIED
+
+    $ctl_ch := 0
+    if aud_ready {
+        ctl_ch = audio.audio_svc_connect(&aud_svc, u32(99))
+    }
+    $ping_ok := false
+    if ctl_ch > 0 {
+        $preq := audio.aud_msg_new(audio.AUD_OP_PING, u32(1))
+        $prep := audio.aud_msg_new(u16(0), u32(0))
+        ping_ok = audio.aud_rpc_call(ctl_ch, $&preq, 0, $&prep, 300) && prep.status == audio.AUD_OK
+    }
+
+    cmd1 := "AUD-CLI:1"
+    cmd2 := "AUD-CLI:2"
+    $c1_ph := 0
+    $c1_bh := 0
+    $c1_pid := u32(0)
+    $c2_ph := 0
+    $c2_bh := 0
+    $c2_pid := u32(0)
+    c1_up := aud_ready && ping_ok && herald_spawn_daemon_cmd(&cli_bundle, &cmd1, $&c1_ph, $&c1_bh, $&c1_pid)
+    c2_up := aud_ready && ping_ok && herald_spawn_daemon_cmd(&cli_bundle, &cmd2, $&c2_ph, $&c2_bh, $&c2_pid)
+
+    $r1 := ""
+    $r2 := ""
+    if c1_up { r1 = herald_wait_boot_reply(c1_bh, 600) }
+    if c2_up { r2 = herald_wait_boot_reply(c2_bh, 600) }
+    distinct_ok := aud_pid != u32(0) && c1_pid != u32(0) && c2_pid != u32(0) &&
+                   aud_pid != c1_pid && aud_pid != c2_pid && c1_pid != c2_pid
+    $dist_cnt := 0
+    if aud_pid != u32(0) { dist_cnt += 1 }
+    if c1_pid != u32(0) && c1_pid != aud_pid { dist_cnt += 1 }
+    if c2_pid != u32(0) && c2_pid != aud_pid && c2_pid != c1_pid { dist_cnt += 1 }
+
+    // Confirm 2 active RO-VMO streams inside XuAudioD
+    $ro_cnt := u64(0)
+    $streams_ok := false
+    if r1 == "READY:AUD-CLI:1" && r2 == "READY:AUD-CLI:2" && ctl_ch > 0 {
+        $st := 0
+        while st < 200 {
+            $sreq := audio.aud_msg_new(audio.AUD_OP_STATS, u32(2))
+            $srep := audio.aud_msg_new(u16(0), u32(0))
+            if audio.aud_rpc_call(ctl_ch, $&sreq, 0, $&srep, 200) && srep.status == audio.AUD_OK {
+                ro_cnt = srep.arg3
+                if srep.arg0 == u64(2) && ro_cnt >= u64(2) {
+                    streams_ok = true
+                    <-
+                }
+            }
+            sysd.rt_sleep_tick()
+            st += 1
+        }
+    }
+
+    // Volume control: 75% then restore 100% before saturated PCM mix verification
+    $vol_ctl_ok := false
+    if streams_ok && ctl_ch > 0 {
+        $vreq := audio.aud_msg_new(audio.AUD_OP_SET_VOL, u32(3))
+        vreq.gain_pct = u8(75)
+        $vrep := audio.aud_msg_new(u16(0), u32(0))
+        v1_ok := audio.aud_rpc_call(ctl_ch, $&vreq, 0, $&vrep, 300) &&
+                 vrep.status == audio.AUD_OK && vrep.gain_pct == u8(75) &&
+                 audio.audio_master_query($&ainfo) == 0 && ainfo.volume_pct == u8(75)
+        $vreq2 := audio.aud_msg_new(audio.AUD_OP_SET_VOL, u32(4))
+        vreq2.gain_pct = u8(100)
+        $vrep2 := audio.aud_msg_new(u16(0), u32(0))
+        v2_ok := audio.aud_rpc_call(ctl_ch, $&vreq2, 0, $&vrep2, 300) &&
+                 vrep2.status == audio.AUD_OK && vrep2.gain_pct == u8(100) &&
+                 audio.audio_master_query($&ainfo) == 0 && ainfo.volume_pct == u8(100)
+        vol_ctl_ok = v1_ok && v2_ok
+    }
+
+    // Trigger AUD-CLI:2 to submit mix of both +20000 RO-VMO streams -> clamped +32767
+    $sub_ok := false
+    if c2_up && streams_ok && vol_ctl_ok {
+        sub_s := "SUBMIT"
+        if sys.chan_send(c2_bh, 0x58535542, &sub_s, 0) {
+            sub_ok = herald_wait_boot_reply(c2_bh, 600) == "SUBMIT:OK"
+        }
+    }
+
+    $exp_pcm := [256]u8{}
+    $exp_hash := u64(0)
+    unsafe {
+        ep := (($&exp_pcm[0]) as *raw u8) as u64
+        $k := 0
+        while k < 128 {
+            audio.write_i16_le(ep, k * 2, i32(32767))
+            k += 1
+        }
+        exp_hash = audio.pcm16_fnv1a64(ep, 256)
+    }
+
+    $sat_mix_ok := false
+    $hw_hash_ok := false
+    $bypass_deny_ok := false
+    $q_writes := u32(0)
+    $q_bytes := u64(0)
+    $q_denied := u64(0)
+    $bend := audio.audio_backend_name(u32(0))
+    if sub_ok && audio.audio_master_query($&ainfo) == 0 {
+        q_writes = ainfo.pcm_writes
+        q_bytes = ainfo.pcm_bytes
+        q_denied = ainfo.denied_count
+        bend = audio.audio_backend_name(ainfo.backend)
+        sat_mix_ok = q_writes >= u32(1) && q_bytes >= u64(256)
+        hw_hash_ok = ainfo.pcm_hash == exp_hash && exp_hash != u64(0)
+        bypass_deny_ok = q_denied >= u64(4)
+    }
+
+    // Stop clients cleanly
+    stop_s := "STOP"
+    $clients_clean := true
+    if c1_up {
+        _ := sys.chan_send(c1_bh, 0x58535450, &stop_s, 0)
+        $ec1 := i64(-1)
+        if sysd.rt_proc_wait(c1_ph, $&ec1, u64(400)) != 0 || ec1 != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(c1_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c1_ph, $&ec1, u64(200))
+        }
+        _ := sysd.rt_handle_close(c1_ph)
+        _ := sysd.rt_handle_close(c1_bh)
+    }
+    if c2_up {
+        _ := sys.chan_send(c2_bh, 0x58535450, &stop_s, 0)
+        $ec2 := i64(-1)
+        if sysd.rt_proc_wait(c2_ph, $&ec2, u64(400)) != 0 || ec2 != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(c2_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c2_ph, $&ec2, u64(200))
+        }
+        _ := sysd.rt_handle_close(c2_ph)
+        _ := sysd.rt_handle_close(c2_bh)
+    }
+
+    // Confirm 0 active streams after clients close, then stop XuAudioD
+    $drain_ok := false
+    if ctl_ch > 0 {
+        $st2 := 0
+        while st2 < 100 {
+            $sreq2 := audio.aud_msg_new(audio.AUD_OP_STATS, u32(5))
+            $srep2 := audio.aud_msg_new(u16(0), u32(0))
+            if audio.aud_rpc_call(ctl_ch, $&sreq2, 0, $&srep2, 200) && srep2.status == audio.AUD_OK {
+                if srep2.arg0 == u64(0) {
+                    drain_ok = true
+                    <-
+                }
+            }
+            sysd.rt_sleep_tick()
+            st2 += 1
+        }
+        _ := sysd.rt_handle_close(ctl_ch)
+    }
+
+    _ := sys.chan_send(aud_bh, 0x58535450, &stop_s, 0)
+    $aud_ec := i64(-1)
+    $aud_stop_ok := false
+    if sysd.rt_proc_wait(aud_ph, $&aud_ec, u64(400)) == 0 && aud_ec == i64(0) {
+        aud_stop_ok = true
+    } else {
+        _ := sysd.rt_proc_kill(aud_ph, i64(-9))
+        _ := sysd.rt_proc_wait(aud_ph, $&aud_ec, u64(200))
+    }
+    _ := sysd.rt_handle_close(aud_ph)
+    _ := sysd.rt_handle_close(aud_bh)
+
+    $rel_info := empty_aud_info()
+    master_rel_ok := aud_stop_ok &&
+                     audio.audio_master_query($&rel_info) == 0 &&
+                     rel_info.owner_pid == u32(0) &&
+                     rel_info.owner_ht_id == u32(0)
+
+    ro_vmo_ok := streams_ok && ro_cnt >= u64(2)
+    all_ok := master_excl_ok && distinct_ok && ro_vmo_ok && vol_ctl_ok &&
+              sat_mix_ok && hw_hash_ok && bypass_deny_ok && clients_clean &&
+              drain_ok && master_rel_ok
+    $rc := 0
+    if !all_ok { rc = 41 }
+
+    println("[AUDIO-LIVE] ABI=xuos profile=" + tel.profile +
+            " backend=" + bend +
+            " distinct_pids=" + str(dist_cnt) +
+            " master=" + sysd.flag_str(master_excl_ok, "OK", "FAIL") +
+            " bypass_deny=" + sysd.flag_str(bypass_deny_ok, "OK", "FAIL") +
+            " ro_vmo=" + sysd.flag_str(ro_vmo_ok, "OK", "FAIL") +
+            " vol_ctl=" + sysd.flag_str(vol_ctl_ok, "OK", "FAIL") +
+            " sat_mix=" + sysd.flag_str(sat_mix_ok, "OK", "FAIL") +
+            " hw_hash=" + sysd.flag_str(hw_hash_ok, "OK", "FAIL") +
+            " master_release=" + sysd.flag_str(master_rel_ok, "OK", "FAIL") +
+            " writes=" + str(int(q_writes)) +
+            " bytes=" + str(int(q_bytes)) +
+            " denied=" + str(int(q_denied)) +
+            " rc=" + str(rc))
+    << rc
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := sysd.rt_bootstrap_recv($&btag)
@@ -1173,6 +1411,9 @@ fn main() int {
     }
     if bmsg == "SESSION" {
         << herald_run_live_session()
+    }
+    if bmsg == "AUDIO" {
+        << herald_run_live_audio()
     }
     raw := sysd.rt_profile_telemetry()
     tel := sysd.parse_sys_telemetry(&raw)

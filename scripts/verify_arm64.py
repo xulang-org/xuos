@@ -48,6 +48,7 @@ XEX_FILES = [
     BUILD_ARM64 / "xuxunpd_arm64.xex",
     BUILD_ARM64 / "xupkgd_arm64.xex",
     BUILD_ARM64 / "xunetd_arm64.xex",
+    BUILD_ARM64 / "xuaudiod_arm64.xex",
     BUILD_ARM64 / "xumobile_arm64.xex",
     BUILD_ARM64 / "xuembedded_arm64.xex",
 ]
@@ -656,8 +657,11 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "backend": "virtio-mmio",
                 "arp": "OK",
                 "icmp": "OK",
+                "dhcp": "OK",
+                "dns": "OK",
                 "tcp_xunp": "OK",
                 "udp_xunp": "OK",
+                "sec_xunp": "OK",
                 "tamper_reject": "OK",
                 "master": "OK",
             },
@@ -808,8 +812,11 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "bypass_deny": "OK",
                 "raw_deny": "OK",
                 "arp_icmp": "OK",
+                "dhcp": "OK",
+                "dns": "OK",
                 "tcp_xunp": "OK",
                 "udp_xunp": "OK",
+                "sec_xunp": "OK",
                 "tamper_reject": "OK",
                 "crash_reclaim": "OK",
                 "restart": "OK",
@@ -853,10 +860,52 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             eq_ints={"leak": 0},
             min_ints={"syscalls": 20},
         )
+        must_parse_kv(
+            out,
+            "AUDIOD",
+            "arm64_audiod",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "backend": "virtio-snd",
+                "mixer": "OK",
+                "crc_tamper": "OK",
+                "master": "OK",
+                "hw_pcm": "OK",
+                "release": "OK",
+            },
+        )
+        must_parse_kv(
+            out,
+            "AUDIO-LIVE",
+            "arm64_audio_live",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "backend": "virtio-snd",
+                "master": "OK",
+                "bypass_deny": "OK",
+                "ro_vmo": "OK",
+                "vol_ctl": "OK",
+                "sat_mix": "OK",
+                "hw_hash": "OK",
+                "master_release": "OK",
+            },
+            eq_ints={"distinct_pids": 3, "rc": 0},
+            min_ints={"writes": 1, "bytes": 256, "denied": 4},
+        )
+        must_parse_kv(
+            out,
+            "A64-AUDIOTEST",
+            "arm64_audiotest",
+            eq={"ktest": "OK", "smoke": "OK", "live": "OK"},
+            eq_ints={"leak": 0},
+            min_ints={"syscalls": 20},
+        )
 
         m_lc = must_match_regex(out, r"XUOS-ARM64\s+LIVE-CLUSTERS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_live_clusters")
-        if (int(m_lc.group(1)), int(m_lc.group(2))) != (5, 5):
-            raise AssertionError(f"[arm64_live_clusters] Expected 5/5 live clusters, got {m_lc.groups()}")
+        if (int(m_lc.group(1)), int(m_lc.group(2))) != (6, 6):
+            raise AssertionError(f"[arm64_live_clusters] Expected 6/6 live clusters, got {m_lc.groups()}")
 
         must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 

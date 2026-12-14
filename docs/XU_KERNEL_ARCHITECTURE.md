@@ -465,5 +465,17 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
    - `XuEmbedded.xapp` 新增交互会话角色 `SESS-BG`、`SESS-SHELL1`、`SESS-SHELL2`；`XuHerald.xapp` `"SESSION"` 模式编排 4 个独立 PID（`XuDisplayD` + `SESS-BG` + `SESS-SHELL1` -> `boom\n` 触发退出码 `88`、`WaitSet SIG_PROC_EXITED` 捕获并拉起 `SESS-SHELL2`），实测 HID 旁路全拒、Z 序焦点切换、局部坐标精确投影、键鼠隔离、`1-bit` 篡改与错密钥拒收以及停机零泄漏回收。
    - 新增内核诊断命令 `inputtest`（`input_session_self_test()`，`NUM_DIAG_SHELL_CMDS = 148`）、ARM64 `arm64_input_session_live_test()`（`LIVE-CLUSTERS (5/5): PASS`）与三端 `input_master_self_test()`（ARM64 `<< 34`、Embedded `<< 41`），并在 `verify_qemu.py` / `verify_arm64.py` 通过纯结构化 KV/正则检验维持零字面量门禁，在 release 构建裁剪诊断路径。
 
+## 30. P12.4 全功能用户态网络（DHCPv4/DNS/加密 XUNP）与独占 XuAudioD 混音闭环
+
+1. **独占 Audio Master 与内核旁路封锁（`xkernel/audio_master.xu`, `XU_SYS_AUD_CTL 0x030000CB`）**：
+   - 新增 48 B `XuAudioInfo` C-ABI 结构体与 `AUD_CTL_ACQUIRE / RELEASE / QUERY / WRITE_PCM / HW_CTL` 控制字，校验 `XAPP_CAP_AUDIO_ADMIN`（`xuos.audio.admin`, `"1 << 14"`）；一旦 `XuAudioD` 认领独占 Audio Master，其他进程即使持有 `xuos.audio.out` 也无法直接调用 `XU_SYS_AUDIO_WRITE` / `XU_SYS_AUDIO_CTL`（返回 `KERR_ACCESS_DENIED (-4)` 并累加 `denied_count`），进程退出或 `HandleTable.drop()` 自动释放席位；`AUD_CTL_WRITE_PCM` 同步记录输出 PCM 的 FNV-1a 64 位摘要 `pcm_hash` 与写入统计。
+2. **`#xuos/audio` 与 `XuAudioD` 多流 RO-VMO 混音守护进程（`audio/`, `services/audiod/`）**：
+   - 128 B `@repr("C") AudMsg` 协议附带 Castagnoli CRC-32C 校验与 1-bit 篡改拒绝；客户端通过 `Right::READ | MAP | TRANSFER` 提交只读音频 VMO，由 `XuAudioD` 验证不可写后映射并按流增益与主音量在 `i32` 累加器中执行饱和截断混音（`-32768..32767`），最终经 `AUD_CTL_WRITE_PCM` 下发 AC97 PCI / VirtIO-Snd 硬件输出；`XuHerald` `"AUDIO"` 编排 `XuAudioD` + 2 个独立客户端并发验证旁路拒绝、RO-VMO 校验、主音量调控及饱和混音硬件哈希闭环。
+3. **全功能用户态网络（RFC 2131 DHCPv4、RFC 1035 DNS 缓存、ML-KEM-768 + ChaCha20-Poly1305 XUNP 加密隧道）**：
+   - `netstack/wire.xu` 新增真实 RFC 2131 DHCP Discover/Offer/Request/Ack + 续租状态机与 RFC 1035 DNS 查询/响应编解码（支持 `0xC0 0x0C` 指针压缩、负 RCODE 拒绝及 `XuNetD` 4 槽本地缓存）；
+   - `netstack/crypto_tunnel.xu` 基于 `#crypto/mlkem` ML-KEM-768（含隐式拒绝探针）与 `#crypto/sha256` `sum256_bytes` 完成会谈密钥协商，并由 `#crypto/chacha20poly1305` 对每个 `XUNP` 负载实施带 `XSEC` 24 B AAD 与单调防重放序号的 AEAD 加密认证，1-bit 密文篡改或重放包一律拒收。
+4. **跨架构构建、静态门禁与 QEMU 闭环验证**：
+   - 新增内核诊断命令 `audiotest`（`audio_daemon_self_test()`，`NUM_DIAG_SHELL_CMDS = 149`）、ARM64 `arm64_audio_daemon_live_test()`（`LIVE-CLUSTERS (6/6): PASS`）与三端 `audio_master_self_test()`（ARM64 `<< 35`、Embedded `<< 42`），x64 QEMU 自动挂载 `AC97` 声卡，全部静态门禁（`check_layering.py`、`check_versions.py`、`audit_verify_literals.py --max-literal-hits 0`、`module_versions.py`、`check_git_hygiene.py`）与 6 套 QEMU 端到端验证通过。
+
 
 

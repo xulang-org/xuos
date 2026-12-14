@@ -46,6 +46,7 @@ def main() -> int:
         "arm64_run_smp_user_test",
         "arm64_run_live_clusters_suite",
         "arm64_input_session_live_test",
+        "arm64_audio_daemon_live_test",
         "xex_arm64_verify_and_exec",
         "embedded_boot_self_test",
         "a64_linux_app_self_test",

@@ -129,6 +129,10 @@ class QemuSession:
                 "qemu-xhci,id=xhci",
                 "-device",
                 "usb-kbd,bus=xhci.0",
+                "-audiodev",
+                "none,id=snd0",
+                "-device",
+                "AC97,audiodev=snd0",
                 "-fsdev",
                 f"local,id=fsdev0,path={hostshare_dir},security_model=none",
                 "-device",
@@ -246,6 +250,7 @@ def main() -> int:
     xuxunpd_xex = os.path.join(build_dir, "xuxunpd.xex")
     xupkgd_xex = os.path.join(build_dir, "xupkgd.xex")
     xunetd_xex = os.path.join(build_dir, "xunetd.xex")
+    xuaudiod_xex = os.path.join(build_dir, "xuaudiod.xex")
     xumobile_xex = os.path.join(build_dir, "xumobile.xex")
     xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
@@ -267,6 +272,7 @@ def main() -> int:
     xuxunpd_manifest = os.path.join(root_dir, "services", "xunpd", "manifest.xun")
     xupkgd_manifest = os.path.join(root_dir, "services", "pkgd", "manifest.xun")
     xunetd_manifest = os.path.join(root_dir, "services", "netd", "manifest.xun")
+    xuaudiod_manifest = os.path.join(root_dir, "services", "audiod", "manifest.xun")
     xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
     xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
@@ -309,6 +315,7 @@ def main() -> int:
         xuxunpd_xex,
         xupkgd_xex,
         xunetd_xex,
+        xuaudiod_xex,
         xumobile_xex,
         xuembedded_xex,
         xunative_manifest,
@@ -328,6 +335,7 @@ def main() -> int:
         xuxunpd_manifest,
         xupkgd_manifest,
         xunetd_manifest,
+        xuaudiod_manifest,
         xumobile_manifest,
         xuembedded_manifest,
         linux_app,
@@ -399,6 +407,8 @@ def main() -> int:
             f"/apps/XuPkgD.xapp/bin/main-x64.xex={xupkgd_xex}",
             f"/apps/XuNetD.xapp/manifest.xun={xunetd_manifest}",
             f"/apps/XuNetD.xapp/bin/main-x64.xex={xunetd_xex}",
+            f"/apps/XuAudioD.xapp/manifest.xun={xuaudiod_manifest}",
+            f"/apps/XuAudioD.xapp/bin/main-x64.xex={xuaudiod_xex}",
             f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
             f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
             f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
@@ -1260,8 +1270,11 @@ def main() -> int:
                     "backend": "virtio-pci",
                     "arp": "OK",
                     "icmp": "OK",
+                    "dhcp": "OK",
+                    "dns": "OK",
                     "tcp_xunp": "OK",
                     "udp_xunp": "OK",
+                    "sec_xunp": "OK",
                     "tamper_reject": "OK",
                     "master": "OK",
                 },
@@ -1279,8 +1292,11 @@ def main() -> int:
                     "bypass_deny": "OK",
                     "raw_deny": "OK",
                     "arp_icmp": "OK",
+                    "dhcp": "OK",
+                    "dns": "OK",
                     "tcp_xunp": "OK",
                     "udp_xunp": "OK",
+                    "sec_xunp": "OK",
                     "tamper_reject": "OK",
                     "crash_reclaim": "OK",
                     "restart": "OK",
@@ -1332,6 +1348,51 @@ def main() -> int:
                 min_ints={"syscalls": 20},
             )
             must_pass(out_inp, "INPUTTEST", "inputtest")
+
+            out_audio = sess.send_cmd("audiotest")
+            must_parse_kv(
+                out_audio,
+                "AUDIOD",
+                "audiotest:smoke",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "backend": "ac97",
+                    "mixer": "OK",
+                    "crc_tamper": "OK",
+                    "master": "OK",
+                    "hw_pcm": "OK",
+                    "release": "OK",
+                },
+            )
+            must_parse_kv(
+                out_audio,
+                "AUDIO-LIVE",
+                "audiotest:live",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "backend": "ac97",
+                    "master": "OK",
+                    "bypass_deny": "OK",
+                    "ro_vmo": "OK",
+                    "vol_ctl": "OK",
+                    "sat_mix": "OK",
+                    "hw_hash": "OK",
+                    "master_release": "OK",
+                },
+                eq_ints={"distinct_pids": 3, "rc": 0},
+                min_ints={"writes": 1, "bytes": 256, "denied": 4},
+            )
+            must_parse_kv(
+                out_audio,
+                "AUDIOTEST",
+                "audiotest",
+                eq={"ktest": "OK", "smoke": "OK", "live": "OK"},
+                eq_ints={"leak": 0},
+                min_ints={"syscalls": 20},
+            )
+            must_pass(out_audio, "AUDIOTEST", "audiotest")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})
