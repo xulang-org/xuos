@@ -109,7 +109,7 @@ ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(
 HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS)
 CPU_FLAGS := max
 
-.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf
+.PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf iso verify-initrd
 
 all: build/os.elf build/disk.img build/nvme.img build/sata.img build/libxudf.a
 
@@ -445,6 +445,12 @@ verify: build/os.elf build/disk.img build/nvme.img build/sata.img
 
 verify-release: build/os_release.elf build/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_release.py
+
+verify-initrd: build/os.elf build/os_release.elf build/disk.img
+	$(PYTHON) scripts/verify_iso.py --mode initrd
+
+iso: build/os.elf build/os_release.elf build/disk.img
+	$(PYTHON) scripts/package_images.py --arch x86_64-iso --version "v$$(python3 -c 'import re; print(re.search(r"^version:\s*!ver\s+(\S+)", open("xu.xun", encoding="utf-8").read(), re.M).group(1))')" --out-dir dist
 
 clean:
 	rm -rf build

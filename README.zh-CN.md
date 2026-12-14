@@ -108,11 +108,16 @@ make gui                     # 1280x800 120Hz Cocoa 图形桌面（Ring 3 XUOS S
 make qemu                    # 无头 UART 命令行 Shell
 ```
 
-### 预构建 QEMU 镜像
+### 预构建可启动 ISO 与 QEMU 镜像
 
-每次标签发布均由 GitHub Actions CI 自动构建并全量验证多架构 QEMU 镜像包（`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` 与 `SHA256SUMS`），可直接在 [GitHub Releases](https://github.com/xulang-org/xuos/releases) 下载运行：
+每次标签发布均由 GitHub Actions CI 自动构建并验证 BIOS + UEFI 双模式可启动光盘镜像（`xuos-<tag>-x86_64.iso`，可直接挂载到 VMware、VirtualBox、UTM、Proxmox 或 `qemu-system-x86_64 -cdrom` 启动）以及各架构 QEMU 镜像包（`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` 与 `SHA256SUMS`），可直接在 [GitHub Releases](https://github.com/xulang-org/xuos/releases) 下载运行：
 
 ```bash
+# 通用 x86_64 可启动光盘镜像（支持 BIOS 与 UEFI，GRUB 提供图形桌面与串口控制台入口）
+qemu-system-x86_64 -cdrom xuos-v0.64.0-x86_64.iso -m 512M -smp 2 -vga std
+# 也可直接在 VMware / VirtualBox / UTM / Proxmox 中作为 CD/DVD 光驱挂载启动（建议内存 512 MiB，最低 256 MiB）。
+
+# 多架构 QEMU 直启镜像包（AArch64 与嵌入式均通过 QEMU 直启）
 tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 

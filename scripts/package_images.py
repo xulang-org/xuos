@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tarfile
+import tempfile
 
 
 def normalize_version(raw: str) -> str:
@@ -247,9 +251,98 @@ def add_file(tf: tarfile.TarFile, arcname: str, src: Path, mode: int | None = No
         tf.addfile(info, fh)
 
 
+def render_grub_cfg() -> str:
+    return """set timeout=5
+set default=0
+
+insmod gzio
+insmod all_video
+
+serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
+terminal_input console serial
+terminal_output console serial
+
+set gfxpayload=1280x800x32,1280x800,1024x768x32,auto
+
+menuentry "XUOS Desktop (Graphical 1280x800)" {
+    multiboot /boot/os.elf ui
+    module /boot/disk.img.gz
+    boot
+}
+
+menuentry "XUOS Serial Console (Shell)" {
+    multiboot /boot/os.elf
+    module /boot/disk.img.gz
+    boot
+}
+
+menuentry "XUOS Release Desktop (Production)" {
+    multiboot /boot/os_release.elf ui
+    module /boot/disk.img.gz
+    boot
+}
+
+menuentry "XUOS Release Serial Console (Production)" {
+    multiboot /boot/os_release.elf
+    module /boot/disk.img.gz
+    boot
+}
+"""
+
+
+def build_x86_64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> int:
+    _ = commit
+    os_elf = build_dir / "os.elf"
+    os_rel = build_dir / "os_release.elf"
+    disk_img = build_dir / "disk.img"
+    for req in (os_elf, os_rel, disk_img):
+        if not req.is_file() or req.stat().st_size <= 0:
+            raise FileNotFoundError(f"missing or empty required build artifact: {req}")
+
+    grub_mkrescue = shutil.which("grub-mkrescue")
+    if not grub_mkrescue:
+        raise RuntimeError(
+            "grub-mkrescue not found (install grub-pc-bin grub-efi-amd64-bin xorriso mtools)"
+        )
+
+    iso_path = out_dir / f"xuos-{ver}-x86_64.iso"
+    with tempfile.TemporaryDirectory(prefix="xuos-iso-") as tmp:
+        stage = Path(tmp) / "iso_root"
+        boot_dir = stage / "boot"
+        grub_dir = boot_dir / "grub"
+        grub_dir.mkdir(parents=True, exist_ok=True)
+
+        shutil.copy2(os_elf, boot_dir / "os.elf")
+        shutil.copy2(os_rel, boot_dir / "os_release.elf")
+        with disk_img.open("rb") as src_f, gzip.open(
+            boot_dir / "disk.img.gz", "wb", compresslevel=6
+        ) as dst_f:
+            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+
+        (grub_dir / "grub.cfg").write_text(render_grub_cfg(), encoding="utf-8")
+
+        subprocess.run(
+            [grub_mkrescue, "-o", str(iso_path), "-V", "XUOS", str(stage)],
+            check=True,
+        )
+
+    size = iso_path.stat().st_size
+    if size <= 1024 * 1024:
+        raise ValueError(f"generated ISO looks unexpectedly small ({size} bytes): {iso_path}")
+    with iso_path.open("rb") as fh:
+        fh.seek(0x8001)
+        pvd_sig = fh.read(5)
+    if pvd_sig != b"CD001":
+        raise ValueError(f"invalid ISO9660 primary volume descriptor signature: {pvd_sig!r}")
+
+    digest = hashlib.sha256(iso_path.read_bytes()).hexdigest()
+    print(f"PACKAGED {iso_path} ({size} bytes) sha256={digest}")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Package XuOS QEMU image release bundles.")
-    ap.add_argument("--arch", required=True, choices=("x86_64", "arm64", "embedded"))
+    ap = argparse.ArgumentParser(description="Package XuOS QEMU image release bundles and ISO.")
+    ap.add_argument("--arch", required=True, choices=("x86_64", "x86_64-iso", "arm64", "embedded"))
     ap.add_argument("--version", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--build-dir", default="build")
@@ -260,6 +353,9 @@ def main() -> int:
     build_dir = Path(args.build_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.arch == "x86_64-iso":
+        return build_x86_64_iso(ver, args.commit, build_dir, out_dir)
 
     bundle_name = f"xuos-{ver}-{args.arch}-qemu"
     archive_path = out_dir / f"{bundle_name}.tar.gz"

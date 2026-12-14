@@ -108,11 +108,16 @@ make gui                     # 1280x800 120Hz Cocoa GUI (Ring 3 XUOS Studio)
 make qemu                    # Headless UART shell
 ```
 
-### Prebuilt QEMU Images
+### Prebuilt Bootable ISO & QEMU Images
 
-CI builds and verifies QEMU image bundles for every tagged release (`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` + `SHA256SUMS`) on [GitHub Releases](https://github.com/xulang-org/xuos/releases):
+Every tagged release publishes a verified hybrid BIOS + UEFI bootable live ISO (`xuos-<tag>-x86_64.iso` for VMware, VirtualBox, UTM, Proxmox, and QEMU `-cdrom`) along with QEMU image bundles (`xuos-<tag>-{x86_64,arm64,embedded}-qemu.tar.gz` + `SHA256SUMS`) on [GitHub Releases](https://github.com/xulang-org/xuos/releases):
 
 ```bash
+# Universal x86_64 Bootable Live ISO (BIOS + UEFI, Desktop GUI & Serial Console GRUB menu)
+qemu-system-x86_64 -cdrom xuos-v0.64.0-x86_64.iso -m 512M -smp 2 -vga std
+# Or attach xuos-v0.64.0-x86_64.iso directly as the CD/DVD optical drive in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
+
+# Direct QEMU multi-arch bundles (kernel + XuFS/NVMe/AHCI/9P images)
 tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 

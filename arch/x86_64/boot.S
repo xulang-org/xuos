@@ -1,7 +1,7 @@
 /* Multiboot1 + 64-bit Long Mode + 48-vector ISR trampoline for Xu OS. */
 
 .set MB_MAGIC,    0x1BADB002
-.set MB_FLAGS,    0x00000003
+.set MB_FLAGS,    0x00000007
 .set MB_CHECKSUM, -(MB_MAGIC + MB_FLAGS)
 
 .section .multiboot, "a"
@@ -10,6 +10,15 @@ multiboot_header:
     .long MB_MAGIC
     .long MB_FLAGS
     .long MB_CHECKSUM
+    .long 0                        /* header_addr (unused for ELF) */
+    .long 0                        /* load_addr */
+    .long 0                        /* load_end_addr */
+    .long 0                        /* bss_end_addr */
+    .long 0                        /* entry_addr */
+    .long 0                        /* mode_type: 0 = linear graphics */
+    .long 1280                     /* width */
+    .long 800                      /* height */
+    .long 32                       /* depth */
 
 .section .text.boot, "ax"
 .code32
@@ -21,10 +30,10 @@ _boot32:
     mov %eax, saved_mb_magic
     mov %ebx, saved_mb_info
 
-    /* Zero boot PML4, PDPT, PD (3 * 4096 bytes = 3072 dwords). */
+    /* Zero boot PML4, PDPT, and 4 PDs (6 * 4096 bytes = 6144 dwords). */
     mov $boot_pml4, %edi
     xor %eax, %eax
-    mov $3072, %ecx
+    mov $6144, %ecx
     rep stosl
 
     /* PML4[0] -> boot_pdpt | Present | Writable */
@@ -32,20 +41,29 @@ _boot32:
     or  $0x03, %eax
     mov %eax, boot_pml4
 
-    /* PDPT[0] -> boot_pd | Present | Writable */
-    mov $boot_pd, %eax
+    /* PDPT[0..3] -> boot_pd0..3 | Present | Writable */
+    mov $boot_pd0, %eax
     or  $0x03, %eax
     mov %eax, boot_pdpt
+    mov $boot_pd1, %eax
+    or  $0x03, %eax
+    mov %eax, boot_pdpt+8
+    mov $boot_pd2, %eax
+    or  $0x03, %eax
+    mov %eax, boot_pdpt+16
+    mov $boot_pd3, %eax
+    or  $0x03, %eax
+    mov %eax, boot_pdpt+24
 
-    /* Identity-map first 1 GiB using 512 x 2 MiB huge pages (Present | Writable | Huge). */
+    /* Identity-map first 4 GiB using 2048 x 2 MiB huge pages (Present | Writable | Huge). */
     mov $0, %ecx
     mov $0x83, %eax
 .Lmap_pd:
-    mov %eax, boot_pd(,%ecx,8)
-    movl $0, boot_pd+4(,%ecx,8)
+    mov %eax, boot_pd0(,%ecx,8)
+    movl $0, boot_pd0+4(,%ecx,8)
     add $0x200000, %eax
     inc %ecx
-    cmp $512, %ecx
+    cmp $2048, %ecx
     jl .Lmap_pd
 
     /* Load CR3 with boot PML4. */
@@ -114,6 +132,14 @@ _boot64:
     movq $0, os_boot_auto_ui(%rip)
     movq $0, os_boot_mmap_addr(%rip)
     movq $0, os_boot_mmap_len(%rip)
+    movq $0, os_boot_mod_start(%rip)
+    movq $0, os_boot_mod_end(%rip)
+    movq $0, os_boot_fb_addr(%rip)
+    movq $0, os_boot_fb_pitch(%rip)
+    movq $0, os_boot_fb_width(%rip)
+    movq $0, os_boot_fb_height(%rip)
+    movq $0, os_boot_fb_bpp(%rip)
+    movq $0, os_boot_fb_type(%rip)
     mov saved_mb_magic(%rip), %eax
     cmp $0x2BADB002, %eax
     jne .Lmb_done
@@ -155,11 +181,41 @@ _boot64:
     jmp .Lcmd_scan
 .Lmb_chk_mmap:
     testl $0x40, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MEM_MAP */
-    jz .Lmb_done
+    jz .Lmb_chk_mods
     movl 44(%rdi), %eax            /* mb_info->mmap_length */
     movq %rax, os_boot_mmap_len(%rip)
     movl 48(%rdi), %eax            /* mb_info->mmap_addr */
     movq %rax, os_boot_mmap_addr(%rip)
+.Lmb_chk_mods:
+    testl $0x08, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MODS */
+    jz .Lmb_chk_fb
+    movl 20(%rdi), %eax            /* mb_info->mods_count */
+    testl %eax, %eax
+    jz .Lmb_chk_fb
+    movl 24(%rdi), %esi            /* mb_info->mods_addr */
+    test %rsi, %rsi
+    jz .Lmb_chk_fb
+    movl 0(%rsi), %eax             /* mod_start */
+    movl 4(%rsi), %edx             /* mod_end */
+    cmp %rax, %rdx
+    jbe .Lmb_chk_fb
+    movq %rax, os_boot_mod_start(%rip)
+    movq %rdx, os_boot_mod_end(%rip)
+.Lmb_chk_fb:
+    testl $0x1000, (%rdi)          /* mb_info->flags & MULTIBOOT_INFO_FRAMEBUFFER_INFO */
+    jz .Lmb_done
+    movq 88(%rdi), %rax            /* mb_info->framebuffer_addr */
+    movq %rax, os_boot_fb_addr(%rip)
+    movl 96(%rdi), %eax            /* mb_info->framebuffer_pitch */
+    movq %rax, os_boot_fb_pitch(%rip)
+    movl 100(%rdi), %eax           /* mb_info->framebuffer_width */
+    movq %rax, os_boot_fb_width(%rip)
+    movl 104(%rdi), %eax           /* mb_info->framebuffer_height */
+    movq %rax, os_boot_fb_height(%rip)
+    movzbl 108(%rdi), %eax         /* mb_info->framebuffer_bpp */
+    movq %rax, os_boot_fb_bpp(%rip)
+    movzbl 109(%rdi), %eax         /* mb_info->framebuffer_type */
+    movq %rax, os_boot_fb_type(%rip)
 .Lmb_done:
 
     /* Populate BootInfo directly in linked .bss.boot symbol os_boot_info. */
@@ -1048,12 +1104,42 @@ os_boot_mmap_addr:
 .globl os_boot_mmap_len
 os_boot_mmap_len:
     .skip 8
+.globl os_boot_mod_start
+os_boot_mod_start:
+    .skip 8
+.globl os_boot_mod_end
+os_boot_mod_end:
+    .skip 8
+.globl os_boot_fb_addr
+os_boot_fb_addr:
+    .skip 8
+.globl os_boot_fb_pitch
+os_boot_fb_pitch:
+    .skip 8
+.globl os_boot_fb_width
+os_boot_fb_width:
+    .skip 8
+.globl os_boot_fb_height
+os_boot_fb_height:
+    .skip 8
+.globl os_boot_fb_bpp
+os_boot_fb_bpp:
+    .skip 8
+.globl os_boot_fb_type
+os_boot_fb_type:
+    .skip 8
 .align 4096
 boot_pml4:
     .skip 4096
 boot_pdpt:
     .skip 4096
-boot_pd:
+boot_pd0:
+    .skip 4096
+boot_pd1:
+    .skip 4096
+boot_pd2:
+    .skip 4096
+boot_pd3:
     .skip 4096
 .align 16
 _boot_stack_bottom:
