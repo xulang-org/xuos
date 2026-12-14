@@ -32,6 +32,7 @@ def main() -> int:
         "sysd_self_test",
         "sim_fixture_ensure",
         "harden_umip_pku_self_test",
+        "input_session_self_test",
         "cmd_selftest",
     )
     leaked = [tok for tok in forbidden if tok in sym_txt]

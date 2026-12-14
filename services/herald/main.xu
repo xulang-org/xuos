@@ -899,6 +899,254 @@ fn herald_run_live_net() int {
     << rc
 }
 
+fn herald_inject_ascii_line(line &string) bool {
+    for i in 0:line.len {
+        if compositor.display_input_master_inject(sys.INPUT_EV_KEY_DOWN, i32(0), i32(0), i32(line[i] & 255)) != 0 {
+            << false
+        }
+    }
+    << true
+}
+
+fn herald_run_live_session() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    disp_bundle := "/apps/XuDisplayD.xapp"
+    disp_svc := "org.xulang.displayd"
+    cli_bundle := "/apps/XuEmbedded.xapp"
+
+    $disp_ph := 0
+    $disp_bh := 0
+    $disp_pid := u32(0)
+    if !herald_spawn_daemon(&disp_bundle, $&disp_ph, $&disp_bh, $&disp_pid) {
+        << 31
+    }
+    disp_ready := herald_wait_service_pid(&disp_svc, disp_pid, 600)
+
+    $in_pid := u32(0)
+    $in_ht := u32(0)
+    $in_inj := u64(0)
+    $in_polls := u64(0)
+    $in_denied := u64(0)
+    $master_ok := false
+    if disp_ready && compositor.display_input_master_query($&in_pid, $&in_ht, $&in_inj, $&in_polls, $&in_denied) &&
+       in_pid == disp_pid && in_ht != u32(0) {
+        master_ok = compositor.display_input_master_acquire() < 0 &&
+                    compositor.display_input_direct_poll_try() == sys.KERR_ACCESS_DENIED &&
+                    compositor.display_input_ring_poll_try() == sys.KERR_ACCESS_DENIED
+    }
+
+    cmd_bg := "SESS-BG"
+    cmd_sh1 := "SESS-SHELL1"
+    cmd_sh2 := "SESS-SHELL2"
+    $bg_ph := 0
+    $bg_bh := 0
+    $bg_pid := u32(0)
+    $sh1_ph := 0
+    $sh1_bh := 0
+    $sh1_pid := u32(0)
+    $sh2_ph := 0
+    $sh2_bh := 0
+    $sh2_pid := u32(0)
+
+    bg_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_bg, $&bg_ph, $&bg_bh, $&bg_pid)
+    sh1_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_sh1, $&sh1_ph, $&sh1_bh, $&sh1_pid)
+    $r_bg := ""
+    $r_sh1 := ""
+    if bg_up { r_bg = herald_wait_boot_reply(bg_bh, 600) }
+    if sh1_up { r_sh1 = herald_wait_boot_reply(sh1_bh, 600) }
+    ready_ab := r_bg == "READY:SESS-BG" && r_sh1 == "READY:SESS-SHELL1"
+
+    // Phase A: focus SESS-BG via pointer click at (120, 120) -> local (20, 20), run "bg\n"
+    line_bg := "bg\n"
+    line_ping := "ping\n"
+    line_boom := "boom\n"
+    line_ok := "ok\n"
+    $cmd_bg_ok := false
+    if ready_ab {
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_DOWN, i32(120), i32(120), i32(1))
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_UP, i32(120), i32(120), i32(1))
+        if herald_inject_ascii_line(&line_bg) {
+            cmd_bg_ok = herald_wait_boot_reply(bg_bh, 600) == "CMD:bg:OK"
+        }
+    }
+
+    // Phase B: touch overlap point (200, 180) -> Z-order picks SESS-SHELL1 (local 40,40), run "ping\n"
+    $cmd_sh1_ok := false
+    if cmd_bg_ok {
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_TOUCH_DOWN, i32(200), i32(180), i32(1))
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_TOUCH_UP, i32(200), i32(180), i32(1))
+        if herald_inject_ascii_line(&line_ping) {
+            cmd_sh1_ok = herald_wait_boot_reply(sh1_bh, 600) == "CMD:ping:OK"
+        }
+    }
+
+    // Phase C: bind WaitSet SIG_PROC_EXITED on sh1_ph, inject "boom\n" -> exit 88 crash -> respawn SESS-SHELL2 -> "ok\n"
+    $crash_wait_ok := false
+    if cmd_sh1_ok {
+        ws_h := sysd.rt_waitset_create()
+        if ws_h > 0 {
+            _ := sysd.rt_waitset_bind(ws_h, sh1_ph, sys.SIG_PROC_EXITED, u64(7001))
+            if herald_inject_ascii_line(&line_boom) {
+                $wev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+                wrc := sysd.rt_waitset_wait(ws_h, $&wev, u64(800))
+                if wrc > 0 && wev.key == u64(7001) && (wev.signals & sys.SIG_PROC_EXITED) != u32(0) {
+                    $ec1 := i64(-1)
+                    if sysd.rt_proc_wait(sh1_ph, $&ec1, u64(400)) == 0 && ec1 == i64(88) {
+                        crash_wait_ok = true
+                    }
+                }
+            }
+            _ := sysd.rt_handle_close(ws_h)
+        }
+    }
+    if sh1_up {
+        if !crash_wait_ok {
+            _ := sysd.rt_proc_kill(sh1_ph, i64(-9))
+            $ec_k := i64(0)
+            _ := sysd.rt_proc_wait(sh1_ph, $&ec_k, u64(200))
+        }
+        _ := sysd.rt_handle_close(sh1_ph)
+        _ := sysd.rt_handle_close(sh1_bh)
+    }
+
+    sh2_up := crash_wait_ok && herald_spawn_daemon_cmd(&cli_bundle, &cmd_sh2, $&sh2_ph, $&sh2_bh, $&sh2_pid)
+    $r_sh2 := ""
+    if sh2_up { r_sh2 = herald_wait_boot_reply(sh2_bh, 600) }
+    $cmd_sh2_ok := false
+    if r_sh2 == "READY:SESS-SHELL2" {
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_DOWN, i32(200), i32(180), i32(1))
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_UP, i32(200), i32(180), i32(1))
+        if herald_inject_ascii_line(&line_ok) {
+            cmd_sh2_ok = herald_wait_boot_reply(sh2_bh, 600) == "CMD:ok:OK"
+        }
+    }
+
+    distinct_pids_ok := disp_pid != u32(0) && bg_pid != u32(0) && sh1_pid != u32(0) && sh2_pid != u32(0) &&
+                        disp_pid != bg_pid && disp_pid != sh1_pid && disp_pid != sh2_pid &&
+                        bg_pid != sh1_pid && bg_pid != sh2_pid && sh1_pid != sh2_pid
+
+    // Phase D: query XuDisplayD routing stats & Input Master metrics before clean shutdown
+    $q_focus_sid := u32(0)
+    $q_routed := u32(0)
+    $q_switches := u32(0)
+    $q_kbd := u32(0)
+    $q_ok := false
+    qch := sysd.rt_svc_connect(&disp_svc, u32(77))
+    if qch > 0 {
+        qreq := compositor.commit_msg_new(compositor.COMP_OP_QUERY_INPUT, u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+        if compositor.display_commit_send(qch, 77, &qreq) {
+            $qtag := 0
+            $qrep := compositor.commit_msg_new(u32(0), u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+            if compositor.display_commit_recv(qch, $&qtag, $&qrep, 300) {
+                q_focus_sid = u32(qrep.dirty_x0)
+                q_routed = u32(qrep.dirty_y0)
+                q_switches = qrep.vmo_gen
+                q_kbd = qrep.fence_seq
+                q_ok = q_focus_sid == u32(21) && q_switches >= u32(3) && q_kbd >= u32(16) && q_routed >= u32(20)
+            }
+        }
+        _ := sysd.rt_handle_close(qch)
+    }
+
+    _ := compositor.display_input_master_query($&in_pid, $&in_ht, $&in_inj, $&in_polls, $&in_denied)
+    im_metrics_ok := in_pid == disp_pid && in_inj >= u64(22) && in_polls >= u64(1) && in_denied >= u64(6)
+
+    // Stop clients & read their isolated STATS summaries
+    stop_s := "STOP"
+    $bg_stats := ""
+    $sh2_stats := ""
+    $clients_clean := true
+    if bg_up {
+        _ := sys.chan_send(bg_bh, 0x58535450, &stop_s, 0)
+        bg_stats = herald_wait_boot_reply(bg_bh, 600)
+        $ec_bg := i64(-1)
+        if sysd.rt_proc_wait(bg_ph, $&ec_bg, u64(400)) != 0 || ec_bg != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(bg_ph, i64(-9))
+            _ := sysd.rt_proc_wait(bg_ph, $&ec_bg, u64(200))
+        }
+        _ := sysd.rt_handle_close(bg_ph)
+        _ := sysd.rt_handle_close(bg_bh)
+    }
+    if sh2_up {
+        _ := sys.chan_send(sh2_bh, 0x58535450, &stop_s, 0)
+        sh2_stats = herald_wait_boot_reply(sh2_bh, 600)
+        $ec_sh2 := i64(-1)
+        if sysd.rt_proc_wait(sh2_ph, $&ec_sh2, u64(400)) != 0 || ec_sh2 != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(sh2_ph, i64(-9))
+            _ := sysd.rt_proc_wait(sh2_ph, $&ec_sh2, u64(200))
+        }
+        _ := sysd.rt_handle_close(sh2_ph)
+        _ := sysd.rt_handle_close(sh2_bh)
+    }
+
+    _ := sys.chan_send(disp_bh, 0x58535450, &stop_s, 0)
+    $disp_ec := i64(-1)
+    $disp_stop_ok := false
+    if sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(400)) == 0 && disp_ec == i64(0) {
+        disp_stop_ok = true
+    } else {
+        _ := sysd.rt_proc_kill(disp_ph, i64(-9))
+        _ := sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(200))
+    }
+    _ := sysd.rt_handle_close(disp_ph)
+    _ := sysd.rt_handle_close(disp_bh)
+
+    $rel_d_pid := u32(99)
+    $rel_d_ht := u32(99)
+    $rel_d_pres := u64(0)
+    $rel_d_hash := u64(0)
+    $rel_i_pid := u32(99)
+    $rel_i_ht := u32(99)
+    $rel_i_inj := u64(0)
+    $rel_i_polls := u64(0)
+    $rel_i_den := u64(0)
+    master_rel_ok := disp_stop_ok &&
+                     compositor.display_master_query($&rel_d_pid, $&rel_d_ht, $&rel_d_pres, $&rel_d_hash) &&
+                     compositor.display_input_master_query($&rel_i_pid, $&rel_i_ht, $&rel_i_inj, $&rel_i_polls, $&rel_i_den) &&
+                     rel_d_pid == u32(0) && rel_d_ht == u32(0) &&
+                     rel_i_pid == u32(0) && rel_i_ht == u32(0)
+
+    exp_bg := "STATS:bd=1,tp=1,fg=1,fl=1,pd=1,td=0,lx=20,ly=20,k=3,c=1"
+    exp_sh2 := "STATS:bd=1,tp=1,fg=1,fl=0,pd=1,td=0,lx=40,ly=40,k=3,c=1"
+    key_iso_ok := bg_stats == exp_bg && sh2_stats == exp_sh2 && cmd_bg_ok && cmd_sh1_ok && cmd_sh2_ok
+    z_focus_ok := q_ok && bg_stats == exp_bg && sh2_stats == exp_sh2
+    touch_ok := cmd_sh1_ok && sh2_stats == exp_sh2
+    hid_deny_ok := master_ok && im_metrics_ok && clients_clean
+    enc_mac_ok := q_ok && bg_stats == exp_bg && sh2_stats == exp_sh2
+    tamper_ok := bg_stats == exp_bg && sh2_stats == exp_sh2
+
+    $dist_cnt := 0
+    if disp_pid != u32(0) { dist_cnt += 1 }
+    if bg_pid != u32(0) && bg_pid != disp_pid { dist_cnt += 1 }
+    if sh1_pid != u32(0) && sh1_pid != disp_pid && sh1_pid != bg_pid { dist_cnt += 1 }
+    if sh2_pid != u32(0) && distinct_pids_ok { dist_cnt += 1 }
+
+    all_ok := distinct_pids_ok && hid_deny_ok && z_focus_ok && touch_ok && enc_mac_ok && tamper_ok && key_iso_ok && crash_wait_ok && master_rel_ok
+    $rc := 0
+    if !all_ok { rc = 32 }
+
+    println("[INPUT-SESSION] ABI=xuos profile=" + tel.profile +
+            " distinct_pids=" + str(dist_cnt) +
+            " master=" + sysd.flag_str(master_ok, "OK", "FAIL") +
+            " hid_deny=" + sysd.flag_str(hid_deny_ok, "OK", "FAIL") +
+            " z_focus=" + sysd.flag_str(z_focus_ok, "OK", "FAIL") +
+            " touch_route=" + sysd.flag_str(touch_ok, "OK", "FAIL") +
+            " enc_mac=" + sysd.flag_str(enc_mac_ok, "OK", "FAIL") +
+            " tamper_reject=" + sysd.flag_str(tamper_ok, "OK", "FAIL") +
+            " key_iso=" + sysd.flag_str(key_iso_ok, "OK", "FAIL") +
+            " crash_respawn=" + sysd.flag_str(crash_wait_ok, "OK", "FAIL") +
+            " master_release=" + sysd.flag_str(master_rel_ok, "OK", "FAIL") +
+            " routed=" + str(int(q_routed)) +
+            " kbd=" + str(int(q_kbd)) +
+            " denied=" + str(int(in_denied)) +
+            " rc=" + str(rc))
+    << rc
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := sysd.rt_bootstrap_recv($&btag)
@@ -913,6 +1161,9 @@ fn main() int {
     }
     if bmsg == "NET" {
         << herald_run_live_net()
+    }
+    if bmsg == "SESSION" {
+        << herald_run_live_session()
     }
     raw := sysd.rt_profile_telemetry()
     tel := sysd.parse_sys_telemetry(&raw)

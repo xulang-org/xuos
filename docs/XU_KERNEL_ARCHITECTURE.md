@@ -453,4 +453,17 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
    - 新增 `arm64_run_smp_user_test()`（`[A64-SMP-USER]`，4 个独立 `TTBR0_EL1` EL0 worker 在 CPU0+CPU1 上并发抢占执行、检验双核抢占次数与零 PMM 泄漏）及 4 个 Live 守护进程集群自检（`CLUSTER` -> `[A64-SVCBUS]`、`COMP` -> `[A64-COMPTEST]` + VirtIO-GPU 像素/Z 序校验、`PKG` -> `[A64-PKGTEST]` + EL0 Data Abort `crash_vec=36` 归档、`NET` -> `[A64-NETDTEST]` + `XuXunpD`/`XuNetD` 跨 PID 重启与收发验证）；
    - 通过 `diag_stub_arm64.xu` 与 `verify_arm64_release.py` / `verify_arm64_mobile.py` `forbidden_syms` 保持 release 裁剪零泄露，并在 `verify_arm64.py` 使用纯结构化 `must_parse_kv` / `must_match_regex` 校验维持 `audit_verify_literals.py --max-literal-hits 0`。
 
+## 29. P12.3 独占 Input Master、签名焦点路由与 PID-1 交互会话闭环
+
+1. **独占 Input Master 与 HID 旁路封锁（`xkernel/input_master.xu`, `XU_SYS_INPUT_CTL 0x030000CA`）**：
+   - 新增 48 B `XuInputInfo` 与 16 B `XuInputEvent` C-ABI 结构体及 32 槽内核输入注入环，支持 `INPUT_CTL_ACQUIRE / RELEASE / QUERY / INJECT` 控制字；`INPUT_CTL_ACQUIRE / RELEASE` 校验 `XAPP_CAP_INPUT`，`INPUT_CTL_INJECT` 对沙盒进程要求 `XAPP_CAP_SVC_ADMIN`（仅 PID-1 `XuHerald` 等特权监督者或非沙盒自检可注入）。
+   - 一旦合成器 `XuDisplayD` 认领 Input Master，来自其他进程或句柄表的 `XU_SYS_INPUT_POLL`、`XURING_UI_INPUT_POLL`（`xkernel/xuring.xu`）及 `/dev/input`（`proc/user_vfs_mm.xu` `VFD_INPUT`）一律返回 `KERR_ACCESS_DENIED (-4)` 并累加 `denied_count`；`HandleTable.drop()` 与 `proc_exit_internal()` 在进程退出或崩溃时自动释放 Input Master 席位。
+2. **每表面密钥签名+加密焦点输入协议（`#xuos/compositor`, `services/displayd/`）**：
+   - `compositor/protocol.xu` 扩展 `COMP_OP_SUBSCRIBE_INPUT (10)`、`COMP_OP_QUERY_INPUT (11)` 与 48 B `InputEventMsg`（12 词），为每个订阅表面派生非零 64 位会话密钥 `input_session_key()`；发送端使用 SplitMix64 密钥流对 `[20..40]`（类型、表面局部坐标 `local_x/y`、键值/按钮、标志）加密并附加基于完整消息 `[0..40]` 与会话密钥的 64 位认证标签（`mac0/mac1`），接收端严格校验单调递增 `seq` 与 MAC，1-bit 密文篡改或错误密钥一律拒收。
+   - `XuDisplayD` 事件循环同步持有 Display Master 与 Input Master，依据各活跃可见表面的 `Z` 序命中测试计算点击/触摸落点与表面局部坐标，在焦点变更时先后下发加密 `COMP_IN_FOCUS_LOST` / `COMP_IN_FOCUS_GAINED`，仅将键盘事件 `KEY_DOWN/UP` 定向路由至当前焦点表面，并在焦点表面断开/销毁或 fence 中止时清空焦点状态以防击键泄露。
+3. **PID-1 `XuHerald` 监督会话与三端诊断验证（`shells/embedded/`, `services/herald/`, `inputtest`）**：
+   - `XuEmbedded.xapp` 新增交互会话角色 `SESS-BG`、`SESS-SHELL1`、`SESS-SHELL2`；`XuHerald.xapp` `"SESSION"` 模式编排 4 个独立 PID（`XuDisplayD` + `SESS-BG` + `SESS-SHELL1` -> `boom\n` 触发退出码 `88`、`WaitSet SIG_PROC_EXITED` 捕获并拉起 `SESS-SHELL2`），实测 HID 旁路全拒、Z 序焦点切换、局部坐标精确投影、键鼠隔离、`1-bit` 篡改与错密钥拒收以及停机零泄漏回收。
+   - 新增内核诊断命令 `inputtest`（`input_session_self_test()`，`NUM_DIAG_SHELL_CMDS = 148`）、ARM64 `arm64_input_session_live_test()`（`LIVE-CLUSTERS (5/5): PASS`）与三端 `input_master_self_test()`（ARM64 `<< 34`、Embedded `<< 41`），并在 `verify_qemu.py` / `verify_arm64.py` 通过纯结构化 KV/正则检验维持零字面量门禁，在 release 构建裁剪诊断路径。
+
+
 

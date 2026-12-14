@@ -31,6 +31,9 @@ struct ClientSurface {
     buf_h int
     vmo_gen u32
     last_fence_seq u32
+    in_ep_h int
+    in_key u64
+    in_seq u32
 }
 
 fn empty_conn() ClientConn {
@@ -53,11 +56,17 @@ fn empty_surface() ClientSurface {
         buf_w: 0,
         buf_h: 0,
         vmo_gen: u32(0),
-        last_fence_seq: u32(0)
+        last_fence_seq: u32(0),
+        in_ep_h: 0,
+        in_key: u64(0),
+        in_seq: u32(0)
     }
 }
 
 fn release_surface_slot(s $&ClientSurface) {
+    if s.in_ep_h > 0 {
+        _ := compositor.display_handle_close(s.in_ep_h)
+    }
     if s.vmo_va != u64(0) && s.vmo_pages > 0 {
         _ := compositor.display_vmar_free(s.vmo_va, u64(s.vmo_pages * 4096))
     }
@@ -79,6 +88,9 @@ fn release_surface_slot(s $&ClientSurface) {
     s.buf_h = 0
     s.vmo_gen = u32(0)
     s.last_fence_seq = u32(0)
+    s.in_ep_h = 0
+    s.in_key = u64(0)
+    s.in_seq = u32(0)
 }
 
 fn find_or_alloc_surface(surfs $&[MAX_COMP_SURFACES]ClientSurface, sid u32) int {
@@ -150,7 +162,47 @@ fn send_ack_with_fence(cli_h int, tag int, own_pid u32, role u32, scan_mode u32,
     }
 }
 
-fn close_client_conn(ws_h int, conns $&[MAX_COMP_CLIENTS]ClientConn, surfs $&[MAX_COMP_SURFACES]ClientSurface, cidx int) {
+fn hit_test_surfaces(surfs &[MAX_COMP_SURFACES]ClientSurface, px int, py int) int {
+    $best_i := -1
+    $best_z := -2147483647
+    for i in 0:MAX_COMP_SURFACES {
+        if surfs[i].active && surfs[i].visible {
+            b := surfs[i].bounds
+            if px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h {
+                if surfs[i].z >= best_z {
+                    best_z = surfs[i].z
+                    best_i = i
+                }
+            }
+        }
+    }
+    << best_i
+}
+
+fn send_surface_input(surfs $&[MAX_COMP_SURFACES]ClientSurface, sidx int, kind u32, lx i32, ly i32, val i32, flags u32, routed $&u32) bool {
+    if sidx < 0 || sidx >= MAX_COMP_SURFACES || !surfs[sidx].active || surfs[sidx].in_ep_h <= 0 || surfs[sidx].in_key == u64(0) {
+        << false
+    }
+    surfs[sidx].in_seq += u32(1)
+    seq := surfs[sidx].in_seq
+    nonce := (seq * u32(0x9E3779B1)) ^ surfs[sidx].surface_id
+    msg := compositor.input_msg_new(surfs[sidx].surface_id, kind, lx, ly, val, flags, seq, nonce)
+    if compositor.display_input_send_sealed(surfs[sidx].in_ep_h, int(seq), &msg, surfs[sidx].in_key) {
+        *routed = *routed + u32(1)
+        << true
+    }
+    << false
+}
+
+fn rd_raw_i32_le(buf &[256]u8, off int) i32 {
+    v := u32(buf[off]) |
+         (u32(buf[off + 1]) << u32(8)) |
+         (u32(buf[off + 2]) << u32(16)) |
+         (u32(buf[off + 3]) << u32(24))
+    << i32(v)
+}
+
+fn close_client_conn(ws_h int, conns $&[MAX_COMP_CLIENTS]ClientConn, surfs $&[MAX_COMP_SURFACES]ClientSurface, cidx int, focus_sidx $&int, focus_sid $&u32) {
     if !conns[cidx].active {
         <<
     }
@@ -162,6 +214,10 @@ fn close_client_conn(ws_h int, conns $&[MAX_COMP_CLIENTS]ClientConn, surfs $&[MA
     conns[cidx] = empty_conn()
     for si in 0:MAX_COMP_SURFACES {
         if surfs[si].active && surfs[si].client_slot == cidx {
+            if *focus_sidx == si {
+                *focus_sidx = -1
+                *focus_sid = u32(0)
+            }
             release_surface_slot($&surfs[si])
         }
     }
@@ -170,6 +226,7 @@ fn close_client_conn(ws_h int, conns $&[MAX_COMP_CLIENTS]ClientConn, surfs $&[MA
 fn displayd_serve_loop() int {
     svc_name := "org.xulang.displayd"
     _ := compositor.display_master_acquire()
+    _ := compositor.display_input_master_acquire()
     $ds := compositor.display_open_master(COMP_W, COMP_H, compositor.SCANOUT_DIRTY_RECT)
     $dt := compositor.damage_new()
     if ds.fb_va != u64(0) {
@@ -181,6 +238,7 @@ fn displayd_serve_loop() int {
     acc_h := compositor.display_svc_register(&svc_name, sys.XAPP_SURF_ALL, u32(0))
     if acc_h <= 0 {
         if ds.fb_va != u64(0) { _ := compositor.display_vmar_free(ds.fb_va, u64(1000 * 4096)) }
+        _ := compositor.display_input_master_release()
         _ := compositor.display_master_release()
         << 10
     }
@@ -189,6 +247,7 @@ fn displayd_serve_loop() int {
         _ := compositor.display_svc_unregister(&svc_name)
         _ := compositor.display_handle_close(acc_h)
         if ds.fb_va != u64(0) { _ := compositor.display_vmar_free(ds.fb_va, u64(1000 * 4096)) }
+        _ := compositor.display_input_master_release()
         _ := compositor.display_master_release()
         << 11
     }
@@ -203,6 +262,12 @@ fn displayd_serve_loop() int {
 
     $aborted_fences := u32(0)
     $ro_enforced_cnt := 0
+    $focus_sidx := -1
+    $focus_sid := u32(0)
+    $routed_events := u32(0)
+    $focus_switches := u32(0)
+    $kbd_routed := u32(0)
+    $raw_buf := [256]u8{}
 
     while true {
         $bt := u64(0)
@@ -210,7 +275,7 @@ fn displayd_serve_loop() int {
         if bcmd == "STOP" { <- }
 
         $ev_key := u64(0)
-        wrc := compositor.display_waitset_wait(ws_h, $&ev_key, u64(5))
+        wrc := compositor.display_waitset_wait(ws_h, $&ev_key, u64(2))
         if wrc == sys.KERR_CANCELED {
             while true {}
         }
@@ -255,7 +320,7 @@ fn displayd_serve_loop() int {
                         <-
                     }
                     if trc < 0 {
-                        close_client_conn(ws_h, $&conns, $&surfs, ci)
+                        close_client_conn(ws_h, $&conns, $&surfs, ci, $&focus_sidx, $&focus_sid)
                         <-
                     }
 
@@ -310,7 +375,10 @@ fn displayd_serve_loop() int {
                                     buf_w: bw,
                                     buf_h: bh,
                                     vmo_gen: u32(1),
-                                    last_fence_seq: u32(0)
+                                    last_fence_seq: u32(0),
+                                    in_ep_h: 0,
+                                    in_key: u64(0),
+                                    in_seq: u32(0)
                                 }
                                 cap_h = 0
                                 ro_enforced_cnt += 1
@@ -348,6 +416,10 @@ fn displayd_serve_loop() int {
                                 aborted_fences += u32(1)
                             }
                             if sidx >= 0 && surfs[sidx].active {
+                                if focus_sidx == sidx {
+                                    focus_sidx = -1
+                                    focus_sid = u32(0)
+                                }
                                 release_surface_slot($&surfs[sidx])
                             }
                             err_rep := compositor.commit_msg_new(
@@ -387,6 +459,10 @@ fn displayd_serve_loop() int {
                         if cap_h > 0 { _ := compositor.display_handle_close(cap_h) }
                         sidx := find_or_alloc_surface($&surfs, req.surface_id)
                         if sidx >= 0 && surfs[sidx].active {
+                            if focus_sidx == sidx {
+                                focus_sidx = -1
+                                focus_sid = u32(0)
+                            }
                             release_surface_slot($&surfs[sidx])
                             _ := composite_and_present($&ds, $&dt, &surfs)
                         }
@@ -424,10 +500,92 @@ fn displayd_serve_loop() int {
                             aborted_fences
                         )
                         _ := compositor.display_commit_send(conns[ci].ep_h, mtag, &rep)
+                    } else if req.op == compositor.COMP_OP_SUBSCRIBE_INPUT {
+                        $sub_lo := u32(0)
+                        $sub_hi := u32(0)
+                        sidx := find_or_alloc_surface($&surfs, req.surface_id)
+                        if cap_h > 0 && sidx >= 0 && surfs[sidx].active && surfs[sidx].client_slot == ci {
+                            if surfs[sidx].in_ep_h > 0 {
+                                _ := compositor.display_handle_close(surfs[sidx].in_ep_h)
+                            }
+                            k := compositor.input_session_key(own_pid, req.surface_id, req.vmo_gen)
+                            surfs[sidx].in_ep_h = cap_h
+                            surfs[sidx].in_key = k
+                            surfs[sidx].in_seq = u32(0)
+                            cap_h = 0
+                            sub_lo = u32(k & u64(0xFFFFFFFF))
+                            sub_hi = u32((k >> u64(32)) & u64(0xFFFFFFFF))
+                        }
+                        if cap_h > 0 { _ := compositor.display_handle_close(cap_h) }
+                        rep := compositor.commit_msg_new(
+                            compositor.COMP_OP_SUBSCRIBE_INPUT,
+                            own_pid,
+                            req.role,
+                            req.scanout_mode,
+                            i32(0), i32(0), i32(0), i32(0),
+                            sub_lo,
+                            sub_hi
+                        )
+                        _ := compositor.display_commit_send(conns[ci].ep_h, mtag, &rep)
+                    } else if req.op == compositor.COMP_OP_QUERY_INPUT {
+                        if cap_h > 0 { _ := compositor.display_handle_close(cap_h) }
+                        rep := compositor.commit_msg_new(
+                            compositor.COMP_OP_QUERY_INPUT,
+                            own_pid,
+                            req.role,
+                            req.scanout_mode,
+                            i32(focus_sid),
+                            i32(routed_events),
+                            i32(focus_sid),
+                            i32(routed_events),
+                            focus_switches,
+                            kbd_routed
+                        )
+                        _ := compositor.display_commit_send(conns[ci].ep_h, mtag, &rep)
                     } else {
                         if cap_h > 0 { _ := compositor.display_handle_close(cap_h) }
                     }
                     msg_guard += 1
+                }
+            }
+        }
+
+        // Poll exclusive hardware/injected HID input and route with Z-order focus & sealed IPC
+        $n_raw := 0
+        unsafe {
+            n_raw = compositor.display_poll_raw_input((($&raw_buf[0]) as *raw u8) as u64, 256)
+        }
+        $off := 0
+        while off + 16 <= n_raw {
+            ekind := rd_raw_i32_le(&raw_buf, off)
+            ex := rd_raw_i32_le(&raw_buf, off + 4)
+            ey := rd_raw_i32_le(&raw_buf, off + 8)
+            eval := rd_raw_i32_le(&raw_buf, off + 12)
+            off += 16
+
+            if ekind >= i32(3) && ekind <= i32(7) {
+                hit_i := hit_test_surfaces(&surfs, int(ex), int(ey))
+                if hit_i >= 0 {
+                    if ekind == i32(4) || ekind == i32(6) {
+                        if focus_sidx != hit_i {
+                            if focus_sidx >= 0 && surfs[focus_sidx].active {
+                                _ := send_surface_input($&surfs, focus_sidx, compositor.COMP_IN_FOCUS_LOST, i32(0), i32(0), i32(0), u32(0), $&routed_events)
+                            }
+                            focus_sidx = hit_i
+                            focus_sid = surfs[hit_i].surface_id
+                            focus_switches += u32(1)
+                            _ := send_surface_input($&surfs, hit_i, compositor.COMP_IN_FOCUS_GAINED, i32(0), i32(0), i32(hit_i), u32(1), $&routed_events)
+                        }
+                    }
+                    lx := i32(int(ex) - surfs[hit_i].bounds.x)
+                    ly := i32(int(ey) - surfs[hit_i].bounds.y)
+                    _ := send_surface_input($&surfs, hit_i, u32(ekind), lx, ly, eval, u32(0), $&routed_events)
+                }
+            } else if ekind == i32(1) || ekind == i32(2) {
+                if focus_sidx >= 0 && surfs[focus_sidx].active {
+                    if send_surface_input($&surfs, focus_sidx, u32(ekind), i32(0), i32(0), eval, u32(1), $&routed_events) {
+                        kbd_routed += u32(1)
+                    }
                 }
             }
         }
@@ -444,6 +602,7 @@ fn displayd_serve_loop() int {
     if ds.fb_va != u64(0) {
         _ := compositor.display_vmar_free(ds.fb_va, u64(1000 * 4096))
     }
+    _ := compositor.display_input_master_release()
     _ := compositor.display_master_release()
     _ := compositor.display_svc_unregister(&svc_name)
     _ := compositor.display_handle_close(acc_h)

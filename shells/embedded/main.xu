@@ -220,11 +220,259 @@ fn embedded_run_comp_client(mode &string) int {
     << 0
 }
 
+fn bytes_eq_ascii(buf &[16]u8, n int, s &string) bool {
+    if n != s.len {
+        << false
+    }
+    for i in 0:n {
+        if buf[i] != u8(s[i] & 255) {
+            << false
+        }
+    }
+    << true
+}
+
+fn subscribe_surface_input(disp_ch int, sid u32, salt u32, out_cli $&int, out_key $&u64) bool {
+    *out_cli = 0
+    *out_key = u64(0)
+    $ep_srv := 0
+    $ep_cli := 0
+    if !compositor.display_input_chan_create($&ep_srv, $&ep_cli) || ep_srv <= 0 || ep_cli <= 0 {
+        if ep_srv > 0 { _ := compositor.display_handle_close(ep_srv) }
+        if ep_cli > 0 { _ := compositor.display_handle_close(ep_cli) }
+        << false
+    }
+    ep_tx := compositor.display_handle_dup(ep_srv, sys.RIGHT_WRITE | sys.RIGHT_WAIT | sys.RIGHT_TRANSFER)
+    _ := compositor.display_handle_close(ep_srv)
+    if ep_tx <= 0 {
+        _ := compositor.display_handle_close(ep_cli)
+        << false
+    }
+    req := compositor.commit_msg_new(
+        compositor.COMP_OP_SUBSCRIBE_INPUT,
+        sid,
+        compositor.ROLE_DESKTOP_WINDOW,
+        compositor.SCANOUT_DIRTY_RECT,
+        i32(0), i32(0), i32(0), i32(0),
+        salt,
+        u32(0)
+    )
+    if !compositor.display_commit_send_cap(disp_ch, int(sid) + 500, &req, ep_tx) {
+        _ := compositor.display_handle_close(ep_tx)
+        _ := compositor.display_handle_close(ep_cli)
+        << false
+    }
+    $rtag := 0
+    $rep := compositor.commit_msg_new(u32(0), u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+    if !compositor.display_commit_recv(disp_ch, $&rtag, $&rep, 300) {
+        _ := compositor.display_handle_close(ep_cli)
+        << false
+    }
+    key := u64(rep.vmo_gen) | (u64(rep.fence_seq) << u64(32))
+    if key == u64(0) {
+        _ := compositor.display_handle_close(ep_cli)
+        << false
+    }
+    *out_cli = ep_cli
+    *out_key = key
+    << true
+}
+
+fn embedded_run_session_client(mode &string) int {
+    svc := "org.xulang.displayd"
+    $sid := u32(10)
+    $x0 := 100
+    $y0 := 100
+    $z_ord := 1
+    $salt := u32(0x1010)
+    $color := u32(0xFF1D4ED8)
+    $fseq := u64(111)
+    if *mode == "SESS-SHELL1" {
+        sid = u32(20)
+        x0 = 160
+        y0 = 140
+        z_ord = 5
+        salt = u32(0x2020)
+        color = u32(0xFFE11D48)
+        fseq = u64(221)
+    } else if *mode == "SESS-SHELL2" {
+        sid = u32(21)
+        x0 = 160
+        y0 = 140
+        z_ord = 6
+        salt = u32(0x2121)
+        color = u32(0xFF10B981)
+        fseq = u64(321)
+    }
+
+    // Verify all raw HID bypass paths are rejected while XuDisplayD holds Input Master
+    d_raw := compositor.display_input_direct_poll_try()
+    d_ring := compositor.display_input_ring_poll_try()
+    d_acq := compositor.display_input_master_acquire()
+    d_inj := compositor.display_input_master_inject(sys.INPUT_EV_KEY_DOWN, i32(0), i32(0), i32(65))
+    bypass_deny := d_raw == sys.KERR_ACCESS_DENIED &&
+                   d_ring == sys.KERR_ACCESS_DENIED &&
+                   d_acq < 0 &&
+                   d_inj == sys.KERR_ACCESS_DENIED
+
+    vh := compositor.display_vmo_create(COMP_SURF_PAGES)
+    if vh <= 0 { << 81 }
+    va := compositor.display_vmo_map(vh, COMP_SURF_PAGES, true)
+    if va == u64(0) {
+        _ := compositor.display_handle_close(vh)
+        << 82
+    }
+    compositor.fb_fill_rect(va, COMP_SURF_W, COMP_SURF_W, COMP_SURF_H, compositor.rect_new(0, 0, COMP_SURF_W, COMP_SURF_H), color)
+
+    disp_ch := compositor.display_svc_connect(&svc, sid)
+    if disp_ch <= 0 {
+        _ := compositor.display_vmar_free(va, u64(COMP_SURF_PAGES * 4096))
+        _ := compositor.display_handle_close(vh)
+        << 83
+    }
+    $ro_deny := false
+    vis_ok := attach_ro_surface(disp_ch, sid, compositor.ROLE_DESKTOP_WINDOW, x0, y0, COMP_SURF_W, COMP_SURF_H, z_ord, vh) &&
+              commit_frame_with_fence(disp_ch, sid, compositor.ROLE_DESKTOP_WINDOW, x0, y0, COMP_SURF_W, COMP_SURF_H, fseq, false, $&ro_deny)
+    $in_cli := 0
+    $sess_key := u64(0)
+    sub_ok := vis_ok && ro_deny && subscribe_surface_input(disp_ch, sid, salt, $&in_cli, $&sess_key)
+    if !sub_ok || in_cli <= 0 {
+        if in_cli > 0 { _ := compositor.display_handle_close(in_cli) }
+        _ := compositor.display_vmar_free(va, u64(COMP_SURF_PAGES * 4096))
+        _ := compositor.display_handle_close(disp_ch)
+        _ := compositor.display_handle_close(vh)
+        << 84
+    }
+
+    ready_s := "READY:" + *mode
+    compositor.display_send_reply(&ready_s)
+
+    $tamper_checked := false
+    $tamper_ok := false
+    $last_seq := u32(0)
+    $fg := 0
+    $fl := 0
+    $pd := 0
+    $td := 0
+    $last_lx := i32(-1)
+    $last_ly := i32(-1)
+    $keys_rx := 0
+    $cmds_ok := 0
+    $line_buf := [16]u8{}
+    $line_len := 0
+    $stop_seen := false
+    $ticks := 0
+    s_bg := "bg"
+    s_ping := "ping"
+    s_ok := "ok"
+    s_boom := "boom"
+
+    while ticks < 2000 {
+        // Drain all available sealed input messages before handling STOP
+        $pkt := compositor.WirePacket48{bytes: [48]u8{}, len: 0}
+        $itag := 0
+        $did_work := false
+        $guard := 0
+        while guard < 16 {
+            trc := compositor.display_input_try_recv_raw(in_cli, $&itag, $&pkt)
+            if trc <= 0 { <- }
+            did_work = true
+            guard += 1
+
+            $tmp_ev := compositor.input_msg_new(u32(0), u32(0), i32(0), i32(0), i32(0), u32(0), u32(0), u32(0))
+            if !tamper_checked {
+                $bad_pkt := pkt
+                bad_pkt.bytes[21] = bad_pkt.bytes[21] ^ u8(1)
+                bad_mac_rej := !compositor.input_msg_open(&bad_pkt, sess_key, sid, last_seq + u32(1), $&tmp_ev)
+                bad_key_rej := !compositor.input_msg_open(&pkt, sess_key ^ u64(0x12345678), sid, last_seq + u32(1), $&tmp_ev)
+                tamper_ok = bad_mac_rej && bad_key_rej
+                tamper_checked = true
+            }
+            $ev := compositor.input_msg_new(u32(0), u32(0), i32(0), i32(0), i32(0), u32(0), u32(0), u32(0))
+            if compositor.input_msg_open(&pkt, sess_key, sid, last_seq + u32(1), $&ev) {
+                last_seq = ev.seq
+                if ev.kind == compositor.COMP_IN_FOCUS_GAINED {
+                    fg += 1
+                } else if ev.kind == compositor.COMP_IN_FOCUS_LOST {
+                    fl += 1
+                } else if ev.kind == compositor.COMP_IN_POINTER_DOWN {
+                    pd += 1
+                    last_lx = ev.local_x
+                    last_ly = ev.local_y
+                } else if ev.kind == compositor.COMP_IN_TOUCH_DOWN {
+                    td += 1
+                    last_lx = ev.local_x
+                    last_ly = ev.local_y
+                } else if ev.kind == compositor.COMP_IN_KEY_DOWN {
+                    keys_rx += 1
+                    ch := ev.val
+                    if ch == i32(10) {
+                        if bytes_eq_ascii(&line_buf, line_len, &s_boom) {
+                            << 88
+                        } else if bytes_eq_ascii(&line_buf, line_len, &s_bg) {
+                            cmds_ok += 1
+                            rep_bg := "CMD:bg:OK"
+                            compositor.display_send_reply(&rep_bg)
+                        } else if bytes_eq_ascii(&line_buf, line_len, &s_ping) {
+                            cmds_ok += 1
+                            rep_ping := "CMD:ping:OK"
+                            compositor.display_send_reply(&rep_ping)
+                        } else if bytes_eq_ascii(&line_buf, line_len, &s_ok) {
+                            cmds_ok += 1
+                            rep_ok := "CMD:ok:OK"
+                            compositor.display_send_reply(&rep_ok)
+                        }
+                        line_len = 0
+                    } else if ch >= i32(32) && ch <= i32(126) && line_len < 15 {
+                        line_buf[line_len] = u8(ch)
+                        line_len += 1
+                    }
+                }
+            }
+        }
+
+        if stop_seen {
+            <-
+        }
+        $btag := u64(0)
+        bcmd := compositor.display_bootstrap_recv($&btag)
+        if bcmd == "STOP" {
+            stop_seen = true
+            ->
+        }
+        if !did_work {
+            compositor.display_sleep_tick()
+            ticks += 1
+        }
+    }
+
+    stats := "STATS:bd=" + compositor.flag_str(bypass_deny, "1", "0") +
+             ",tp=" + compositor.flag_str(tamper_ok, "1", "0") +
+             ",fg=" + str(fg) +
+             ",fl=" + str(fl) +
+             ",pd=" + str(pd) +
+             ",td=" + str(td) +
+             ",lx=" + str(int(last_lx)) +
+             ",ly=" + str(int(last_ly)) +
+             ",k=" + str(keys_rx) +
+             ",c=" + str(cmds_ok)
+    compositor.display_send_reply(&stats)
+
+    _ := compositor.display_handle_close(in_cli)
+    _ := compositor.display_vmar_free(va, u64(COMP_SURF_PAGES * 4096))
+    _ := compositor.display_handle_close(disp_ch)
+    _ := compositor.display_handle_close(vh)
+    << 0
+}
+
 fn main() int {
     $btag := u64(0)
     bmsg := compositor.display_bootstrap_recv($&btag)
     if bmsg == "COMP-CLI:1" || bmsg == "COMP-CLI:2" || bmsg == "COMP-CRASH" {
         << embedded_run_comp_client(&bmsg)
+    }
+    if bmsg == "SESS-BG" || bmsg == "SESS-SHELL1" || bmsg == "SESS-SHELL2" {
+        << embedded_run_session_client(&bmsg)
     }
 
     mode_s := compositor.display_mode_str()

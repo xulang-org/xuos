@@ -1302,6 +1302,37 @@ def main() -> int:
             )
             must_pass(out_netd, "NETDTEST", "netdtest")
 
+            out_inp = sess.send_cmd("inputtest")
+            must_parse_kv(
+                out_inp,
+                "INPUT-SESSION",
+                "inputtest",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "master": "OK",
+                    "hid_deny": "OK",
+                    "z_focus": "OK",
+                    "touch_route": "OK",
+                    "enc_mac": "OK",
+                    "tamper_reject": "OK",
+                    "key_iso": "OK",
+                    "crash_respawn": "OK",
+                    "master_release": "OK",
+                },
+                eq_ints={"distinct_pids": 4, "rc": 0},
+                min_ints={"routed": 20, "kbd": 16, "denied": 6},
+            )
+            must_parse_kv(
+                out_inp,
+                "INPUTTEST",
+                "inputtest",
+                eq={"ktest": "OK", "live": "OK"},
+                eq_ints={"leak": 0},
+                min_ints={"syscalls": 20},
+            )
+            must_pass(out_inp, "INPUTTEST", "inputtest")
+
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})
             must_parse_kv(out_dhost, "DRVHOST", "drvhosttest", eq={"mmio_uc": "OK", "oob_deny": "OK", "dma_contig": "OK", "pci_cfg": "OK", "irq_ws": "OK", "proxy_quarantine": "OK", "cap_handle": "OK", "iommu_iso": "OK", "bounce_dma": "OK", "ring3_c_host": "OK"}, eq_ints={"leak": 0})

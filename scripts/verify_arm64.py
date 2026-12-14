@@ -825,10 +825,38 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             eq_ints={"leak": 0},
             min_ints={"syscalls": 20},
         )
+        must_parse_kv(
+            out,
+            "INPUT-SESSION",
+            "arm64_input_session",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "master": "OK",
+                "hid_deny": "OK",
+                "z_focus": "OK",
+                "touch_route": "OK",
+                "enc_mac": "OK",
+                "tamper_reject": "OK",
+                "key_iso": "OK",
+                "crash_respawn": "OK",
+                "master_release": "OK",
+            },
+            eq_ints={"distinct_pids": 4, "rc": 0},
+            min_ints={"routed": 20, "kbd": 16, "denied": 6},
+        )
+        must_parse_kv(
+            out,
+            "A64-INPUTTEST",
+            "arm64_inputtest",
+            eq={"ktest": "OK", "live": "OK"},
+            eq_ints={"leak": 0},
+            min_ints={"syscalls": 20},
+        )
 
         m_lc = must_match_regex(out, r"XUOS-ARM64\s+LIVE-CLUSTERS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_live_clusters")
-        if (int(m_lc.group(1)), int(m_lc.group(2))) != (4, 4):
-            raise AssertionError(f"[arm64_live_clusters] Expected 4/4 live clusters, got {m_lc.groups()}")
+        if (int(m_lc.group(1)), int(m_lc.group(2))) != (5, 5):
+            raise AssertionError(f"[arm64_live_clusters] Expected 5/5 live clusters, got {m_lc.groups()}")
 
         must_match_regex(out, r"XUOS-ARM64\s+VERIFY\s+PASS", "arm64_verify")
 
