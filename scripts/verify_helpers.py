@@ -3,7 +3,16 @@
 
 from __future__ import annotations
 
+import os
 import re
+
+
+def scaled_timeout(base_sec: float) -> float:
+    raw = os.environ.get("XUOS_QEMU_TIMEOUT_SCALE", "").strip()
+    if not raw:
+        return base_sec
+    scale = float(raw)
+    return base_sec * (scale if scale > 0.0 else 1.0)
 
 
 def must_match_regex(text: str, pattern: str, ctx: str, flags: int = 0) -> re.Match[str]:

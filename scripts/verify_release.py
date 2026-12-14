@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 
-from verify_helpers import must_match_regex
+from verify_helpers import must_match_regex, scaled_timeout
 from verify_qemu import QemuSession
 
 
@@ -54,7 +54,7 @@ def main() -> int:
             sf.write(b"XUOS-9P2000L-HOST-SEED!\n")
         pipe_base = os.path.join(tmp_rt, "tcpecho")
 
-        sess = QemuSession(kernel, disk, nvme_img, sata_img, hostshare_dir, pipe_base, timeout=60.0)
+        sess = QemuSession(kernel, disk, nvme_img, sata_img, hostshare_dir, pipe_base, timeout=scaled_timeout(60.0))
         try:
             boot_out = sess.read_until("xu-os> ")
             must_match_regex(boot_out, r"\[BOOT\]\s+VirtIO-Blk\s+PCI\s+driver\s+ready", "release_boot")

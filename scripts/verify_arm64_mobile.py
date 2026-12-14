@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from verify_helpers import must_match_regex, must_parse_int, must_parse_kv, parse_kv_tokens
+from verify_helpers import must_match_regex, must_parse_int, must_parse_kv, parse_kv_tokens, scaled_timeout
 
 
 QEMU_AARCH64 = os.environ.get("QEMU_AARCH64", "qemu-system-aarch64")
@@ -109,7 +109,7 @@ def main() -> int:
             input=b"uname\ndrvinfo\ndrvhost virtio-mmio-rng\ndrvhost virtio-mmio-blk1\ndrvhost virtio-mmio-touch\nrun /apps/XuDesktop.xapp\nrun /bin/linux_arm64_app\nrun /apps/XuMobile.xapp\nrun /apps/XuDisplayD.xapp\nrun /apps/XuEmbedded.xapp\nrun /apps/XuNative.xapp\nrun /apps/XuHerald.xapp\nrun /apps/XuLifecycleD.xapp\nrun /apps/XuPowerD.xapp\nrun /apps/XuPortalD.xapp\nrun /apps/XuXunpD.xapp\npoweroff\n",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=45,
+            timeout=scaled_timeout(45),
         )
         out = proc.stdout.decode("utf-8", errors="replace")
         if proc.returncode != 0:

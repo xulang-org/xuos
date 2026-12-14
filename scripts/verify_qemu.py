@@ -19,6 +19,7 @@ from verify_helpers import (
     must_parse_kv,
     must_pass,
     parse_kv_tokens,
+    scaled_timeout,
 )
 
 CPU_FLAGS = "max"
@@ -441,7 +442,7 @@ def main() -> int:
             sf.write(b"XUOS-9P2000L-HOST-SEED!\n")
         pipe_base = os.path.join(tmp_rt, "tcpecho")
 
-        sess = QemuSession(kernel, disk, nvme_img, sata_img, hostshare_dir, pipe_base, timeout=60.0)
+        sess = QemuSession(kernel, disk, nvme_img, sata_img, hostshare_dir, pipe_base, timeout=scaled_timeout(60.0))
         try:
             boot_out = sess.read_until("xu-os> ")
             m_hdr = re.search(r"XUOS Kernel \(x86_64 Long Mode, (\w+)\)", boot_out)
@@ -608,7 +609,7 @@ def main() -> int:
                 if cmd_name not in help_cmds:
                     raise AssertionError(f"[help] Missing command {cmd_name!r} in help table:\n{out_help}")
 
-            out_self = sess.send_cmd("selftest", timeout=240.0)
+            out_self = sess.send_cmd("selftest", timeout=scaled_timeout(240.0))
             if "[FAIL]" in out_self:
                 raise AssertionError(f"[selftest] Unexpected [FAIL] in output:\n{out_self}")
             pass_lines = re.findall(r"\[PASS\] \d+/\d+", out_self)
@@ -1146,7 +1147,7 @@ def main() -> int:
             must_parse_kv(out_sysd, "SYSD", "sysdtest", eq={"daemons": "4/4", "profile": "desktop"}, eq_ints={"leak": 0})
             must_pass(out_sysd, "SYSD", "sysdtest")
 
-            out_svcbus = sess.send_cmd("svcbustest", timeout=45)
+            out_svcbus = sess.send_cmd("svcbustest", timeout=scaled_timeout(45))
             must_parse_kv(
                 out_svcbus,
                 "HERALD-CLUSTER",
