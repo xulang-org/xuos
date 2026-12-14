@@ -16,6 +16,9 @@ pub const PL011_UARTFR       = 0x09000018u64
 pub const PL031_RTC_DR       = 0x09010000u64
 pub const GICD_BASE_PA       = 0x08000000u64
 pub const GICC_BASE_PA       = 0x08010000u64
+pub const A64_IRQ_SGI_RESCHED = u32(0)
+pub const A64_IRQ_CNTV_PPI    = u32(27)
+pub const A64_TICK_MS         = u64(2)
 pub const VIRTIO_MMIO_BASE   = 0x0A000000u64
 pub const VIRTIO_MMIO_STRIDE = 0x00000200u64
 pub const VIRTIO_MMIO_SLOTS  = 32
@@ -106,8 +109,9 @@ static $g_ram_end_pa u64 = 0x50000000u64
 static $g_bootargs [128]u8
 static $g_bootargs_len int = 0
 
+static $g_serial_lock sync.IrqSpinlock
 static $g_vmm_lock sync.IrqSpinlock
-static $g_vmm_active_l0 u64 = L0_PA
+static $g_vmm_active_l0 [2]u64
 static $g_vmm_demand_faults u64 = u64(0)
 
 // ===== PL011 UART0 & XUOS Standard Serial Helpers =====
@@ -195,6 +199,18 @@ pub fn serial_put_buf(buf *raw u8, len int) {
     }
 }
 
+pub fn serial_put_buf_locked(buf *raw u8, len int) {
+    if (buf as usize) == usize(0) || len <= 0 {
+        <<
+    }
+    unsafe {
+        _g := g_serial_lock.acquire()
+        for i in 0:len {
+            serial_putc(*(((buf as usize) + usize(i)) as *raw u8))
+        }
+    }
+}
+
 pub fn serial_put_dec(v int) {
     a64_put_i64(i64(v))
 }
@@ -268,6 +284,7 @@ pub fn arm64_read_tpidr_el0() u64 {
 pub fn arm64_clock_init() {
     arm64_enable_el0_timers_and_fp()
     unsafe {
+        g_serial_lock = sync.irq_spinlock_new()
         $frq := arch.arm64_cntfrq()
         if frq < u64(1000) {
             frq = u64(62500000)
@@ -322,6 +339,104 @@ pub fn arm64_rtc_now_sec() u64 {
             << rtc
         }
         << g_boot_rtc_sec + (trap_ticks() / u64(1000))
+    }
+}
+
+// ===== GICv2, Virtual Timer (`CNTV`, PPI 27), SGI Reschedule & DAIF Primitives =====
+
+@naked
+pub fn arm64_cntv_set_tval(ticks u64) {
+    _ := ticks
+    unsafe {
+        // msr cntv_tval_el0, x0 ; ret
+        asm!(".u32 0xD51BE300; .u32 0xD65F03C0")
+    }
+}
+
+@naked
+pub fn arm64_cntv_set_ctl(val u64) {
+    _ := val
+    unsafe {
+        // msr cntv_ctl_el0, x0 ; ret
+        asm!(".u32 0xD51BE320; .u32 0xD65F03C0")
+    }
+}
+
+@naked
+pub fn arm64_cntv_get_ctl() u64 {
+    unsafe {
+        // mrs x0, cntv_ctl_el0 ; ret
+        asm!(".u32 0xD53BE320; .u32 0xD65F03C0")
+    }
+    << u64(0)
+}
+
+@naked
+pub fn arm64_irq_enable() {
+    unsafe {
+        // msr daifclr, #2 ; ret
+        asm!(".u32 0xD50342FF; .u32 0xD65F03C0")
+    }
+}
+
+@naked
+pub fn arm64_irq_disable() {
+    unsafe {
+        // msr daifset, #2 ; ret
+        asm!(".u32 0xD50342DF; .u32 0xD65F03C0")
+    }
+}
+
+pub fn arm64_gic_init_dist() {
+    arch.gicv2_init_dist(GICD_BASE_PA)
+    unsafe {
+        arch.arm64_dsb_sy()
+    }
+}
+
+pub fn arm64_gic_init_cpu() {
+    unsafe {
+        // Banked SGI 0..3 priority (offset 0x400) and PPI 24..27 priority (offset 0x418)
+        volatile_write(usize(GICD_BASE_PA + u64(0x400)) as *raw u32, u32(0x80808080))
+        volatile_write(usize(GICD_BASE_PA + u64(0x418)) as *raw u32, u32(0x80808080))
+        // Banked GICD_ISENABLER0 (offset 0x100): enable SGI 0 (resched) + PPI 27 (CNTV)
+        volatile_write(usize(GICD_BASE_PA + u64(0x100)) as *raw u32, (u32(1) << A64_IRQ_CNTV_PPI) | u32(1))
+        // GICC_BPR = 0
+        volatile_write(usize(GICC_BASE_PA + u64(0x008)) as *raw u32, u32(0))
+        arch.gicv2_init_cpu(GICC_BASE_PA)
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
+    }
+}
+
+pub fn arm64_gic_send_sgi(target_cpu int, sgi_id u32) {
+    mask := u32(1) << u32(target_cpu & 7)
+    unsafe {
+        arch.arm64_dsb_sy()
+        volatile_write(usize(GICD_BASE_PA + u64(0xF00)) as *raw u32, (mask << u32(16)) | (sgi_id & u32(0xF)))
+    }
+}
+
+pub fn arm64_timer_arm_ms(ms u64) {
+    unsafe {
+        $tpms := g_ticks_per_ms
+        if tpms == u64(0) {
+            tpms = u64(62500)
+        }
+        $ticks := tpms * ms
+        if ticks < u64(1000) {
+            ticks = u64(1000)
+        }
+        arm64_cntv_set_tval(ticks)
+        arm64_cntv_set_ctl(u64(1))
+        arch.arm64_isb()
+    }
+}
+
+pub fn arm64_timer_disarm() {
+    arm64_cntv_set_ctl(u64(2))
+    unsafe {
+        arch.arm64_isb()
     }
 }
 
@@ -554,7 +669,14 @@ pub fn vmm_kernel_pml4() u64 {
 }
 
 pub fn vmm_active_pml4() u64 {
-    unsafe { << g_vmm_active_l0 }
+    cpu := smp_current_cpu_idx()
+    unsafe {
+        v := g_vmm_active_l0[cpu]
+        if v == u64(0) {
+            << L0_PA
+        }
+        << v
+    }
 }
 
 pub fn vmm_demand_faults() u64 {
@@ -570,12 +692,13 @@ pub fn vmm_switch_pml4(l0_pa u64) {
     if target == u64(0) {
         target = L0_PA
     }
+    cpu := smp_current_cpu_idx()
     unsafe {
-        g_vmm_active_l0 = target
+        g_vmm_active_l0[cpu] = target
         arch.arm64_dsb_sy()
         arch.arm64_write_ttbr0_el1(target)
         arch.arm64_isb()
-        arch.arm64_tlbi_vmalle1is()
+        arch.arm64_tlbi_vmalle1()
         arch.arm64_dsb_sy()
         arch.arm64_isb()
     }
@@ -608,7 +731,7 @@ pub fn vmm_destroy_user_pml4(user_l0 u64) {
         <<
     }
     unsafe {
-        if g_vmm_active_l0 == user_l0 {
+        if g_vmm_active_l0[smp_current_cpu_idx()] == user_l0 {
             vmm_switch_pml4(L0_PA)
         }
         _g := g_vmm_lock.acquire()
@@ -802,7 +925,7 @@ pub fn vmm_map_page(l0_pa u64, va u64, pa u64, vmm_flags u64) bool {
             old_pa = old & VMM_PA_MASK
         }
         volatile_write(slot, vmm_encode_arm64_pte(pa, vmm_flags))
-        if g_vmm_active_l0 == l0_pa {
+        if g_vmm_active_l0[0] == l0_pa || g_vmm_active_l0[1] == l0_pa {
             arch.arm64_tlbi_vae1is(va)
         }
     }
@@ -828,7 +951,7 @@ pub fn vmm_protect_page(l0_pa u64, va u64, vmm_flags u64) bool {
         }
         pa := old & VMM_PA_MASK
         volatile_write(pte_p, vmm_encode_arm64_pte(pa, vmm_flags))
-        if g_vmm_active_l0 == l0_pa {
+        if g_vmm_active_l0[0] == l0_pa || g_vmm_active_l0[1] == l0_pa {
             arch.arm64_tlbi_vae1is(va)
         }
     }
@@ -857,7 +980,7 @@ pub fn vmm_unmap_page_take_pa(l0_pa u64, va u64, out_pa *raw u64) bool {
             }
         }
         volatile_write(pte_p, u64(0))
-        if g_vmm_active_l0 == l0_pa {
+        if g_vmm_active_l0[0] == l0_pa || g_vmm_active_l0[1] == l0_pa {
             arch.arm64_tlbi_vae1is(va)
         }
     }
@@ -923,7 +1046,9 @@ pub fn mmu_unmap_user_page(va u64) {
 
 pub fn mmu_enable_current_cpu() {
     arm64_enable_el0_timers_and_fp()
+    cpu := smp_current_cpu_idx()
     unsafe {
+        g_vmm_active_l0[cpu] = L0_PA
         arch.arm64_write_mair_el1(MAIR_VAL)
         arch.arm64_write_tcr_el1(TCR_VAL)
         arch.arm64_write_ttbr0_el1(L0_PA)
@@ -942,7 +1067,8 @@ pub fn mmu_enable_current_cpu() {
 pub fn mmu_init_and_enable() bool {
     unsafe {
         g_vmm_lock = sync.irq_spinlock_new()
-        g_vmm_active_l0 = L0_PA
+        g_vmm_active_l0[0] = L0_PA
+        g_vmm_active_l0[1] = L0_PA
         mem.memset(usize(L0_PA) as *raw u8, u8(0), 4096)
         mem.memset(usize(L1_PA) as *raw u8, u8(0), 4096)
         mem.memset(usize(L2_PA) as *raw u8, u8(0), 4096)

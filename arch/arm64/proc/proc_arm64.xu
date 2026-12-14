@@ -52,15 +52,16 @@ struct A64ProcCtx {
 }
 
 static $g_a64_os_vbar [4096]u8
-static $g_a64_os_dispatch [4]u64
 static $g_a64_kstacks [A64_MAX_NEST * A64_KSTACK_BYTES]u8
 static $g_a64_procs [A64_MAX_NEST]A64ProcCtx
 static $g_a64_depth int = -1
 static $g_a64_next_pid u32 = u32(100)
 static $g_a64_ui_smoke bool = false
 static $g_a64_rng_seed u64 = 0x9E3779B97F4A7C15u64
-static $g_a64_vmar_lock sync.Spinlock
+static $g_a64_vmar_lock sync.IrqSpinlock
 static $g_a64_bin_scratch_lock sync.Spinlock
+static $g_a64_last_fb_presents u64 = u64(0)
+static $g_a64_last_fault_ec u64 = u64(0)
 
 @naked
 fn a64_os_enter_el0(ctx_ptr u64, entry u64, user_sp u64, arg0 u64, kstack_top u64) {
@@ -121,36 +122,40 @@ pub fn a64_is_ui_smoke_mode() bool {
 
 pub fn a64_note_fb_present() {
     unsafe {
-        if g_a64_depth >= 0 && g_a64_depth < A64_MAX_NEST {
-            g_a64_procs[g_a64_depth].fb_presents += u64(1)
+        cur := a64_cur_proc()
+        if (cur as usize) != usize(0) {
+            (*cur).fb_presents += u64(1)
         }
     }
 }
 
 pub fn a64_last_fb_presents() u64 {
     unsafe {
-        if g_a64_depth >= 0 && g_a64_depth < A64_MAX_NEST {
-            << g_a64_procs[g_a64_depth].fb_presents
+        cur := a64_cur_proc()
+        if (cur as usize) != usize(0) {
+            << (*cur).fb_presents
         }
-        << g_a64_procs[0].fb_presents
+        << g_a64_last_fb_presents
     }
 }
 
 pub fn a64_last_fault_ec() u64 {
     unsafe {
-        if g_a64_depth >= 0 && g_a64_depth < A64_MAX_NEST {
-            << g_a64_procs[g_a64_depth].fault_ec
+        cur := a64_cur_proc()
+        if (cur as usize) != usize(0) {
+            << (*cur).fault_ec
         }
-        << g_a64_procs[0].fault_ec
+        << g_a64_last_fault_ec
     }
 }
 
 pub fn a64_cur_cwd(out_buf *raw u8) int {
     unsafe {
-        if g_a64_depth >= 0 && g_a64_depth < A64_MAX_NEST {
-            n := g_a64_procs[g_a64_depth].cwd_len
+        cur := a64_cur_proc()
+        if (cur as usize) != usize(0) {
+            n := (*cur).cwd_len
             for i in 0:n {
-                *(((out_buf as usize) + usize(i)) as *raw u8) = g_a64_procs[g_a64_depth].cwd[i]
+                *(((out_buf as usize) + usize(i)) as *raw u8) = (*cur).cwd[i]
             }
             *(((out_buf as usize) + usize(n)) as *raw u8) = u8(0)
             << n
@@ -172,12 +177,12 @@ pub fn a64_user_range_ok(va u64, len u64, max_len u64) bool {
     << true
 }
 
-fn a64_demand_page_allowed(d int, page_va u64) bool {
+fn a64_demand_page_allowed(cur *raw A64ProcCtx, page_va u64) bool {
     if page_va >= a64hal.USER_ELF_STACK_BASE && page_va < a64hal.USER_ELF_STACK_TOP {
         << true
     }
     unsafe {
-        if page_va >= a64hal.USER_MMAP_BASE && page_va < g_a64_procs[d].mmap_cursor {
+        if (cur as usize) != usize(0) && page_va >= a64hal.USER_MMAP_BASE && page_va < (*cur).mmap_cursor {
             << true
         }
     }
@@ -186,11 +191,11 @@ fn a64_demand_page_allowed(d int, page_va u64) bool {
 
 fn a64_ensure_user_page(page_va u64, for_write bool) u64 {
     unsafe {
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST {
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) {
             << u64(0)
         }
-        d := g_a64_depth
-        l0 := g_a64_procs[d].user_l0
+        l0 := (*cur).user_l0
         if l0 == u64(0) {
             << u64(0)
         }
@@ -204,7 +209,7 @@ fn a64_ensure_user_page(page_va u64, for_write bool) u64 {
                 << pte & a64hal.VMM_PA_MASK
             }
         }
-        if !a64_demand_page_allowed(d, page_va) {
+        if !a64_demand_page_allowed(cur, page_va) {
             << u64(0)
         }
         frame := pmm.pmm_alloc_frame()
@@ -292,30 +297,33 @@ fn a64_mmap_anon_locked(len u64) u64 {
     if sz == u64(0) { sz = u64(4096) }
     aligned := ((sz + u64(4095)) / u64(4096)) * u64(4096)
     unsafe {
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST {
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) {
             << 0xFFFFFFFFFFFFFFF4u64
         }
-        d := g_a64_depth
-        cnt := g_a64_procs[d].mmap_free_count
+        cnt := (*cur).mmap_free_count
+        mf_base := (cur as usize) + usize(offsetof(A64ProcCtx, mmap_free))
         for i in 0:cnt {
-            if g_a64_procs[d].mmap_free[i].len >= aligned {
-                addr := g_a64_procs[d].mmap_free[i].base
-                if g_a64_procs[d].mmap_free[i].len == aligned {
+            slot_p := (mf_base + usize(i) * usize(sizeof(A64MmapFreeSlot))) as *raw A64MmapFreeSlot
+            if (*slot_p).len >= aligned {
+                addr := (*slot_p).base
+                if (*slot_p).len == aligned {
                     last := cnt - 1
-                    g_a64_procs[d].mmap_free_count = last
-                    g_a64_procs[d].mmap_free[i] = g_a64_procs[d].mmap_free[last]
+                    (*cur).mmap_free_count = last
+                    last_p := (mf_base + usize(last) * usize(sizeof(A64MmapFreeSlot))) as *raw A64MmapFreeSlot
+                    *slot_p = *last_p
                 } else {
-                    g_a64_procs[d].mmap_free[i].base += aligned
-                    g_a64_procs[d].mmap_free[i].len -= aligned
+                    (*slot_p).base += aligned
+                    (*slot_p).len -= aligned
                 }
                 << addr
             }
         }
-        base := g_a64_procs[d].mmap_cursor
+        base := (*cur).mmap_cursor
         if base < a64hal.USER_MMAP_BASE || aligned > (a64hal.USER_MMAP_LIMIT - base) {
             << 0xFFFFFFFFFFFFFFF4u64
         }
-        g_a64_procs[d].mmap_cursor = base + aligned
+        (*cur).mmap_cursor = base + aligned
         << base
     }
 }
@@ -334,21 +342,23 @@ fn a64_munmap_anon_locked(addr u64, len u64) u64 {
     start := addr & a64hal.VMM_PA_MASK
     $aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
     unsafe {
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST { << u64(0) }
-        d := g_a64_depth
-        cursor := g_a64_procs[d].mmap_cursor
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) { << u64(0) }
+        cursor := (*cur).mmap_cursor
         if start >= cursor || aligned == u64(0) { << u64(0) }
         if aligned > (cursor - start) { aligned = cursor - start }
-        l0 := g_a64_procs[d].user_l0
+        l0 := (*cur).user_l0
         if l0 != u64(0) {
             a64hal.vmm_unmap_and_free_range(l0, start, aligned)
         }
-        if start + aligned == g_a64_procs[d].mmap_cursor {
-            g_a64_procs[d].mmap_cursor = start
-        } else if g_a64_procs[d].mmap_free_count < A64_MMAP_FREE_CAP {
-            idx := g_a64_procs[d].mmap_free_count
-            g_a64_procs[d].mmap_free[idx] = A64MmapFreeSlot{base: start, len: aligned}
-            g_a64_procs[d].mmap_free_count = idx + 1
+        if start + aligned == (*cur).mmap_cursor {
+            (*cur).mmap_cursor = start
+        } else if (*cur).mmap_free_count < A64_MMAP_FREE_CAP {
+            idx := (*cur).mmap_free_count
+            mf_base := (cur as usize) + usize(offsetof(A64ProcCtx, mmap_free))
+            slot_p := (mf_base + usize(idx) * usize(sizeof(A64MmapFreeSlot))) as *raw A64MmapFreeSlot
+            *slot_p = A64MmapFreeSlot{base: start, len: aligned}
+            (*cur).mmap_free_count = idx + 1
         }
     }
     << u64(0)
@@ -372,10 +382,10 @@ pub fn a64_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
     }
     unsafe {
         _g := g_a64_vmar_lock.acquire()
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST { << 0xFFFFFFFFFFFFFFEAu64 }
-        d := g_a64_depth
-        l0 := g_a64_procs[d].user_l0
-        cursor := g_a64_procs[d].mmap_cursor
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) { << 0xFFFFFFFFFFFFFFEAu64 }
+        l0 := (*cur).user_l0
+        cursor := (*cur).mmap_cursor
         if l0 == u64(0) || old_addr >= cursor || old_aligned > (cursor - old_addr) {
             << 0xFFFFFFFFFFFFFFEAu64
         }
@@ -388,7 +398,7 @@ pub fn a64_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
         old_end := old_addr + old_aligned
         if old_end == cursor {
             if grow <= (a64hal.USER_MMAP_LIMIT - cursor) {
-                g_a64_procs[d].mmap_cursor = cursor + grow
+                (*cur).mmap_cursor = cursor + grow
                 << old_addr
             }
             << 0xFFFFFFFFFFFFFFF4u64
@@ -426,26 +436,266 @@ pub fn a64_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
 
 // ===== Syscall & Trap Dispatcher =====
 
+fn a64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64, arg_u64 u64) u64 {
+    _ := arg_u64
+    plen := int(path_len)
+    if path_va == u64(0) || plen <= 0 || plen >= 128 {
+        << xucore.xucore_kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $raw_p := [128]u8{}
+    $norm_p := [128]u8{}
+    $nlen := 0
+    unsafe {
+        if !a64_copy_from_user(($&raw_p[0]) as *raw u8, path_va, usize(plen)) {
+            << xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+        }
+        raw_p[plen] = u8(0)
+        nlen = xkernel.vfs_canonicalize_path(0 as *raw u8, 0, ($&raw_p[0]) as *raw u8, plen, ($&norm_p[0]) as *raw u8, 128)
+        if nlen <= 0 {
+            << xucore.xucore_kerr_u64(xkernel.KERR_INVALID_ARG)
+        }
+        if !xkernel.vfs_check_path_access(($&norm_p[0]) as *raw u8, nlen, false) {
+            << xucore.xucore_kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+    }
+
+    req_caps := u32(flags_and_caps & u64(0xFFFFFFFF))
+    sflags := u32(flags_and_caps >> u64(32))
+    $child_caps := req_caps
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    $epath := [112]u8{}
+    $elen := 0
+    $exec_p := 0 as *raw u8
+    $exec_len := 0
+
+    is_xapp := nlen >= 5 &&
+               norm_p[nlen - 5] == u8(46) &&
+               norm_p[nlen - 4] == u8(120) &&
+               norm_p[nlen - 3] == u8(97) &&
+               norm_p[nlen - 2] == u8(112) &&
+               norm_p[nlen - 1] == u8(112)
+
+    if is_xapp {
+        $man_caps := u32(0)
+        unsafe {
+            if !xucore.xucore_parse_xapp_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&man_caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+                << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
+            }
+            if !xkernel.vfs_check_path_access(($&epath[0]) as *raw u8, elen, false) {
+                << xucore.xucore_kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            is_trusted_svc := xucore.xapp_bundle_is_trusted(($&norm_p[0]) as *raw u8, nlen) &&
+                              xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SVC_ADMIN)
+            if !xkernel.syscall_session_is_sandboxed() || is_trusted_svc {
+                if req_caps != u32(0) {
+                    child_caps = man_caps & req_caps
+                } else {
+                    child_caps = man_caps
+                }
+            } else {
+                child_caps = man_caps & xkernel.syscall_session_cap_mask()
+                if req_caps != u32(0) {
+                    child_caps = child_caps & req_caps
+                }
+            }
+            exec_p = ($&epath[0]) as *raw u8
+            exec_len = elen
+        }
+    } else {
+        unsafe {
+            if xkernel.syscall_session_is_sandboxed() {
+                child_caps = req_caps & xkernel.syscall_session_cap_mask()
+                xkernel.syscall_session_get_app_id(($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int)
+            } else if (sflags & xkernel.PROC_SPAWN_SANDBOX) != u32(0) {
+                sb_id := "xuos.sandbox.child"
+                for si in 0:sb_id.len { app_id[si] = u8(sb_id[si] & 255) }
+                app_id[sb_id.len] = u8(0)
+                app_id_len = sb_id.len
+            }
+            exec_p = ($&norm_p[0]) as *raw u8
+            exec_len = nlen
+        }
+    }
+
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        << xucore.xucore_kerr_u64(xkernel.KERR_NO_SPACE)
+    }
+
+    $child_boot_h := u32(0)
+    if boot_chan_h != u64(0) {
+        $ep_id := u32(0)
+        $ep_rights := u8(0)
+        unsafe {
+            trc := xkernel.syscall_take_session_channel(int(boot_chan_h), ($&ep_id) as *raw u32, ($&ep_rights) as *raw u8)
+            if trc != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(trc)
+            }
+        }
+        bh := child_ht.insert(xkernel.OBJ_CHANNEL, ep_id, ep_rights)
+        if bh < 0 {
+            xkernel.cap_release_object(xkernel.OBJ_CHANNEL, ep_id)
+            << xucore.xucore_kerr_u64(bh)
+        }
+        child_boot_h = u32(bh)
+    }
+
+    $entry := u64(0)
+    $bias := u64(0)
+    child_l0 := a64_prepare_xex_from_fs(exec_p, exec_len, ($&entry) as *raw u64, ($&bias) as *raw u64)
+    if child_l0 == u64(0) {
+        << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
+    }
+
+    $affinity := xkernel.CORE_ANY
+    if (sflags & xkernel.PROC_SPAWN_PIN_AP) != u32(0) && a64hal.smp_ap_is_online() {
+        affinity = u8(1)
+    }
+
+    child_ht_id := child_ht.into_raw()
+    $child_pid := u32(0)
+    $tid := -1
+    unsafe {
+        tid = a64_sched_spawn_user_async(
+            exec_p, exec_len, child_l0, entry, a64hal.USER_ELF_STACK_TOP - u64(16),
+            a64hal.USER_XEX_STARTINFO_VA, u64(child_boot_h), u64(0), u64(0), xkernel.PERSONALITY_XUCORE,
+            a64_current_pid(), child_ht_id, child_caps, child_boot_h,
+            ($&app_id[0]) as *raw u8, app_id_len, affinity, xkernel.PRIO_NORMAL, true,
+            ($&child_pid) as *raw u32
+        )
+    }
+    if tid < 0 {
+        a64hal.vmm_destroy_user_pml4(child_l0)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << xucore.xucore_kerr_u64(xkernel.KERR_NO_MEM)
+    }
+
+    proc_h := xkernel.syscall_insert_session_proc(child_pid, xkernel.RIGHT_ALL, true)
+    if proc_h < 0 {
+        _ := xkernel.proc_request_kill(child_pid, i64(-9))
+        xkernel.cap_release_object(xkernel.OBJ_PROC, child_pid)
+        << xucore.xucore_kerr_u64(proc_h)
+    }
+    if boot_chan_h != u64(0) {
+        _ := xkernel.syscall_close_session_handle(int(boot_chan_h))
+    }
+    << u64(proc_h)
+}
+
+fn a64_proc_sys_wait(proc_h u64, out_exit_va u64, timeout_ticks u64) u64 {
+    if out_exit_va != u64(0) && !a64_user_range_ok(out_exit_va, u64(8), u64(8)) {
+        << xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    $target_pid := u32(0)
+    unsafe {
+        rc := xkernel.syscall_resolve_proc(int(proc_h), xkernel.RIGHT_WAIT, ($&target_pid) as *raw u32)
+        if rc != xkernel.KERR_OK {
+            << xucore.xucore_kerr_u64(rc)
+        }
+    }
+    $info := xkernel.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    $wait_ticks := timeout_ticks
+    if wait_ticks > u64(600000) {
+        wait_ticks = u64(600000)
+    }
+    deadline := a64hal.trap_ticks() + wait_ticks
+    cur_xtid := a64_cur_xtid()
+    self_pid := a64_current_pid()
+    wtag := xkernel.proc_wait_tag(target_pid)
+
+    while true {
+        unsafe {
+            qrc := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+            if qrc != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(qrc)
+            }
+            if info.state == xkernel.PROC_EXITED {
+                _ := a64_sched_reap_user_by_pid(target_pid, u64(200), true, 0 as *raw u64, 0 as *raw u64, 0 as *raw u64)
+                if out_exit_va != u64(0) {
+                    $ec := u64(info.exit_code)
+                    if !a64_copy_to_user(out_exit_va, ($&ec) as *raw u8, usize(8)) {
+                        << xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                    }
+                }
+                << u64(0)
+            }
+            if timeout_ticks == u64(0) {
+                << xucore.xucore_kerr_u64(xkernel.KERR_WOULD_BLOCK)
+            }
+            if a64hal.trap_ticks() >= deadline {
+                << xucore.xucore_kerr_u64(xkernel.KERR_TIMED_OUT)
+            }
+            if xkernel.proc_is_kill_pending(self_pid) {
+                << xucore.xucore_kerr_u64(xkernel.KERR_WOULD_BLOCK)
+            }
+            if cur_xtid != u32(0) && xkernel.xtask_block_wait(cur_xtid, wtag, deadline) == xkernel.KERR_OK {
+                qrc2 := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+                if (qrc2 == xkernel.KERR_OK && info.state == xkernel.PROC_EXITED) || xkernel.proc_is_kill_pending(self_pid) {
+                    _ := xkernel.xtask_unblock(cur_xtid)
+                } else {
+                    while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && a64hal.trap_ticks() < deadline {
+                        a64_sched_block_current()
+                        if xkernel.proc_is_kill_pending(self_pid) {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                        qrc3 := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+                        if qrc3 == xkernel.KERR_OK && info.state == xkernel.PROC_EXITED {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                    }
+                }
+                _ := xkernel.xtask_set_running(cur_xtid, u8(a64hal.smp_current_cpu_idx()))
+            } else {
+                a64_sched_drive_once()
+                arch.pause()
+            }
+        }
+    }
+    << xucore.xucore_kerr_u64(xkernel.KERR_TIMED_OUT)
+}
+
 fn a64_os_syscall(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
     if (nr & xkernel.XU_SYS_MASK) != xkernel.XU_SYS_CLASS {
         << u64(i64(xkernel.KERR_NOT_SUPPORTED))
     }
     unsafe {
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST {
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) {
             << u64(i64(xkernel.KERR_NOT_SUPPORTED))
         }
-        d := g_a64_depth
 
         if nr == xkernel.XU_SYS_EXIT {
-            g_a64_procs[d].exit_code = a0
-            g_a64_procs[d].exited = true
+            (*cur).exit_code = a0
+            (*cur).exited = true
             << a0
         }
         if nr == xkernel.XU_SYS_SLEEP_NS {
             $wait_ms := a0 / u64(1000000)
             if wait_ms == u64(0) { wait_ms = u64(1) }
-            if wait_ms > u64(50) { wait_ms = u64(50) }
+            if wait_ms > u64(100) { wait_ms = u64(100) }
             dl := a64hal.trap_ticks() + wait_ms
+            cur_xtid := a64_cur_xtid()
+            if cur_xtid != u32(0) && a64_cur_async_slot() >= 0 {
+                if xkernel.xtask_block_wait(cur_xtid, u32(0), dl) == xkernel.KERR_OK {
+                    while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && a64hal.trap_ticks() < dl {
+                        a64_sched_block_current()
+                        if xkernel.proc_is_kill_pending((*cur).pid) {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                    }
+                    _ := xkernel.xtask_set_running(cur_xtid, u8(a64hal.smp_current_cpu_idx()))
+                    << u64(0)
+                }
+            }
             while a64hal.trap_ticks() < dl {
                 _ := xkernel.xuring_poll_sqpoll_once()
                 a64drv.input_poll_hw()
@@ -468,15 +718,44 @@ fn a64_os_syscall(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             $got := ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
             if got < 0 { << u64(i64(got)) }
             if got == 0 && a3 > u64(0) {
+                if xkernel.proc_is_kill_pending((*cur).pid) {
+                    << xucore.xucore_kerr_u64(xkernel.KERR_CANCELED)
+                }
                 $wait_ticks := a3
-                if wait_ticks > u64(5000) { wait_ticks = u64(5000) }
+                if wait_ticks > u64(600000) { wait_ticks = u64(600000) }
                 dl := a64hal.trap_ticks() + wait_ticks
+                cur_xtid := a64_cur_xtid()
+                is_async := cur_xtid != u32(0) && a64_cur_async_slot() >= 0
+                wtag := xkernel.waitset_wait_tag(ws_id)
                 while got == 0 && a64hal.trap_ticks() < dl {
+                    if xkernel.proc_is_kill_pending((*cur).pid) {
+                        << xucore.xucore_kerr_u64(xkernel.KERR_CANCELED)
+                    }
+                    seq_before := ws.notify_count()
                     _ := xkernel.xuring_poll_sqpoll_once()
                     a64drv.input_poll_hw()
                     got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
                     if got != 0 { <- }
-                    arch.pause()
+                    if ws.notify_count() != seq_before { -> }
+                    if is_async && xkernel.xtask_block_wait(cur_xtid, wtag, dl) == xkernel.KERR_OK {
+                        if ws.notify_count() != seq_before || xkernel.proc_is_kill_pending((*cur).pid) {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                        } else {
+                            while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && a64hal.trap_ticks() < dl {
+                                a64_sched_block_current()
+                                _ := xkernel.xuring_poll_sqpoll_once()
+                                a64drv.input_poll_hw()
+                                if ws.notify_count() != seq_before || xkernel.proc_is_kill_pending((*cur).pid) {
+                                    _ := xkernel.xtask_unblock(cur_xtid)
+                                    <-
+                                }
+                            }
+                        }
+                        _ := xkernel.xtask_set_running(cur_xtid, u8(a64hal.smp_current_cpu_idx()))
+                    } else {
+                        arch.pause()
+                    }
+                    got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
                 }
             }
             if got > 0 && !a64_copy_to_user(a1, ($&evs[0]) as *raw u8, usize(got * 16)) {
@@ -532,10 +811,9 @@ fn a64_os_syscall(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
                     $chunk := a2 - done
                     if chunk > u64(256) { chunk = u64(256) }
                     if !a64_copy_from_user(kp, a1 + done, usize(chunk)) { << 0xFFFFFFFFFFFFFFF2u64 }
+                    a64hal.serial_put_buf_locked(kp, int(chunk))
                     for ci in 0:int(chunk) {
-                        ch := kbuf[ci]
-                        a64hal.serial_putc(ch)
-                        a64_app_cap_append(ch)
+                        a64_app_cap_append(kbuf[ci])
                     }
                     done += chunk
                 }
@@ -622,35 +900,47 @@ fn a64_os_syscall(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == xkernel.XU_SYS_VNODE_OPEN || nr == xkernel.XU_SYS_VNODE_UNLINK {
             xucore.xucore_vnode_ensure_init()
         }
-        << xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
+        if nr == xkernel.XU_SYS_PROC_SPAWN { << a64_proc_sys_spawn(a0, a1, a2, a3, a4) }
+        if nr == xkernel.XU_SYS_PROC_WAIT { << a64_proc_sys_wait(a0, a1, a2) }
+        sys_rc := xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
+        if nr == xkernel.XU_SYS_CHAN_SEND || nr == xkernel.XU_SYS_HANDLE_CLOSE || nr == xkernel.XU_SYS_PROC_KILL || nr == xkernel.XU_SYS_SVC_REGISTER || nr == xkernel.XU_SYS_FENCE_SIGNAL {
+            a64hal.arm64_gic_send_sgi(a64hal.smp_current_cpu_idx() ^ 1, a64hal.A64_IRQ_SGI_RESCHED)
+        }
+        << sys_rc
     }
 }
 
-fn a64_redirect_exit(frame *raw task.Arm64TrapFrame, d int) {
+pub fn a64_redirect_exit_ctx(frame *raw task.Arm64TrapFrame, cur *raw A64ProcCtx) {
     unsafe {
         (*frame).elr_el1 = a64_os_exit_landing as u64
         (*frame).spsr_el1 = u64(0x3C5) // EL1h, DAIF masked
-        (*frame).x0 = (($&g_a64_procs[d].el1_ctx[0]) as *raw u64) as u64
+        (*frame).x0 = (((cur as usize) + usize(offsetof(A64ProcCtx, el1_ctx))) as *raw u64) as u64
     }
 }
 
-fn a64_os_trap_handler(frame *raw task.Arm64TrapFrame) {
+fn a64_os_sync_handler(frame *raw task.Arm64TrapFrame) {
     unsafe {
-        d := g_a64_depth
-        if d < 0 || d >= A64_MAX_NEST {
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) {
             <<
         }
         esr := (*frame).esr_el1
         ec := (esr >> u64(26)) & u64(0x3F)
         if ec == u64(0x15) {
-            if g_a64_procs[d].guest_abi == u64(0) {
+            a64_note_cur_syscall()
+            if (*cur).guest_abi == u64(0) {
                 res := a64_os_syscall((*frame).x8, (*frame).x0, (*frame).x1, (*frame).x2, (*frame).x3, (*frame).x4)
                 (*frame).x0 = res
             } else {
-                a64_guest_handle_svc(frame, d, g_a64_procs[d].guest_abi)
+                a64_guest_handle_svc(frame, 0, (*cur).guest_abi)
             }
-            if g_a64_procs[d].exited {
-                a64_redirect_exit(frame, d)
+            $kcode := u64(0)
+            if !(*cur).exited && (*cur).pid != u32(0) && xkernel.proc_take_kill((*cur).pid, ($&kcode) as *raw u64) {
+                (*cur).exited = true
+                (*cur).exit_code = kcode
+            }
+            if (*cur).exited {
+                a64_redirect_exit_ctx(frame, cur)
             }
             <<
         }
@@ -658,7 +948,7 @@ fn a64_os_trap_handler(frame *raw task.Arm64TrapFrame) {
             dfsc := esr & u64(0x3F)
             fault_va := (*frame).far_el1 & a64hal.VMM_PA_MASK
             // Translation fault L0..L3 (DFSC 0x04..0x07) -> Demand page stack or VMAR anonymous region
-            if dfsc >= u64(0x04) && dfsc <= u64(0x07) && a64_demand_page_allowed(d, fault_va) {
+            if dfsc >= u64(0x04) && dfsc <= u64(0x07) && a64_demand_page_allowed(cur, fault_va) {
                 if a64_ensure_user_page(fault_va, true) != u64(0) {
                     <<
                 }
@@ -670,25 +960,25 @@ fn a64_os_trap_handler(frame *raw task.Arm64TrapFrame) {
             a64hal.serial_puts(" elr=")
             a64hal.serial_put_hex((*frame).elr_el1)
             a64hal.serial_puts("\n")
-            g_a64_procs[d].fault_ec = ec
-            g_a64_procs[d].exit_code = u64(0x100) + ec
+            (*cur).fault_ec = ec
+            (*cur).exit_code = u64(0x100) + ec
             $caid := [48]u8{}
             $caid_len := 0
             xkernel.syscall_session_get_app_id(($&caid[0]) as *raw u8, ($&caid_len) as *raw int)
             xkernel.crash_record_push(
-                g_a64_procs[d].pid,
+                (*cur).pid,
                 u32(ec),
                 (*frame).elr_el1,
                 (*frame).far_el1,
                 esr,
-                i64(g_a64_procs[d].exit_code),
+                i64((*cur).exit_code),
                 xkernel.CRASH_ARCH_ARM64,
                 u32(0),
                 ($&caid[0]) as *raw u8,
                 caid_len
             )
-            g_a64_procs[d].exited = true
-            a64_redirect_exit(frame, d)
+            (*cur).exited = true
+            a64_redirect_exit_ctx(frame, cur)
             <<
         }
         a64hal.serial_puts("[ARM64-EL0] Contained Trap ec=")
@@ -700,25 +990,25 @@ fn a64_os_trap_handler(frame *raw task.Arm64TrapFrame) {
         a64hal.serial_puts(" elr=")
         a64hal.serial_put_hex((*frame).elr_el1)
         a64hal.serial_puts("\n")
-        g_a64_procs[d].fault_ec = ec
-        g_a64_procs[d].exit_code = u64(0x100) + ec
+        (*cur).fault_ec = ec
+        (*cur).exit_code = u64(0x100) + ec
         $caid := [48]u8{}
         $caid_len := 0
         xkernel.syscall_session_get_app_id(($&caid[0]) as *raw u8, ($&caid_len) as *raw int)
         xkernel.crash_record_push(
-            g_a64_procs[d].pid,
+            (*cur).pid,
             u32(ec),
             (*frame).elr_el1,
             (*frame).far_el1,
             esr,
-            i64(g_a64_procs[d].exit_code),
+            i64((*cur).exit_code),
             xkernel.CRASH_ARCH_ARM64,
             u32(0),
             ($&caid[0]) as *raw u8,
             caid_len
         )
-        g_a64_procs[d].exited = true
-        a64_redirect_exit(frame, d)
+        (*cur).exited = true
+        a64_redirect_exit_ctx(frame, cur)
     }
 }
 
@@ -1045,6 +1335,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
 
         a64hal.vmm_switch_pml4(child_l0)
         a64hal.arm64_write_tpidr_el0(a64hal.USER_TLS_VA)
+        prev_cur := a64_set_cur_proc(($&g_a64_procs[next_d]) as *raw A64ProcCtx)
 
         a64_os_enter_el0(
             (($&g_a64_procs[next_d].el1_ctx[0]) as *raw u64) as u64,
@@ -1054,7 +1345,10 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
             kstack_top
         )
 
+        _ := a64_set_cur_proc(prev_cur)
         rc := g_a64_procs[next_d].exit_code
+        g_a64_last_fb_presents = g_a64_procs[next_d].fb_presents
+        g_a64_last_fault_ec = g_a64_procs[next_d].fault_ec
         xkernel.syscall_drain_peer_reply(peer_ep)
         xkernel.syscall_session_cleanup()
         if capture_out {
@@ -1353,8 +1647,9 @@ fn a64_hal_log_u64(v u64) {
 
 fn a64_arch_active_aspace() u64 {
     unsafe {
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST { << u64(0) }
-        << g_a64_procs[g_a64_depth].user_l0
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) { << u64(0) }
+        << (*cur).user_l0
     }
 }
 
@@ -1402,12 +1697,14 @@ fn a64_arch_on_tcp_handle_open() {
 fn a64_arch_set_cwd(path *raw u8, len int) bool {
     if (path as usize) == usize(0) || len <= 0 || len >= 63 { << false }
     unsafe {
-        if g_a64_depth < 0 || g_a64_depth >= A64_MAX_NEST { << false }
+        cur := a64_cur_proc()
+        if (cur as usize) == usize(0) { << false }
+        cwd_base := (cur as usize) + usize(offsetof(A64ProcCtx, cwd))
         for ci in 0:len {
-            g_a64_procs[g_a64_depth].cwd[ci] = *(((path as usize) + usize(ci)) as *raw u8)
+            *((cwd_base + usize(ci)) as *raw u8) = *(((path as usize) + usize(ci)) as *raw u8)
         }
-        g_a64_procs[g_a64_depth].cwd[len] = u8(0)
-        g_a64_procs[g_a64_depth].cwd_len = len
+        *((cwd_base + usize(len)) as *raw u8) = u8(0)
+        (*cur).cwd_len = len
     }
     << true
 }
@@ -1538,15 +1835,26 @@ pub fn proc_arm64_init() bool {
 
     unsafe {
         g_a64_depth = -1
+        g_a64_vmar_lock = sync.irq_spinlock_new()
+        a64_vfs_init()
         vbar_raw := (($&g_a64_os_vbar[0]) as *raw u8) as u64
         vbar_al := (vbar_raw + u64(2047)) - ((vbar_raw + u64(2047)) & u64(2047))
         trap_ent := arch.arm64_trap_entry_addr()
-        if !arch.arm64_vbar_install_full(usize(vbar_al) as *raw u8, trap_ent, trap_ent) {
+        irq_ent := a64_irq_trap_entry_addr()
+        if !arch.arm64_vbar_install_full(usize(vbar_al) as *raw u8, trap_ent, irq_ent) {
             << false
         }
-        g_a64_os_dispatch[0] = a64_os_trap_handler as u64
-        arch.arm64_write_tpidr_el1((($&g_a64_os_dispatch[0]) as *raw u64) as u64)
-        arch.arm64_isb()
+        a64_sched_init(vbar_al, a64_os_sync_handler as u64)
+        a64hal.arm64_gic_init_dist()
+        a64hal.arm64_gic_init_cpu()
+        a64hal.arm64_timer_arm_ms(a64hal.A64_TICK_MS)
+        a64hal.arm64_register_ap_sched(a64_ap_cpu_init, a64_ap_sched_step)
+        if a64hal.smp_ap_is_online() {
+            $spins := 0
+            while !a64hal.arm64_ap_sched_ready() && spins < 5000000 {
+                spins += 1
+            }
+        }
     }
     a64hal.arm64_set_ap_sqpoll(true)
     << true
