@@ -69,6 +69,8 @@ static $g_ap_timer_ticks sync.AtomicU64
 static $g_tlb_shootdown_lock sync.Spinlock
 static $g_tlb_shootdown_va sync.AtomicU64
 static $g_tlb_shootdown_pages sync.AtomicU64
+static $g_tlb_shootdown_seq sync.AtomicU64
+static $g_tlb_cpu_acked [SMP_MAX_CPUS]sync.AtomicU64
 static $g_tlb_shootdown_ack sync.AtomicU64
 static $g_tlb_shootdown_batches sync.AtomicU64
 static $g_tlb_full_flushes sync.AtomicU64
@@ -289,6 +291,7 @@ pub fn smp_lapic_timer_isr() {
 @interrupt
 pub fn smp_tlb_shootdown_isr() {
     unsafe {
+        seq := g_tlb_shootdown_seq.load()
         va := g_tlb_shootdown_va.load()
         pages := g_tlb_shootdown_pages.load()
         if pages <= u64(1) {
@@ -307,8 +310,11 @@ pub fn smp_tlb_shootdown_isr() {
             }
             _ := g_tlb_full_flushes.fetch_add(u64(1))
         }
-        pc := smp_this_percpu()
-        (*pc).tlb_flushes += u64(1)
+        cid := smp_current_cpu_idx()
+        if cid >= 0 && cid < SMP_MAX_CPUS {
+            g_percpu[cid].tlb_flushes += u64(1)
+            g_tlb_cpu_acked[cid].store(seq)
+        }
         g_tlb_shootdown_ack.fetch_add(u64(1))
         if g_smp_lapic_base != u64(0) {
             arch.lapic_eoi(g_smp_lapic_base)
@@ -708,6 +714,7 @@ pub fn smp_self_test() bool {
         serial_put_dec(int(g_smp_timer_count.load()))
         serial_puts(" OK\n")
     }
+    vmm_lock_ap_trampoline_nx()
     << true
 }
 
@@ -738,28 +745,39 @@ pub fn smp_tlb_shootdown_peer_range(start_va u64, pages u64) bool {
         }
         cur_cpu := smp_current_cpu_idx()
         _sg := g_tlb_shootdown_lock.acquire()
-        prev := g_tlb_shootdown_ack.load()
         g_tlb_shootdown_pages.store(pages)
         g_tlb_shootdown_va.store(va)
-        $sent := u64(0)
+        seq := g_tlb_shootdown_seq.fetch_add(u64(1)) + u64(1)
+        $sent_mask := u32(0)
         $c := 0
         while c < SMP_MAX_CPUS {
             if c != cur_cpu && g_percpu[c].online != u32(0) {
                 arch.lapic_send_ipi(g_smp_lapic_base, u8(g_percpu[c].apic_id & u64(0xFF)), u8(0x84))
-                sent += u64(1)
+                sent_mask = sent_mask | (u32(1) << u32(c))
             }
             c += 1
         }
-        if sent == u64(0) {
+        if sent_mask == u32(0) {
             << true
         }
-        target := prev + sent
         $tries := 0
-        while g_tlb_shootdown_ack.load() < target && tries < 20000000 {
+        while tries < 20000000 {
+            $all_ok := true
+            $k := 0
+            while k < SMP_MAX_CPUS {
+                if (sent_mask & (u32(1) << u32(k))) != u32(0) && g_tlb_cpu_acked[k].load() < seq {
+                    all_ok = false
+                    <-
+                }
+                k += 1
+            }
+            if all_ok {
+                << true
+            }
             arch.pause()
             tries += 1
         }
-        << g_tlb_shootdown_ack.load() >= target
+        << false
     }
 }
 

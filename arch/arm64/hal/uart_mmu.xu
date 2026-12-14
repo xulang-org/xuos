@@ -35,6 +35,7 @@ pub const PT_BASE            = 0x42000000u64
 pub const L0_PA              = 0x42000000u64
 pub const L1_PA              = 0x42001000u64
 pub const L2_PA              = 0x42002000u64
+pub const L2_KERN_ONLY_PA    = 0x42003000u64
 pub const L3_BASE_PA         = 0x42010000u64
 pub const L3_TABLE_COUNT     = 16
 
@@ -95,6 +96,10 @@ pub const PTE_UXN            = 0x0040000000000000u64
 pub const PTE_SW_COW         = 0x0080000000000000u64
 pub const PTE_SW_MMIO_BORROWED = 0x0100000000000000u64
 pub const VMM_PAGE_MMIO_BORROWED = 0x0100000000000000u64
+pub const PTE_SW_DMA_PINNED  = 0x0200000000000000u64
+pub const VMM_PAGE_DMA_PINNED = 0x0200000000000000u64
+pub const PTE_SW_RO_LOCKED   = 0x0400000000000000u64
+pub const VMM_PAGE_RO_LOCKED = 0x0400000000000000u64
 
 const L1_DEV_BLOCK           = 0x0060000000000405u64
 const L2_KERN_RAM_FLAGS      = 0x0040000000000701u64
@@ -664,6 +669,10 @@ pub fn vmm_nx_bit() u64 {
     << VMM_NX_FLAG
 }
 
+pub fn vmm_ro_locked_bit() u64 {
+    << VMM_PAGE_RO_LOCKED
+}
+
 pub fn vmm_kernel_pml4() u64 {
     << L0_PA
 }
@@ -717,10 +726,10 @@ pub fn vmm_create_user_pml4() u64 {
     unsafe {
         mem.memset(usize(l0) as *raw u8, u8(0), 4096)
         mem.memset(usize(l1_0) as *raw u8, u8(0), 4096)
-        // Share kernel L1_PA[0] (1 GiB Device MMIO) and L1_PA[1] (1 GiB Kernel RAM + legacy L3),
+        // Share kernel L1_PA[0] (1 GiB Device MMIO) and L2_KERN_ONLY_PA (1 GiB Kernel RAM without legacy L3),
         // while keeping L1_0[2..511] private per-process for >=4 GiB Mach-O / PE32+ guests.
         *(usize(l1_0) as *raw u64) = *(usize(L1_PA) as *raw u64)
-        *(usize(l1_0 + u64(8)) as *raw u64) = *(usize(L1_PA + u64(8)) as *raw u64)
+        *(usize(l1_0 + u64(8)) as *raw u64) = L2_KERN_ONLY_PA | PTE_TABLE
         *(usize(l0) as *raw u64) = l1_0 | PTE_TABLE
     }
     << l0
@@ -730,10 +739,16 @@ pub fn vmm_destroy_user_pml4(user_l0 u64) {
     if user_l0 == u64(0) || user_l0 == L0_PA {
         <<
     }
+    $free_pas := [64]u64{}
+    $fcnt := 0
     unsafe {
         if g_vmm_active_l0[smp_current_cpu_idx()] == user_l0 {
             vmm_switch_pml4(L0_PA)
         }
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vmalle1()
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
         _g := g_vmm_lock.acquire()
         // Walk private user entries inside L0[0] (L1_0[2..511]; never touch shared kernel L1_0[0..1]!)
         e0_0 := *(usize(user_l0) as *raw u64)
@@ -749,24 +764,72 @@ pub fn vmm_destroy_user_pml4(user_l0 u64) {
                             if (e2_0 & u64(3)) == PTE_TABLE {
                                 l3_0 := e2_0 & VMM_PA_MASK
                                 for i3_0 in 0:512 {
-                                    e3_0 := *(usize(l3_0 + u64(i3_0 * 8)) as *raw u64)
-                                    if (e3_0 & u64(3)) == PTE_PAGE && (e3_0 & PTE_SW_MMIO_BORROWED) == u64(0) {
-                                        pmm.pmm_free_frame(e3_0 & VMM_PA_MASK)
+                                    slot3 := usize(l3_0 + u64(i3_0 * 8)) as *raw u64
+                                    e3_0 := *slot3
+                                    if (e3_0 & u64(3)) == PTE_PAGE {
+                                        *slot3 = u64(0)
+                                        va := (u64(i1_0) << u64(30)) | (u64(i2_0) << u64(21)) | (u64(i3_0) << u64(12))
+                                        arch.arm64_tlbi_vae1is(va)
+                                        if (e3_0 & PTE_SW_MMIO_BORROWED) == u64(0) {
+                                            free_pas[fcnt] = e3_0 & VMM_PA_MASK
+                                            fcnt += 1
+                                            if fcnt == 64 {
+                                                arch.arm64_dsb_sy()
+                                                arch.arm64_isb()
+                                                for fi in 0:fcnt {
+                                                    pmm.pmm_free_frame(free_pas[fi])
+                                                }
+                                                fcnt = 0
+                                            }
+                                        }
                                     }
                                 }
-                                pmm.pmm_free_frame(l3_0)
+                                if fcnt < 64 {
+                                    free_pas[fcnt] = l3_0
+                                    fcnt += 1
+                                } else {
+                                    arch.arm64_dsb_sy()
+                                    arch.arm64_isb()
+                                    for fi in 0:fcnt {
+                                        pmm.pmm_free_frame(free_pas[fi])
+                                    }
+                                    free_pas[0] = l3_0
+                                    fcnt = 1
+                                }
                             }
                         }
-                        pmm.pmm_free_frame(l2_0)
+                        if fcnt < 64 {
+                            free_pas[fcnt] = l2_0
+                            fcnt += 1
+                        } else {
+                            arch.arm64_dsb_sy()
+                            arch.arm64_isb()
+                            for fi in 0:fcnt {
+                                pmm.pmm_free_frame(free_pas[fi])
+                            }
+                            free_pas[0] = l2_0
+                            fcnt = 1
+                        }
                     }
                 }
-                pmm.pmm_free_frame(l1_0)
+                if fcnt < 64 {
+                    free_pas[fcnt] = l1_0
+                    fcnt += 1
+                } else {
+                    arch.arm64_dsb_sy()
+                    arch.arm64_isb()
+                    for fi in 0:fcnt {
+                        pmm.pmm_free_frame(free_pas[fi])
+                    }
+                    free_pas[0] = l1_0
+                    fcnt = 1
+                }
             }
         }
         // Walk private user entries L0[1..511]
         for i0 in 1:512 {
             e0 := *(usize(user_l0 + u64(i0 * 8)) as *raw u64)
-            if (e0 & u64(1)) != u64(0) {
+            if (e0 & u64(3)) == PTE_TABLE {
                 l1 := e0 & VMM_PA_MASK
                 for i1 in 0:512 {
                     e1 := *(usize(l1 + u64(i1 * 8)) as *raw u64)
@@ -777,19 +840,74 @@ pub fn vmm_destroy_user_pml4(user_l0 u64) {
                             if (e2 & u64(3)) == PTE_TABLE {
                                 l3 := e2 & VMM_PA_MASK
                                 for i3 in 0:512 {
-                                    e3 := *(usize(l3 + u64(i3 * 8)) as *raw u64)
-                                    if (e3 & u64(3)) == PTE_PAGE && (e3 & PTE_SW_MMIO_BORROWED) == u64(0) {
-                                        pmm.pmm_free_frame(e3 & VMM_PA_MASK)
+                                    slot3 := usize(l3 + u64(i3 * 8)) as *raw u64
+                                    e3 := *slot3
+                                    if (e3 & u64(3)) == PTE_PAGE {
+                                        *slot3 = u64(0)
+                                        va := (u64(i0) << u64(39)) | (u64(i1) << u64(30)) | (u64(i2) << u64(21)) | (u64(i3) << u64(12))
+                                        arch.arm64_tlbi_vae1is(va)
+                                        if (e3 & PTE_SW_MMIO_BORROWED) == u64(0) {
+                                            free_pas[fcnt] = e3 & VMM_PA_MASK
+                                            fcnt += 1
+                                            if fcnt == 64 {
+                                                arch.arm64_dsb_sy()
+                                                arch.arm64_isb()
+                                                for fi in 0:fcnt {
+                                                    pmm.pmm_free_frame(free_pas[fi])
+                                                }
+                                                fcnt = 0
+                                            }
+                                        }
                                     }
                                 }
-                                pmm.pmm_free_frame(l3)
+                                if fcnt < 64 {
+                                    free_pas[fcnt] = l3
+                                    fcnt += 1
+                                } else {
+                                    arch.arm64_dsb_sy()
+                                    arch.arm64_isb()
+                                    for fi in 0:fcnt {
+                                        pmm.pmm_free_frame(free_pas[fi])
+                                    }
+                                    free_pas[0] = l3
+                                    fcnt = 1
+                                }
                             }
                         }
-                        pmm.pmm_free_frame(l2)
+                        if fcnt < 64 {
+                            free_pas[fcnt] = l2
+                            fcnt += 1
+                        } else {
+                            arch.arm64_dsb_sy()
+                            arch.arm64_isb()
+                            for fi in 0:fcnt {
+                                pmm.pmm_free_frame(free_pas[fi])
+                            }
+                            free_pas[0] = l2
+                            fcnt = 1
+                        }
                     }
                 }
-                pmm.pmm_free_frame(l1)
+                if fcnt < 64 {
+                    free_pas[fcnt] = l1
+                    fcnt += 1
+                } else {
+                    arch.arm64_dsb_sy()
+                    arch.arm64_isb()
+                    for fi in 0:fcnt {
+                        pmm.pmm_free_frame(free_pas[fi])
+                    }
+                    free_pas[0] = l1
+                    fcnt = 1
+                }
             }
+        }
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vmalle1()
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
+        for fi in 0:fcnt {
+            pmm.pmm_free_frame(free_pas[fi])
         }
         pmm.pmm_free_frame(user_l0)
     }
@@ -823,6 +941,12 @@ fn vmm_encode_arm64_pte(pa u64, vmm_flags u64) u64 {
     }
     if (vmm_flags & PTE_SW_MMIO_BORROWED) != u64(0) {
         pte = pte | PTE_SW_MMIO_BORROWED
+    }
+    if (vmm_flags & PTE_SW_DMA_PINNED) != u64(0) {
+        pte = pte | PTE_SW_DMA_PINNED
+    }
+    if (vmm_flags & PTE_SW_RO_LOCKED) != u64(0) {
+        pte = pte | PTE_SW_RO_LOCKED
     }
     << pte
 }
@@ -871,19 +995,23 @@ pub fn vmm_pte_ptr(l0_pa u64, va u64) *raw u64 {
 }
 
 pub fn vmm_get_pte(l0_pa u64, va u64) u64 {
-    pte_p := vmm_pte_ptr(l0_pa, va)
-    if (pte_p as usize) == usize(0) {
-        << u64(0)
+    unsafe {
+        _g := g_vmm_lock.acquire()
+        pte_p := vmm_pte_ptr(l0_pa, va)
+        if (pte_p as usize) == usize(0) {
+            << u64(0)
+        }
+        << volatile_read(pte_p)
     }
-    unsafe { << volatile_read(pte_p) }
 }
 
 pub fn vmm_translate(l0_pa u64, va u64) u64 {
-    pte_p := vmm_pte_ptr(l0_pa, va)
-    if (pte_p as usize) == usize(0) {
-        << u64(0)
-    }
     unsafe {
+        _g := g_vmm_lock.acquire()
+        pte_p := vmm_pte_ptr(l0_pa, va)
+        if (pte_p as usize) == usize(0) {
+            << u64(0)
+        }
         pte := volatile_read(pte_p)
         if (pte & u64(3)) != PTE_PAGE {
             << u64(0)
@@ -924,10 +1052,19 @@ pub fn vmm_map_page(l0_pa u64, va u64, pa u64, vmm_flags u64) bool {
         if (old & u64(3)) == PTE_PAGE && (old & PTE_SW_MMIO_BORROWED) == u64(0) {
             old_pa = old & VMM_PA_MASK
         }
-        volatile_write(slot, vmm_encode_arm64_pte(pa, vmm_flags))
-        if g_vmm_active_l0[0] == l0_pa || g_vmm_active_l0[1] == l0_pa {
+        if (old & u64(1)) != u64(0) {
+            // ARMv8 Break-Before-Make when replacing an existing valid descriptor
+            volatile_write(slot, u64(0))
+            arch.arm64_dsb_sy()
             arch.arm64_tlbi_vae1is(va)
+            arch.arm64_dsb_sy()
+            arch.arm64_isb()
         }
+        volatile_write(slot, vmm_encode_arm64_pte(pa, vmm_flags))
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vae1is(va)
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
     }
     if old_pa != u64(0) && old_pa != (pa & VMM_PA_MASK) {
         pmm.pmm_free_frame(old_pa)
@@ -949,16 +1086,58 @@ pub fn vmm_protect_page(l0_pa u64, va u64, vmm_flags u64) bool {
         if (old & u64(3)) != PTE_PAGE {
             << false
         }
-        pa := old & VMM_PA_MASK
-        volatile_write(pte_p, vmm_encode_arm64_pte(pa, vmm_flags))
-        if g_vmm_active_l0[0] == l0_pa || g_vmm_active_l0[1] == l0_pa {
-            arch.arm64_tlbi_vae1is(va)
+        if (old & (PTE_SW_MMIO_BORROWED | PTE_SW_DMA_PINNED)) != u64(0) {
+            << false
         }
+        if (old & PTE_SW_RO_LOCKED) != u64(0) && (vmm_flags & u64(VMM_PAGE_WRITABLE)) != u64(0) {
+            << false
+        }
+        pa := old & VMM_PA_MASK
+        eff_flags := vmm_flags | (old & PTE_SW_RO_LOCKED)
+        volatile_write(pte_p, u64(0))
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vae1is(va)
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
+        volatile_write(pte_p, vmm_encode_arm64_pte(pa, eff_flags))
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vae1is(va)
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
     }
     << true
 }
 
-pub fn vmm_unmap_page_take_pa(l0_pa u64, va u64, out_pa *raw u64) bool {
+pub fn vmm_range_has_special_pages(l0_pa u64, start_va u64, len u64) bool {
+    if l0_pa == u64(0) || len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - start_va) {
+        << false
+    }
+    raw_end := start_va + len
+    if raw_end > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        << true
+    }
+    $va := start_va & VMM_PA_MASK
+    end_va := ((raw_end + u64(4095)) / u64(4096)) * u64(4096)
+    $found := false
+    unsafe {
+        _g := g_vmm_lock.acquire()
+        while va < end_va {
+            pte_p := vmm_pte_ptr(l0_pa, va)
+            if (pte_p as usize) != usize(0) {
+                old := volatile_read(pte_p)
+                if (old & u64(3)) == PTE_PAGE &&
+                   (old & (PTE_SW_DMA_PINNED | PTE_SW_MMIO_BORROWED)) != u64(0) {
+                    found = true
+                    <-
+                }
+            }
+            va += u64(4096)
+        }
+    }
+    << found
+}
+
+fn vmm_unmap_page_take_pa_ex(l0_pa u64, va u64, force_special bool, out_pa *raw u64) bool {
     if l0_pa == u64(0) || va < USER_GUEST_VA_MIN {
         << false
     }
@@ -972,6 +1151,9 @@ pub fn vmm_unmap_page_take_pa(l0_pa u64, va u64, out_pa *raw u64) bool {
         if (old & u64(3)) != PTE_PAGE {
             << false
         }
+        if !force_special && (old & (PTE_SW_DMA_PINNED | PTE_SW_MMIO_BORROWED)) != u64(0) {
+            << false
+        }
         if (out_pa as usize) != usize(0) {
             if (old & PTE_SW_MMIO_BORROWED) != u64(0) {
                 *out_pa = u64(0)
@@ -980,28 +1162,65 @@ pub fn vmm_unmap_page_take_pa(l0_pa u64, va u64, out_pa *raw u64) bool {
             }
         }
         volatile_write(pte_p, u64(0))
-        if g_vmm_active_l0[0] == l0_pa || g_vmm_active_l0[1] == l0_pa {
-            arch.arm64_tlbi_vae1is(va)
-        }
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vae1is(va)
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
     }
     << true
 }
 
-pub fn vmm_unmap_and_free_range(l0_pa u64, start_va u64, len u64) {
-    if l0_pa == u64(0) || len == u64(0) {
+pub fn vmm_unmap_page_take_pa(l0_pa u64, va u64, out_pa *raw u64) bool {
+    << vmm_unmap_page_take_pa_ex(l0_pa, va, false, out_pa)
+}
+
+fn vmm_unmap_and_free_range_ex(l0_pa u64, start_va u64, len u64, force_special bool) {
+    if l0_pa == u64(0) || len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - start_va) {
+        <<
+    }
+    raw_end := start_va + len
+    if raw_end > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
         <<
     }
     $va := start_va & VMM_PA_MASK
-    end_va := ((start_va + len + u64(4095)) / u64(4096)) * u64(4096)
+    end_va := ((raw_end + u64(4095)) / u64(4096)) * u64(4096)
+    $pas := [64]u64{}
+    $cnt := 0
     while va < end_va {
         $pa := u64(0)
         unsafe {
-            if vmm_unmap_page_take_pa(l0_pa, va, ($&pa) as *raw u64) && pa != u64(0) {
-                pmm.pmm_free_frame(pa)
+            if vmm_unmap_page_take_pa_ex(l0_pa, va, force_special, ($&pa) as *raw u64) && pa != u64(0) {
+                pas[cnt] = pa
+                cnt += 1
+                if cnt == 64 {
+                    arch.arm64_dsb_sy()
+                    arch.arm64_isb()
+                    for fi in 0:cnt {
+                        pmm.pmm_free_frame(pas[fi])
+                    }
+                    cnt = 0
+                }
             }
         }
         va += u64(4096)
     }
+    if cnt > 0 {
+        unsafe {
+            arch.arm64_dsb_sy()
+            arch.arm64_isb()
+            for fi in 0:cnt {
+                pmm.pmm_free_frame(pas[fi])
+            }
+        }
+    }
+}
+
+pub fn vmm_unmap_and_free_range(l0_pa u64, start_va u64, len u64) {
+    vmm_unmap_and_free_range_ex(l0_pa, start_va, len, false)
+}
+
+pub fn vmm_unmap_and_free_range_force(l0_pa u64, start_va u64, len u64) {
+    vmm_unmap_and_free_range_ex(l0_pa, start_va, len, true)
 }
 
 // ===== Legacy L3[0..15] Helpers (0x6000_0000..0x6200_0000 embedded CoW test) =====
@@ -1044,6 +1263,16 @@ pub fn mmu_unmap_user_page(va u64) {
     }
 }
 
+pub fn mmu_clear_l3_user_mappings() {
+    unsafe {
+        mem.memset(usize(L3_BASE_PA) as *raw u8, u8(0), L3_TABLE_COUNT * 4096)
+        arch.arm64_dsb_sy()
+        arch.arm64_tlbi_vmalle1()
+        arch.arm64_dsb_sy()
+        arch.arm64_isb()
+    }
+}
+
 pub fn mmu_enable_current_cpu() {
     arm64_enable_el0_timers_and_fp()
     cpu := smp_current_cpu_idx()
@@ -1072,6 +1301,7 @@ pub fn mmu_init_and_enable() bool {
         mem.memset(usize(L0_PA) as *raw u8, u8(0), 4096)
         mem.memset(usize(L1_PA) as *raw u8, u8(0), 4096)
         mem.memset(usize(L2_PA) as *raw u8, u8(0), 4096)
+        mem.memset(usize(L2_KERN_ONLY_PA) as *raw u8, u8(0), 4096)
         mem.memset(usize(L3_BASE_PA) as *raw u8, u8(0), L3_TABLE_COUNT * 4096)
 
         *(usize(L0_PA) as *raw u64) = L1_PA | PTE_TABLE
@@ -1081,9 +1311,22 @@ pub fn mmu_init_and_enable() bool {
         $blocks := int((g_ram_end_pa - KERN_RAM_BASE) / u64(0x200000))
         if blocks < 128 { blocks = 128 }
         if blocks > L2_RAM_BLOCKS_MAX { blocks = L2_RAM_BLOCKS_MAX }
+        img_magic := *(usize(0x40080038u64) as *raw u32)
+        img_size := *(usize(0x40080010u64) as *raw u64)
+        $kern_exec_blocks := blocks
+        if img_magic == u32(0x644D5241) && img_size >= u64(0x10000) && img_size <= u64(0x04000000) {
+            kern_exec_blocks = int((u64(0x80000) + img_size + u64(0x1FFFFF)) / u64(0x200000))
+            if kern_exec_blocks < 1 { kern_exec_blocks = 1 }
+            if kern_exec_blocks > blocks { kern_exec_blocks = blocks }
+        }
         for i in 0:blocks {
             pa := KERN_RAM_BASE + u64(i) * u64(0x200000)
-            *(usize(L2_PA + u64(i * 8)) as *raw u64) = pa | L2_KERN_RAM_FLAGS
+            $desc := pa | L2_KERN_RAM_FLAGS
+            if i >= kern_exec_blocks {
+                desc = desc | PTE_PXN
+            }
+            *(usize(L2_PA + u64(i * 8)) as *raw u64) = desc
+            *(usize(L2_KERN_ONLY_PA + u64(i * 8)) as *raw u64) = desc
         }
         for li in 0:L3_TABLE_COUNT {
             l3_pa := L3_BASE_PA + u64(li * 4096)

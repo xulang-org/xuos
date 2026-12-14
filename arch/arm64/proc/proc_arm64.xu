@@ -192,6 +192,15 @@ fn a64_demand_page_allowed(cur *raw A64ProcCtx, page_va u64) bool {
     }
     unsafe {
         if (cur as usize) != usize(0) && page_va >= a64hal.USER_MMAP_BASE && page_va < (*cur).mmap_cursor {
+            mf_base := (cur as usize) + usize(offsetof(A64ProcCtx, mmap_free))
+            for i in 0:(*cur).mmap_free_count {
+                slot_p := (mf_base + usize(i) * usize(sizeof(A64MmapFreeSlot))) as *raw A64MmapFreeSlot
+                sb := (*slot_p).base
+                se := sb + (*slot_p).len
+                if page_va >= sb && page_va < se {
+                    << false
+                }
+            }
             << true
         }
     }
@@ -208,15 +217,15 @@ fn a64_ensure_user_page(page_va u64, for_write bool) u64 {
         if l0 == u64(0) {
             << u64(0)
         }
-        pte_p := a64hal.vmm_pte_ptr(l0, page_va)
-        if (pte_p as usize) != usize(0) {
-            pte := volatile_read(pte_p)
-            if (pte & u64(3)) == a64hal.PTE_PAGE {
-                if for_write && (pte & u64(0xC0)) == a64hal.PTE_AP_EL0_RO {
-                    << u64(0)
-                }
-                << pte & a64hal.VMM_PA_MASK
+        pte := a64hal.vmm_get_pte(l0, page_va)
+        if (pte & u64(3)) == a64hal.PTE_PAGE {
+            if (pte & u64(0x40)) == u64(0) {
+                << u64(0)
             }
+            if for_write && (pte & u64(0xC0)) == a64hal.PTE_AP_EL0_RO {
+                << u64(0)
+            }
+            << pte & a64hal.VMM_PA_MASK
         }
         if !a64_demand_page_allowed(cur, page_va) {
             << u64(0)
@@ -345,7 +354,7 @@ pub fn a64_mmap_anon(len u64) u64 {
 }
 
 fn a64_munmap_anon_locked(addr u64, len u64) u64 {
-    if len == u64(0) || addr < a64hal.USER_MMAP_BASE || addr >= a64hal.USER_MMAP_LIMIT {
+    if len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) || addr < a64hal.USER_MMAP_BASE || addr >= a64hal.USER_MMAP_LIMIT {
         << u64(0)
     }
     start := addr & a64hal.VMM_PA_MASK
@@ -357,14 +366,26 @@ fn a64_munmap_anon_locked(addr u64, len u64) u64 {
         if start >= cursor || aligned == u64(0) { << u64(0) }
         if aligned > (cursor - start) { aligned = cursor - start }
         l0 := (*cur).user_l0
+        if l0 != u64(0) && a64hal.vmm_range_has_special_pages(l0, start, aligned) {
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        mf_base := (cur as usize) + usize(offsetof(A64ProcCtx, mmap_free))
+        end := start + aligned
+        for fi in 0:(*cur).mmap_free_count {
+            slot_p := (mf_base + usize(fi) * usize(sizeof(A64MmapFreeSlot))) as *raw A64MmapFreeSlot
+            sb := (*slot_p).base
+            se := sb + (*slot_p).len
+            if sb < end && start < se {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+        }
         if l0 != u64(0) {
             a64hal.vmm_unmap_and_free_range(l0, start, aligned)
         }
-        if start + aligned == (*cur).mmap_cursor {
+        if end == (*cur).mmap_cursor {
             (*cur).mmap_cursor = start
         } else if (*cur).mmap_free_count < A64_MMAP_FREE_CAP {
             idx := (*cur).mmap_free_count
-            mf_base := (cur as usize) + usize(offsetof(A64ProcCtx, mmap_free))
             slot_p := (mf_base + usize(idx) * usize(sizeof(A64MmapFreeSlot))) as *raw A64MmapFreeSlot
             *slot_p = A64MmapFreeSlot{base: start, len: aligned}
             (*cur).mmap_free_count = idx + 1
@@ -381,7 +402,9 @@ pub fn a64_munmap_anon(addr u64, len u64) u64 {
 }
 
 pub fn a64_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
-    if (old_addr & u64(0xFFF)) != u64(0) || old_addr < a64hal.USER_MMAP_BASE || old_addr >= a64hal.USER_MMAP_LIMIT || old_len == u64(0) || new_len == u64(0) {
+    if (old_addr & u64(0xFFF)) != u64(0) || old_addr < a64hal.USER_MMAP_BASE || old_addr >= a64hal.USER_MMAP_LIMIT ||
+       old_len == u64(0) || new_len == u64(0) ||
+       old_len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) || new_len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
         << 0xFFFFFFFFFFFFFFEAu64
     }
     old_aligned := ((old_len + u64(4095)) / u64(4096)) * u64(4096)
@@ -397,6 +420,9 @@ pub fn a64_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
         cursor := (*cur).mmap_cursor
         if l0 == u64(0) || old_addr >= cursor || old_aligned > (cursor - old_addr) {
             << 0xFFFFFFFFFFFFFFEAu64
+        }
+        if a64hal.vmm_range_has_special_pages(l0, old_addr, old_aligned) {
+            << 0xFFFFFFFFFFFFFFFFu64
         }
         if new_aligned == old_aligned { << old_addr }
         if new_aligned < old_aligned {
@@ -422,16 +448,36 @@ pub fn a64_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
         }
         new_va := a64_mmap_anon_locked(new_aligned)
         if new_va >= 0xFFFFFFFFFFFFF000u64 { << new_va }
-        rw_flags := u64(a64hal.VMM_PAGE_PRESENT | a64hal.VMM_PAGE_USER | a64hal.VMM_PAGE_WRITABLE) | a64hal.vmm_nx_bit()
         pages := int(old_aligned / u64(4096))
         for pi in 0:pages {
             off := u64(pi) * u64(4096)
-            $pa := u64(0)
-            if a64hal.vmm_unmap_page_take_pa(l0, old_addr + off, ($&pa) as *raw u64) && pa != u64(0) {
-                if !a64hal.vmm_map_page(l0, new_va + off, pa, rw_flags) {
-                    pmm.pmm_free_frame(pa)
+            old_pte := a64hal.vmm_get_pte(l0, old_addr + off)
+            if (old_pte & u64(3)) == a64hal.PTE_PAGE {
+                if (old_pte & u64(0x40)) == u64(0) ||
+                   (old_pte & (a64hal.PTE_SW_DMA_PINNED | a64hal.PTE_SW_MMIO_BORROWED)) != u64(0) {
                     _ := a64_munmap_anon_locked(new_va, new_aligned)
-                    << 0xFFFFFFFFFFFFFFF4u64
+                    << 0xFFFFFFFFFFFFFFF3u64
+                }
+                $mv_flags := u64(a64hal.VMM_PAGE_PRESENT | a64hal.VMM_PAGE_USER)
+                if (old_pte & u64(0xC0)) == a64hal.PTE_AP_EL0_RW && (old_pte & a64hal.PTE_SW_RO_LOCKED) == u64(0) && (old_pte & a64hal.PTE_SW_COW) == u64(0) {
+                    mv_flags = mv_flags | u64(a64hal.VMM_PAGE_WRITABLE)
+                }
+                if (old_pte & a64hal.PTE_UXN) != u64(0) {
+                    mv_flags = mv_flags | a64hal.vmm_nx_bit()
+                }
+                if (old_pte & a64hal.PTE_SW_COW) != u64(0) {
+                    mv_flags = mv_flags | a64hal.PTE_SW_COW
+                }
+                if (old_pte & a64hal.PTE_SW_RO_LOCKED) != u64(0) {
+                    mv_flags = mv_flags | a64hal.PTE_SW_RO_LOCKED
+                }
+                $pa := u64(0)
+                if a64hal.vmm_unmap_page_take_pa(l0, old_addr + off, ($&pa) as *raw u64) && pa != u64(0) {
+                    if !a64hal.vmm_map_page(l0, new_va + off, pa, mv_flags) {
+                        pmm.pmm_free_frame(pa)
+                        _ := a64_munmap_anon_locked(new_va, new_aligned)
+                        << 0xFFFFFFFFFFFFFFF4u64
+                    }
                 }
             }
         }
@@ -1777,6 +1823,7 @@ fn arch_arm64_init_user() {
         op_vmm_map_page: a64hal.vmm_map_page,
         op_vmm_translate: a64hal.vmm_translate,
         op_vmm_nx_bit: a64hal.vmm_nx_bit,
+        op_vmm_ro_locked_bit: a64hal.vmm_ro_locked_bit,
         op_ui_smoke_mode: a64_is_ui_smoke_mode,
         op_note_fb_present: a64_note_fb_present,
         op_fb_is_ready: a64drv.fb_is_ready,
@@ -1801,7 +1848,9 @@ fn arch_arm64_init_user() {
         op_set_cwd: a64_arch_set_cwd,
         op_vfs_ensure_blkfs: a64_arch_vfs_ensure_blkfs,
         op_vfs_has_volumes: a64_arch_vfs_has_volumes,
-        op_request_sqpoll_exit: a64_arch_request_sqpoll_exit
+        op_request_sqpoll_exit: a64_arch_request_sqpoll_exit,
+        op_enter_target_aspace: a64_enter_target_aspace,
+        op_leave_target_aspace: a64_leave_target_aspace
     })
 }
 
@@ -1846,6 +1895,8 @@ pub fn proc_arm64_init() bool {
         ui_step: xucore.xucore_export_ui_step
     })
     xkernel.hal_register_vmar_ctl(xucore.xucore_export_vmar_ctl)
+    xkernel.hal_register_vmar_ctl_for(xucore.xucore_export_vmar_ctl_for)
+    xkernel.hal_register_current_aspace(a64_arch_active_aspace)
     xkernel.hal_register_cpu_id(a64hal.smp_current_cpu_idx)
     xkernel.svc_set_active_profile(kconfig.OS_PROFILE_ID)
     xkernel.display_master_configure(u32(hal.FB_WIDTH), u32(hal.FB_HEIGHT), u32(hal.FB_PITCH), xkernel.DISP_BACKEND_VIRTIO_GPU_MMIO)

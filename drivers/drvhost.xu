@@ -6,6 +6,8 @@ $freestanding
 // processes (`MmioVmoHandle` + `IrqHandle` + `XuChannel`), enforcing strict fail-closed
 // MMIO/IRQ capability bounds, heartbeat watchdogs, and restart-budget quarantine.
 
+#core/sync
+
 pub const MAX_DRV_HOSTS = 8
 
 pub const DRV_ISOLATION_KERNEL_INPROC = u8(0)
@@ -90,8 +92,10 @@ static_assert(7104 + sizeof(DrvHostTable) <= 8192, "DevMgr + DrvHostTable exceed
 
 static $g_drvhost DrvHostTable
 static $g_drvhost_inited bool = false
+static $g_drvhost_lock sync.IrqSpinlock
 static $g_user_proxies [8]UserClassProxy
 static $g_user_proxy_inited bool = false
+static $g_drvhost_proxy_lock sync.IrqSpinlock
 
 fn clear_host_entry(e $&DriverHostEntry) {
     e.grant.mmio_base = u64(0)
@@ -366,7 +370,7 @@ pub fn drvhost_complete_restart(tbl $&DrvHostTable, mgr $&DevMgr, reg $&DriverRe
 
 // ===== Global DrvHost Singleton =====
 
-fn ensure_global_drvhost() {
+fn ensure_global_drvhost_locked() {
     ensure_global_devmgr()
     unsafe {
         if !g_drvhost_inited {
@@ -390,7 +394,7 @@ fn clear_user_proxy(p $&UserClassProxy) {
     for k in 0:24 { p.name[k] = u8(0) }
 }
 
-fn ensure_user_proxies() {
+fn ensure_user_proxies_locked() {
     unsafe {
         if !g_user_proxy_inited {
             for i in 0:MAX_USER_CLASS_PROXIES {
@@ -403,6 +407,7 @@ fn ensure_user_proxies() {
 
 pub fn global_drvhost_proxy_reset() {
     unsafe {
+        _g := g_drvhost_proxy_lock.acquire()
         for i in 0:MAX_USER_CLASS_PROXIES {
             clear_user_proxy($&g_user_proxies[i])
         }
@@ -412,59 +417,85 @@ pub fn global_drvhost_proxy_reset() {
 
 pub fn global_drvhost_reset() {
     unsafe {
-        drvhost_init($&g_drvhost)
-        g_drvhost_inited = true
+        if true {
+            _g := g_drvhost_lock.acquire()
+            drvhost_init($&g_drvhost)
+            g_drvhost_inited = true
+        }
     }
     global_drvhost_iommu_reset()
     global_drvhost_proxy_reset()
 }
 
 pub fn global_drvhost_register(dev_id u16, name &string, isolation u8, pid u32, chan_h u32, rights u32, mmio_base u64, mmio_size u64, irq_domain u8, irq_vec u16, max_restarts u16) u16 {
-    ensure_global_drvhost()
+    $hid := u16(0)
+    $need_iommu := false
+    $iova_base := u64(0)
+    $iova_size := u64(0)
+    $iommu_be := IOMMU_BACKEND_PCIE_VTD_AMDVI
     unsafe {
-        hid := drvhost_register($&g_drvhost, &g_devmgr, dev_id, name, isolation, pid, chan_h, rights, mmio_base, mmio_size, irq_domain, irq_vec, max_restarts)
-        if hid == u16(0) {
-            << u16(0)
-        }
-        if (rights & DRV_CAP_RIGHT_DMA_MAP) != u32(0) {
-            hidx := find_host_idx(&g_drvhost, hid)
-            if hidx < 0 {
-                _ := drvhost_unregister($&g_drvhost, hid)
+        if true {
+            _g := g_drvhost_lock.acquire()
+            ensure_global_drvhost_locked()
+            hid = drvhost_register($&g_drvhost, &g_devmgr, dev_id, name, isolation, pid, chan_h, rights, mmio_base, mmio_size, irq_domain, irq_vec, max_restarts)
+            if hid == u16(0) {
                 << u16(0)
             }
-            $iova_base := u64(0x10000000) + u64(hidx) * u64(0x01000000)
-            $iova_size := u64(0x01000000)
-            if (rights & DRV_CAP_RIGHT_DMA_BUS_DIRECT) != u32(0) {
-                // Identity-mapped bus-master DMA aperture covering [1 MiB, 2 GiB) guest RAM
-                iova_base = u64(0x00100000)
-                iova_size = u64(0x7FF00000)
+            if (rights & DRV_CAP_RIGHT_DMA_MAP) != u32(0) {
+                hidx := find_host_idx(&g_drvhost, hid)
+                if hidx < 0 {
+                    _ := drvhost_unregister($&g_drvhost, hid)
+                    << u16(0)
+                }
+                iova_base = u64(0x10000000) + u64(hidx) * u64(0x01000000)
+                iova_size = u64(0x01000000)
+                if (rights & DRV_CAP_RIGHT_DMA_BUS_DIRECT) != u32(0) {
+                    iova_base = u64(0x00100000)
+                    iova_size = u64(0x7FF00000)
+                }
+                if irq_domain == IRQ_DOMAIN_ARM_GICV3 {
+                    iommu_be = IOMMU_BACKEND_ARM_SMMU_V3
+                }
+                need_iommu = true
             }
-            $iommu_be := IOMMU_BACKEND_PCIE_VTD_AMDVI
-            if irq_domain == IRQ_DOMAIN_ARM_GICV3 {
-                iommu_be = IOMMU_BACKEND_ARM_SMMU_V3
-            }
+        }
+        if need_iommu {
             dom_id := global_drvhost_iommu_create_domain_ex(hid, iommu_be, iova_base, iova_size)
+            _g2 := g_drvhost_lock.acquire()
             if dom_id == u8(0) {
                 _ := drvhost_unregister($&g_drvhost, hid)
                 << u16(0)
             }
-            g_drvhost.entries[hidx].iommu_domain_id = dom_id
+            hidx2 := find_host_idx(&g_drvhost, hid)
+            if hidx2 < 0 {
+                << u16(0)
+            }
+            g_drvhost.entries[hidx2].iommu_domain_id = dom_id
         }
         << hid
     }
 }
 
 pub fn global_drvhost_unregister(host_id u16) bool {
-    ensure_global_drvhost()
-    ensure_user_proxies()
+    $dom := u8(0)
+    $ok := false
     unsafe {
-        hidx := find_host_idx(&g_drvhost, host_id)
-        if hidx >= 0 && g_drvhost.entries[hidx].iommu_domain_id != u8(0) {
-            _ := global_drvhost_iommu_destroy_domain(g_drvhost.entries[hidx].iommu_domain_id)
-            g_drvhost.entries[hidx].iommu_domain_id = u8(0)
+        if true {
+            _g := g_drvhost_lock.acquire()
+            ensure_global_drvhost_locked()
+            hidx := find_host_idx(&g_drvhost, host_id)
+            if hidx >= 0 && g_drvhost.entries[hidx].iommu_domain_id != u8(0) {
+                dom = g_drvhost.entries[hidx].iommu_domain_id
+                g_drvhost.entries[hidx].iommu_domain_id = u8(0)
+            }
+            ok = drvhost_unregister($&g_drvhost, host_id)
         }
-        ok := drvhost_unregister($&g_drvhost, host_id)
+        if dom != u8(0) {
+            _ := global_drvhost_iommu_destroy_domain(dom)
+        }
         if ok {
+            _gp := g_drvhost_proxy_lock.acquire()
+            ensure_user_proxies_locked()
             for i in 0:MAX_USER_CLASS_PROXIES {
                 if g_user_proxies[i].host_id == host_id {
                     clear_user_proxy($&g_user_proxies[i])
@@ -479,8 +510,9 @@ pub fn global_drvhost_retain(obj_id u32) bool {
     if obj_id == u32(0) || obj_id > u32(0xFFFF) {
         << false
     }
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         hidx := find_host_idx(&g_drvhost, u16(obj_id))
         if hidx < 0 || g_drvhost.entries[hidx].revoked || g_drvhost.entries[hidx].state == HOST_QUARANTINED {
             << false
@@ -494,8 +526,9 @@ pub fn global_drvhost_release(obj_id u32) {
     if obj_id == u32(0) || obj_id > u32(0xFFFF) {
         <<
     }
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         hidx := find_host_idx(&g_drvhost, u16(obj_id))
         if hidx >= 0 && g_drvhost.entries[hidx].refcount > u32(0) {
             g_drvhost.entries[hidx].refcount -= u32(1)
@@ -504,8 +537,9 @@ pub fn global_drvhost_release(obj_id u32) {
 }
 
 pub fn global_drvhost_refcount(host_id u16) u32 {
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         hidx := find_host_idx(&g_drvhost, host_id)
         if hidx < 0 {
             << u32(0)
@@ -515,8 +549,9 @@ pub fn global_drvhost_refcount(host_id u16) u32 {
 }
 
 pub fn global_drvhost_iommu_domain(host_id u16) u8 {
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         hidx := find_host_idx(&g_drvhost, host_id)
         if hidx < 0 || g_drvhost.entries[hidx].revoked || !g_drvhost.entries[hidx].grant.active {
             << u8(0)
@@ -526,11 +561,12 @@ pub fn global_drvhost_iommu_domain(host_id u16) u8 {
 }
 
 pub fn global_drvhost_dma_reserve(host_id u16, bytes u64) bool {
-    ensure_global_drvhost()
     if bytes == u64(0) {
         << false
     }
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         hidx := find_host_idx(&g_drvhost, host_id)
         if hidx < 0 || g_drvhost.entries[hidx].revoked || g_drvhost.entries[hidx].state != HOST_RUNNING {
             << false
@@ -550,8 +586,9 @@ pub fn global_drvhost_dma_reserve(host_id u16, bytes u64) bool {
 }
 
 pub fn global_drvhost_dma_release(host_id u16, bytes u64) {
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         hidx := find_host_idx(&g_drvhost, host_id)
         if hidx >= 0 {
             if g_drvhost.entries[hidx].dma_bytes_used >= bytes {
@@ -564,31 +601,35 @@ pub fn global_drvhost_dma_release(host_id u16, bytes u64) {
 }
 
 pub fn global_drvhost_revoke(host_id u16) bool {
-    ensure_global_drvhost()
-    ensure_user_proxies()
+    $dom := u8(0)
     unsafe {
-        hidx := find_host_idx(&g_drvhost, host_id)
-        if hidx < 0 {
-            << false
+        if true {
+            _g := g_drvhost_lock.acquire()
+            ensure_global_drvhost_locked()
+            hidx := find_host_idx(&g_drvhost, host_id)
+            if hidx < 0 {
+                << false
+            }
+            g_drvhost.entries[hidx].revoked = true
+            g_drvhost.entries[hidx].state = HOST_QUARANTINED
+            g_drvhost.entries[hidx].grant.active = false
+            g_drvhost.entries[hidx].grant.rights = u32(0)
+            dom = g_drvhost.entries[hidx].iommu_domain_id
+            g_drvhost.entries[hidx].iommu_domain_id = u8(0)
+            g_drvhost.entries[hidx].dma_bytes_used = u64(0)
         }
-        g_drvhost.entries[hidx].revoked = true
-        g_drvhost.entries[hidx].state = HOST_QUARANTINED
-        g_drvhost.entries[hidx].grant.active = false
-        g_drvhost.entries[hidx].grant.rights = u32(0)
-        dom := g_drvhost.entries[hidx].iommu_domain_id
         if dom != u8(0) {
             _ := global_drvhost_iommu_destroy_domain(dom)
-            g_drvhost.entries[hidx].iommu_domain_id = u8(0)
         }
-        g_drvhost.entries[hidx].dma_bytes_used = u64(0)
         _ := global_drvhost_proxy_quarantine_for_host(host_id)
         << true
     }
 }
 
 pub fn global_drvhost_has_right(host_id u16, right u32) bool {
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         idx := find_host_idx(&g_drvhost, host_id)
         if idx < 0 || g_drvhost.entries[idx].revoked || g_drvhost.entries[idx].state != HOST_RUNNING {
             << false
@@ -599,34 +640,50 @@ pub fn global_drvhost_has_right(host_id u16, right u32) bool {
 }
 
 pub fn global_drvhost_validate_mmio(host_id u16, addr u64, len u64) bool {
-    ensure_global_drvhost()
-    unsafe { << drvhost_validate_mmio(&g_drvhost, host_id, addr, len) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_validate_mmio(&g_drvhost, host_id, addr, len)
+    }
 }
 
 pub fn global_drvhost_validate_dma(host_id u16, len u64) bool {
-    ensure_global_drvhost()
-    unsafe { << drvhost_validate_dma(&g_drvhost, host_id, len) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_validate_dma(&g_drvhost, host_id, len)
+    }
 }
 
 pub fn global_drvhost_validate_irq(host_id u16, vec u16) bool {
-    ensure_global_drvhost()
-    unsafe { << drvhost_validate_irq(&g_drvhost, host_id, vec) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_validate_irq(&g_drvhost, host_id, vec)
+    }
 }
 
 pub fn global_drvhost_validate_pci_bdf(host_id u16, bdf u32) bool {
-    ensure_global_drvhost()
-    unsafe { << drvhost_validate_pci_bdf(&g_drvhost, &g_devmgr, host_id, bdf) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_validate_pci_bdf(&g_drvhost, &g_devmgr, host_id, bdf)
+    }
 }
 
 pub fn global_drvhost_heartbeat(host_id u16, tick u64) bool {
-    ensure_global_drvhost()
-    unsafe { << drvhost_heartbeat($&g_drvhost, host_id, tick) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_heartbeat($&g_drvhost, host_id, tick)
+    }
 }
 
 pub fn global_drvhost_proxy_quarantine_for_host(host_id u16) int {
-    ensure_user_proxies()
     $cnt := 0
     unsafe {
+        _gp := g_drvhost_proxy_lock.acquire()
+        ensure_user_proxies_locked()
         for i in 0:MAX_USER_CLASS_PROXIES {
             if g_user_proxies[i].host_id == host_id && (g_user_proxies[i].active || !g_user_proxies[i].quarantined) {
                 g_user_proxies[i].active = false
@@ -639,20 +696,27 @@ pub fn global_drvhost_proxy_quarantine_for_host(host_id u16) int {
 }
 
 pub fn global_drvhost_report_crash(host_id u16, reason u8) bool {
-    ensure_global_drvhost()
+    $ok := false
+    $dom := u8(0)
     unsafe {
-        ok := drvhost_report_crash($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, host_id, reason)
+        if true {
+            _g := g_drvhost_lock.acquire()
+            ensure_global_drvhost_locked()
+            ok = drvhost_report_crash($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, host_id, reason)
+            if ok {
+                hidx := find_host_idx(&g_drvhost, host_id)
+                if hidx >= 0 && g_drvhost.entries[hidx].state == HOST_QUARANTINED {
+                    g_drvhost.entries[hidx].revoked = true
+                    dom = g_drvhost.entries[hidx].iommu_domain_id
+                    g_drvhost.entries[hidx].iommu_domain_id = u8(0)
+                    g_drvhost.entries[hidx].dma_bytes_used = u64(0)
+                }
+            }
+        }
         if ok {
             _ := global_drvhost_proxy_quarantine_for_host(host_id)
-            hidx := find_host_idx(&g_drvhost, host_id)
-            if hidx >= 0 && g_drvhost.entries[hidx].state == HOST_QUARANTINED {
-                g_drvhost.entries[hidx].revoked = true
-                dom := g_drvhost.entries[hidx].iommu_domain_id
-                if dom != u8(0) {
-                    _ := global_drvhost_iommu_destroy_domain(dom)
-                    g_drvhost.entries[hidx].iommu_domain_id = u8(0)
-                }
-                g_drvhost.entries[hidx].dma_bytes_used = u64(0)
+            if dom != u8(0) {
+                _ := global_drvhost_iommu_destroy_domain(dom)
             }
         }
         << ok
@@ -660,22 +724,31 @@ pub fn global_drvhost_report_crash(host_id u16, reason u8) bool {
 }
 
 pub fn global_drvhost_proxy_register(host_id u16, dev_class u8, chan_h u32, name &string) int {
-    ensure_global_drvhost()
-    ensure_user_proxies()
+    if dev_class >= u8(32) || chan_h == u32(0) {
+        << -1
+    }
+    $dev_id := u16(0)
     unsafe {
-        hidx := find_host_idx(&g_drvhost, host_id)
-        if hidx < 0 || g_drvhost.entries[hidx].revoked || g_drvhost.entries[hidx].state != HOST_RUNNING || chan_h == u32(0) {
-            << -1
+        if true {
+            _g := g_drvhost_lock.acquire()
+            ensure_global_drvhost_locked()
+            hidx := find_host_idx(&g_drvhost, host_id)
+            if hidx < 0 || g_drvhost.entries[hidx].revoked || g_drvhost.entries[hidx].state != HOST_RUNNING {
+                << -1
+            }
+            if (g_drvhost.entries[hidx].grant.rights & DRV_CAP_RIGHT_IPC_SERVE) == u32(0) {
+                << -1
+            }
+            dev_id = g_drvhost.entries[hidx].dev_id
         }
-        if (g_drvhost.entries[hidx].grant.rights & DRV_CAP_RIGHT_IPC_SERVE) == u32(0) {
-            << -1
-        }
+        _gp := g_drvhost_proxy_lock.acquire()
+        ensure_user_proxies_locked()
         for i in 0:MAX_USER_CLASS_PROXIES {
             if !g_user_proxies[i].active && !g_user_proxies[i].quarantined {
                 clear_user_proxy($&g_user_proxies[i])
                 g_user_proxies[i].active = true
                 g_user_proxies[i].host_id = host_id
-                g_user_proxies[i].dev_id = g_drvhost.entries[hidx].dev_id
+                g_user_proxies[i].dev_id = dev_id
                 g_user_proxies[i].dev_class = dev_class
                 g_user_proxies[i].chan_h = chan_h
                 g_user_proxies[i].instance_id = u8(i)
@@ -688,19 +761,25 @@ pub fn global_drvhost_proxy_register(host_id u16, dev_class u8, chan_h u32, name
 }
 
 pub fn global_drvhost_proxy_register_raw(host_id u16, dev_class u8, chan_h u32, name_ptr *raw u8, name_len int) int {
-    if (name_ptr as usize) == usize(0) || name_len <= 0 {
+    if (name_ptr as usize) == usize(0) || name_len <= 0 || dev_class >= u8(32) || chan_h == u32(0) {
         << -1
     }
-    ensure_global_drvhost()
-    ensure_user_proxies()
+    $dev_id := u16(0)
     unsafe {
-        hidx := find_host_idx(&g_drvhost, host_id)
-        if hidx < 0 || g_drvhost.entries[hidx].revoked || g_drvhost.entries[hidx].state != HOST_RUNNING || chan_h == u32(0) {
-            << -1
+        if true {
+            _g := g_drvhost_lock.acquire()
+            ensure_global_drvhost_locked()
+            hidx := find_host_idx(&g_drvhost, host_id)
+            if hidx < 0 || g_drvhost.entries[hidx].revoked || g_drvhost.entries[hidx].state != HOST_RUNNING {
+                << -1
+            }
+            if (g_drvhost.entries[hidx].grant.rights & DRV_CAP_RIGHT_IPC_SERVE) == u32(0) {
+                << -1
+            }
+            dev_id = g_drvhost.entries[hidx].dev_id
         }
-        if (g_drvhost.entries[hidx].grant.rights & DRV_CAP_RIGHT_IPC_SERVE) == u32(0) {
-            << -1
-        }
+        _gp := g_drvhost_proxy_lock.acquire()
+        ensure_user_proxies_locked()
         $n := name_len
         if n > 24 { n = 24 }
         for i in 0:MAX_USER_CLASS_PROXIES {
@@ -708,7 +787,7 @@ pub fn global_drvhost_proxy_register_raw(host_id u16, dev_class u8, chan_h u32, 
                 clear_user_proxy($&g_user_proxies[i])
                 g_user_proxies[i].active = true
                 g_user_proxies[i].host_id = host_id
-                g_user_proxies[i].dev_id = g_drvhost.entries[hidx].dev_id
+                g_user_proxies[i].dev_id = dev_id
                 g_user_proxies[i].dev_class = dev_class
                 g_user_proxies[i].chan_h = chan_h
                 g_user_proxies[i].instance_id = u8(i)
@@ -724,9 +803,10 @@ pub fn global_drvhost_proxy_register_raw(host_id u16, dev_class u8, chan_h u32, 
 }
 
 pub fn global_drvhost_proxy_count() int {
-    ensure_user_proxies()
     $cnt := 0
     unsafe {
+        _gp := g_drvhost_proxy_lock.acquire()
+        ensure_user_proxies_locked()
         for i in 0:MAX_USER_CLASS_PROXIES {
             if g_user_proxies[i].active { cnt += 1 }
         }
@@ -735,9 +815,10 @@ pub fn global_drvhost_proxy_count() int {
 }
 
 pub fn global_drvhost_proxy_get(idx int, out $&UserClassProxy) bool {
-    ensure_user_proxies()
     if idx < 0 || idx >= MAX_USER_CLASS_PROXIES { << false }
     unsafe {
+        _gp := g_drvhost_proxy_lock.acquire()
+        ensure_user_proxies_locked()
         src := &g_user_proxies[idx]
         if !src.active && !src.quarantined { << false }
         out.chan_h = src.chan_h
@@ -756,24 +837,34 @@ pub fn global_drvhost_proxy_get(idx int, out $&UserClassProxy) bool {
 }
 
 pub fn global_drvhost_check_watchdog(now u64, timeout u64) int {
-    ensure_global_drvhost()
-    unsafe { << drvhost_check_watchdog($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, now, timeout) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_check_watchdog($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, now, timeout)
+    }
 }
 
 pub fn global_drvhost_complete_restart(host_id u16, new_pid u32, new_chan u32) bool {
-    ensure_global_drvhost()
-    unsafe { << drvhost_complete_restart($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, host_id, new_pid, new_chan) }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << drvhost_complete_restart($&g_drvhost, $&g_devmgr, $&g_drv_reg, $&g_class_ops, host_id, new_pid, new_chan)
+    }
 }
 
 pub fn global_drvhost_count() int {
-    ensure_global_drvhost()
-    unsafe { << g_drvhost.count }
+    unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
+        << g_drvhost.count
+    }
 }
 
 pub fn global_drvhost_running_count() int {
-    ensure_global_drvhost()
     $n := 0
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         for i in 0:MAX_DRV_HOSTS {
             if g_drvhost.entries[i].active && g_drvhost.entries[i].state == HOST_RUNNING {
                 n += 1
@@ -813,9 +904,10 @@ fn copy_host_entry(src &DriverHostEntry, out $&DriverHostEntry) {
 }
 
 pub fn global_drvhost_get(idx int, out $&DriverHostEntry) bool {
-    ensure_global_drvhost()
     if idx < 0 || idx >= MAX_DRV_HOSTS { << false }
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         if !g_drvhost.entries[idx].active { << false }
         copy_host_entry(&g_drvhost.entries[idx], out)
         << true
@@ -823,8 +915,9 @@ pub fn global_drvhost_get(idx int, out $&DriverHostEntry) bool {
 }
 
 pub fn global_drvhost_get_by_id(host_id u16, out $&DriverHostEntry) bool {
-    ensure_global_drvhost()
     unsafe {
+        _g := g_drvhost_lock.acquire()
+        ensure_global_drvhost_locked()
         idx := find_host_idx(&g_drvhost, host_id)
         if idx < 0 { << false }
         copy_host_entry(&g_drvhost.entries[idx], out)

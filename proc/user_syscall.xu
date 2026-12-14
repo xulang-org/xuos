@@ -4,6 +4,7 @@ $x64
 
 #core/arch
 #core/pci
+#core/sync
 #xuos/drivers
 #xuos/xkernel
 #xuos/hal/pmm
@@ -112,6 +113,7 @@ struct DrvDmaBuf {
 
 static $g_drv_dma_bufs [32]DrvDmaBuf
 static $g_drv_dma_iova_cursor [8]u64
+static $g_drv_dma_lock sync.IrqSpinlock
 
 fn drv_resolve_handle(drv_h u64, req_rights u8, out_hid *raw u16) int {
     if drv_h == u64(0) || drv_h > u64(0x7FFFFFFF) || (out_hid as usize) == usize(0) {
@@ -134,30 +136,61 @@ fn drv_resolve_handle(drv_h u64, req_rights u8, out_hid *raw u16) int {
     << xkernel.KERR_OK
 }
 
+fn drv_release_dma_pin_pages(pa u64, pages int, drops int) {
+    if pa == u64(0) || pages <= 0 || drops <= 0 {
+        <<
+    }
+    $d := 0
+    while d < drops {
+        $p := 0
+        while p < pages {
+            pmm.pmm_free_frame(pa + u64(p * 4096))
+            p += 1
+        }
+        d += 1
+    }
+}
+
 fn drv_free_dma_slot_idx(idx int, unmap_user bool) {
     if idx < 0 || idx >= MAX_DRV_DMA_BUFS {
         <<
     }
+    $dom := u8(0)
+    $iova := u64(0)
+    $hid := u16(0)
+    $blen := u64(0)
+    $pml4 := u64(0)
+    $uva := u64(0)
+    $phys_pa := u64(0)
+    $pages := 0
+    $was_active := false
     unsafe {
-        if g_drv_dma_bufs[idx].active == u8(0) {
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            if g_drv_dma_bufs[idx].active != u8(0) {
+                was_active = true
+                dom = g_drv_dma_bufs[idx].domain_id
+                iova = g_drv_dma_bufs[idx].iova
+                hid = g_drv_dma_bufs[idx].host_id
+                blen = g_drv_dma_bufs[idx].byte_len
+                pml4 = g_drv_dma_bufs[idx].pml4
+                uva = g_drv_dma_bufs[idx].user_va
+                phys_pa = g_drv_dma_bufs[idx].phys_pa
+                pages = int(g_drv_dma_bufs[idx].pages)
+
+                g_drv_dma_bufs[idx].active = u8(0)
+                g_drv_dma_bufs[idx].host_id = u16(0)
+                g_drv_dma_bufs[idx].pml4 = u64(0)
+                g_drv_dma_bufs[idx].user_va = u64(0)
+                g_drv_dma_bufs[idx].iova = u64(0)
+                g_drv_dma_bufs[idx].phys_pa = u64(0)
+                g_drv_dma_bufs[idx].byte_len = u64(0)
+                g_drv_dma_bufs[idx].pages = u16(0)
+            }
+        }
+        if !was_active {
             <<
         }
-        dom := g_drv_dma_bufs[idx].domain_id
-        iova := g_drv_dma_bufs[idx].iova
-        hid := g_drv_dma_bufs[idx].host_id
-        blen := g_drv_dma_bufs[idx].byte_len
-        pml4 := g_drv_dma_bufs[idx].pml4
-        uva := g_drv_dma_bufs[idx].user_va
-
-        g_drv_dma_bufs[idx].active = u8(0)
-        g_drv_dma_bufs[idx].host_id = u16(0)
-        g_drv_dma_bufs[idx].pml4 = u64(0)
-        g_drv_dma_bufs[idx].user_va = u64(0)
-        g_drv_dma_bufs[idx].iova = u64(0)
-        g_drv_dma_bufs[idx].phys_pa = u64(0)
-        g_drv_dma_bufs[idx].byte_len = u64(0)
-        g_drv_dma_bufs[idx].pages = u16(0)
-
         if dom != u8(0) && iova != u64(0) {
             _ := drivers.global_drvhost_iommu_unmap(dom, iova)
         }
@@ -165,8 +198,9 @@ fn drv_free_dma_slot_idx(idx int, unmap_user bool) {
             drivers.global_drvhost_dma_release(hid, blen)
         }
         if unmap_user && pml4 != u64(0) && uva != u64(0) && blen > u64(0) {
-            x64.vmm_unmap_and_free_range(pml4, uva, blen)
+            x64.vmm_unmap_and_free_range_force(pml4, uva, blen)
         }
+        drv_release_dma_pin_pages(phys_pa, pages, 1)
     }
 }
 
@@ -204,11 +238,18 @@ pub fn drvhost_cleanup_pml4_dma(pml4 u64) {
     }
     $i := 0
     while i < MAX_DRV_DMA_BUFS {
+        $match_hid := u16(0)
+        $matched := false
         unsafe {
+            _g := g_drv_dma_lock.acquire()
             if g_drv_dma_bufs[i].active != u8(0) && g_drv_dma_bufs[i].pml4 == pml4 {
-                drvhost_quiesce_pci_bus_master(g_drv_dma_bufs[i].host_id)
-                drv_free_dma_slot_idx(i, false)
+                match_hid = g_drv_dma_bufs[i].host_id
+                matched = true
             }
+        }
+        if matched {
+            drvhost_quiesce_pci_bus_master(match_hid)
+            drv_free_dma_slot_idx(i, false)
         }
         i += 1
     }
@@ -221,11 +262,17 @@ pub fn drvhost_revoke_and_cleanup(host_id u16) bool {
     drvhost_quiesce_pci_bus_master(host_id)
     $i := 0
     while i < MAX_DRV_DMA_BUFS {
+        $matched := false
+        $has_pml4 := false
         unsafe {
+            _g := g_drv_dma_lock.acquire()
             if g_drv_dma_bufs[i].active != u8(0) && g_drv_dma_bufs[i].host_id == host_id {
-                has_pml4 := g_drv_dma_bufs[i].pml4 != u64(0)
-                drv_free_dma_slot_idx(i, has_pml4)
+                matched = true
+                has_pml4 = g_drv_dma_bufs[i].pml4 != u64(0)
             }
+        }
+        if matched {
+            drv_free_dma_slot_idx(i, has_pml4)
         }
         i += 1
     }
@@ -281,8 +328,9 @@ pub fn drv_sys_map_mmio(drv_h u64, phys_addr u64, len u64, flags u64) u64 {
             off := u64(i * 4096)
             if !x64.vmm_map_page(pml4, va_base + off, phys_addr + off, pte_flags) {
                 if i > 0 {
-                    x64.vmm_unmap_and_free_range(pml4, va_base, u64(i * 4096))
+                    x64.vmm_unmap_and_free_range_force(pml4, va_base, u64(i * 4096))
                 }
+                _ := sys_munmap_anon(va_base, len)
                 << kerr_u64(xkernel.KERR_NO_MEM)
             }
             i += 1
@@ -325,7 +373,8 @@ pub fn drv_sys_unmap_mmio(drv_h u64, va u64, len u64) u64 {
             }
             pi += 1
         }
-        x64.vmm_unmap_and_free_range(pml4, va, len)
+        x64.vmm_unmap_and_free_range_force(pml4, va, len)
+        _ := sys_munmap_anon(va, len)
         << u64(0)
     }
 }
@@ -393,13 +442,19 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
             << kerr_u64(xkernel.KERR_NO_MEM)
         }
         $slot := -1
-        $si := 0
-        while si < MAX_DRV_DMA_BUFS {
-            if g_drv_dma_bufs[si].active == u8(0) {
-                slot = si
-                <-
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            $si := 0
+            while si < MAX_DRV_DMA_BUFS {
+                if g_drv_dma_bufs[si].active == u8(0) {
+                    g_drv_dma_bufs[si].active = u8(1)
+                    g_drv_dma_bufs[si].host_id = hid
+                    g_drv_dma_bufs[si].pml4 = pml4
+                    slot = si
+                    <-
+                }
+                si += 1
             }
-            si += 1
         }
         if slot < 0 {
             drivers.global_drvhost_dma_release(hid, aligned)
@@ -407,20 +462,49 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
         }
         dma_pa := pmm.pmm_alloc_contiguous(pages)
         if dma_pa == u64(0) {
+            if true {
+                _g := g_drv_dma_lock.acquire()
+                g_drv_dma_bufs[slot].active = u8(0)
+                g_drv_dma_bufs[slot].host_id = u16(0)
+                g_drv_dma_bufs[slot].pml4 = u64(0)
+            }
             drivers.global_drvhost_dma_release(hid, aligned)
             << kerr_u64(xkernel.KERR_NO_MEM)
         }
         drv_zero_phys_pages(dma_pa, pages)
+        // Pin an extra PMM ref per DMA page so user unmap/process exit cannot recycle active DMA memory
+        $pi := 0
+        while pi < pages {
+            if pmm.pmm_ref_inc(dma_pa + u64(pi * 4096)) == u16(0) {
+                $ri := 0
+                while ri < pi {
+                    pmm.pmm_free_frame(dma_pa + u64(ri * 4096))
+                    ri += 1
+                }
+                drv_release_dma_pin_pages(dma_pa, pages, 1)
+                if true {
+                    _g := g_drv_dma_lock.acquire()
+                    g_drv_dma_bufs[slot].active = u8(0)
+                    g_drv_dma_bufs[slot].host_id = u16(0)
+                    g_drv_dma_bufs[slot].pml4 = u64(0)
+                }
+                drivers.global_drvhost_dma_release(hid, aligned)
+                << kerr_u64(xkernel.KERR_NO_MEM)
+            }
+            pi += 1
+        }
 
         dom_idx := int(dom) - 1
         $iova := u64(0)
         $mapped_iommu := false
         if bus_direct {
             if dma_pa < ap_base || dma_pa + aligned <= dma_pa || dma_pa + aligned > ap_end {
-                $rj := 0
-                while rj < pages {
-                    pmm.pmm_free_frame(dma_pa + u64(rj * 4096))
-                    rj += 1
+                drv_release_dma_pin_pages(dma_pa, pages, 2)
+                if true {
+                    _g := g_drv_dma_lock.acquire()
+                    g_drv_dma_bufs[slot].active = u8(0)
+                    g_drv_dma_bufs[slot].host_id = u16(0)
+                    g_drv_dma_bufs[slot].pml4 = u64(0)
                 }
                 drivers.global_drvhost_dma_release(hid, aligned)
                 << kerr_u64(xkernel.KERR_ACCESS_DENIED)
@@ -428,6 +512,7 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
             iova = dma_pa
             mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
         } else {
+            _gi := g_drv_dma_lock.acquire()
             $cur := g_drv_dma_iova_cursor[dom_idx]
             if cur + aligned > ap_span {
                 cur = u64(0)
@@ -444,10 +529,12 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
             }
         }
         if !mapped_iommu {
-            $rj := 0
-            while rj < pages {
-                pmm.pmm_free_frame(dma_pa + u64(rj * 4096))
-                rj += 1
+            drv_release_dma_pin_pages(dma_pa, pages, 2)
+            if true {
+                _g := g_drv_dma_lock.acquire()
+                g_drv_dma_bufs[slot].active = u8(0)
+                g_drv_dma_bufs[slot].host_id = u16(0)
+                g_drv_dma_bufs[slot].pml4 = u64(0)
             }
             drivers.global_drvhost_dma_release(hid, aligned)
             << kerr_u64(xkernel.KERR_NO_SPACE)
@@ -456,45 +543,58 @@ pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
         va_base := sys_mmap_anon(aligned)
         if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {
             _ := drivers.global_drvhost_iommu_unmap(dom, iova)
-            $fi := 0
-            while fi < pages {
-                pmm.pmm_free_frame(dma_pa + u64(fi * 4096))
-                fi += 1
+            drv_release_dma_pin_pages(dma_pa, pages, 2)
+            if true {
+                _g := g_drv_dma_lock.acquire()
+                g_drv_dma_bufs[slot].active = u8(0)
+                g_drv_dma_bufs[slot].host_id = u16(0)
+                g_drv_dma_bufs[slot].pml4 = u64(0)
             }
             drivers.global_drvhost_dma_release(hid, aligned)
             << kerr_u64(xkernel.KERR_NO_MEM)
         }
-        pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+        pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.VMM_PAGE_DMA_PINNED | x64.vmm_nx_bit()
         $i := 0
         while i < pages {
             off := u64(i * 4096)
             if !x64.vmm_map_page(pml4, va_base + off, dma_pa + off, pte_flags) {
                 if i > 0 {
-                    x64.vmm_unmap_and_free_range(pml4, va_base, u64(i * 4096))
+                    x64.vmm_unmap_and_free_range_force(pml4, va_base, u64(i * 4096))
                 }
+                _ := sys_munmap_anon(va_base, aligned)
                 $rj := i
                 while rj < pages {
                     pmm.pmm_free_frame(dma_pa + u64(rj * 4096))
                     rj += 1
                 }
+                drv_release_dma_pin_pages(dma_pa, pages, 1)
                 _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+                if true {
+                    _g := g_drv_dma_lock.acquire()
+                    g_drv_dma_bufs[slot].active = u8(0)
+                    g_drv_dma_bufs[slot].host_id = u16(0)
+                    g_drv_dma_bufs[slot].pml4 = u64(0)
+                }
                 drivers.global_drvhost_dma_release(hid, aligned)
                 << kerr_u64(xkernel.KERR_NO_MEM)
             }
             i += 1
         }
-        g_drv_dma_bufs[slot] = DrvDmaBuf{
-            active: u8(1),
-            perms: perms,
-            domain_id: dom,
-            pad0: u8(0),
-            host_id: hid,
-            pages: u16(pages),
-            pml4: pml4,
-            user_va: va_base,
-            iova: iova,
-            phys_pa: dma_pa,
-            byte_len: aligned
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            g_drv_dma_bufs[slot] = DrvDmaBuf{
+                active: u8(1),
+                perms: perms,
+                domain_id: dom,
+                pad0: u8(0),
+                host_id: hid,
+                pages: u16(pages),
+                pml4: pml4,
+                user_va: va_base,
+                iova: iova,
+                phys_pa: dma_pa,
+                byte_len: aligned
+            }
         }
         if out_iova_uptr != u64(0) {
             if !drv_copy_to_user_pml4(pml4, out_iova_uptr, ($&iova) as *raw u8, usize(8)) {
@@ -524,17 +624,25 @@ pub fn drv_sys_free_dma(drv_h u64, va u64, len u64) u64 {
         if pml4 == u64(0) {
             << kerr_u64(xkernel.KERR_NO_MEM)
         }
-        $i := 0
-        while i < MAX_DRV_DMA_BUFS {
-            if g_drv_dma_bufs[i].active != u8(0) &&
-               g_drv_dma_bufs[i].host_id == hid &&
-               g_drv_dma_bufs[i].pml4 == pml4 &&
-               g_drv_dma_bufs[i].user_va == va &&
-               g_drv_dma_bufs[i].byte_len == aligned {
-                drv_free_dma_slot_idx(i, true)
-                << u64(0)
+        $match_slot := -1
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            $i := 0
+            while i < MAX_DRV_DMA_BUFS {
+                if g_drv_dma_bufs[i].active != u8(0) &&
+                   g_drv_dma_bufs[i].host_id == hid &&
+                   g_drv_dma_bufs[i].pml4 == pml4 &&
+                   g_drv_dma_bufs[i].user_va == va &&
+                   g_drv_dma_bufs[i].byte_len == aligned {
+                    match_slot = i
+                    <-
+                }
+                i += 1
             }
-            i += 1
+        }
+        if match_slot >= 0 {
+            drv_free_dma_slot_idx(match_slot, true)
+            << u64(0)
         }
     }
     << kerr_u64(xkernel.KERR_INVALID_ARG)
@@ -611,6 +719,9 @@ pub fn drv_sys_pci_cfg(drv_h u64, bdf u64, reg_off u64, is_write u64, val u64) u
             << kerr_u64(rc)
         }
     }
+    if !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_PCI_CFG) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
     if !drivers.global_drvhost_validate_pci_bdf(hid, u32(bdf & u64(0xFFFFFFFF))) {
         << kerr_u64(xkernel.KERR_ACCESS_DENIED)
     }
@@ -619,13 +730,17 @@ pub fn drv_sys_pci_cfg(drv_h u64, bdf u64, reg_off u64, is_write u64, val u64) u
     func := u8(bdf & u64(7))
     off := u8(reg_off & u64(0xFC))
     if is_write != u64(0) {
-        if reg_off < u64(4) || (reg_off >= u64(0x10) && reg_off <= u64(0x24)) ||
-           (reg_off >= u64(0x30) && reg_off <= u64(0x33)) {
+        // Strict PCI config write allowlist: Command (0x04) or capability registers (>= 0x40) only
+        if off != u8(0x04) && off < u8(0x40) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        if off == u8(0x04) && (val & u64(0x0004)) != u64(0) &&
+           !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) {
             << kerr_u64(xkernel.KERR_ACCESS_DENIED)
         }
         hdr_reg := u64(pci.pci_read32(bus, dev, func, u8(0x0C)))
         hdr_type := (hdr_reg >> u64(16)) & u64(0x7F)
-        if hdr_type == u64(1) && reg_off >= u64(0x18) && reg_off <= u64(0x3C) {
+        if hdr_type == u64(1) && off >= u8(0x18) && off <= u8(0x3C) {
             << kerr_u64(xkernel.KERR_ACCESS_DENIED)
         }
         pci.pci_write32(bus, dev, func, off, u32(val & u64(0xFFFFFFFF)))

@@ -15,6 +15,8 @@ pub const VMM_PAGE_PCD = 16
 pub const VMM_PAGE_HUGE = 0x80
 pub const VMM_PAGE_COW = 0x200u64
 pub const VMM_PAGE_MMIO_BORROWED = 0x400u64
+pub const VMM_PAGE_RO_LOCKED = 0x800u64
+pub const VMM_PAGE_DMA_PINNED = 0x0010000000000000u64
 pub const VMM_PAGE_NX = 0x8000000000000000u64
 pub const DEMAND_VA_BASE = 0x0000004000100000u64
 pub const DEMAND_VA_LIMIT = 0x0000004000200000u64
@@ -83,6 +85,7 @@ static $g_bt_chain [3]u64
 static $g_bt_barrier u64
 static $g_vmm_shared_user_map_hook *raw u8
 static $g_vmm_shared_user_pa_hook *raw u8
+static $g_vmm_pd0_pt u64
 
 pub fn vmm_register_shared_user_page(map_fn fn(u64) bool, pa_fn fn() u64) {
     unsafe {
@@ -147,7 +150,9 @@ pub fn vmm_init() bool {
     pml4 := pmm.pmm_alloc_frame()
     pdpt := pmm.pmm_alloc_frame()
     pd := pmm.pmm_alloc_frame()
-    if pml4 == u64(0) || pdpt == u64(0) || pd == u64(0) {
+    pd0_pt := pmm.pmm_alloc_frame()
+    if pml4 == u64(0) || pdpt == u64(0) || pd == u64(0) || pd0_pt == u64(0) {
+        if pd0_pt != u64(0) { pmm.pmm_free_frame(pd0_pt) }
         if pd != u64(0) { pmm.pmm_free_frame(pd) }
         if pdpt != u64(0) { pmm.pmm_free_frame(pdpt) }
         if pml4 != u64(0) { pmm.pmm_free_frame(pml4) }
@@ -155,6 +160,9 @@ pub fn vmm_init() bool {
     }
 
     unsafe {
+        g_vmm_pd0_pt = pd0_pt
+        mem.memset(pml4 as *raw u8, u8(0), 4096)
+        mem.memset(pdpt as *raw u8, u8(0), 4096)
         $nx_ok := 0
         $cp := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
         arch.cpuid(u32(0x80000000), u32(0), (&cp) as *raw arch.CpuidResult)
@@ -181,7 +189,8 @@ pub fn vmm_init() bool {
         k_pd_lo := int(text_start >> u64(21))
         k_pd_hi := int((kernel_end - u64(1)) >> u64(21))
         kpt_cnt := k_pd_hi - k_pd_lo + 1
-        if kernel_end <= text_start || k_pd_lo < 0 || k_pd_hi >= 512 || kpt_cnt <= 0 || kpt_cnt > 16 {
+        if kernel_end <= text_start || k_pd_lo <= 0 || k_pd_hi >= 512 || kpt_cnt <= 0 || kpt_cnt > 16 {
+            pmm.pmm_free_frame(pd0_pt)
             pmm.pmm_free_frame(pd)
             pmm.pmm_free_frame(pdpt)
             pmm.pmm_free_frame(pml4)
@@ -198,6 +207,7 @@ pub fn vmm_init() bool {
                     pmm.pmm_free_frame(kpts[kf])
                     kf += 1
                 }
+                pmm.pmm_free_frame(pd0_pt)
                 pmm.pmm_free_frame(pd)
                 pmm.pmm_free_frame(pdpt)
                 pmm.pmm_free_frame(pml4)
@@ -213,11 +223,24 @@ pub fn vmm_init() bool {
         p_pdpt := pdpt as *raw u64
         *p_pdpt = pd | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
 
-        // Identity-map [0, 1 GiB) via 2 MiB supervisor huge pages, then split [text_start, kernel_end) PDs to 4 KiB W^X + NX
-        $i := 0
+        // Split [0, 2 MiB) into 4 KiB NX pages except 0x8000 (AP startup trampoline);
+        // map remaining [2 MiB, 1 GiB) huge pages RW+NX, then split [text_start, kernel_end) W^X + NX.
+        $p0 := 0
+        while p0 < 512 {
+            pa0 := u64(p0 * 4096)
+            $f0 := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+            if p0 != 8 {
+                f0 = f0 | nx_bit
+            }
+            *((pd0_pt + u64(p0 * 8)) as *raw u64) = pa0 | f0
+            p0 += 1
+        }
+        *((pd) as *raw u64) = pd0_pt | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+
+        $i := 1
         while i < 512 {
             slot := (pd + u64(i * 8)) as *raw u64
-            *slot = (u64(i) * u64(0x200000)) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
+            *slot = (u64(i) * u64(0x200000)) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE) | nx_bit
             i += 1
         }
 
@@ -236,7 +259,7 @@ pub fn vmm_init() bool {
             kd += 1
         }
 
-        $pt_alloc := 3 + kpt_cnt
+        $pt_alloc := 4 + kpt_cnt
         if pmm.pmm_total_frames() > 262144 {
             pd1 := pmm.pmm_alloc_frame()
             if pd1 == u64(0) {
@@ -245,6 +268,7 @@ pub fn vmm_init() bool {
                     pmm.pmm_free_frame(kpts[kf])
                     kf += 1
                 }
+                pmm.pmm_free_frame(pd0_pt)
                 pmm.pmm_free_frame(pd)
                 pmm.pmm_free_frame(pdpt)
                 pmm.pmm_free_frame(pml4)
@@ -254,7 +278,7 @@ pub fn vmm_init() bool {
             $j := 0
             while j < 512 {
                 slot1 := (pd1 + u64(j * 8)) as *raw u64
-                *slot1 = (0x40000000u64 + u64(j) * u64(0x200000)) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
+                *slot1 = (0x40000000u64 + u64(j) * u64(0x200000)) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE) | nx_bit
                 j += 1
             }
             pt_alloc += 1
@@ -386,14 +410,41 @@ fn vmm_bind_asid_locked(user_pml4 u64) u16 {
         $slot := -1
         $i := 0
         while i < VMM_ASID_SLOTS {
-            if g_asid_slots[i].active == u16(0) {
+            if g_asid_slots[i].active != u16(0) && g_asid_slots[i].pml4 == user_pml4 {
+                << g_asid_slots[i].asid
+            }
+            if g_asid_slots[i].active == u16(0) && slot < 0 {
                 slot = i
-                <-
             }
             i += 1
         }
         if slot < 0 {
-            << u16(0)
+            // Reclaim oldest ASID slot not matching current CPU CR3
+            cur_cr3 := arch.read_cr3() & u64(VMM_ADDR_MASK)
+            $best_slot := -1
+            $best_gen := 0xFFFFFFFFFFFFFFFFu64
+            $r := 0
+            while r < VMM_ASID_SLOTS {
+                if g_asid_slots[r].pml4 != cur_cr3 && g_asid_slots[r].gen < best_gen {
+                    best_gen = g_asid_slots[r].gen
+                    best_slot = r
+                }
+                r += 1
+            }
+            if best_slot < 0 {
+                best_slot = 0
+            }
+            old_asid := g_asid_slots[best_slot].asid
+            if g_vmm_pcide_active != 0 && g_vmm_invpcid_supported != 0 && old_asid != u16(0) {
+                os_invpcid(u64(1), u64(old_asid), u64(0))
+                g_invpcid_calls += u64(1)
+            }
+            g_asid_slots[best_slot].active = u16(0)
+            g_asid_slots[best_slot].pml4 = u64(0)
+            g_asid_slots[best_slot].asid = u16(0)
+            g_asid_slots[best_slot].gen = u64(0)
+            g_asid_reclaims += u64(1)
+            slot = best_slot
         }
         $cand := g_asid_cursor
         $tries := 0
@@ -406,6 +457,9 @@ fn vmm_bind_asid_locked(user_pml4 u64) u16 {
             }
             cand += u16(1)
             tries += 1
+        }
+        if cand == u16(0) || vmm_asid_in_use_locked(cand) {
+            << u16(0)
         }
         g_asid_cursor = cand + u16(1)
         if g_asid_cursor > u16(VMM_ASID_MAX) {
@@ -518,7 +572,18 @@ pub fn vmm_prepare_cr3_switch(user_pml4 u64) u64 {
             i += 1
         }
         if asid == u16(0) {
-            << user_pml4
+            asid = vmm_bind_asid_locked(user_pml4)
+            if asid == u16(0) {
+                << user_pml4
+            }
+            $k := 0
+            while k < VMM_ASID_SLOTS {
+                if g_asid_slots[k].active != u16(0) && g_asid_slots[k].pml4 == user_pml4 {
+                    gen = g_asid_slots[k].gen
+                    <-
+                }
+                k += 1
+            }
         }
         $warm := false
         if cpu >= 0 && cpu < 2 {
@@ -564,6 +629,31 @@ pub fn vmm_nx_bit() u64 {
     << u64(0)
 }
 
+pub fn vmm_ro_locked_bit() u64 {
+    << VMM_PAGE_RO_LOCKED
+}
+
+pub fn vmm_lock_ap_trampoline_nx() {
+    $changed := false
+    unsafe {
+        if true {
+            st := vmm_state()
+            _g := (*st).lock.acquire()
+            if g_vmm_pd0_pt != u64(0) && (*st).nx_enabled != 0 {
+                slot := (g_vmm_pd0_pt + u64(8 * 8)) as *raw u64
+                if (*slot & u64(VMM_PAGE_PRESENT)) != u64(0) && (*slot & VMM_PAGE_NX) == u64(0) {
+                    *slot = *slot | VMM_PAGE_NX
+                    arch.invlpg(u64(0x8000))
+                    changed = true
+                }
+            }
+        }
+    }
+    if changed {
+        _ := smp_tlb_shootdown_peer_range(u64(0x8000), u64(1))
+    }
+}
+
 pub fn vmm_create_user_pml4() u64 {
     user_pml4 := pmm.pmm_alloc_frame()
     if user_pml4 == u64(0) {
@@ -581,6 +671,8 @@ pub fn vmm_create_user_pml4() u64 {
         << u64(0)
     }
     unsafe {
+        mem.memset(user_pml4 as *raw u8, u8(0), 4096)
+        mem.memset(user_pdpt as *raw u8, u8(0), 4096)
         st := vmm_state()
         guard := (*st).lock.acquire()
         kp := (*st).kernel_pml4 as *raw u64
@@ -623,22 +715,37 @@ pub fn vmm_destroy_user_pml4(user_pml4 u64) {
     if user_pml4 == u64(0) {
         <<
     }
+    $shared_pa := u64(0)
+    unsafe {
+        if true {
+            st := vmm_state()
+            guard := (*st).lock.acquire()
+            if user_pml4 == (*st).kernel_pml4 {
+                <<
+            }
+            vmm_release_asid_locked(user_pml4)
+            if (arch.read_cr3() & u64(VMM_ADDR_MASK)) == user_pml4 {
+                arch.write_cr3((*st).kernel_pml4)
+            }
+            if g_vmm_shared_user_pa_hook != 0 as *raw u8 {
+                pa_fn := g_vmm_shared_user_pa_hook as fn() u64
+                shared_pa = pa_fn()
+            }
+        }
+    }
+    _ := smp_tlb_shootdown_peer_range(u64(0), u64(32))
     unsafe {
         st := vmm_state()
         guard := (*st).lock.acquire()
         if user_pml4 == (*st).kernel_pml4 {
             <<
         }
-        vmm_release_asid_locked(user_pml4)
-        if (arch.read_cr3() & u64(VMM_ADDR_MASK)) == user_pml4 {
-            arch.write_cr3((*st).kernel_pml4)
-        }
 
         // Clean up cloned PML4[0] entries (user_pdpt + user_pd0[2..7] + Mach-O PDPT[4..511])
         e4_0 := *((user_pml4) as *raw u64)
         if (e4_0 & u64(VMM_PAGE_PRESENT)) != u64(0) {
             user_pdpt := e4_0 & u64(VMM_ADDR_MASK)
-            // 1. i3 == 0: private user_pd0
+            // 1. i3 == 0: private user_pd0 (preserve shared user_pd0[0] = pd0_pt)
             e3_0 := *((user_pdpt) as *raw u64)
             if (e3_0 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3_0 & u64(VMM_PAGE_HUGE)) == u64(0) {
                 user_pd0 := e3_0 & u64(VMM_ADDR_MASK)
@@ -651,8 +758,9 @@ pub fn vmm_destroy_user_pml4(user_pml4 u64) {
                         while i1 < 512 {
                             e1 := *((pt + u64(i1 * 8)) as *raw u64)
                             if (e1 & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                                if (e1 & VMM_PAGE_MMIO_BORROWED) == u64(0) {
-                                    pmm.pmm_free_frame(e1 & u64(VMM_ADDR_MASK))
+                                pa := e1 & u64(VMM_ADDR_MASK)
+                                if pa != shared_pa && (e1 & VMM_PAGE_MMIO_BORROWED) == u64(0) {
+                                    pmm.pmm_free_frame(pa)
                                 }
                                 (*st).active_mapped_pages -= 1
                             }
@@ -682,8 +790,9 @@ pub fn vmm_destroy_user_pml4(user_pml4 u64) {
                             while i1 < 512 {
                                 e1 := *((pt + u64(i1 * 8)) as *raw u64)
                                 if (e1 & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                                    if (e1 & VMM_PAGE_MMIO_BORROWED) == u64(0) {
-                                        pmm.pmm_free_frame(e1 & u64(VMM_ADDR_MASK))
+                                    pa := e1 & u64(VMM_ADDR_MASK)
+                                    if pa != shared_pa && (e1 & VMM_PAGE_MMIO_BORROWED) == u64(0) {
+                                        pmm.pmm_free_frame(pa)
                                     }
                                     (*st).active_mapped_pages -= 1
                                 }
@@ -705,11 +814,6 @@ pub fn vmm_destroy_user_pml4(user_pml4 u64) {
         }
 
         // Clean up PML4[1..511] (e.g. 0x8000000000 native ELF, mmap arena, user stack, CommPage PT)
-        $shared_pa := u64(0)
-        if g_vmm_shared_user_pa_hook != 0 as *raw u8 {
-            pa_fn := g_vmm_shared_user_pa_hook as fn() u64
-            shared_pa = pa_fn()
-        }
         $i4 := 1
         while i4 < 512 {
             e4 := *((user_pml4 + u64(i4 * 8)) as *raw u64)
@@ -765,7 +869,7 @@ fn vmm_clone_pt_cow(src_pt u64, dst_pml4 u64, i4 int, i3 int, i2 int, st *raw Vm
             src_slot := (src_pt + u64(i1 * 8)) as *raw u64
             pte := *src_slot
             if (pte & u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)) == u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) &&
-               (pte & VMM_PAGE_MMIO_BORROWED) == u64(0) {
+               (pte & (VMM_PAGE_MMIO_BORROWED | VMM_PAGE_DMA_PINNED)) == u64(0) {
                 if dst_pt == u64(0) {
                     pdpt := vmm_ensure_next_table(dst_pml4, i4, st, true)
                     if pdpt == u64(0) { << false }
@@ -778,14 +882,24 @@ fn vmm_clone_pt_cow(src_pt u64, dst_pml4 u64, i4 int, i3 int, i2 int, st *raw Vm
                 if pmm.pmm_ref_inc(pa) == u16(0) {
                     << false
                 }
-                ro_cow_pte := pa | (pte & VMM_PAGE_NX) | u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | VMM_PAGE_COW
-                *src_slot = ro_cow_pte
-                *((dst_pt + u64(i1 * 8)) as *raw u64) = ro_cow_pte
-                (*st).active_mapped_pages += 1
-                if flush_src {
-                    va := (u64(i4) << u64(39)) | (u64(i3) << u64(30)) | (u64(i2) << u64(21)) | (u64(i1) << u64(12))
-                    arch.invlpg(va)
+                keep_bits := pte & (VMM_PAGE_NX | VMM_PAGE_RO_LOCKED | u64(VMM_PAGE_PCD | VMM_PAGE_PWT))
+                is_cow_src := (pte & (u64(VMM_PAGE_WRITABLE) | VMM_PAGE_COW)) != u64(0) && (pte & VMM_PAGE_RO_LOCKED) == u64(0)
+                if is_cow_src {
+                    ro_cow_pte := pa | keep_bits | u64(VMM_PAGE_PRESENT | VMM_PAGE_USER) | VMM_PAGE_COW
+                    *src_slot = ro_cow_pte
+                    *((dst_pt + u64(i1 * 8)) as *raw u64) = ro_cow_pte
+                    if flush_src {
+                        $va := (u64(i4) << u64(39)) | (u64(i3) << u64(30)) | (u64(i2) << u64(21)) | (u64(i1) << u64(12))
+                        if i4 >= 256 {
+                            va = va | 0xFFFF000000000000u64
+                        }
+                        arch.invlpg(va)
+                    }
+                } else {
+                    ro_pte := pa | keep_bits | u64(VMM_PAGE_PRESENT | VMM_PAGE_USER)
+                    *((dst_pt + u64(i1 * 8)) as *raw u64) = ro_pte
                 }
+                (*st).active_mapped_pages += 1
             }
             i1 += 1
         }
@@ -874,10 +988,55 @@ pub fn vmm_clone_user_pml4_cow(src_pml4 u64) u64 {
         vmm_destroy_user_pml4(dst_pml4)
         << u64(0)
     }
+    _ := smp_tlb_shootdown_peer_range(u64(0), u64(32))
     << dst_pml4
 }
 
-fn vmm_unmap_page_noflush(pml4 u64, virt u64, out_pa *raw u64) bool {
+pub fn vmm_range_has_special_pages(pml4 u64, start_va u64, len u64) bool {
+    if pml4 == u64(0) || len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - start_va) {
+        << false
+    }
+    aligned_start := start_va - (start_va & u64(0xFFF))
+    raw_end := start_va + len
+    if raw_end > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        << true
+    }
+    end_va := ((raw_end + u64(4095)) / u64(4096)) * u64(4096)
+    $found := false
+    unsafe {
+        st := vmm_state()
+        _g := (*st).lock.acquire()
+        $va := aligned_start
+        while va < end_va {
+            i4 := int((va >> u64(39)) & u64(0x1FF))
+            i3 := int((va >> u64(30)) & u64(0x1FF))
+            i2 := int((va >> u64(21)) & u64(0x1FF))
+            i1 := int((va >> u64(12)) & u64(0x1FF))
+            e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
+            if (e4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                pdpt := e4 & u64(VMM_ADDR_MASK)
+                e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
+                if (e3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                    pd := e3 & u64(VMM_ADDR_MASK)
+                    e2 := *((pd + u64(i2 * 8)) as *raw u64)
+                    if (e2 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e2 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                        pt := e2 & u64(VMM_ADDR_MASK)
+                        pte := *((pt + u64(i1 * 8)) as *raw u64)
+                        if (pte & u64(VMM_PAGE_PRESENT)) != u64(0) &&
+                           (pte & (VMM_PAGE_DMA_PINNED | VMM_PAGE_MMIO_BORROWED)) != u64(0) {
+                            found = true
+                            <-
+                        }
+                    }
+                }
+            }
+            va += u64(4096)
+        }
+    }
+    << found
+}
+
+fn vmm_unmap_page_noflush(pml4 u64, virt u64, force_special bool, out_pa *raw u64) bool {
     i4 := int((virt >> u64(39)) & u64(0x1FF))
     i3 := int((virt >> u64(30)) & u64(0x1FF))
     i2 := int((virt >> u64(21)) & u64(0x1FF))
@@ -892,7 +1051,7 @@ fn vmm_unmap_page_noflush(pml4 u64, virt u64, out_pa *raw u64) bool {
         pdpt := e4 & u64(VMM_ADDR_MASK)
 
         e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
-        if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+        if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) || (e3 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
         pd := e3 & u64(VMM_ADDR_MASK)
 
         e2 := *((pd + u64(i2 * 8)) as *raw u64)
@@ -903,6 +1062,10 @@ fn vmm_unmap_page_noflush(pml4 u64, virt u64, out_pa *raw u64) bool {
         pte := (pt + u64(i1 * 8)) as *raw u64
         old := *pte
         if (old & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+        if pml4 != (*st).kernel_pml4 && (old & u64(VMM_PAGE_USER)) == u64(0) { << false }
+        if !force_special && (old & (VMM_PAGE_DMA_PINNED | VMM_PAGE_MMIO_BORROWED)) != u64(0) {
+            << false
+        }
         if (old & VMM_PAGE_MMIO_BORROWED) != u64(0) {
             *out_pa = u64(0)
         } else {
@@ -914,58 +1077,115 @@ fn vmm_unmap_page_noflush(pml4 u64, virt u64, out_pa *raw u64) bool {
     }
 }
 
-pub fn vmm_unmap_and_free_range(pml4 u64, start_va u64, len u64) {
-    if pml4 == u64(0) || len == u64(0) {
+pub fn vmm_unmap_take_batch(pml4 u64, start_va u64, end_va u64, force_special bool, out_next_va *raw u64, out_pas *raw u64, cap int, out_unmapped *raw u64) int {
+    $va := start_va
+    $cnt := 0
+    $unmapped := u64(0)
+    unsafe {
+        while va < end_va && cnt < cap {
+            $pa := u64(0)
+            if vmm_unmap_page_noflush(pml4, va, force_special, ($&pa) as *raw u64) {
+                unmapped += u64(1)
+                if pa != u64(0) && (out_pas as usize) != usize(0) {
+                    *(((out_pas as usize) + usize(cnt * 8)) as *raw u64) = pa
+                    cnt += 1
+                }
+            }
+            va += u64(4096)
+        }
+        if (out_next_va as usize) != usize(0) {
+            *out_next_va = va
+        }
+        if (out_unmapped as usize) != usize(0) {
+            *out_unmapped = unmapped
+        }
+    }
+    << cnt
+}
+
+pub fn vmm_flush_tlb_and_free_batch(pml4 u64, start_va u64, span_pages u64, pas *raw u64, cnt int) {
+    if pml4 == u64(0) {
         <<
     }
-    aligned_start := start_va - (start_va & u64(0xFFF))
-    $va := aligned_start
-    end_va := ((start_va + len + u64(4095)) / u64(4096)) * u64(4096)
-    $unmapped_pages := u64(0)
-    while va < end_va {
-        $pa := u64(0)
-        unsafe {
-            if vmm_unmap_page_noflush(pml4, va, ($&pa) as *raw u64) {
-                if pa != u64(0) {
-                    pmm.pmm_free_frame(pa)
-                }
-                unmapped_pages += u64(1)
-            }
-        }
-        va += u64(4096)
-    }
-    if unmapped_pages > u64(0) {
-        span_pages := (end_va - aligned_start) / u64(4096)
-        unsafe {
+    unsafe {
+        if span_pages > u64(0) {
             if pml4 == vmm_kernel_pml4() {
-                _ := smp_tlb_shootdown_range(aligned_start, span_pages)
+                _ := smp_tlb_shootdown_range(start_va, span_pages)
             } else {
                 if true {
                     st := vmm_state()
                     _g := (*st).lock.acquire()
-                    vmm_note_tlb_mutation_locked(pml4, aligned_start, span_pages == u64(1))
+                    vmm_note_tlb_mutation_locked(pml4, start_va, span_pages == u64(1))
                 }
                 if (arch.read_cr3() & u64(VMM_ADDR_MASK)) == pml4 {
                     if span_pages <= u64(16) {
                         $i := u64(0)
                         while i < span_pages {
-                            arch.invlpg(aligned_start + i * u64(4096))
+                            arch.invlpg(start_va + i * u64(4096))
                             i += u64(1)
                         }
                     } else {
                         arch.write_cr3(arch.read_cr3() & 0x7FFFFFFFFFFFFFFFu64)
                     }
                 }
+                _ := smp_tlb_shootdown_peer_range(start_va, span_pages)
+            }
+        }
+        if (pas as usize) != usize(0) {
+            $fi := 0
+            while fi < cnt {
+                pa := *(((pas as usize) + usize(fi * 8)) as *raw u64)
+                if pa != u64(0) {
+                    pmm.pmm_free_frame(pa)
+                }
+                fi += 1
             }
         }
     }
 }
 
+fn vmm_unmap_and_free_range_ex(pml4 u64, start_va u64, len u64, force_special bool) {
+    if pml4 == u64(0) || len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - start_va) {
+        <<
+    }
+    raw_end := start_va + len
+    if raw_end > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        <<
+    }
+    aligned_start := start_va - (start_va & u64(0xFFF))
+    end_va := ((raw_end + u64(4095)) / u64(4096)) * u64(4096)
+    $va := aligned_start
+    $pas := [64]u64{}
+    while va < end_va {
+        $next_va := va
+        $unmapped := u64(0)
+        unsafe {
+            cnt := vmm_unmap_take_batch(pml4, va, end_va, force_special, ($&next_va) as *raw u64, ($&pas[0]) as *raw u64, 64, ($&unmapped) as *raw u64)
+            chunk_pages := (next_va - va) / u64(4096)
+            if unmapped > u64(0) || cnt > 0 {
+                vmm_flush_tlb_and_free_batch(pml4, va, chunk_pages, ($&pas[0]) as *raw u64, cnt)
+            }
+        }
+        va = next_va
+    }
+}
+
+pub fn vmm_unmap_and_free_range(pml4 u64, start_va u64, len u64) {
+    vmm_unmap_and_free_range_ex(pml4, start_va, len, false)
+}
+
+pub fn vmm_unmap_and_free_range_force(pml4 u64, start_va u64, len u64) {
+    vmm_unmap_and_free_range_ex(pml4, start_va, len, true)
+}
+
 /// Zero-copy page-table move for `XU_SYS_VMAR_REMAP`: transfers all present 4 KiB PTEs
 /// from `[src_va, src_va + len)` to `[dst_va, dst_va + len)` without copying physical bytes,
-/// preserving unfaulted demand-paged holes and performing a single batched TLB invalidation.
+/// preserving unfaulted demand-paged holes and performing batched TLB invalidation + deferred free.
 pub fn vmm_move_user_range(pml4 u64, src_va u64, dst_va u64, len u64, out_moved *raw u64) bool {
     if pml4 == u64(0) || len == u64(0) || (src_va & u64(0xFFF)) != u64(0) || (dst_va & u64(0xFFF)) != u64(0) {
+        << false
+    }
+    if len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
         << false
     }
     if src_va == dst_va {
@@ -975,119 +1195,167 @@ pub fn vmm_move_user_range(pml4 u64, src_va u64, dst_va u64, len u64, out_moved 
         << true
     }
     span_pages := ((len + u64(4095)) / u64(4096))
+    span_bytes := span_pages * u64(4096)
+    if span_bytes > (0xFFFFFFFFFFFFFFFFu64 - src_va) || span_bytes > (0xFFFFFFFFFFFFFFFFu64 - dst_va) {
+        << false
+    }
+    src_end := src_va + span_bytes
+    dst_end := dst_va + span_bytes
+    if src_va < dst_end && dst_va < src_end {
+        << false
+    }
     $moved := u64(0)
     $ok := true
+    $over_pas := [64]u64{}
+    $over_cnt := 0
     unsafe {
-        st := vmm_state()
-        if pml4 == (*st).kernel_pml4 {
-            << false
-        }
-        _g := (*st).lock.acquire()
-        $p := u64(0)
-        while p < span_pages {
-            sva := src_va + p * u64(4096)
-            si4 := int((sva >> u64(39)) & u64(0x1FF))
-            si3 := int((sva >> u64(30)) & u64(0x1FF))
-            si2 := int((sva >> u64(21)) & u64(0x1FF))
-            si1 := int((sva >> u64(12)) & u64(0x1FF))
+        if true {
+            st := vmm_state()
+            if pml4 == (*st).kernel_pml4 {
+                << false
+            }
+            _g := (*st).lock.acquire()
+            $p := u64(0)
+            while p < span_pages {
+                sva := src_va + p * u64(4096)
+                si4 := int((sva >> u64(39)) & u64(0x1FF))
+                si3 := int((sva >> u64(30)) & u64(0x1FF))
+                si2 := int((sva >> u64(21)) & u64(0x1FF))
+                si1 := int((sva >> u64(12)) & u64(0x1FF))
 
-            $src_slot := 0 as *raw u64
-            $old_pte := u64(0)
-            e4 := *((pml4 + u64(si4 * 8)) as *raw u64)
-            if (e4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                pdpt := e4 & u64(VMM_ADDR_MASK)
-                e3 := *((pdpt + u64(si3 * 8)) as *raw u64)
-                if (e3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3 & u64(VMM_PAGE_HUGE)) == u64(0) {
-                    pd := e3 & u64(VMM_ADDR_MASK)
-                    e2 := *((pd + u64(si2 * 8)) as *raw u64)
-                    if (e2 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e2 & u64(VMM_PAGE_HUGE)) == u64(0) {
-                        pt := e2 & u64(VMM_ADDR_MASK)
-                        src_slot = (pt + u64(si1 * 8)) as *raw u64
-                        old_pte = *src_slot
+                $src_slot := 0 as *raw u64
+                $old_pte := u64(0)
+                e4 := *((pml4 + u64(si4 * 8)) as *raw u64)
+                if (e4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                    pdpt := e4 & u64(VMM_ADDR_MASK)
+                    e3 := *((pdpt + u64(si3 * 8)) as *raw u64)
+                    if (e3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                        pd := e3 & u64(VMM_ADDR_MASK)
+                        e2 := *((pd + u64(si2 * 8)) as *raw u64)
+                        if (e2 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e2 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                            pt := e2 & u64(VMM_ADDR_MASK)
+                            src_slot = (pt + u64(si1 * 8)) as *raw u64
+                            old_pte = *src_slot
+                        }
                     }
                 }
-            }
-            if (old_pte & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                dva := dst_va + p * u64(4096)
-                di4 := int((dva >> u64(39)) & u64(0x1FF))
-                di3 := int((dva >> u64(30)) & u64(0x1FF))
-                di2 := int((dva >> u64(21)) & u64(0x1FF))
-                di1 := int((dva >> u64(12)) & u64(0x1FF))
-                dpdpt := vmm_ensure_next_table(pml4, di4, st, true)
-                $dpd := u64(0)
-                $dpt := u64(0)
-                if dpdpt != u64(0) {
-                    dpd = vmm_ensure_next_table(dpdpt, di3, st, true)
-                }
-                if dpd != u64(0) {
-                    dpt = vmm_ensure_next_table(dpd, di2, st, true)
-                }
-                if dpt == u64(0) {
-                    // Roll back any already-moved PTEs cleanly
-                    $rp := u64(0)
-                    while rp < p {
-                        rsva := src_va + rp * u64(4096)
-                        rdva := dst_va + rp * u64(4096)
-                        rdi4 := int((rdva >> u64(39)) & u64(0x1FF))
-                        rdi3 := int((rdva >> u64(30)) & u64(0x1FF))
-                        rdi2 := int((rdva >> u64(21)) & u64(0x1FF))
-                        rdi1 := int((rdva >> u64(12)) & u64(0x1FF))
-                        re4 := *((pml4 + u64(rdi4 * 8)) as *raw u64)
-                        if (re4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                            re3 := *(((re4 & u64(VMM_ADDR_MASK)) + u64(rdi3 * 8)) as *raw u64)
-                            if (re3 & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                                re2 := *(((re3 & u64(VMM_ADDR_MASK)) + u64(rdi2 * 8)) as *raw u64)
-                                if (re2 & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                                    rdslot := ((re2 & u64(VMM_ADDR_MASK)) + u64(rdi1 * 8)) as *raw u64
-                                    rpte := *rdslot
-                                    if (rpte & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                                        rsi4 := int((rsva >> u64(39)) & u64(0x1FF))
-                                        rsi3 := int((rsva >> u64(30)) & u64(0x1FF))
-                                        rsi2 := int((rsva >> u64(21)) & u64(0x1FF))
-                                        rsi1 := int((rsva >> u64(12)) & u64(0x1FF))
-                                        se4 := *((pml4 + u64(rsi4 * 8)) as *raw u64) & u64(VMM_ADDR_MASK)
-                                        se3 := *((se4 + u64(rsi3 * 8)) as *raw u64) & u64(VMM_ADDR_MASK)
-                                        se2 := *((se3 + u64(rsi2 * 8)) as *raw u64) & u64(VMM_ADDR_MASK)
-                                        *((se2 + u64(rsi1 * 8)) as *raw u64) = rpte
-                                        *rdslot = u64(0)
+                if (old_pte & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                    if (old_pte & u64(VMM_PAGE_USER)) == u64(0) ||
+                       (old_pte & (VMM_PAGE_DMA_PINNED | VMM_PAGE_MMIO_BORROWED)) != u64(0) {
+                        ok = false
+                    }
+                    dva := dst_va + p * u64(4096)
+                    di4 := int((dva >> u64(39)) & u64(0x1FF))
+                    di3 := int((dva >> u64(30)) & u64(0x1FF))
+                    di2 := int((dva >> u64(21)) & u64(0x1FF))
+                    di1 := int((dva >> u64(12)) & u64(0x1FF))
+                    $dpt := u64(0)
+                    if ok {
+                        dpdpt := vmm_ensure_next_table(pml4, di4, st, true)
+                        $dpd := u64(0)
+                        if dpdpt != u64(0) {
+                            dpd = vmm_ensure_next_table(dpdpt, di3, st, true)
+                        }
+                        if dpd != u64(0) {
+                            dpt = vmm_ensure_next_table(dpd, di2, st, true)
+                        }
+                        if dpt == u64(0) {
+                            ok = false
+                        }
+                    }
+                    if ok {
+                        dst_slot := (dpt + u64(di1 * 8)) as *raw u64
+                        if (*dst_slot & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                            if (*dst_slot & (VMM_PAGE_DMA_PINNED | VMM_PAGE_MMIO_BORROWED)) != u64(0) || over_cnt >= 64 {
+                                ok = false
+                            } else {
+                                over_pas[over_cnt] = *dst_slot & u64(VMM_ADDR_MASK)
+                                over_cnt += 1
+                                (*st).active_mapped_pages -= 1
+                            }
+                        }
+                        if ok {
+                            *dst_slot = old_pte
+                            *src_slot = u64(0)
+                            moved += u64(1)
+                        }
+                    }
+                    if !ok {
+                        // Roll back any already-moved PTEs safely
+                        $rp := u64(0)
+                        while rp < p {
+                            rsva := src_va + rp * u64(4096)
+                            rdva := dst_va + rp * u64(4096)
+                            rdi4 := int((rdva >> u64(39)) & u64(0x1FF))
+                            rdi3 := int((rdva >> u64(30)) & u64(0x1FF))
+                            rdi2 := int((rdva >> u64(21)) & u64(0x1FF))
+                            rdi1 := int((rdva >> u64(12)) & u64(0x1FF))
+                            re4 := *((pml4 + u64(rdi4 * 8)) as *raw u64)
+                            if (re4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                                re3 := *(((re4 & u64(VMM_ADDR_MASK)) + u64(rdi3 * 8)) as *raw u64)
+                                if (re3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (re3 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                                    re2 := *(((re3 & u64(VMM_ADDR_MASK)) + u64(rdi2 * 8)) as *raw u64)
+                                    if (re2 & u64(VMM_PAGE_PRESENT)) != u64(0) && (re2 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                                        rdslot := ((re2 & u64(VMM_ADDR_MASK)) + u64(rdi1 * 8)) as *raw u64
+                                        rpte := *rdslot
+                                        if (rpte & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                                            rsi4 := int((rsva >> u64(39)) & u64(0x1FF))
+                                            rsi3 := int((rsva >> u64(30)) & u64(0x1FF))
+                                            rsi2 := int((rsva >> u64(21)) & u64(0x1FF))
+                                            rsi1 := int((rsva >> u64(12)) & u64(0x1FF))
+                                            se4_v := *((pml4 + u64(rsi4 * 8)) as *raw u64)
+                                            if (se4_v & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                                                se3_v := *(((se4_v & u64(VMM_ADDR_MASK)) + u64(rsi3 * 8)) as *raw u64)
+                                                if (se3_v & u64(VMM_PAGE_PRESENT)) != u64(0) && (se3_v & u64(VMM_PAGE_HUGE)) == u64(0) {
+                                                    se2_v := *(((se3_v & u64(VMM_ADDR_MASK)) + u64(rsi2 * 8)) as *raw u64)
+                                                    if (se2_v & u64(VMM_PAGE_PRESENT)) != u64(0) && (se2_v & u64(VMM_PAGE_HUGE)) == u64(0) {
+                                                        *(((se2_v & u64(VMM_ADDR_MASK)) + u64(rsi1 * 8)) as *raw u64) = rpte
+                                                        *rdslot = u64(0)
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            rp += u64(1)
                         }
-                        rp += u64(1)
+                        moved = u64(0)
+                        <-
                     }
-                    ok = false
-                    <-
                 }
-                dst_slot := (dpt + u64(di1 * 8)) as *raw u64
-                if (*dst_slot & u64(VMM_PAGE_PRESENT)) != u64(0) {
-                    if (*dst_slot & VMM_PAGE_MMIO_BORROWED) == u64(0) {
-                        pmm.pmm_free_frame(*dst_slot & u64(VMM_ADDR_MASK))
-                    }
-                    (*st).active_mapped_pages -= 1
-                }
-                *dst_slot = old_pte
-                *src_slot = u64(0)
-                moved += u64(1)
+                p += u64(1)
             }
-            p += u64(1)
+            if ok && moved > u64(0) {
+                vmm_note_tlb_mutation_locked(pml4, src_va, span_pages == u64(1))
+                vmm_note_tlb_mutation_locked(pml4, dst_va, span_pages == u64(1))
+                if (arch.read_cr3() & u64(VMM_ADDR_MASK)) == pml4 {
+                    if span_pages <= u64(16) {
+                        $ti := u64(0)
+                        while ti < span_pages {
+                            arch.invlpg(src_va + ti * u64(4096))
+                            arch.invlpg(dst_va + ti * u64(4096))
+                            ti += u64(1)
+                        }
+                    } else {
+                        arch.write_cr3(arch.read_cr3() & 0x7FFFFFFFFFFFFFFFu64)
+                    }
+                }
+            }
+            if (out_moved as usize) != usize(0) {
+                *out_moved = moved
+            }
         }
         if ok && moved > u64(0) {
-            vmm_note_tlb_mutation_locked(pml4, src_va, span_pages == u64(1))
-            if (arch.read_cr3() & u64(VMM_ADDR_MASK)) == pml4 {
-                if span_pages <= u64(16) {
-                    $ti := u64(0)
-                    while ti < span_pages {
-                        arch.invlpg(src_va + ti * u64(4096))
-                        ti += u64(1)
-                    }
-                } else {
-                    arch.write_cr3(arch.read_cr3() & 0x7FFFFFFFFFFFFFFFu64)
-                }
-            }
+            _ := smp_tlb_shootdown_peer_range(src_va, span_pages)
+            _ := smp_tlb_shootdown_peer_range(dst_va, span_pages)
         }
-        if (out_moved as usize) != usize(0) {
-            *out_moved = moved
+        $fi := 0
+        while fi < over_cnt {
+            if over_pas[fi] != u64(0) {
+                pmm.pmm_free_frame(over_pas[fi])
+            }
+            fi += 1
         }
     }
     << ok
@@ -1110,6 +1378,7 @@ fn vmm_ensure_next_table(table u64, idx int, st *raw VmmState, user_access bool)
         if new_tbl == u64(0) {
             << u64(0)
         }
+        mem.memset(new_tbl as *raw u8, u8(0), 4096)
         (*st).pt_frames_allocated += 1
         $tbl_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
         if user_access {
@@ -1175,37 +1444,75 @@ pub fn vmm_map_huge_2m(pml4 u64, virt u64, phys u64, flags u64) bool {
     }
 }
 
+pub fn vmm_map_page_if_absent(pml4 u64, virt u64, phys u64, flags u64) i32 {
+    i4 := int((virt >> u64(39)) & u64(0x1FF))
+    i3 := int((virt >> u64(30)) & u64(0x1FF))
+    i2 := int((virt >> u64(21)) & u64(0x1FF))
+    i1 := int((virt >> u64(12)) & u64(0x1FF))
+    want_user := (flags & u64(VMM_PAGE_USER)) != u64(0)
+
+    unsafe {
+        st := vmm_state()
+        guard := (*st).lock.acquire()
+
+        pdpt := vmm_ensure_next_table(pml4, i4, st, want_user)
+        if pdpt == u64(0) { << i32(-1) }
+
+        pd := vmm_ensure_next_table(pdpt, i3, st, want_user)
+        if pd == u64(0) { << i32(-1) }
+
+        pt := vmm_ensure_next_table(pd, i2, st, want_user)
+        if pt == u64(0) { << i32(-1) }
+
+        pte := (pt + u64(i1 * 8)) as *raw u64
+        if (*pte & u64(VMM_PAGE_PRESENT)) != u64(0) {
+            << i32(0)
+        }
+        *pte = (phys & u64(VMM_ADDR_MASK)) | flags | u64(VMM_PAGE_PRESENT)
+        arch.invlpg(virt)
+        (*st).active_mapped_pages += 1
+        << i32(1)
+    }
+}
+
 pub fn vmm_unmap_page(pml4 u64, virt u64) bool {
     i4 := int((virt >> u64(39)) & u64(0x1FF))
     i3 := int((virt >> u64(30)) & u64(0x1FF))
     i2 := int((virt >> u64(21)) & u64(0x1FF))
     i1 := int((virt >> u64(12)) & u64(0x1FF))
 
+    $did := false
     unsafe {
-        st := vmm_state()
-        guard := (*st).lock.acquire()
+        if true {
+            st := vmm_state()
+            guard := (*st).lock.acquire()
 
-        e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
-        if (e4 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        pdpt := e4 & u64(VMM_ADDR_MASK)
+            e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
+            if (e4 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+            pdpt := e4 & u64(VMM_ADDR_MASK)
 
-        e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
-        if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        pd := e3 & u64(VMM_ADDR_MASK)
+            e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
+            if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) || (e3 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
+            pd := e3 & u64(VMM_ADDR_MASK)
 
-        e2 := *((pd + u64(i2 * 8)) as *raw u64)
-        if (e2 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        if (e2 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
-        pt := e2 & u64(VMM_ADDR_MASK)
+            e2 := *((pd + u64(i2 * 8)) as *raw u64)
+            if (e2 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+            if (e2 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
+            pt := e2 & u64(VMM_ADDR_MASK)
 
-        pte := (pt + u64(i1 * 8)) as *raw u64
-        if (*pte & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        *pte = u64(0)
-        arch.invlpg(virt)
-        vmm_note_tlb_mutation_locked(pml4, virt, true)
-        (*st).active_mapped_pages -= 1
-        << true
+            pte := (pt + u64(i1 * 8)) as *raw u64
+            if (*pte & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+            *pte = u64(0)
+            arch.invlpg(virt)
+            vmm_note_tlb_mutation_locked(pml4, virt, true)
+            (*st).active_mapped_pages -= 1
+            did = true
+        }
     }
+    if did {
+        _ := smp_tlb_shootdown_peer_range(virt, u64(1))
+    }
+    << did
 }
 
 pub fn vmm_translate(pml4 u64, virt u64) u64 {
@@ -1245,31 +1552,45 @@ pub fn vmm_protect_page(pml4 u64, virt u64, flags u64) bool {
     i2 := int((virt >> u64(21)) & u64(0x1FF))
     i1 := int((virt >> u64(12)) & u64(0x1FF))
 
+    $did := false
     unsafe {
-        st := vmm_state()
-        guard := (*st).lock.acquire()
+        if true {
+            st := vmm_state()
+            guard := (*st).lock.acquire()
 
-        e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
-        if (e4 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        pdpt := e4 & u64(VMM_ADDR_MASK)
+            e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
+            if (e4 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+            pdpt := e4 & u64(VMM_ADDR_MASK)
 
-        e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
-        if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        pd := e3 & u64(VMM_ADDR_MASK)
+            e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
+            if (e3 & u64(VMM_PAGE_PRESENT)) == u64(0) || (e3 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
+            pd := e3 & u64(VMM_ADDR_MASK)
 
-        e2 := *((pd + u64(i2 * 8)) as *raw u64)
-        if (e2 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        if (e2 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
-        pt := e2 & u64(VMM_ADDR_MASK)
+            e2 := *((pd + u64(i2 * 8)) as *raw u64)
+            if (e2 & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+            if (e2 & u64(VMM_PAGE_HUGE)) != u64(0) { << false }
+            pt := e2 & u64(VMM_ADDR_MASK)
 
-        pte := (pt + u64(i1 * 8)) as *raw u64
-        if (*pte & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
-        phys := *pte & u64(VMM_ADDR_MASK)
-        *pte = phys | flags | u64(VMM_PAGE_PRESENT)
-        arch.invlpg(virt)
-        vmm_note_tlb_mutation_locked(pml4, virt, true)
-        << true
+            pte := (pt + u64(i1 * 8)) as *raw u64
+            old := *pte
+            if (old & u64(VMM_PAGE_PRESENT)) == u64(0) { << false }
+            if (old & (VMM_PAGE_MMIO_BORROWED | VMM_PAGE_DMA_PINNED)) != u64(0) { << false }
+            if (old & VMM_PAGE_RO_LOCKED) != u64(0) && (flags & u64(VMM_PAGE_WRITABLE)) != u64(0) { << false }
+            phys := old & u64(VMM_ADDR_MASK)
+            $keep := old & (u64(VMM_PAGE_PCD | VMM_PAGE_PWT) | VMM_PAGE_RO_LOCKED)
+            if (flags & 0x7800000000000000u64) == u64(0) {
+                keep = keep | (old & 0x7800000000000000u64)
+            }
+            *pte = phys | flags | keep | u64(VMM_PAGE_PRESENT)
+            arch.invlpg(virt)
+            vmm_note_tlb_mutation_locked(pml4, virt, true)
+            did = true
+        }
     }
+    if did {
+        _ := smp_tlb_shootdown_peer_range(virt, u64(1))
+    }
+    << did
 }
 
 pub fn vmm_get_pte(pml4 u64, virt u64) u64 {
@@ -1446,9 +1767,109 @@ pub fn vmm_share_cow_pair(pml4 u64, va_a u64, va_b u64, pa u64) bool {
     << true
 }
 
+pub fn vmm_resolve_cow_page(pml4 u64, page_va u64, is_user bool) bool {
+    if pml4 == u64(0) {
+        << false
+    }
+    i4 := int((page_va >> u64(39)) & u64(0x1FF))
+    i3 := int((page_va >> u64(30)) & u64(0x1FF))
+    i2 := int((page_va >> u64(21)) & u64(0x1FF))
+    i1 := int((page_va >> u64(12)) & u64(0x1FF))
+
+    $alloc_pa := u64(0)
+    $attempt := 0
+    while attempt < 2 {
+        $need_alloc := false
+        $do_shootdown := false
+        $dec_pa := u64(0)
+        $ok := false
+        unsafe {
+            if true {
+                st := vmm_state()
+                _g := (*st).lock.acquire()
+                e4 := *((pml4 + u64(i4 * 8)) as *raw u64)
+                if (e4 & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                    pdpt := e4 & u64(VMM_ADDR_MASK)
+                    e3 := *((pdpt + u64(i3 * 8)) as *raw u64)
+                    if (e3 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e3 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                        pd := e3 & u64(VMM_ADDR_MASK)
+                        e2 := *((pd + u64(i2 * 8)) as *raw u64)
+                        if (e2 & u64(VMM_PAGE_PRESENT)) != u64(0) && (e2 & u64(VMM_PAGE_HUGE)) == u64(0) {
+                            pt := e2 & u64(VMM_ADDR_MASK)
+                            slot := (pt + u64(i1 * 8)) as *raw u64
+                            pte := *slot
+                            if (pte & u64(VMM_PAGE_PRESENT)) != u64(0) {
+                                if is_user && (pte & u64(VMM_PAGE_USER)) == u64(0) {
+                                    ok = false
+                                } else if (pte & VMM_PAGE_RO_LOCKED) != u64(0) ||
+                                          (pte & (VMM_PAGE_MMIO_BORROWED | VMM_PAGE_DMA_PINNED)) != u64(0) {
+                                    ok = false
+                                } else if (pte & u64(VMM_PAGE_WRITABLE)) != u64(0) && (pte & VMM_PAGE_COW) == u64(0) {
+                                    // Racing thread already resolved this CoW fault
+                                    arch.invlpg(page_va)
+                                    ok = true
+                                } else if (pte & VMM_PAGE_COW) != u64(0) {
+                                    old_pa := pte & u64(VMM_ADDR_MASK)
+                                    rc := pmm.pmm_ref_count(old_pa)
+                                    if rc > u16(0) {
+                                        $rw_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | (pte & (VMM_PAGE_NX | 0x7800000000000000u64 | u64(VMM_PAGE_PCD | VMM_PAGE_PWT)))
+                                        if is_user {
+                                            rw_flags = rw_flags | u64(VMM_PAGE_USER)
+                                        }
+                                        if rc == u16(1) {
+                                            *slot = old_pa | rw_flags
+                                            arch.invlpg(page_va)
+                                            vmm_note_tlb_mutation_locked(pml4, page_va, true)
+                                            (*st).cow_faults += u64(1)
+                                            do_shootdown = true
+                                            ok = true
+                                        } else if alloc_pa == u64(0) {
+                                            need_alloc = true
+                                        } else {
+                                            mem.memcpy(alloc_pa as *raw u8, old_pa as *raw u8, pmm.PAGE_SIZE)
+                                            *slot = alloc_pa | rw_flags
+                                            arch.invlpg(page_va)
+                                            vmm_note_tlb_mutation_locked(pml4, page_va, true)
+                                            (*st).cow_faults += u64(1)
+                                            dec_pa = old_pa
+                                            alloc_pa = u64(0)
+                                            do_shootdown = true
+                                            ok = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if alloc_pa != u64(0) {
+                pmm.pmm_free_frame(alloc_pa)
+                alloc_pa = u64(0)
+            }
+        }
+        if need_alloc {
+            alloc_pa = pmm.pmm_alloc_frame()
+            if alloc_pa == u64(0) {
+                << false
+            }
+            attempt += 1
+            ->
+        }
+        if do_shootdown {
+            _ := smp_tlb_shootdown_peer_range(page_va, u64(1))
+        }
+        if dec_pa != u64(0) {
+            _ := pmm.pmm_ref_dec(dec_pa)
+        }
+        << ok
+    }
+    << false
+}
+
 pub fn vmm_handle_cow_pf(cr2 u64, err u64) bool {
-    // Handle only Present + Write faults (bits 0 and 1 set) inside the CoW window
-    if (err & u64(3)) != u64(3) {
+    // Handle only Present + Write faults (bits 0 and 1 set, RSVD/ID/PK clear) inside the CoW window
+    if (err & u64(0x3B)) != u64(3) {
         << false
     }
     if cr2 < COW_VA_BASE || cr2 >= COW_VA_LIMIT {
@@ -1456,40 +1877,7 @@ pub fn vmm_handle_cow_pf(cr2 u64, err u64) bool {
     }
     pml4 := vmm_kernel_pml4()
     page_va := cr2 - (cr2 & u64(0xFFF))
-    pte := vmm_get_pte(pml4, page_va)
-    cow_mask := u64(VMM_PAGE_PRESENT) | VMM_PAGE_COW
-    if (pte & cow_mask) != cow_mask || (pte & u64(VMM_PAGE_WRITABLE)) != u64(0) {
-        << false
-    }
-    old_pa := pte & u64(VMM_ADDR_MASK)
-    rc := pmm.pmm_ref_count(old_pa)
-    if rc == u16(0) {
-        << false
-    }
-    rw_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | vmm_nx_bit()
-    if rc > u16(1) {
-        new_pa := pmm.pmm_alloc_frame()
-        if new_pa == u64(0) {
-            << false
-        }
-        unsafe {
-            mem.memcpy(new_pa as *raw u8, old_pa as *raw u8, pmm.PAGE_SIZE)
-        }
-        if !vmm_map_page(pml4, page_va, new_pa, rw_flags) {
-            pmm.pmm_free_frame(new_pa)
-            << false
-        }
-        _ := pmm.pmm_ref_dec(old_pa)
-    } else {
-        if !vmm_protect_page(pml4, page_va, rw_flags) {
-            << false
-        }
-    }
-    unsafe {
-        st := vmm_state()
-        (*st).cow_faults += u64(1)
-    }
-    << true
+    << vmm_resolve_cow_page(pml4, page_va, false)
 }
 
 pub fn vmm_cow_self_test() bool {

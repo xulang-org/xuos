@@ -191,6 +191,8 @@ struct XuRingSlot {
     bound_ht_id u32
     cap_mask u32
     reg_vmo_id u32
+    owner_aspace u64
+    owner_session SyscallSessionState
     timer_count u8
     tpad0 u8
     tpad1 u16
@@ -426,6 +428,8 @@ pub fn xuring_create_raw(out_ring_id *raw u32, out_vmo_id *raw u32) int {
                     g_xurings[i].refs = u32(1)
                     g_xurings[i].vmo_id = v.into_raw()
                     g_xurings[i].cap_mask = syscall_session_cap_mask()
+                    g_xurings[i].owner_aspace = hal_current_user_aspace()
+                    syscall_session_snapshot(($&g_xurings[i].owner_session) as *raw SyscallSessionState)
                     g_xuring_active_count += u32(1)
                     slot = i
                     <-
@@ -486,18 +490,16 @@ pub fn xuring_setup_ex(ring_id u32, ht_id u32, flags u64, reg_vmo_h int) int {
             $vk := OBJ_NONE
             $rc_v := KERR_OK
             unsafe {
-                rc_v = ht.resolve_full(reg_vmo_h, OBJ_VMO, RIGHT_READ,
-                                       ($&vk) as *raw u8, ($&new_reg_rights) as *raw u8, ($&new_reg_vid) as *raw u32)
+                rc_v = ht.resolve_full_retain(reg_vmo_h, OBJ_VMO, RIGHT_READ,
+                                              ($&vk) as *raw u8, ($&new_reg_rights) as *raw u8, ($&new_reg_vid) as *raw u32)
             }
             if rc_v != KERR_OK {
                 << rc_v
             }
             new_reg_pages = vmo_page_count_by_id(new_reg_vid)
             if new_reg_pages <= 0 || new_reg_pages > 65535 {
+                cap_release_object(OBJ_VMO, new_reg_vid)
                 << KERR_INVALID_ARG
-            }
-            if !cap_retain_object(OBJ_VMO, new_reg_vid) {
-                << KERR_BAD_HANDLE
             }
         }
     }
@@ -539,6 +541,11 @@ pub fn xuring_setup_ex(ring_id u32, ht_id u32, flags u64, reg_vmo_h int) int {
                         }
                         g_xurings[idx].cap_mask = syscall_session_cap_mask()
                         g_xurings[idx].bound_ht_id = ht_id
+                        cur_as := hal_current_user_aspace()
+                        if cur_as != u64(0) {
+                            g_xurings[idx].owner_aspace = cur_as
+                        }
+                        syscall_session_snapshot(($&g_xurings[idx].owner_session) as *raw SyscallSessionState)
                     } else {
                         if g_xurings[idx].sqpoll != u8(0) {
                             g_xurings[idx].sqpoll = u8(0)
@@ -1604,7 +1611,18 @@ fn xuring_is_protected_cap(ring_id u32, ht &HandleTableRef, h int) bool {
     << false
 }
 
-fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, out_aux *raw u64) i64 {
+fn xuring_owner_aspace(ring_id u32) u64 {
+    if ring_id == u32(0) || ring_id > u32(XURING_MAX) {
+        << u64(0)
+    }
+    idx := int(ring_id) - 1
+    unsafe {
+        _g := g_xuring_lock.acquire()
+        << g_xurings[idx].owner_aspace
+    }
+}
+
+fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe, out_aux *raw u64, phys_only bool) i64 {
     sub_op := u8(sqe.arg0 & u64(0xFF))
     if sub_op == XURING_CAP_CLOSE {
         h := int(sqe.handle)
@@ -1870,13 +1888,14 @@ fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe,
         $vid := u32(0)
         $rc := KERR_OK
         unsafe {
-            rc = ht.resolve(int(sqe.handle), OBJ_VMO, RIGHT_READ, ($&vid) as *raw u32)
+            rc = ht.resolve_and_retain(int(sqe.handle), OBJ_VMO, RIGHT_READ, ($&vid) as *raw u32)
         }
         if rc != KERR_OK {
             << i64(rc)
         }
         vref := vmo_ref(vid)
         $cloned := vref.clone_cow()
+        vmo_release_id(vid)
         if !cloned.is_valid() {
             << i64(KERR_NO_MEM)
         }
@@ -1988,7 +2007,11 @@ fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe,
         if sqe.addr < u64(4096) || old_len == u64(0) || new_len == u64(0) || old_len > u64(268435456) || new_len > u64(268435456) {
             << i64(KERR_INVALID_ARG)
         }
-        res := hal_vmar_ctl(XURING_CAP_VMAR_REMAP, sqe.addr, old_len, new_len)
+        aspace := xuring_owner_aspace(ring_id)
+        if phys_only && aspace == u64(0) {
+            << i64(KERR_ACCESS_DENIED)
+        }
+        res := hal_vmar_ctl_for(aspace, XURING_CAP_VMAR_REMAP, sqe.addr, old_len, new_len)
         if res > i64(4096) {
             unsafe {
                 _ := g_xuring_cap_ops.fetch_add(u64(1))
@@ -2002,7 +2025,11 @@ fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe,
         if sqe.addr < u64(4096) || byte_len == u64(0) || byte_len > u64(268435456) {
             << i64(KERR_INVALID_ARG)
         }
-        res := hal_vmar_ctl(XURING_CAP_VMAR_FREE, sqe.addr, byte_len, u64(0))
+        aspace := xuring_owner_aspace(ring_id)
+        if phys_only && aspace == u64(0) {
+            << i64(KERR_ACCESS_DENIED)
+        }
+        res := hal_vmar_ctl_for(aspace, XURING_CAP_VMAR_FREE, sqe.addr, byte_len, u64(0))
         if res == i64(0) {
             unsafe {
                 _ := g_xuring_cap_ops.fetch_add(u64(1))
@@ -2029,16 +2056,23 @@ fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe,
         $vid := u32(0)
         $rc := KERR_OK
         unsafe {
-            rc = ht.resolve(int(sqe.handle), OBJ_VMO, need, ($&vid) as *raw u32)
+            rc = ht.resolve_and_retain(int(sqe.handle), OBJ_VMO, need, ($&vid) as *raw u32)
         }
         if rc != KERR_OK {
             << i64(rc)
         }
         if start_page + page_count > vmo_page_count_by_id(vid) {
+            vmo_release_id(vid)
             << i64(KERR_INVALID_ARG)
         }
+        aspace := xuring_owner_aspace(ring_id)
+        if phys_only && aspace == u64(0) {
+            vmo_release_id(vid)
+            << i64(KERR_ACCESS_DENIED)
+        }
         packed_a0 := u64(vid) | (u64(rights) << u64(32))
-        res := hal_vmar_ctl(XURING_CAP_VMO_MAP, packed_a0, u64(start_page), u64(page_count))
+        res := hal_vmar_ctl_for(aspace, XURING_CAP_VMO_MAP, packed_a0, u64(start_page), u64(page_count))
+        vmo_release_id(vid)
         if res > i64(4096) {
             unsafe {
                 _ := g_xuring_cap_ops.fetch_add(u64(1))
@@ -2048,7 +2082,11 @@ fn xuring_exec_cap_ctl(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe,
         << res
     }
     if sub_op == XURING_CAP_PROC_EXIT {
-        res := hal_vmar_ctl(XURING_CAP_PROC_EXIT, sqe.addr, u64(0), u64(0))
+        aspace := xuring_owner_aspace(ring_id)
+        if phys_only && aspace == u64(0) {
+            << i64(KERR_ACCESS_DENIED)
+        }
+        res := hal_vmar_ctl_for(aspace, XURING_CAP_PROC_EXIT, sqe.addr, u64(0), u64(0))
         if res == i64(0) {
             unsafe {
                 _ := g_xuring_cap_ops.fetch_add(u64(1))
@@ -2202,7 +2240,7 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         $ep_id := u32(0)
         $rc := KERR_OK
         unsafe {
-            rc = ht.resolve(int(sqe.handle), OBJ_CHANNEL, RIGHT_WRITE, ($&ep_id) as *raw u32)
+            rc = ht.resolve_and_retain(int(sqe.handle), OBJ_CHANNEL, RIGHT_WRITE, ($&ep_id) as *raw u32)
         }
         if rc != KERR_OK {
             << i64(rc)
@@ -2212,12 +2250,14 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         $cap_obj := u32(0)
         if sqe.attach_h > i32(0) {
             if xuring_is_protected_cap(ring_id, ht, int(sqe.attach_h)) {
+                cap_release_object(OBJ_CHANNEL, ep_id)
                 << i64(KERR_BUSY)
             }
             unsafe {
-                rc2 := ht.resolve_full(int(sqe.attach_h), OBJ_NONE, RIGHT_TRANSFER,
-                                       ($&cap_kind) as *raw u8, ($&cap_rights) as *raw u8, ($&cap_obj) as *raw u32)
+                rc2 := ht.resolve_full_retain(int(sqe.attach_h), OBJ_NONE, RIGHT_TRANSFER,
+                                              ($&cap_kind) as *raw u8, ($&cap_rights) as *raw u8, ($&cap_obj) as *raw u32)
                 if rc2 != KERR_OK {
+                    cap_release_object(OBJ_CHANNEL, ep_id)
                     << i64(rc2)
                 }
             }
@@ -2227,26 +2267,28 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         if len > 0 {
             if (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
                 if !xuring_arena_slice_ok(sqe.addr, len) {
+                    if cap_kind != OBJ_NONE && cap_obj != u32(0) { cap_release_object(cap_kind, cap_obj) }
+                    cap_release_object(OBJ_CHANNEL, ep_id)
                     << i64(KERR_BAD_ADDRESS)
                 }
                 src_ptr = usize(ring_pa + sqe.addr) as *raw u8
             } else if phys_only {
+                if cap_kind != OBJ_NONE && cap_obj != u32(0) { cap_release_object(cap_kind, cap_obj) }
+                cap_release_object(OBJ_CHANNEL, ep_id)
                 << i64(KERR_INVALID_ARG)
             } else {
                 unsafe {
                     if !hal_copy_from_user(($&kbuf[0]) as *raw u8, sqe.addr, usize(len)) {
+                        if cap_kind != OBJ_NONE && cap_obj != u32(0) { cap_release_object(cap_kind, cap_obj) }
+                        cap_release_object(OBJ_CHANNEL, ep_id)
                         << i64(KERR_BAD_ADDRESS)
                     }
                     src_ptr = ($&kbuf[0]) as *raw u8
                 }
             }
         }
-        if cap_kind != OBJ_NONE && cap_obj != u32(0) {
-            if !cap_retain_object(cap_kind, cap_obj) {
-                << i64(KERR_BAD_HANDLE)
-            }
-        }
         send_rc := chan_send_cap_raw(ep_id, u32(sqe.arg0), src_ptr, len, cap_kind, cap_rights, cap_obj)
+        cap_release_object(OBJ_CHANNEL, ep_id)
         if send_rc != KERR_OK {
             if cap_kind != OBJ_NONE && cap_obj != u32(0) {
                 cap_release_object(cap_kind, cap_obj)
@@ -2267,7 +2309,7 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         $ep_id := u32(0)
         $rc := KERR_OK
         unsafe {
-            rc = ht.resolve(int(sqe.handle), OBJ_CHANNEL, RIGHT_READ, ($&ep_id) as *raw u32)
+            rc = ht.resolve_and_retain(int(sqe.handle), OBJ_CHANNEL, RIGHT_READ, ($&ep_id) as *raw u32)
         }
         if rc != KERR_OK {
             << i64(rc)
@@ -2275,10 +2317,12 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         $dst_ring := false
         if cap > 0 && (sqe.flags & XURING_SQE_RING_BUF) != u8(0) {
             if !xuring_arena_slice_ok(sqe.addr, cap) {
+                cap_release_object(OBJ_CHANNEL, ep_id)
                 << i64(KERR_BAD_ADDRESS)
             }
             dst_ring = true
         } else if cap > 0 && phys_only {
+            cap_release_object(OBJ_CHANNEL, ep_id)
             << i64(KERR_INVALID_ARG)
         }
         $kbuf := [128]u8{}
@@ -2297,6 +2341,7 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
             rc = chan_recv_cap_raw(ep_id, ($&rx_tag) as *raw u32, out_ptr, cap, ($&rx_len) as *raw int,
                                    ($&rx_kind) as *raw u8, ($&rx_rights) as *raw u8, ($&rx_obj) as *raw u32)
         }
+        cap_release_object(OBJ_CHANNEL, ep_id)
         if rc != KERR_OK {
             << i64(rc)
         }
@@ -2335,7 +2380,7 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         $ws_id := u32(0)
         $rc := KERR_OK
         unsafe {
-            rc = ht.resolve(int(sqe.handle), OBJ_WAITSET, RIGHT_WAIT, ($&ws_id) as *raw u32)
+            rc = ht.resolve_and_retain(int(sqe.handle), OBJ_WAITSET, RIGHT_WAIT, ($&ws_id) as *raw u32)
         }
         if rc != KERR_OK {
             << i64(rc)
@@ -2346,6 +2391,7 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
         unsafe {
             got = ws.poll(($&evs[0]) as *raw WaitEvent, max_ev)
         }
+        cap_release_object(OBJ_WAITSET, ws_id)
         if got < 0 {
             << i64(got)
         }
@@ -2393,7 +2439,7 @@ fn xuring_exec_sqe_mode(ring_id u32, ring_pa u64, ht &HandleTableRef, sqe &XuSqe
     }
 
     if op == XURING_OP_CAP_CTL {
-        << xuring_exec_cap_ctl(ring_id, ring_pa, ht, sqe, out_aux)
+        << xuring_exec_cap_ctl(ring_id, ring_pa, ht, sqe, out_aux, phys_only)
     }
 
     if op == XURING_OP_CONSOLE_WRITE {
@@ -2802,6 +2848,19 @@ pub fn xuring_poll_sqpoll_once() int {
                     pa := vmo_page_pa_by_id(vmo_id, 0)
                     ht := handle_table_ref(ht_id)
                     if pa != u64(0) && ht.is_valid() {
+                        $saved_sess := SyscallSessionState{
+                            ht_id: u32(0), cap_mask: u32(0), boot_chan_h: u32(0),
+                            app_id_len: 0, app_id: [48]u8{}
+                        }
+                        $owner_sess := SyscallSessionState{
+                            ht_id: u32(0), cap_mask: u32(0), boot_chan_h: u32(0),
+                            app_id_len: 0, app_id: [48]u8{}
+                        }
+                        unsafe {
+                            owner_sess = g_xurings[i].owner_session
+                            syscall_session_save(($&saved_sess) as *raw SyscallSessionState)
+                            syscall_session_restore(($&owner_sess) as *raw SyscallSessionState)
+                        }
                         if has_sq {
                             done := xuring_drain_claimed(ring_id, pa, &ht, u32(XURING_SQ_CAP), true)
                             if done > 0 {
@@ -2811,6 +2870,9 @@ pub fn xuring_poll_sqpoll_once() int {
                         fired := xuring_fire_expired_claimed(ring_id, pa, true)
                         if fired > 0 {
                             total_done += fired
+                        }
+                        unsafe {
+                            syscall_session_restore(($&saved_sess) as *raw SyscallSessionState)
                         }
                     }
                     xuring_unclaim_slot(ring_id)

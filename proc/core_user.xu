@@ -537,6 +537,7 @@ pub static pie_test_code [17]u8 = [
 ]
 
 static $g_user_cpu_syscalls [x64.SMP_MAX_CPUS]sync.AtomicU64
+static $g_sqpoll_target_cpu [x64.SMP_MAX_CPUS]int
 
 pub fn user_note_cpu_syscall() {
     cpu := x64.smp_current_cpu_idx()
@@ -580,18 +581,42 @@ pub fn cpu_local() *raw CpuLocal {
 pub fn active_user_cpu_idx() int {
     cur := x64.smp_current_cpu_idx()
     unsafe {
-        if (*cpu_local_for(cur)).active_user_pml4 != u64(0) {
-            << cur
+        if cur >= 0 && cur < x64.SMP_MAX_CPUS && g_sqpoll_target_cpu[cur] > 0 {
+            t := g_sqpoll_target_cpu[cur] - 1
+            if t >= 0 && t < x64.SMP_MAX_CPUS && (*cpu_local_for(t)).active_user_pml4 != u64(0) {
+                << t
+            }
         }
+    }
+    << cur
+}
+
+pub fn user_arch_enter_target_aspace(target_pml4 u64) bool {
+    if target_pml4 == u64(0) {
+        << false
+    }
+    cur := x64.smp_current_cpu_idx()
+    if cur < 0 || cur >= x64.SMP_MAX_CPUS {
+        << false
+    }
+    unsafe {
         $i := 0
         while i < x64.SMP_MAX_CPUS {
-            if (*cpu_local_for(i)).active_user_pml4 != u64(0) {
-                << i
+            if (*cpu_local_for(i)).active_user_pml4 == target_pml4 {
+                g_sqpoll_target_cpu[cur] = i + 1
+                << true
             }
             i += 1
         }
     }
-    << cur
+    << false
+}
+
+pub fn user_arch_leave_target_aspace() {
+    cur := x64.smp_current_cpu_idx()
+    if cur >= 0 && cur < x64.SMP_MAX_CPUS {
+        unsafe { g_sqpoll_target_cpu[cur] = 0 }
+    }
 }
 
 pub fn active_user_cpu_local() *raw CpuLocal {
@@ -900,13 +925,31 @@ pub fn user_copy_to_user(user_dst u64, src *raw u8, len usize) bool {
     }
 }
 
+fn user_range_max(ptr u64) u64 {
+    if ptr >= USER_VA_BASE && ptr < USER_VA_LIMIT { << USER_VA_LIMIT - ptr }
+    if ptr >= USER_PIE_BASE && ptr < USER_PIE_LIMIT { << USER_PIE_LIMIT - ptr }
+    if ptr >= USER_LINUX_BASE && ptr < USER_LINUX_LIMIT { << USER_LINUX_LIMIT - ptr }
+    if ptr >= USER_MACHO_BASE && ptr < USER_MACHO_LIMIT { << USER_MACHO_LIMIT - ptr }
+    if ptr >= USER_PE_BASE && ptr < USER_PE_LIMIT { << USER_PE_LIMIT - ptr }
+    if ptr >= COMMPAGE_VA && ptr < COMMPAGE_VA + u64(COMMPAGE_SIZE) { << (COMMPAGE_VA + u64(COMMPAGE_SIZE)) - ptr }
+    << u64(0)
+}
+
 pub fn user_copy_cstr(dst *raw u8, user_src u64, max_bytes int, out_len *raw int) bool {
     if (dst as usize) == usize(0) || max_bytes <= 0 || !user_read_ptr_ok(user_src, u64(1)) {
         << false
     }
+    avail := user_range_max(user_src)
+    if avail == u64(0) {
+        << false
+    }
+    $lim := u64(max_bytes)
+    if lim > avail {
+        lim = avail
+    }
     $n := i64(0)
     unsafe {
-        n = os_copy_cstr_user_raw(dst, user_src, usize(max_bytes), smap_flag_u64())
+        n = os_copy_cstr_user_raw(dst, user_src, usize(lim), smap_flag_u64())
     }
     if n < i64(0) {
         << false
@@ -1042,81 +1085,95 @@ pub fn user_handle_demand_pf(cr2 u64, err u64) bool {
     if (err & u64(1)) != u64(0) {
         << false
     }
+    page_va := cr2 - (cr2 & u64(0xFFF))
+    $pml4 := u64(0)
+    unsafe {
+        if true {
+            _g := g_vmar_lock.acquire()
+            cl := cpu_local()
+            pml4 = (*cl).active_user_pml4
+            if pml4 == u64(0) {
+                << false
+            }
+            in_mmap := cr2 >= USER_MMAP_BASE && cr2 < (*cl).mmap_cursor
+            in_stack := cr2 >= USER_ELF_STACK_BASE && cr2 < USER_ELF_STACK_EAGER_BASE
+            if !in_mmap && !in_stack {
+                << false
+            }
+            if in_mmap {
+                ps := user_proc_state() as $&UserProcState
+                $fi := 0
+                while fi < ps.mmap_free_count {
+                    sb := ps.mmap_free_slots[fi].base
+                    se := sb + ps.mmap_free_slots[fi].len
+                    if page_va >= sb && page_va < se {
+                        << false
+                    }
+                    fi += 1
+                }
+            }
+            if x64.vmm_translate(pml4, page_va) != u64(0) {
+                << false
+            }
+        }
+    }
+    frame := pmm.pmm_alloc_frame()
+    if frame == u64(0) {
+        << false
+    }
+    flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+    $map_rc := i32(-1)
     unsafe {
         _g := g_vmar_lock.acquire()
         cl := cpu_local()
-        pml4 := (*cl).active_user_pml4
-        if pml4 == u64(0) {
-            << false
+        if (*cl).active_user_pml4 == pml4 {
+            $ok_hole := true
+            if cr2 >= USER_MMAP_BASE && cr2 < (*cl).mmap_cursor {
+                ps := user_proc_state() as $&UserProcState
+                $fi := 0
+                while fi < ps.mmap_free_count {
+                    sb := ps.mmap_free_slots[fi].base
+                    se := sb + ps.mmap_free_slots[fi].len
+                    if page_va >= sb && page_va < se {
+                        ok_hole = false
+                        <-
+                    }
+                    fi += 1
+                }
+            } else if !(cr2 >= USER_ELF_STACK_BASE && cr2 < USER_ELF_STACK_EAGER_BASE) {
+                ok_hole = false
+            }
+            if ok_hole {
+                map_rc = x64.vmm_map_page_if_absent(pml4, page_va, frame, flags)
+                if map_rc == i32(1) {
+                    vs := x64.vmm_state()
+                    (*vs).demand_faults += u64(1)
+                }
+            }
         }
-        in_mmap := cr2 >= USER_MMAP_BASE && cr2 < (*cl).mmap_cursor
-        in_stack := cr2 >= USER_ELF_STACK_BASE && cr2 < USER_ELF_STACK_EAGER_BASE
-        if !in_mmap && !in_stack {
-            << false
-        }
-        page_va := cr2 - (cr2 & u64(0xFFF))
-        if x64.vmm_translate(pml4, page_va) != u64(0) {
-            << false
-        }
-        frame := pmm.pmm_alloc_frame()
-        if frame == u64(0) {
-            << false
-        }
-        flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
-        if !x64.vmm_map_page(pml4, page_va, frame, flags) {
-            pmm.pmm_free_frame(frame)
-            << false
-        }
-        vs := x64.vmm_state()
-        (*vs).demand_faults += u64(1)
     }
-    << true
+    if map_rc == i32(1) {
+        << true
+    }
+    pmm.pmm_free_frame(frame)
+    << map_rc == i32(0)
 }
 
 pub fn user_handle_cow_pf(cr2 u64, err u64) bool {
-    if (err & u64(3)) != u64(3) {
+    if (err & u64(0x3B)) != u64(3) {
         << false
     }
+    $pml4 := u64(0)
     unsafe {
         _g := g_vmar_lock.acquire()
         cl := cpu_local()
-        pml4 := (*cl).active_user_pml4
-        if pml4 == u64(0) {
-            << false
-        }
-        page_va := cr2 - (cr2 & u64(0xFFF))
-        pte := x64.vmm_get_pte(pml4, page_va)
-        cow_mask := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.VMM_PAGE_COW
-        if (pte & cow_mask) != cow_mask || (pte & u64(x64.VMM_PAGE_WRITABLE)) != u64(0) {
-            << false
-        }
-        old_pa := pte & u64(x64.VMM_ADDR_MASK)
-        rc := pmm.pmm_ref_count(old_pa)
-        if rc == u16(0) {
-            << false
-        }
-        rw_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | (pte & x64.vmm_nx_bit())
-        if rc > u16(1) {
-            new_pa := pmm.pmm_alloc_frame()
-            if new_pa == u64(0) {
-                << false
-            }
-            mem.memcpy(new_pa as *raw u8, old_pa as *raw u8, pmm.PAGE_SIZE)
-            if !x64.vmm_map_page(pml4, page_va, new_pa, rw_flags) {
-                pmm.pmm_free_frame(new_pa)
-                << false
-            }
-            _ := pmm.pmm_ref_dec(old_pa)
-        } else {
-            if !x64.vmm_protect_page(pml4, page_va, rw_flags) {
-                << false
-            }
-        }
-        arch.invlpg(page_va)
-        vs := x64.vmm_state()
-        (*vs).cow_faults += u64(1)
+        pml4 = (*cl).active_user_pml4
     }
-    << true
+    if pml4 == u64(0) {
+        << false
+    }
+    page_va := cr2 - (cr2 & u64(0xFFF))
+    << x64.vmm_resolve_cow_page(pml4, page_va, true)
 }
 
 
