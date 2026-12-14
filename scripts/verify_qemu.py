@@ -763,7 +763,15 @@ def main() -> int:
             must_pass(out_bar, "BARRIER-TSC", "barriertest")
 
             out_kwx = sess.send_cmd("kwxtest")
-            must_parse_kv(out_kwx, "HARDEN-KWX", "kwxtest", eq={"text_rx": "OK", "rodata_rnx": "OK", "data_rwnx": "OK"}, eq_ints={"cr0_wp": 1, "cr4_smep": 1}, min_ints={"bt_depth": 1})
+            must_parse_kv(
+                out_kwx,
+                "HARDEN-KWX",
+                "kwxtest",
+                eq={"text_rx": "OK", "rodata_rnx": "OK", "data_rwnx": "OK", "bss_rwnx": "OK", "kwin": "OK"},
+                eq_ints={"cr0_wp": 1, "cr4_smep": 1},
+                min_ints={"bt_depth": 3, "kwin_free_kib": 8192},
+            )
+            must_parse_hex(out_kwx, r"\[HARDEN-KWX\].*kbase=0x([0-9a-fA-F]+)", "kwxtest", eq_val=0x01200000)
             must_pass(out_kwx, "KWX", "kwxtest")
 
             out_smpsched = sess.send_cmd("smpschedtest")

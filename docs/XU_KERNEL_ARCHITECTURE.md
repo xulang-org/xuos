@@ -419,3 +419,24 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
    - `XuHerald.xapp` `"NET"` 集群模式实测 `distinct_pids=3`、无 `xuos.net.tcp` 越权连接被拒、强杀 `XuNetD` #1 触发内核 Net Master + Service Bus 即时自动回收、拉起新 PID `XuNetD` #2 恢复中继及 `"STOP"` 优雅停机零泄漏回收（x86_64 `netdtest` 与 ARM64 `SYSD (6/6)` 全通）。
 
 
+## 27. P12.1 x86_64 14 MiB 独立内核窗口与动态 W^X / PMM 布局
+
+1. **物理地址布局解耦（`arch/x86_64/linker.ld`）**：
+   - 将 x86_64 内核链接基址自 `0x00100000` 迁移至 2 MiB 对齐的 `0x01200000`（`PD0[9]`），并将上界由 `0x00400000` 放宽至 `0x02000000`，开辟完整的 **14 MiB 独立内核窗口**（`[0x01200000, 0x02000000)`），彻底消除 Linux ELF64 基址（`[0x00400000, 0x01000000)`）造成的 3 MiB 物理压顶瓶颈。
+   - `[0x00100000, 0x01200000)` 分区保持零碰撞：
+     - `[0x00000000, 0x00100000)`：低 1 MiB BIOS/SMP AP trampoline（`0x8000`）；
+     - `[0x00400000, 0x01000000)`：每进程 User PML4 为 Linux ELF64 物理镂空的 12 MiB 用户空间（`user_pd0[2..7]`）；
+     - `[0x01000000, 0x01040000)`：`<= 512 MiB` 物理内存配置下的 PMM `refcnt` 表（256 KiB）；
+     - `[0x01040000, 0x01100000)`：固定内核元数据与每 CPU 栈/通道/WinBridge 保留区（768 KiB）；
+     - `[0x01100000, 0x01110000)`：PMM 位图区（最高支持 2 GiB RAM / `524,288` 帧 = 64 KiB）；
+     - `[0x01200000, 0x02000000)`：14 MiB 独立内核镜像与静态 `.bss` 窗口（`KEEP(*(.multiboot))` 位于文件偏移 `0x1000 < 8192` B）。
+2. **动态多 PD 4 KiB W^X+NX 拆页（`hal/x64/vmm.xu`）**：
+   - `vmm_init()` 不再写死固定页表 `pt0`/`pt1`，而是按链接符号 `_text_start`..`_kernel_end` 实时计算覆盖的页目录范围 `k_pd_lo ..= k_pd_hi`（支持跨多个 2 MiB `PD` 条目，最多 16 个 / 32 MiB），先将 `[0, 1 GiB)` 初始化为 Supervisor 2 MiB 大页，再为内核占用的每个 `PD` 分配独立 4 KiB `PT` 并调用 `vmm_kernel_page_flags` 实施精确段权限（`.text` = RX、`rodata` = RO+NX、`.data`..`_kernel_end` = RW+NX，零 `VMM_PAGE_USER`）。
+3. **动态 PMM 内核尾端与 `refcnt` 保护（`hal/x64/idt.xu`）**：
+   - `pmm_init()` 读取 `boot_info().xu_kernel_end` 上取整得到 `kernel_end_frame`，保证保留上界 `rsvd >= max(4352 + bitmap_pages, kernel_end_frame)`，彻底防止 E820 `type==1` RAM 释放回流误释放高地址内核镜像；当内存 `> 512 MiB`（`frames > 131072`）时，动态将 `refcnt_base` 安置于 `_kernel_end` 页对齐之后并计入 `rsvd`。
+4. **验证增强（`kwxtest`, `smaptest`, `p6test`）**：
+   - `vmm_hardening_self_test()` 校验 `kbase == 0x01200000`、`.bss` 尾页 RW+NX 且无 `USER` 位并输出 `kwin_free_kib`；`smaptest` 与 `p6test` 分别校验 Ring-3 `copy_from_user(0x01200000)` 拒绝与 PMM 对 `[0x01200000, _kernel_end)` 物理帧的锁定保护。
+5. **x86_64 单调时钟域统一（`hal/x64/idt.xu`, `bridge/macos/commpage.xu`, `main.xu`）**：
+   - 新增 `x64.idt_register_tsc_timebase()` 与 `x64.mono_ticks_ms()` 并同步至 `commpage_init()` 标定的 RDTSC 时基，将 `ArchPlatformOps.op_ticks` / `HalOps.ticks`（即 `xkernel.hal_ticks()`、`XuRing` `XURING_OP_TIMEOUT` 绝对超时与 `vfs_writeback_tick`）切至与用户态 `time.now()` 同源的单调时间域（与 ARM64 `CNTPCT_EL0` 对齐），同时保留纯 PIT IRQ0 计数 `x64.trap_ticks()` 用于硬件中断检验。
+
+

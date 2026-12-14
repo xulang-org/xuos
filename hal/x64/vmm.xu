@@ -103,17 +103,17 @@ pub fn vmm_kernel_pml4() u64 {
     }
 }
 
-fn vmm_kernel_page_flags(pa u64, text_start u64, text_end u64, rodata_start u64, rodata_end u64, data_start u64, nx_bit u64) u64 {
-    if pa < text_start {
+fn vmm_kernel_page_flags(pa u64, text_start u64, text_end u64, rodata_start u64, rodata_end u64, data_start u64, kernel_end u64, nx_bit u64) u64 {
+    if pa < u64(0x00100000) {
         << u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
     }
-    if pa < text_end {
+    if pa >= text_start && pa < text_end {
         << u64(VMM_PAGE_PRESENT)
     }
     if pa >= rodata_start && pa < rodata_end {
         << u64(VMM_PAGE_PRESENT) | nx_bit
     }
-    if pa >= data_start {
+    if pa >= data_start && pa < kernel_end {
         << u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | nx_bit
     }
     << u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | nx_bit
@@ -145,11 +145,7 @@ pub fn vmm_init() bool {
     pml4 := pmm.pmm_alloc_frame()
     pdpt := pmm.pmm_alloc_frame()
     pd := pmm.pmm_alloc_frame()
-    pt0 := pmm.pmm_alloc_frame()
-    pt1 := pmm.pmm_alloc_frame()
-    if pml4 == u64(0) || pdpt == u64(0) || pd == u64(0) || pt0 == u64(0) || pt1 == u64(0) {
-        if pt1 != u64(0) { pmm.pmm_free_frame(pt1) }
-        if pt0 != u64(0) { pmm.pmm_free_frame(pt0) }
+    if pml4 == u64(0) || pdpt == u64(0) || pd == u64(0) {
         if pd != u64(0) { pmm.pmm_free_frame(pd) }
         if pdpt != u64(0) { pmm.pmm_free_frame(pdpt) }
         if pml4 != u64(0) { pmm.pmm_free_frame(pml4) }
@@ -178,21 +174,35 @@ pub fn vmm_init() bool {
         rodata_start := ((&_rodata_start) as *raw u8) as u64
         rodata_end := ((&_rodata_end) as *raw u8) as u64
         data_start := ((&_data_start) as *raw u8) as u64
+        kernel_end := ((&_kernel_end) as *raw u8) as u64
 
-        // Map [0, 4 MiB) via two 4 KiB page tables (pt0, pt1) with granular W^X + NX
-        $p0 := 0
-        while p0 < 512 {
-            pa := u64(p0 * 4096)
-            flags := vmm_kernel_page_flags(pa, text_start, text_end, rodata_start, rodata_end, data_start, nx_bit)
-            *((pt0 + u64(p0 * 8)) as *raw u64) = pa | flags
-            p0 += 1
+        k_pd_lo := int(text_start >> u64(21))
+        k_pd_hi := int((kernel_end - u64(1)) >> u64(21))
+        kpt_cnt := k_pd_hi - k_pd_lo + 1
+        if kernel_end <= text_start || k_pd_lo < 0 || k_pd_hi >= 512 || kpt_cnt <= 0 || kpt_cnt > 16 {
+            pmm.pmm_free_frame(pd)
+            pmm.pmm_free_frame(pdpt)
+            pmm.pmm_free_frame(pml4)
+            << false
         }
-        $p1 := 0
-        while p1 < 512 {
-            pa := u64(0x200000 + p1 * 4096)
-            flags := vmm_kernel_page_flags(pa, text_start, text_end, rodata_start, rodata_end, data_start, nx_bit)
-            *((pt1 + u64(p1 * 8)) as *raw u64) = pa | flags
-            p1 += 1
+
+        $kpts := [16]u64{}
+        $ki := 0
+        while ki < kpt_cnt {
+            pt := pmm.pmm_alloc_frame()
+            if pt == u64(0) {
+                $kf := 0
+                while kf < ki {
+                    pmm.pmm_free_frame(kpts[kf])
+                    kf += 1
+                }
+                pmm.pmm_free_frame(pd)
+                pmm.pmm_free_frame(pdpt)
+                pmm.pmm_free_frame(pml4)
+                << false
+            }
+            kpts[ki] = pt
+            ki += 1
         }
 
         p_pml4 := pml4 as *raw u64
@@ -201,23 +211,38 @@ pub fn vmm_init() bool {
         p_pdpt := pdpt as *raw u64
         *p_pdpt = pd | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
 
-        *((pd + u64(0)) as *raw u64) = pt0 | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
-        *((pd + u64(8)) as *raw u64) = pt1 | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
-
-        // Identity-map [4 MiB, 1 GiB) via 2 MiB huge pages at pd[2..511]
-        $i := 2
+        // Identity-map [0, 1 GiB) via 2 MiB supervisor huge pages, then split [text_start, kernel_end) PDs to 4 KiB W^X + NX
+        $i := 0
         while i < 512 {
             slot := (pd + u64(i * 8)) as *raw u64
             *slot = (u64(i) * u64(0x200000)) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
             i += 1
         }
 
-        $pt_alloc := 5
+        $kd := 0
+        while kd < kpt_cnt {
+            pd_idx := k_pd_lo + kd
+            pt := kpts[kd]
+            $p := 0
+            while p < 512 {
+                pa := (u64(pd_idx) * u64(0x200000)) + u64(p * 4096)
+                flags := vmm_kernel_page_flags(pa, text_start, text_end, rodata_start, rodata_end, data_start, kernel_end, nx_bit)
+                *((pt + u64(p * 8)) as *raw u64) = pa | flags
+                p += 1
+            }
+            *((pd + u64(pd_idx * 8)) as *raw u64) = pt | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
+            kd += 1
+        }
+
+        $pt_alloc := 3 + kpt_cnt
         if pmm.pmm_total_frames() > 262144 {
             pd1 := pmm.pmm_alloc_frame()
             if pd1 == u64(0) {
-                pmm.pmm_free_frame(pt1)
-                pmm.pmm_free_frame(pt0)
+                $kf := 0
+                while kf < kpt_cnt {
+                    pmm.pmm_free_frame(kpts[kf])
+                    kf += 1
+                }
                 pmm.pmm_free_frame(pd)
                 pmm.pmm_free_frame(pdpt)
                 pmm.pmm_free_frame(pml4)
@@ -230,7 +255,7 @@ pub fn vmm_init() bool {
                 *slot1 = (0x40000000u64 + u64(j) * u64(0x200000)) | u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_HUGE)
                 j += 1
             }
-            pt_alloc = 6
+            pt_alloc += 1
         }
 
         st := vmm_state()
@@ -1772,6 +1797,13 @@ pub fn vmm_hardening_self_test() bool {
         text_end := ((&_text_end) as *raw u8) as u64
         rodata_start := ((&_rodata_start) as *raw u8) as u64
         data_start := ((&_data_start) as *raw u8) as u64
+        kernel_end := ((&_kernel_end) as *raw u8) as u64
+
+        kwin_ok := text_start == 0x01200000u64 && kernel_end > data_start && kernel_end <= 0x02000000u64
+        if !kwin_ok {
+            serial_puts("[HARDEN-KWX] FAIL: kernel window out of bounds\n")
+            << false
+        }
 
         nx_bit := vmm_nx_bit()
         if nx_bit == u64(0) {
@@ -1782,6 +1814,7 @@ pub fn vmm_hardening_self_test() bool {
         pte_text := vmm_get_pte(pml4, text_start)
         text_ok := (pte_text & u64(VMM_PAGE_PRESENT)) != u64(0) &&
             (pte_text & u64(VMM_PAGE_WRITABLE)) == u64(0) &&
+            (pte_text & u64(VMM_PAGE_USER)) == u64(0) &&
             (pte_text & VMM_PAGE_NX) == u64(0)
         if !text_ok {
             serial_puts("[HARDEN-KWX] FAIL: .text PTE not RX\n")
@@ -1791,6 +1824,7 @@ pub fn vmm_hardening_self_test() bool {
         pte_rodata := vmm_get_pte(pml4, rodata_start)
         rodata_ok := (pte_rodata & u64(VMM_PAGE_PRESENT)) != u64(0) &&
             (pte_rodata & u64(VMM_PAGE_WRITABLE)) == u64(0) &&
+            (pte_rodata & u64(VMM_PAGE_USER)) == u64(0) &&
             (pte_rodata & VMM_PAGE_NX) != u64(0)
         if !rodata_ok {
             serial_puts("[HARDEN-KWX] FAIL: .rodata PTE not R+NX\n")
@@ -1800,11 +1834,23 @@ pub fn vmm_hardening_self_test() bool {
         pte_data := vmm_get_pte(pml4, data_start)
         data_ok := (pte_data & u64(VMM_PAGE_PRESENT)) != u64(0) &&
             (pte_data & u64(VMM_PAGE_WRITABLE)) != u64(0) &&
+            (pte_data & u64(VMM_PAGE_USER)) == u64(0) &&
             (pte_data & VMM_PAGE_NX) != u64(0)
         if !data_ok {
             serial_puts("[HARDEN-KWX] FAIL: .data PTE not RW+NX\n")
             << false
         }
+
+        pte_bss := vmm_get_pte(pml4, kernel_end - u64(4096))
+        bss_ok := (pte_bss & u64(VMM_PAGE_PRESENT)) != u64(0) &&
+            (pte_bss & u64(VMM_PAGE_WRITABLE)) != u64(0) &&
+            (pte_bss & u64(VMM_PAGE_USER)) == u64(0) &&
+            (pte_bss & VMM_PAGE_NX) != u64(0)
+        if !bss_ok {
+            serial_puts("[HARDEN-KWX] FAIL: .bss tail PTE not RW+NX\n")
+            << false
+        }
+        kwin_free_kib := int((0x02000000u64 - kernel_end) >> u64(10))
 
         g_bt_chain[0] = (bt_level1 as *raw u8) as u64
         g_bt_chain[1] = (bt_level2 as *raw u8) as u64
@@ -1830,7 +1876,11 @@ pub fn vmm_hardening_self_test() bool {
         serial_put_dec(cr0_wp)
         serial_puts(" cr4_smep=")
         serial_put_dec(cr4_smep)
-        serial_puts(" text_rx=OK rodata_rnx=OK data_rwnx=OK bt_depth=")
+        serial_puts(" text_rx=OK rodata_rnx=OK data_rwnx=OK bss_rwnx=OK kwin=OK kbase=")
+        serial_put_hex(text_start)
+        serial_puts(" kwin_free_kib=")
+        serial_put_dec(kwin_free_kib)
+        serial_puts(" bt_depth=")
         serial_put_dec(bt_depth)
         serial_puts(" OK\n")
         << true
