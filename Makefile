@@ -51,7 +51,7 @@ KERNEL_SHELL_STUB_SRCS := shell/diag_stub.xu
 SURFACE_PKG_SRCS   := surfaces/mod.xu surfaces/embedded_ui/mod.xu surfaces/mobile_ui/mod.xu surfaces/desktop_ui/mod.xu surfaces/server_ui/mod.xu
 DRIVER_CORE_PKG_SRCS := drivers/mod.xu drivers/class_ops.xu drivers/devmgr.xu drivers/drvhost.xu drivers/power_match.xu drivers/iommu_msix.xu drivers/z_sim_hooks_off.xu
 DRIVER_SIM_PKG_SRCS  := drivers/dma_fence.xu drivers/suspend_dirty.xu drivers/qos_telemetry.xu drivers/clk_ras.xu drivers/pmu_opp.xu drivers/pcie_sriov.xu drivers/cxl_mem.xu drivers/ufshci_mcq.xu drivers/nvme_zns.xu drivers/virtio_fs.xu drivers/virtio_vsock.xu drivers/virtio_iommu.xu drivers/virtio_crypto.xu drivers/virtio_mem.xu drivers/virtio_pmem.xu drivers/virtio_snd.xu drivers/virtio_gpio.xu drivers/virtio_i2c.xu drivers/virtio_can.xu drivers/virtio_spi.xu drivers/virtio_rtc.xu drivers/virtio_scmi.xu drivers/z_sim_arena_x64.xu drivers/z_sim_arena_static.xu drivers/z_sim_hooks_on.xu
-XKERNEL_CORE_PKG_SRCS := xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/service.xu xkernel/fence.xu xkernel/display.xu xkernel/crash.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/surface_policy.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/vnode.xu xkernel/z_pool_storage.xu xkernel/z_pool_storage_static.xu xkernel/z_pool_storage_x64.xu xkernel/z_pool_storage_arm64.xu
+XKERNEL_CORE_PKG_SRCS := xkernel/error.xu xkernel/owned.xu xkernel/handle.xu xkernel/channel.xu xkernel/waitset.xu xkernel/process.xu xkernel/service.xu xkernel/fence.xu xkernel/display.xu xkernel/net_master.xu xkernel/crash.xu xkernel/task.xu xkernel/xuring.xu xkernel/mpu.xu xkernel/xex.xu xkernel/xapp.xu xkernel/surface_policy.xu xkernel/syscall.xu xkernel/block_fs.xu xkernel/vfs.xu xkernel/vnode.xu xkernel/z_pool_storage.xu xkernel/z_pool_storage_static.xu xkernel/z_pool_storage_x64.xu xkernel/z_pool_storage_arm64.xu
 XKERNEL_DIAG_PKG_SRCS := xkernel/selftest.xu xkernel/z_selftest_subsys.xu
 KERNEL_CORE_PKG_SRCS := kmeta/mod.xu $(DRIVER_CORE_PKG_SRCS) $(XKERNEL_CORE_PKG_SRCS)
 KERNEL_PKG_SRCS      := $(KERNEL_CORE_PKG_SRCS) $(DRIVER_SIM_PKG_SRCS) $(XKERNEL_DIAG_PKG_SRCS) $(SURFACE_PKG_SRCS)
@@ -67,14 +67,15 @@ XDF_PKG_SRCS := $(wildcard xdf/*.xu)
 COMPOSITOR_PKG_SRCS := $(wildcard compositor/*.xu)
 XUNP_PKG_SRCS := $(wildcard xunp/*.xu)
 PKG_PKG_SRCS := $(wildcard pkg/*.xu)
+NETSTACK_PKG_SRCS := $(wildcard netstack/*.xu)
 DESKTOP_SRCS := apps/desktop/main.xu apps/desktop/fb_xuos.xu apps/desktop/fb_linux.xu apps/desktop/fb_macos.xu apps/desktop/aqua_wm.xu apps/desktop/aqua_ux.xu apps/desktop/aqua_browser_launcher.xu apps/desktop/i18n.xu apps/desktop/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 DISPLAYD_SRCS := services/displayd/main.xu services/displayd/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
-HERALD_SRCS := services/herald/main.xu services/herald/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS) $(COMPOSITOR_PKG_SRCS) $(XUNP_PKG_SRCS) $(PKG_PKG_SRCS)
+HERALD_SRCS := services/herald/main.xu services/herald/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS) $(COMPOSITOR_PKG_SRCS) $(XUNP_PKG_SRCS) $(PKG_PKG_SRCS) $(NETSTACK_PKG_SRCS)
 LIFECYCLED_SRCS := services/lifecycled/main.xu services/lifecycled/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS)
 POWERD_SRCS := services/powerd/main.xu services/powerd/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS)
 PORTALD_SRCS := services/portald/main.xu services/portald/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS)
 PKGD_SRCS := services/pkgd/main.xu services/pkgd/xu.xun $(SYS_PKG_SRCS) $(SYSD_PKG_SRCS) $(PKG_PKG_SRCS)
-XUNPD_SRCS := services/xunpd/main.xu services/xunpd/xu.xun $(SYS_PKG_SRCS) $(XUNP_PKG_SRCS)
+XUNPD_SRCS := services/xunpd/main.xu services/xunpd/xu.xun $(SYS_PKG_SRCS) $(XUNP_PKG_SRCS) $(NETSTACK_PKG_SRCS)
 MOBILE_SHELL_SRCS := shells/mobile/main.xu shells/mobile/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 EMBEDDED_HMI_SRCS := shells/embedded/main.xu shells/embedded/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 WITH_HORIZON ?= 0
@@ -405,6 +406,8 @@ endif
 	$(XU) check --lib --target=xuos-x64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
 	$(XU) check --lib pkg/crypto.xu pkg/protocol.xu pkg/runtime_host.xu
 	$(XU) check --lib --target=xuos-x64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
+	$(XU) check --lib netstack/protocol.xu netstack/wire.xu netstack/runtime_host.xu
+	$(XU) check --lib --target=xuos-x64 netstack/protocol.xu netstack/wire.xu netstack/runtime_xuos.xu
 	$(XU) check --target=xuos-x64 services/xunpd
 	$(XU) check --target=xuos-x64 services/pkgd
 	$(XU) check --target=xuos-x64 shells/mobile
@@ -802,6 +805,7 @@ endif
 	$(XU) check --target=xuos-arm64 services/portald
 	$(XU) check --lib --target=xuos-arm64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
 	$(XU) check --lib --target=xuos-arm64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
+	$(XU) check --lib --target=xuos-arm64 netstack/protocol.xu netstack/wire.xu netstack/runtime_xuos.xu
 	$(XU) check --target=xuos-arm64 services/xunpd
 	$(XU) check --target=xuos-arm64 services/pkgd
 	$(XU) check --target=xuos-arm64 shells/mobile

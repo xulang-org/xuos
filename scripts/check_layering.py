@@ -372,7 +372,7 @@ def main() -> int:
     lower_inversions = 0
 
     for path in sorted(glob.glob("**/*.xu", recursive=True)):
-        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "sysd/", "xdf/", "libxudf/", "compositor/", "services/", "shells/", "xunp/", "pkg/")):
+        if path.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "sysd/", "xdf/", "libxudf/", "compositor/", "services/", "shells/", "xunp/", "pkg/", "netstack/")):
             continue
         with open(path, "r", encoding="utf-8") as f:
             txt = f.read()
@@ -413,7 +413,7 @@ def main() -> int:
 
         # Kernel files must never import userland packages
         for imp in imports:
-            if imp in ("xuos/sys", "xuos/xdf", "xuos/compositor", "xuos/pkg"):
+            if imp in ("xuos/sys", "xuos/xdf", "xuos/compositor", "xuos/pkg", "xuos/netstack"):
                 errors.append(f"forbidden #{imp} user-pkg import in kernel {path}")
                 continue
             if not imp.startswith("xuos/"):
@@ -581,11 +581,11 @@ def main() -> int:
     # 5. Enforce userland compositor/sysd, service, and cross-shell isolation (0 kernel imports, 0 cross-shell/service leaks)
     shell_leaks = 0
     for kpath in sorted(glob.glob("**/*.xu", recursive=True)):
-        if kpath.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "sysd/", "xdf/", "libxudf/", "compositor/", "services/", "shells/", "xunp/")):
+        if kpath.startswith(("build/", "apps/", "userprog/", "idf/", "sys/", "sysd/", "xdf/", "libxudf/", "compositor/", "services/", "shells/", "xunp/", "pkg/", "netstack/")):
             continue
         with open(kpath, "r", encoding="utf-8") as kf:
             _, _, kimps = parse_file_header(kf.read())
-        if "xuos/sysd" in kimps or "xuos/compositor" in kimps or "xuos/xunp" in kimps or "xuos/pkg" in kimps:
+        if "xuos/sysd" in kimps or "xuos/compositor" in kimps or "xuos/xunp" in kimps or "xuos/pkg" in kimps or "xuos/netstack" in kimps:
             shell_leaks += 1
             errors.append(f"kernel file {kpath} imported userland package {kimps}")
 
@@ -594,13 +594,15 @@ def main() -> int:
         ("sysd", "xuos/sysd", None),
         ("xunp", "xuos/xunp", None),
         ("pkg", "xuos/pkg", None),
-        ("services/displayd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd"}),
-        ("services/herald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd"}),
-        ("services/lifecycled", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd"}),
-        ("services/powerd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/portald", "services/displayd", "services/xunpd", "services/pkgd"}),
-        ("services/portald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/displayd", "services/xunpd", "services/pkgd"}),
-        ("services/xunpd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/pkgd"}),
-        ("services/pkgd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd"}),
+        ("netstack", "xuos/netstack", None),
+        ("services/displayd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd"}),
+        ("services/herald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd"}),
+        ("services/lifecycled", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd"}),
+        ("services/powerd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd"}),
+        ("services/portald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/displayd", "services/xunpd", "services/pkgd", "services/netd"}),
+        ("services/xunpd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/pkgd", "services/netd"}),
+        ("services/pkgd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/netd"}),
+        ("services/netd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd"}),
         ("apps/desktop", None, {"shells/mobile", "shells/embedded", "desktop", "mobile", "embedded"}),
         ("shells/mobile", None, {"apps/desktop", "shells/embedded", "desktop", "mobile", "embedded"}),
         ("shells/embedded", None, {"apps/desktop", "shells/mobile", "desktop", "mobile", "embedded"}),
@@ -612,12 +614,12 @@ def main() -> int:
             if exp_upkg is not None and upkg != exp_upkg:
                 errors.append(f"userland package mismatch in {upath}: expected @{exp_upkg}, found @{upkg}")
             for uimp in uimps:
-                if udir in ("compositor", "sysd", "xunp", "pkg"):
+                if udir in ("compositor", "sysd", "xunp", "pkg", "netstack"):
                     if uimp.startswith("xuos/") and uimp != "xuos/sys":
                         shell_leaks += 1
                         errors.append(f"{udir} {upath} must only import #xuos/sys, found #{uimp}")
                 else:
-                    if uimp.startswith("xuos/") and uimp not in ("xuos/sys", "xuos/xdf", "xuos/compositor", "xuos/sysd", "xuos/xunp", "xuos/pkg"):
+                    if uimp.startswith("xuos/") and uimp not in ("xuos/sys", "xuos/xdf", "xuos/compositor", "xuos/sysd", "xuos/xunp", "xuos/pkg", "xuos/netstack"):
                         shell_leaks += 1
                         errors.append(f"userland {upath} imported kernel/forbidden package #{uimp}")
                     if forbidden_siblings is not None and any(tok in uimp for tok in forbidden_siblings):
