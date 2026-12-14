@@ -462,7 +462,7 @@ EFI_X64_CFLAGS := -ffreestanding -fno-stack-protector -fPIE -mno-red-zone -mno-s
 build/crt0_efi_x64.o: arch/x86_64/efi/crt0_efi.S | build
 	$(CROSS_CC) $(EFI_X64_CFLAGS) -c $< -o $@
 
-build/bootx64.o: arch/x86_64/efi/bootx64.c | build
+build/bootx64.o: arch/x86_64/efi/bootx64.c arch/common/efi_boot_ro.h arch/common/xufs_ro.h arch/common/iso9660_ro.h arch/common/inflate_ro.h | build
 	$(CROSS_CC) $(EFI_X64_CFLAGS) -c $< -o $@
 
 build/bootx64.so: arch/x86_64/efi/efi.lds build/crt0_efi_x64.o build/bootx64.o | build
@@ -483,7 +483,7 @@ build/BIOS_MBR.BIN: build/bios_mbr.o | build
 build/bios_stage2_entry.o: arch/x86_64/bios/stage2_entry.S | build
 	$(CROSS_AS) --32 $< -o $@
 
-build/bios_stage2.o: arch/x86_64/bios/stage2.c | build
+build/bios_stage2.o: arch/x86_64/bios/stage2.c arch/common/xufs_ro.h | build
 	$(CROSS_CC) $(BIOS_X86_CFLAGS) -c $< -o $@
 
 build/bios_stage2.elf: arch/x86_64/bios/stage2.lds build/bios_stage2_entry.o build/bios_stage2.o | build
@@ -869,7 +869,7 @@ EFI_A64_CFLAGS := -ffreestanding -fno-stack-protector -fPIE -mno-outline-atomics
 build/arm64/crt0_efi.o: arch/arm64/efi/crt0_efi.S | build/arm64
 	$(AARCH64_CC) $(EFI_A64_CFLAGS) -c $< -o $@
 
-build/arm64/bootaa64.o: arch/arm64/efi/bootaa64.c | build/arm64
+build/arm64/bootaa64.o: arch/arm64/efi/bootaa64.c arch/common/efi_boot_ro.h arch/common/xufs_ro.h arch/common/iso9660_ro.h arch/common/inflate_ro.h | build/arm64
 	$(AARCH64_CC) $(EFI_A64_CFLAGS) -c $< -o $@
 
 build/arm64/bootaa64.so: arch/arm64/efi/efi.lds build/arm64/crt0_efi.o build/arm64/bootaa64.o | build/arm64

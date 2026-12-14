@@ -106,7 +106,7 @@ typedef struct {
     void *CloseProtocol;
     void *OpenProtocolInformation;
     void *ProtocolsPerHandle;
-    void *LocateHandleBuffer;
+    EFI_STATUS(EFIAPI *LocateHandleBuffer)(int SearchType, const EFI_GUID *Protocol, void *SearchKey, UINTN *NoHandles, EFI_HANDLE **Buffer);
     EFI_STATUS(EFIAPI *LocateProtocol)(const EFI_GUID *Protocol, void *Registration, void **Interface);
 } EFI_BOOT_SERVICES;
 
@@ -165,6 +165,28 @@ typedef struct _EFI_FILE_PROTOCOL {
     EFI_STATUS(EFIAPI *GetInfo)(struct _EFI_FILE_PROTOCOL *This, const EFI_GUID *InformationType, UINTN *BufferSize, void *Buffer);
 } EFI_FILE_PROTOCOL;
 
+typedef struct {
+    uint32_t MediaId;
+    uint8_t RemovableMedia;
+    uint8_t MediaPresent;
+    uint8_t LogicalPartition;
+    uint8_t ReadOnly;
+    uint8_t WriteCaching;
+    uint8_t Pad[3];
+    uint32_t BlockSize;
+    uint32_t IoAlign;
+    uint64_t LastBlock;
+} EFI_BLOCK_IO_MEDIA;
+
+typedef struct _EFI_BLOCK_IO_PROTOCOL {
+    uint64_t Revision;
+    EFI_BLOCK_IO_MEDIA *Media;
+    void *Reset;
+    EFI_STATUS(EFIAPI *ReadBlocks)(struct _EFI_BLOCK_IO_PROTOCOL *This, uint32_t MediaId, uint64_t LBA, UINTN BufferSize, void *Buffer);
+    void *WriteBlocks;
+    void *FlushBlocks;
+} EFI_BLOCK_IO_PROTOCOL;
+
 typedef struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL {
     uint64_t Revision;
     EFI_STATUS(EFIAPI *OpenVolume)(struct _EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *This, EFI_FILE_PROTOCOL **Root);
@@ -207,6 +229,8 @@ static const EFI_GUID gEfiFileInfoGuid = {
 static const EFI_GUID gEfiGraphicsOutputProtocolGuid = {
     0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}
 };
+
+#include "../../common/efi_boot_ro.h"
 
 typedef struct __attribute__((packed)) {
     uint8_t magic[8];
@@ -522,9 +546,94 @@ static int parse_boot_cfg(
     return 1;
 }
 
+static EFI_STATUS load_bytes_to_pages_x64(
+    EFI_BOOT_SERVICES *bs,
+    int use_iso,
+    const IsoRoVol *iso,
+    int use_xufs,
+    const XuFsRoVol *xufs,
+    EFI_FILE_PROTOCOL *root,
+    const char *path,
+    uint64_t *out_pa,
+    uint64_t *out_size
+) {
+    uint32_t raw_sz = 0U;
+    if (use_iso) {
+        if (iso_ro_stat(iso, path, NULL, &raw_sz) != 0 || raw_sz == 0U) return 0x800000000000000EULL;
+    } else if (use_xufs) {
+        if (xufs_ro_stat(xufs, path, &raw_sz) != 0 || raw_sz == 0U) return 0x800000000000000EULL;
+    } else if (root) {
+        CHAR16 wpath[96];
+        ascii_to_char16_path(path, wpath, 96);
+        return load_file_below_1g(bs, root, wpath, out_pa, out_size);
+    } else {
+        return 0x800000000000000EULL;
+    }
+
+    UINTN raw_pages = (UINTN)((raw_sz + 4095U) / 4096U);
+    uint64_t raw_pa = 0ULL;
+    if (EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, raw_pages, &raw_pa)) || raw_pa == 0ULL) {
+        return 0x8000000000000009ULL;
+    }
+
+    int rc = use_iso
+        ? iso_ro_read_file(iso, path, (uint8_t *)(uintptr_t)raw_pa, raw_sz, &raw_sz)
+        : xufs_ro_read_file(xufs, path, (uint8_t *)(uintptr_t)raw_pa, raw_sz, &raw_sz);
+    if (rc != 0) {
+        bs->FreePages(raw_pa, raw_pages);
+        return 0x8000000000000007ULL;
+    }
+
+    const uint8_t *rb = (const uint8_t *)(uintptr_t)raw_pa;
+    if (gz_ro_is_header(rb, raw_sz)) {
+        uint32_t out_sz = gz_ro_uncompressed_size(rb, raw_sz);
+        if (out_sz == 0U || out_sz > 96U * 1024U * 1024U) {
+            bs->FreePages(raw_pa, raw_pages);
+            return 0x8000000000000007ULL;
+        }
+        UINTN dst_pages = (UINTN)((out_sz + 4095U) / 4096U);
+        uint64_t dst_pa = alloc_below_1g_safe(bs, dst_pages);
+        if (dst_pa == 0ULL) {
+            bs->FreePages(raw_pa, raw_pages);
+            return 0x8000000000000009ULL;
+        }
+        uint64_t wk_pa = 0ULL;
+        UINTN wk_pages = (UINTN)((sizeof(GzInflateWork) + 4095U) / 4096U);
+        if (EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, wk_pages, &wk_pa))) {
+            bs->FreePages(dst_pa, dst_pages);
+            bs->FreePages(raw_pa, raw_pages);
+            return 0x8000000000000009ULL;
+        }
+        uint32_t inflated = 0U;
+        int inf_rc = gz_ro_gzip_inflate_with_work(
+            rb, raw_sz, (uint8_t *)(uintptr_t)dst_pa, out_sz, &inflated, (GzInflateWork *)(uintptr_t)wk_pa
+        );
+        bs->FreePages(wk_pa, wk_pages);
+        bs->FreePages(raw_pa, raw_pages);
+        if (inf_rc != 0 || inflated != out_sz) {
+            bs->FreePages(dst_pa, dst_pages);
+            return 0x8000000000000007ULL;
+        }
+        *out_pa = dst_pa;
+        *out_size = (uint64_t)inflated;
+        return EFI_SUCCESS;
+    }
+
+    uint64_t dst_pa = alloc_below_1g_safe(bs, raw_pages);
+    if (dst_pa == 0ULL) {
+        bs->FreePages(raw_pa, raw_pages);
+        return 0x8000000000000009ULL;
+    }
+    mem_copy((void *)(uintptr_t)dst_pa, rb, raw_sz);
+    bs->FreePages(raw_pa, raw_pages);
+    *out_pa = dst_pa;
+    *out_size = raw_sz;
+    return EFI_SUCCESS;
+}
+
 typedef struct {
     const char *label;
-    const CHAR16 *kernel_path;
+    const char *kernel_path;
     const char *bootargs;
 } BootEntry;
 
@@ -538,36 +647,90 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         con_puts(SystemTable, "[UEFI] FATAL: LoadedImage protocol unavailable.\n");
         return st;
     }
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
-    st = bs->HandleProtocol(loaded->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (void **)&sfs);
-    if (EFI_ERROR(st) || !sfs) {
-        con_puts(SystemTable, "[UEFI] FATAL: SimpleFileSystem protocol unavailable.\n");
+
+    uint64_t bounce_pa = 0ULL;
+    st = bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 16, &bounce_pa);
+    if (EFI_ERROR(st) || bounce_pa == 0ULL) {
+        con_puts(SystemTable, "[UEFI] FATAL: failed allocating I/O bounce buffer.\n");
         return st;
     }
+    uint8_t *bounce64k = (uint8_t *)(uintptr_t)bounce_pa;
+
+    EFI_DEVICE_PATH_PROTOCOL *loaded_dp = NULL;
+    bs->HandleProtocol(loaded->DeviceHandle, &gEfiDevicePathProtocolGuid, (void **)&loaded_dp);
+    uint8_t media_sub = 0U;
+    UINTN loaded_pfx_len = uefi_dp_prefix_before_media(loaded_dp, &media_sub);
+
+    UefiBlkCtx blk_ctx;
+    IsoRoVol iso_vol;
+    XuFsRoVol xufs_vol;
+    mem_zero(&blk_ctx, sizeof(blk_ctx));
+    mem_zero(&iso_vol, sizeof(iso_vol));
+    mem_zero(&xufs_vol, sizeof(xufs_vol));
+
+    int use_iso = 0;
+    int use_xufs = 0;
     EFI_FILE_PROTOCOL *root = NULL;
-    st = sfs->OpenVolume(sfs, &root);
-    if (EFI_ERROR(st) || !root) {
-        con_puts(SystemTable, "[UEFI] FATAL: OpenVolume failed.\n");
-        return st;
+
+    if (media_sub == 1U &&
+        uefi_find_installed_xufs(bs, loaded_dp, loaded_pfx_len, bounce64k, "/boot/OS.ELF", &blk_ctx, &xufs_vol) == 0) {
+        use_xufs = 1;
+    } else if (uefi_find_live_iso(bs, loaded_dp, loaded_pfx_len, bounce64k, &blk_ctx, &iso_vol) == 0) {
+        use_iso = 1;
+    } else if (uefi_find_installed_xufs(bs, loaded_dp, loaded_pfx_len, bounce64k, "/boot/OS.ELF", &blk_ctx, &xufs_vol) == 0) {
+        use_xufs = 1;
+    } else {
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+        st = bs->HandleProtocol(loaded->DeviceHandle, &gEfiSimpleFileSystemProtocolGuid, (void **)&sfs);
+        if (!EFI_ERROR(st) && sfs) {
+            sfs->OpenVolume(sfs, &root);
+        }
+    }
+
+    if (!use_iso && !use_xufs && !root) {
+        bs->FreePages(bounce_pa, 16);
+        con_puts(SystemTable, "[UEFI] FATAL: No XuFS root or ISO9660 volume found.\n");
+        return 0x800000000000000EULL;
     }
 
     int cfg_installed = 0;
-    CHAR16 cfg_kernel[64] = u"\\boot\\OS.ELF";
+    char cfg_kernel[64] = "/boot/OS.ELF";
     char cfg_bootargs[128] = "ui root=gpt";
-    parse_boot_cfg(bs, root, &cfg_installed, cfg_kernel, 64, cfg_bootargs, 128);
-    int has_ramdisk_file = file_exists(root, u"\\boot\\DISK.XUS");
-    int installed_mode = cfg_installed || !has_ramdisk_file;
+    if (use_xufs) {
+        uint32_t cfg_sz = 0U;
+        char cfg_buf[512];
+        if (xufs_ro_read_file(&xufs_vol, "/boot/BOOT.CFG", (uint8_t *)cfg_buf, (uint32_t)(sizeof(cfg_buf) - 1U), &cfg_sz) == 0 && cfg_sz > 0U) {
+            uefi_parse_boot_cfg_mem(cfg_buf, cfg_sz, &cfg_installed, cfg_kernel, 64, cfg_bootargs, 128);
+        }
+        cfg_installed = 1;
+    } else if (!use_iso && root) {
+        CHAR16 cfg_k16[64] = u"\\boot\\OS.ELF";
+        parse_boot_cfg(bs, root, &cfg_installed, cfg_k16, 64, cfg_bootargs, 128);
+        for (int i = 0; i < 63 && cfg_k16[i]; i++) {
+            cfg_kernel[i] = (cfg_k16[i] == u'\\') ? '/' : (char)cfg_k16[i];
+            cfg_kernel[i + 1] = 0;
+        }
+    }
+
+    int has_ramdisk_file = (!use_iso && !use_xufs && root) ? file_exists(root, u"\\boot\\DISK.XUS") : 0;
+    int installed_mode = use_xufs ? 1 : (use_iso ? 0 : (cfg_installed || !has_ramdisk_file));
 
     static BootEntry live_entries[4] = {
-        {"1. XUOS Desktop (Graphical 1280x800)", u"\\boot\\OS.ELF", "ui"},
-        {"2. XUOS Serial Console / Installer", u"\\boot\\OS.ELF", ""},
-        {"3. XUOS Release Desktop (Production)", u"\\boot\\OS_REL.ELF", "ui"},
-        {"4. XUOS Release Console (Production)", u"\\boot\\OS_REL.ELF", ""},
+        {"1. XUOS Desktop (Graphical 1280x800)", "/BOOT/OS.GZ", "ui"},
+        {"2. XUOS Serial Console / Installer", "/BOOT/OS.GZ", ""},
+        {"3. XUOS Release Desktop (Production)", "/BOOT/OS_REL.GZ", "ui"},
+        {"4. XUOS Release Console (Production)", "/BOOT/OS_REL.GZ", ""},
     };
     static BootEntry inst_entries[2] = {
-        {"1. XUOS Installed (Persistent GPT XuFS)", u"\\boot\\OS.ELF", "ui root=gpt"},
-        {"2. XUOS Installed Console (Shell)", u"\\boot\\OS.ELF", "root=gpt"},
+        {"1. XUOS Installed (Persistent GPT XuFS)", "/boot/OS.ELF", "ui root=gpt"},
+        {"2. XUOS Installed Console (Shell)", "/boot/OS.ELF", "root=gpt"},
     };
+    if (!use_iso && !use_xufs) {
+        live_entries[0].kernel_path = "\\boot\\OS.ELF";
+        live_entries[1].kernel_path = "\\boot\\OS.ELF";
+        live_entries[2].kernel_path = "\\boot\\OS_REL.ELF";
+        live_entries[3].kernel_path = "\\boot\\OS_REL.ELF";
+    }
     inst_entries[0].kernel_path = cfg_kernel;
     inst_entries[0].bootargs = cfg_bootargs;
     inst_entries[1].kernel_path = cfg_kernel;
@@ -579,6 +742,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_puts(SystemTable, "\n====================================================\n");
     con_puts(SystemTable, "  XUOS x86_64 UEFI Bootloader (BOOTX64.EFI)\n");
     con_puts(SystemTable, "====================================================\n");
+    if (use_xufs) {
+        con_puts(SystemTable, "[UEFI] Boot source: Native XuFS v3 (GPT XUOS_ROOT)\n");
+    } else if (use_iso) {
+        con_puts(SystemTable, "[UEFI] Boot source: Live ISO9660 (gzip RAM-disk)\n");
+    }
     for (int i = 0; i < entry_count; i++) {
         con_puts(SystemTable, "  ");
         con_puts(SystemTable, entries[i].label);
@@ -616,10 +784,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_puts(SystemTable, "\n");
 
     uint64_t elf_pa = 0, elf_sz = 0;
-    st = load_file_below_1g(bs, root, entries[choice].kernel_path, &elf_pa, &elf_sz);
+    st = load_bytes_to_pages_x64(
+        bs, use_iso, &iso_vol, use_xufs, &xufs_vol, root,
+        entries[choice].kernel_path, &elf_pa, &elf_sz
+    );
     if (EFI_ERROR(st) || elf_sz < sizeof(Elf64_Ehdr)) {
+        bs->FreePages(bounce_pa, 16);
         con_puts(SystemTable, "[UEFI] FATAL: failed to load kernel ELF.\n");
-        root->Close(root);
+        if (root) root->Close(root);
         return EFI_ERROR(st) ? st : 0x8000000000000007ULL;
     }
 
@@ -677,8 +849,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
     if (handoff.seg_count == 0 || efi_entry64 == 0) {
+        bs->FreePages(bounce_pa, 16);
         con_puts(SystemTable, "[UEFI] FATAL: missing XU64EFI entrypoint in kernel ELF.\n");
-        root->Close(root);
+        if (root) root->Close(root);
         return 0x8000000000000007ULL;
     }
 
@@ -691,7 +864,18 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_puts(SystemTable, "\n");
 
     uint64_t ramdisk_pa = 0, ramdisk_sz = 0;
-    if (!installed_mode && has_ramdisk_file) {
+    if (!installed_mode && use_iso) {
+        if (!EFI_ERROR(load_bytes_to_pages_x64(
+            bs, 1, &iso_vol, 0, &xufs_vol, NULL,
+            "/BOOT/DISK.GZ", &ramdisk_pa, &ramdisk_sz
+        ))) {
+            con_puts(SystemTable, "[UEFI] Expanded XuFS RAM-disk at ");
+            con_put_hex(SystemTable, ramdisk_pa);
+            con_puts(SystemTable, " (");
+            con_put_dec(SystemTable, ramdisk_sz / 1048576ULL);
+            con_puts(SystemTable, " MiB)\n");
+        }
+    } else if (!installed_mode && has_ramdisk_file && root) {
         uint64_t sparse_pa = 0, sparse_sz = 0;
         if (!EFI_ERROR(load_file_below_1g(bs, root, u"\\boot\\DISK.XUS", &sparse_pa, &sparse_sz)) &&
             sparse_sz >= sizeof(XuSparseHdr)) {
@@ -725,7 +909,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             bs->FreePages(sparse_pa, (UINTN)((sparse_sz + 4095ULL) / 4096ULL));
         }
     }
-    root->Close(root);
+    if (root) root->Close(root);
+    bs->FreePages(bounce_pa, 16);
 
     /* Query UEFI GOP framebuffer (prefer 1280x800 32bpp). */
     uint64_t fb_pa = 0;

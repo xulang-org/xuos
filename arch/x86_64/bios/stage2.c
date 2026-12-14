@@ -1,5 +1,5 @@
 /* XUOS x86_64 Legacy BIOS Stage 2 Bootloader (C32 freestanding, zero system headers).
- * Parses GPT -> finds EFI System Partition (FAT32) -> reads \boot\BOOT.CFG ->
+ * Parses GPT -> finds GPT XUOS_ROOT (XuFS v3) -> reads /boot/BOOT.CFG ->
  * loads ELF32/ELF64 kernel at PA 0x01200000 -> passes Multiboot1 E820/cmdline/VBE ->
  * jumps to kernel entry in 32-bit Protected Mode (EAX=0x2BADB002, EBX=mbi).
  */
@@ -27,6 +27,8 @@ extern uint32_t g_mem_upper_kb;
 #define VBE_MODE_PA       0x00011200U
 #define E820_MMAP_PA      0x00012000U
 #define ELF_STAGE_PA      0x02000000U
+
+#include "../../common/xufs_ro.h"
 
 static inline void out8(uint16_t port, uint8_t val) {
     __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -68,6 +70,20 @@ static void com1_put_hex(uint32_t v) {
     }
 }
 
+static void com1_put_dec(uint32_t v) {
+    char tmp[16];
+    int n = 0;
+    if (v == 0U) {
+        com1_putc('0');
+        return;
+    }
+    while (v > 0U && n < 12) {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    }
+    while (n > 0) com1_putc(tmp[--n]);
+}
+
 static void mem_zero(void *dst, uint32_t n) {
     uint8_t *p = (uint8_t *)dst;
     for (uint32_t i = 0; i < n; i++) p[i] = 0;
@@ -87,10 +103,6 @@ static uint32_t rd_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static uint64_t rd_u64(const uint8_t *p) {
-    return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32);
-}
-
 static int read_sectors(uint32_t lba_lo, uint32_t lba_hi, uint32_t count, uint8_t *dst) {
     uint32_t done = 0;
     while (done < count) {
@@ -107,244 +119,9 @@ static int read_sectors(uint32_t lba_lo, uint32_t lba_hi, uint32_t count, uint8_
     return 0;
 }
 
-/* GPT EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B */
-static int is_esp_guid(const uint8_t *g) {
-    return rd_u32(g) == 0xC12A7328U &&
-           rd_u16(g + 4) == 0xF81FU &&
-           rd_u16(g + 6) == 0x11D2U &&
-           g[8] == 0xBA && g[9] == 0x4B && g[10] == 0x00 && g[11] == 0xA0 &&
-           g[12] == 0xC9 && g[13] == 0x3E && g[14] == 0xC9 && g[15] == 0x3B;
-}
-
-typedef struct {
-    uint32_t part_lba_lo;
-    uint32_t part_lba_hi;
-    uint32_t spc;
-    uint32_t fat_lba_lo;
-    uint32_t fat_lba_hi;
-    uint32_t data_lba_lo;
-    uint32_t data_lba_hi;
-    uint32_t root_clus;
-    uint32_t fat_cached_sec;
-    uint8_t fat_buf[512];
-} Fat32Ro;
-
-static void add_u32_to_lba(uint32_t base_lo, uint32_t base_hi, uint32_t off, uint32_t *out_lo, uint32_t *out_hi) {
-    uint32_t lo = base_lo + off;
-    *out_lo = lo;
-    *out_hi = base_hi + (lo < base_lo ? 1U : 0U);
-}
-
-static uint32_t fat32_next_clus(Fat32Ro *fs, uint32_t clus) {
-    uint32_t sec = clus >> 7;
-    uint32_t ent = clus & 127U;
-    if (fs->fat_cached_sec != sec) {
-        uint32_t lo, hi;
-        add_u32_to_lba(fs->fat_lba_lo, fs->fat_lba_hi, sec, &lo, &hi);
-        if (read_sectors(lo, hi, 1, fs->fat_buf) != 0) {
-            return 0x0FFFFFFFU;
-        }
-        fs->fat_cached_sec = sec;
-    }
-    return rd_u32(fs->fat_buf + ent * 4U) & 0x0FFFFFFFU;
-}
-
-static void fat32_clus_to_lba(const Fat32Ro *fs, uint32_t clus, uint32_t *out_lo, uint32_t *out_hi) {
-    uint32_t rel = (clus - 2U) * fs->spc;
-    add_u32_to_lba(fs->data_lba_lo, fs->data_lba_hi, rel, out_lo, out_hi);
-}
-
-static int fat32_mount_esp(Fat32Ro *fs, uint32_t lba_lo, uint32_t lba_hi) {
-    uint8_t sec[512];
-    if (read_sectors(lba_lo, lba_hi, 1, sec) != 0) return -1;
-    if (rd_u16(sec + 510) != 0xAA55U) return -1;
-    uint16_t bps = rd_u16(sec + 11);
-    uint8_t spc = sec[13];
-    uint16_t rsvd = rd_u16(sec + 14);
-    uint8_t nfats = sec[16];
-    uint32_t fatsz = rd_u32(sec + 36);
-    uint32_t root_c = rd_u32(sec + 44);
-    if (bps != 512U || spc == 0U || fatsz == 0U || nfats == 0U || root_c < 2U) return -1;
-
-    fs->part_lba_lo = lba_lo;
-    fs->part_lba_hi = lba_hi;
-    fs->spc = (uint32_t)spc;
-    add_u32_to_lba(lba_lo, lba_hi, (uint32_t)rsvd, &fs->fat_lba_lo, &fs->fat_lba_hi);
-    add_u32_to_lba(fs->fat_lba_lo, fs->fat_lba_hi, (uint32_t)nfats * fatsz, &fs->data_lba_lo, &fs->data_lba_hi);
-    fs->root_clus = root_c;
-    fs->fat_cached_sec = 0xFFFFFFFFU;
-    return 0;
-}
-
-static char upcase(char c) {
-    return (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
-}
-
-static void to_name83(const char *s, int len, uint8_t out[11]) {
-    for (int i = 0; i < 11; i++) out[i] = ' ';
-    int dot = -1;
-    for (int i = 0; i < len; i++) {
-        if (s[i] == '.') { dot = i; break; }
-    }
-    int slim = (dot >= 0) ? dot : len;
-    if (slim > 8) slim = 8;
-    for (int i = 0; i < slim; i++) out[i] = (uint8_t)upcase(s[i]);
-    if (dot >= 0) {
-        int elen = len - dot - 1;
-        if (elen > 3) elen = 3;
-        for (int i = 0; i < elen; i++) out[8 + i] = (uint8_t)upcase(s[dot + 1 + i]);
-    }
-}
-
-static uint8_t fat32_lfn_chk(const uint8_t de[11]) {
-    uint8_t sum = 0U;
-    for (int i = 0; i < 11; i++) {
-        sum = (uint8_t)(((sum & 1U) ? 0x80U : 0U) + (sum >> 1) + de[i]);
-    }
-    return sum;
-}
-
-static void fat32_lfn_put16(char *lfn, int idx, uint16_t ch) {
-    if (idx >= 0 && idx < 63) {
-        if (ch == 0U || ch == 0xFFFFU) {
-            lfn[idx] = 0;
-        } else if (ch < 128U) {
-            lfn[idx] = (char)ch;
-        } else {
-            lfn[idx] = '?';
-        }
-    }
-}
-
-static int lfn_match_ci(const char *lfn, const char *seg, int slen) {
-    int n = 0;
-    while (n < 63 && lfn[n]) n++;
-    if (n != slen) return 0;
-    for (int i = 0; i < slen; i++) {
-        if (upcase(lfn[i]) != upcase(seg[i])) return 0;
-    }
-    return 1;
-}
-
-static int fat32_find_in_dir(Fat32Ro *fs, uint32_t dir_clus, const char *seg, int slen, const uint8_t name83[11], uint32_t *out_clus, uint32_t *out_size) {
-    uint8_t sec[512];
-    char lfn[65];
-    uint8_t lfn_chk = 0U;
-    uint8_t lfn_expect = 0xFFU;
-    mem_zero(lfn, sizeof(lfn));
-
-    uint32_t c = dir_clus;
-    int guard = 0;
-    while (c >= 2U && c < 0x0FFFFFF8U && guard < 256) {
-        uint32_t clo, chi;
-        fat32_clus_to_lba(fs, c, &clo, &chi);
-        for (uint32_t s = 0; s < fs->spc; s++) {
-            uint32_t slo, shi;
-            add_u32_to_lba(clo, chi, s, &slo, &shi);
-            if (read_sectors(slo, shi, 1, sec) != 0) return -1;
-            for (int e = 0; e < 16; e++) {
-                const uint8_t *de = sec + e * 32;
-                if (de[0] == 0x00) return -1;
-                if (de[0] == 0xE5) {
-                    lfn_expect = 0xFFU;
-                    continue;
-                }
-                if (de[11] == 0x0F) {
-                    uint8_t seq = de[0];
-                    uint8_t ord = (uint8_t)(seq & 0x1FU);
-                    if ((seq & 0x40U) != 0U) {
-                        mem_zero(lfn, sizeof(lfn));
-                        lfn_chk = de[13];
-                        lfn_expect = (ord >= 1U && ord <= 5U) ? ord : 0xFFU;
-                    }
-                    if (ord >= 1U && ord <= 5U && ord == lfn_expect && de[13] == lfn_chk) {
-                        int base = (int)(ord - 1U) * 13;
-                        for (int k = 0; k < 5; k++)  fat32_lfn_put16(lfn, base + k, rd_u16(de + 1 + k * 2));
-                        for (int k = 0; k < 6; k++)  fat32_lfn_put16(lfn, base + 5 + k, rd_u16(de + 14 + k * 2));
-                        for (int k = 0; k < 2; k++)  fat32_lfn_put16(lfn, base + 11 + k, rd_u16(de + 28 + k * 2));
-                        lfn_expect = (uint8_t)(ord - 1U);
-                    } else {
-                        lfn_expect = 0xFFU;
-                    }
-                    continue;
-                }
-                if ((de[11] & 0x08U) != 0U) {
-                    lfn_expect = 0xFFU;
-                    continue;
-                }
-                int eq = 0;
-                if (lfn_expect == 0U && fat32_lfn_chk(de) == lfn_chk && lfn_match_ci(lfn, seg, slen)) {
-                    eq = 1;
-                } else {
-                    eq = 1;
-                    for (int k = 0; k < 11; k++) {
-                        if (de[k] != name83[k]) { eq = 0; break; }
-                    }
-                }
-                lfn_expect = 0xFFU;
-                if (eq) {
-                    *out_clus = ((uint32_t)rd_u16(de + 20) << 16) | (uint32_t)rd_u16(de + 26);
-                    *out_size = rd_u32(de + 28);
-                    return 0;
-                }
-            }
-        }
-        c = fat32_next_clus(fs, c);
-        guard++;
-    }
-    return -1;
-}
-
-static int fat32_read_path(Fat32Ro *fs, const char *path, uint8_t *dst, uint32_t max_bytes, uint32_t *out_size) {
-    uint32_t cur_clus = fs->root_clus;
-    const char *p = path;
-    while (*p == '/' || *p == '\\') p++;
-
-    uint32_t file_clus = 0, file_size = 0;
-    while (*p) {
-        const char *seg = p;
-        int slen = 0;
-        while (*p && *p != '/' && *p != '\\') { p++; slen++; }
-        while (*p == '/' || *p == '\\') p++;
-        uint8_t n83[11];
-        to_name83(seg, slen, n83);
-        uint32_t found_c = 0, found_sz = 0;
-        if (fat32_find_in_dir(fs, cur_clus, seg, slen, n83, &found_c, &found_sz) != 0) {
-            return -1;
-        }
-        if (*p) {
-            cur_clus = found_c;
-        } else {
-            file_clus = found_c;
-            file_size = found_sz;
-        }
-    }
-    if (file_size > max_bytes) return -1;
-    uint32_t rem = file_size;
-    uint8_t *wp = dst;
-    uint32_t c = file_clus;
-    while (rem > 0U && c >= 2U && c < 0x0FFFFFF8U) {
-        uint32_t clo, chi;
-        fat32_clus_to_lba(fs, c, &clo, &chi);
-        for (uint32_t s = 0; s < fs->spc && rem > 0U; s++) {
-            uint32_t slo, shi;
-            add_u32_to_lba(clo, chi, s, &slo, &shi);
-            if (rem >= 512U) {
-                if (read_sectors(slo, shi, 1, wp) != 0) return -1;
-                wp += 512U;
-                rem -= 512U;
-            } else {
-                uint8_t tmp[512];
-                if (read_sectors(slo, shi, 1, tmp) != 0) return -1;
-                mem_copy(wp, tmp, rem);
-                wp += rem;
-                rem = 0U;
-            }
-        }
-        c = fat32_next_clus(fs, c);
-    }
-    *out_size = file_size;
-    return (rem == 0U) ? 0 : -1;
+static int bios_xufs_read(void *ctx, uint64_t abs_lba, uint32_t count, uint8_t *dst) {
+    (void)ctx;
+    return read_sectors((uint32_t)abs_lba, (uint32_t)(abs_lba >> 32), count, dst);
 }
 
 static int str_eq_prefix(const char *s, const char *p) {
@@ -533,57 +310,29 @@ void stage2_main(void) {
     com1_init();
     com1_puts("[BIOS] XUOS Legacy BIOS GPT Stage2\n");
 
-    uint8_t hdr[512];
-    if (read_sectors(1U, 0U, 1U, hdr) != 0 ||
-        hdr[0] != 'E' || hdr[1] != 'F' || hdr[2] != 'I' || hdr[3] != ' ' ||
-        hdr[4] != 'P' || hdr[5] != 'A' || hdr[6] != 'R' || hdr[7] != 'T') {
-        com1_puts("[BIOS] FATAL: invalid GPT header\n");
+    uint64_t root_first = 0ULL, root_last = 0ULL;
+    if (xufs_ro_gpt_find_root(bios_xufs_read, (void *)0, &root_first, &root_last) != 0) {
+        com1_puts("[BIOS] FATAL: GPT XUOS_ROOT partition not found\n");
         return;
     }
 
-    uint32_t part_lba_lo = (uint32_t)rd_u64(hdr + 72);
-    uint32_t part_lba_hi = (uint32_t)(rd_u64(hdr + 72) >> 32);
-    uint32_t num_entries = rd_u32(hdr + 80);
-    if (num_entries > 128U) num_entries = 128U;
-
-    uint32_t esp_lo = 0U, esp_hi = 0U;
-    int found_esp = 0;
-    uint32_t psecs = (num_entries + 3U) >> 2;
-    for (uint32_t s = 0; s < psecs && !found_esp; s++) {
-        uint8_t psec[512];
-        uint32_t slo, shi;
-        add_u32_to_lba(part_lba_lo, part_lba_hi, s, &slo, &shi);
-        if (read_sectors(slo, shi, 1U, psec) != 0) break;
-        for (int e = 0; e < 4; e++) {
-            const uint8_t *pe = psec + e * 128;
-            if (is_esp_guid(pe)) {
-                uint64_t fl = rd_u64(pe + 32);
-                esp_lo = (uint32_t)fl;
-                esp_hi = (uint32_t)(fl >> 32);
-                found_esp = 1;
-                break;
-            }
-        }
-    }
-    if (!found_esp) {
-        com1_puts("[BIOS] FATAL: EFI System Partition not found\n");
+    XuFsRoVol root_fs;
+    if (xufs_ro_mount(&root_fs, bios_xufs_read, (void *)0, root_first) != 0) {
+        com1_puts("[BIOS] FATAL: invalid XuFS v3 root\n");
         return;
     }
-
-    Fat32Ro esp;
-    if (fat32_mount_esp(&esp, esp_lo, esp_hi) != 0) {
-        com1_puts("[BIOS] FATAL: invalid FAT32 ESP\n");
-        return;
-    }
+    com1_puts("[BIOS] Mounted XuFS v3 root lba=");
+    com1_put_dec((uint32_t)root_first);
+    com1_puts("\n");
 
     char kernel_path[64];
     char boot_args[128];
-    copy_cstr(kernel_path, "\\boot\\OS.ELF", sizeof(kernel_path));
+    copy_cstr(kernel_path, "/boot/OS.ELF", sizeof(kernel_path));
     copy_cstr(boot_args, "root=gpt", sizeof(boot_args));
 
     uint8_t cfg_buf[512];
     uint32_t cfg_sz = 0U;
-    if (fat32_read_path(&esp, "boot/BOOT.CFG", cfg_buf, sizeof(cfg_buf), &cfg_sz) == 0 && cfg_sz > 0U) {
+    if (xufs_ro_read_file(&root_fs, "/boot/BOOT.CFG", cfg_buf, sizeof(cfg_buf), &cfg_sz) == 0 && cfg_sz > 0U) {
         parse_boot_cfg(cfg_buf, cfg_sz, kernel_path, boot_args);
         com1_puts("[BIOS] Loaded BOOT.CFG kernel=");
         com1_puts(kernel_path);
@@ -593,8 +342,8 @@ void stage2_main(void) {
     }
 
     uint32_t elf_sz = 0U;
-    if (fat32_read_path(&esp, kernel_path, (uint8_t *)(uint32_t)ELF_STAGE_PA, 16U * 1024U * 1024U, &elf_sz) != 0) {
-        com1_puts("[BIOS] FATAL: failed reading kernel ELF from ESP\n");
+    if (xufs_ro_read_file(&root_fs, kernel_path, (uint8_t *)(uint32_t)ELF_STAGE_PA, 16U * 1024U * 1024U, &elf_sz) != 0) {
+        com1_puts("[BIOS] FATAL: failed reading kernel ELF from XuFS\n");
         return;
     }
 

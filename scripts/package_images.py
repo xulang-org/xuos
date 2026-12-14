@@ -460,17 +460,13 @@ def build_x86_64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> i
                 check=True,
             )
     else:
-        disk_xus = encode_sparse_xus(installer_disk)
-        esp_bytes = build_fat32_esp_files(
-            "BOOTX64.EFI",
-            efi_bytes,
-            [
-                ("OS.ELF", os_bytes),
-                ("OS_REL.ELF", rel_bytes),
-                ("DISK.XUS", disk_xus),
-            ],
-        )
-        write_pure_uefi_iso(esp_bytes, iso_path, vol_label="XUOS")
+        esp_bytes = build_fat12_efi_shim("BOOTX64.EFI", efi_bytes)
+        boot_gz_files = [
+            ("OS.GZ", gzip_deterministic(os_bytes)),
+            ("OS_REL.GZ", gzip_deterministic(rel_bytes)),
+            ("DISK.GZ", gzip_deterministic(installer_disk)),
+        ]
+        write_pure_uefi_iso(esp_bytes, boot_gz_files, iso_path, vol_label="XUOS")
 
     size = iso_path.stat().st_size
     if size <= 1024 * 1024:
@@ -531,6 +527,82 @@ def _fat_name83(filename: str) -> bytes:
         stem, ext = filename, ""
     assert len(stem) <= 8 and len(ext) <= 3, f"expected 8.3 name, got {filename}"
     return (stem.upper().ljust(8) + ext.upper().ljust(3)).encode("ascii")
+
+
+def gzip_deterministic(data: bytes) -> bytes:
+    return gzip.compress(data, compresslevel=6, mtime=0)
+
+
+def build_fat12_efi_shim(efi_boot_name: str, efi_boot_bytes: bytes) -> bytes:
+    """Build a minimal 512 KiB (1024x512B) spec-compliant FAT12 image holding ONLY \\EFI\\BOOT\\<name>."""
+    if len(efi_boot_bytes) == 0 or len(efi_boot_bytes) > 480 * 1024:
+        raise ValueError(f"EFI shim binary size out of 512 KiB FAT12 budget: {len(efi_boot_bytes)}")
+    total_secs = 1024  # 512 KiB, 2048-byte CD-ROM aligned
+    rsvd_secs = 1
+    num_fats = 2
+    fat_secs = 4
+    root_secs = 1
+    data_off_sec = rsvd_secs + num_fats * fat_secs + root_secs  # 10
+    data_clus = total_secs - data_off_sec  # 1014 (< 4085 -> strictly FAT12)
+    assert data_clus < 4085
+
+    img = bytearray(total_secs * 512)
+    fat_off = rsvd_secs * 512
+    root_off = (rsvd_secs + num_fats * fat_secs) * 512
+    data_off = data_off_sec * 512
+
+    def clus_off(c: int) -> int:
+        return data_off + (c - 2) * 512
+
+    def fat12_set(c: int, val: int) -> None:
+        v = val & 0xFFF
+        for fcopy in range(num_fats):
+            base = fat_off + fcopy * fat_secs * 512 + (c * 3) // 2
+            if (c & 1) == 0:
+                img[base] = v & 0xFF
+                img[base + 1] = (img[base + 1] & 0xF0) | ((v >> 8) & 0x0F)
+            else:
+                img[base] = (img[base] & 0x0F) | ((v & 0x0F) << 4)
+                img[base + 1] = (v >> 4) & 0xFF
+
+    bpb = bytearray(512)
+    bpb[0:3] = b"\xEB\x3C\x90"
+    bpb[3:11] = b"MSDOS5.0"
+    struct.pack_into("<HBHBHHBHHHII", bpb, 11, 512, 1, rsvd_secs, num_fats, 16, total_secs, 0xF8, fat_secs, 32, 64, 0, 0)
+    bpb[36] = 0x80
+    bpb[38] = 0x29
+    struct.pack_into("<I11s8s", bpb, 39, 0x58554136, b"XUOS_EFI   ", b"FAT12   ")
+    bpb[510:512] = b"\x55\xAA"
+    img[0:512] = bpb
+
+    fat12_set(0, 0xFF8)
+    fat12_set(1, 0xFFF)
+    fat12_set(2, 0xFFF)  # /EFI
+    fat12_set(3, 0xFFF)  # /EFI/BOOT
+
+    # Root dir (sector 9): volume label + EFI
+    img[root_off : root_off + 32] = _fat_entry_83(b"XUOS_EFI   ", 0x08, 0, 0)
+    img[root_off + 32 : root_off + 64] = _fat_entry_83(_fat_name83("EFI"), 0x10, 2, 0)
+
+    # Cluster 2: /EFI -> ., .., BOOT (3)
+    img[clus_off(2) : clus_off(2) + 32] = _fat_entry_83(b".          ", 0x10, 2, 0)
+    img[clus_off(2) + 32 : clus_off(2) + 64] = _fat_entry_83(b"..         ", 0x10, 0, 0)
+    img[clus_off(2) + 64 : clus_off(2) + 96] = _fat_entry_83(_fat_name83("BOOT"), 0x10, 3, 0)
+
+    # Write /EFI/BOOT/<efi_boot_name> starting at cluster 4
+    cnt = max(1, (len(efi_boot_bytes) + 511) // 512)
+    first_c = 4
+    for i in range(cnt):
+        c = first_c + i
+        fat12_set(c, (c + 1) if (i + 1 < cnt) else 0xFFF)
+        chunk = efi_boot_bytes[i * 512 : (i + 1) * 512]
+        off = clus_off(c)
+        img[off : off + len(chunk)] = chunk
+
+    img[clus_off(3) : clus_off(3) + 32] = _fat_entry_83(b".          ", 0x10, 3, 0)
+    img[clus_off(3) + 32 : clus_off(3) + 64] = _fat_entry_83(b"..         ", 0x10, 2, 0)
+    img[clus_off(3) + 64 : clus_off(3) + 96] = _fat_entry_83(_fat_name83(efi_boot_name), 0x20, first_c, len(efi_boot_bytes))
+    return bytes(img)
 
 
 def build_fat32_esp_files(
@@ -667,14 +739,28 @@ def _iso_dir_rec(lba: int, size: int, flags: int, ident: bytes) -> bytes:
     return bytes(out)
 
 
-def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path, vol_label: str = "XUOS ARM64") -> None:
+def write_pure_uefi_iso(
+    esp_bytes: bytes,
+    boot_files: list[tuple[str, bytes]],
+    iso_path: Path,
+    vol_label: str = "XUOS ARM64",
+) -> None:
     if len(esp_bytes) % 2048 != 0:
         esp_bytes = esp_bytes + (b"\x00" * (2048 - (len(esp_bytes) % 2048)))
     esp_secs = len(esp_bytes) // 2048
-    load_rba = 22
-    total_secs = load_rba + esp_secs
+    esp_rba = 23
+    cur_rba = esp_rba + esp_secs
 
-    hdr = bytearray(load_rba * 2048)
+    file_layout: list[tuple[str, bytes, int, int]] = []
+    for fname, fdata in boot_files:
+        pad = (2048 - (len(fdata) % 2048)) % 2048
+        padded = fdata + (b"\x00" * pad)
+        secs = len(padded) // 2048
+        file_layout.append((fname, padded, cur_rba, len(fdata)))
+        cur_rba += secs
+    total_secs = cur_rba
+
+    hdr = bytearray(esp_rba * 2048)
 
     # Sector 16: Primary Volume Descriptor
     pvd = hdr[16 * 2048 : 17 * 2048]
@@ -689,9 +775,10 @@ def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path, vol_label: str = "XUOS
     pvd[120:124] = _both16(1)
     pvd[124:128] = _both16(1)
     pvd[128:132] = _both16(2048)
-    pvd[132:140] = _both32(10)
+    pt_bytes = struct.pack("<BBIHBB", 1, 0, 20, 1, 0, 0) + struct.pack("<BBIH", 4, 0, 22, 1) + b"BOOT"
+    pvd[132:140] = _both32(len(pt_bytes))
     struct.pack_into("<I", pvd, 140, 21)
-    struct.pack_into(">I", pvd, 148, 21)
+    struct.pack_into(">I", pvd, 148, 0)
     root_rec = _iso_dir_rec(20, 2048, 0x02, b"\x00")
     pvd[156 : 156 + len(root_rec)] = root_rec
     pvd[881] = 1
@@ -716,13 +803,13 @@ def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path, vol_label: str = "XUOS
     # Sector 19: El Torito Boot Catalog (Platform ID 0xEF = EFI, Boot Media 0 = No Emul)
     cat = bytearray(2048)
     val = bytearray(32)
-    struct.pack_into("<BBH24sHBB", val, 0, 0x01, 0xEF, 0, b"XUOS_ARM64".ljust(24, b"\x00"), 0, 0x55, 0xAA)
+    struct.pack_into("<BBH24sHBB", val, 0, 0x01, 0xEF, 0, b"XUOS".ljust(24, b"\x00"), 0, 0x55, 0xAA)
     words = struct.unpack_from("<16H", val, 0)
     chk = (-sum(words)) & 0xFFFF
     struct.pack_into("<H", val, 28, chk)
     cat[0:32] = val
     ent = bytearray(32)
-    struct.pack_into("<BBHBBHI", ent, 0, 0x88, 0x00, 0x0000, 0x00, 0, 0, load_rba)
+    struct.pack_into("<BBHBBHI", ent, 0, 0x88, 0x00, 0x0000, 0x00, 0, 0, esp_rba)
     cat[32:64] = ent
     hdr[19 * 2048 : 20 * 2048] = cat
 
@@ -732,18 +819,38 @@ def write_pure_uefi_iso(esp_bytes: bytes, iso_path: Path, vol_label: str = "XUOS
     for rec in (
         _iso_dir_rec(20, 2048, 0x02, b"\x00"),
         _iso_dir_rec(20, 2048, 0x02, b"\x01"),
-        _iso_dir_rec(load_rba, len(esp_bytes), 0x00, b"EFIBOOT.IMG;1"),
+        _iso_dir_rec(22, 2048, 0x02, b"BOOT"),
+        _iso_dir_rec(esp_rba, len(esp_bytes), 0x00, b"EFIBOOT.IMG;1"),
     ):
         rdir[pos : pos + len(rec)] = rec
         pos += len(rec)
     hdr[20 * 2048 : 21 * 2048] = rdir
 
-    # Sector 21: Minimal Path Table
-    hdr[21 * 2048 : 21 * 2048 + 10] = struct.pack("<BBHIH", 1, 0, 20, 1, 0)
+    # Sector 21: Path Table
+    hdr[21 * 2048 : 21 * 2048 + len(pt_bytes)] = pt_bytes
+
+    # Sector 22: /BOOT Directory
+    bdir = bytearray(2048)
+    bpos = 0
+    for rec in (
+        _iso_dir_rec(22, 2048, 0x02, b"\x00"),
+        _iso_dir_rec(20, 2048, 0x02, b"\x01"),
+    ):
+        bdir[bpos : bpos + len(rec)] = rec
+        bpos += len(rec)
+    for fname, _padded, flba, rsz in file_layout:
+        ident = (fname.upper() + ";1").encode("ascii")
+        rec = _iso_dir_rec(flba, rsz, 0x00, ident)
+        assert bpos + len(rec) <= 2048
+        bdir[bpos : bpos + len(rec)] = rec
+        bpos += len(rec)
+    hdr[22 * 2048 : 23 * 2048] = bdir
 
     with iso_path.open("wb") as fh:
         fh.write(hdr)
         fh.write(esp_bytes)
+        for _fname, padded, _flba, _rsz in file_layout:
+            fh.write(padded)
 
 
 def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> int:
@@ -761,6 +868,7 @@ def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> in
     efi_bytes = efi_bin.read_bytes()
     arm64_bytes = arm64_img.read_bytes()
     rel_bytes = rel_img.read_bytes()
+    mob_bytes = mob_img.read_bytes()
     installer_disk = inject_xufs_files(
         disk_img.read_bytes(),
         [
@@ -769,30 +877,22 @@ def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> in
             ("/install/RELEASE.IMG", rel_bytes, 1),
         ],
     )
-    disk_xus = encode_sparse_xus(installer_disk)
-    esp_bytes = build_fat32_esp_files(
-        "BOOTAA64.EFI",
-        efi_bytes,
-        [
-            ("ARM64.IMG", arm64_bytes),
-            ("RELEASE.IMG", rel_bytes),
-            ("MOBILE.IMG", mob_img.read_bytes()),
-            ("DISK.XUS", disk_xus),
-        ],
-    )
+    esp_bytes = build_fat12_efi_shim("BOOTAA64.EFI", efi_bytes)
+    boot_gz_files = [
+        ("ARM64.GZ", gzip_deterministic(arm64_bytes)),
+        ("RELEASE.GZ", gzip_deterministic(rel_bytes)),
+        ("MOBILE.GZ", gzip_deterministic(mob_bytes)),
+        ("DISK.GZ", gzip_deterministic(installer_disk)),
+    ]
 
     iso_path = out_dir / f"xuos-{ver}-arm64.iso"
     xorriso = shutil.which("xorriso")
     if xorriso:
         with tempfile.TemporaryDirectory(prefix="xuos-arm64-iso-") as tmp:
             stage = Path(tmp) / "iso_root"
-            (stage / "EFI" / "BOOT").mkdir(parents=True, exist_ok=True)
-            (stage / "boot").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(efi_bin, stage / "EFI" / "BOOT" / "BOOTAA64.EFI")
-            shutil.copy2(arm64_img, stage / "boot" / "ARM64.IMG")
-            shutil.copy2(rel_img, stage / "boot" / "RELEASE.IMG")
-            shutil.copy2(mob_img, stage / "boot" / "MOBILE.IMG")
-            (stage / "boot" / "DISK.XUS").write_bytes(disk_xus)
+            (stage / "BOOT").mkdir(parents=True, exist_ok=True)
+            for fname, gz_bytes in boot_gz_files:
+                (stage / "BOOT" / fname).write_bytes(gz_bytes)
             (stage / "efiboot.img").write_bytes(esp_bytes)
             subprocess.run(
                 [
@@ -800,7 +900,6 @@ def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> in
                     "-as",
                     "mkisofs",
                     "-R",
-                    "-J",
                     "-V",
                     "XUOS_ARM64",
                     "-e",
@@ -814,7 +913,7 @@ def build_arm64_iso(ver: str, commit: str, build_dir: Path, out_dir: Path) -> in
                 check=True,
             )
     else:
-        write_pure_uefi_iso(esp_bytes, iso_path, vol_label="XUOS ARM64")
+        write_pure_uefi_iso(esp_bytes, boot_gz_files, iso_path, vol_label="XUOS ARM64")
 
     size = iso_path.stat().st_size
     if size <= 1024 * 1024:

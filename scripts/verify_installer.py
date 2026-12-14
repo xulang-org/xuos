@@ -205,29 +205,50 @@ def verify_host_disk_image(disk_path: Path, arch: str, expected_sectors: int = 5
         assert f2 == 34 and l2 == 2047, f"unexpected BIOS_BOOT LBA range {f2}..{l2}"
         assert any(b != 0 for b in data[34 * 512 : 36 * 512]), "missing Legacy BIOS Stage 2 at LBA 34"
 
-    # 3. Verify FAT32 BPB on Partition 1 (clusters >= 65525 for UEFI compliance)
+    # 3. Verify FAT32 BPB on Partition 1 (clusters >= 65525 for UEFI compliance, shim-only without /boot)
     vbr = data[f0 * 512 : (f0 + 1) * 512]
     assert struct.unpack_from("<H", vbr, 510)[0] == 0xAA55
     bps, spc, rsvd, nfats = struct.unpack_from("<HBHB", vbr, 11)
-    fatsz32 = struct.unpack_from("<I", vbr, 36)[0]
+    fatsz32, root_clus = struct.unpack_from("<II", vbr, 36)[0], struct.unpack_from("<I", vbr, 44)[0]
     p0_secs = l0 - f0 + 1
     data_clus = (p0_secs - rsvd - nfats * fatsz32) // spc
     assert bps == 512 and data_clus >= 65525, f"invalid FAT32 ESP cluster count: {data_clus}"
+    esp_root_off = (f0 + rsvd + nfats * fatsz32 + (root_clus - 2) * spc) * 512
+    for ei in range(16):
+        ent_raw = data[esp_root_off + ei * 32 : esp_root_off + (ei + 1) * 32]
+        if ent_raw[0] == 0:
+            break
+        assert ent_raw[0:11] != b"BOOT       ", "unexpected /boot directory on FAT32 ESP (should be on XuFS root)"
 
-    # 4. Verify XuFS v3 Superblock B on Partition 2
+    # 4. Verify XuFS v3 Superblock B + native /boot/{BOOT.CFG,kernel} on Partition 2
     sb_off = (f1 + 4) * 512
     sup = struct.unpack_from("<QQIIIIIIIIIIII", data, sb_off)
     assert sup[0] == XUFS_MAGIC and sup[2] == 3, "Partition 2 invalid XuFS v3 superblock"
     assert sup[3] > 131072, f"expected dynamic >64 MiB XuFS superblock, got {sup[3]} sectors"
     assert xufs_crc32c(data[sb_off : sb_off + 60]) == sup[13], "Partition 2 XuFS superblock CRC32C mismatch"
 
-    print(f"[VERIFY-INSTALLER] Host binary GPT+FAT32+XuFS verified (arch={arch}, esp_lba={f0}, root_lba={f1}, root_sectors={sup[3]}, files={sup[10]}): OK")
+    ino_start, ino_secs = sup[6], sup[7]
+    ino_off = (f1 + ino_start) * 512
+    xufs_files: dict[str, int] = {}
+    for ii in range(ino_secs * 2):
+        off = ino_off + ii * 256
+        used, fsize, _ss, _sc, flags = struct.unpack_from("<IIIII", data, off)
+        if used == 1 and (flags & 4) == 0:
+            nm = data[off + 32 : off + 136].split(b"\x00", 1)[0].decode("ascii", "ignore")
+            xufs_files[nm] = fsize
+    want_kern = "/boot/OS.ELF" if arch == "x86_64" else "/boot/ARM64.IMG"
+    assert xufs_files.get("/boot/BOOT.CFG", 0) > 0, "missing /boot/BOOT.CFG on XuFS root"
+    assert xufs_files.get(want_kern, 0) > 512 * 1024, f"missing or tiny kernel {want_kern} on XuFS root"
+
+    print(f"[VERIFY-INSTALLER] Host binary GPT+ShimESP+NativeXuFS verified (arch={arch}, esp_lba={f0}, root_lba={f1}, root_sectors={sup[3]}, files={sup[10]}, kern_bytes={xufs_files[want_kern]}): OK")
     return f0, f1
 
 
 def verify_installer_e2e(arch: str, iso_path: Path) -> None:
     if not iso_path.is_file() or iso_path.stat().st_size <= 1024 * 1024:
         raise FileNotFoundError(f"missing or invalid installer ISO: {iso_path}")
+    if arch == "arm64":
+        assert iso_path.stat().st_size <= 24 * 1024 * 1024, f"arm64 ISO unexpectedly large: {iso_path.stat().st_size}"
     fw = find_x86_64_uefi() if arch == "x86_64" else find_arm64_uefi()
     prompt_re = r"xu-os>\s*$" if arch == "x86_64" else r"xuos-arm64>\s*$"
 
@@ -300,6 +321,7 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
         sess3 = QemuIsoSession(cmd_p3, timeout=45.0)
         try:
             boot3, _ = sess3.read_until_regex(prompt_re, timeout=45.0)
+            must_match_regex(boot3, r"\[UEFI\]\s+Boot source:\s+Native XuFS v3", f"{arch}:p3-native-xufs")
             must_parse_int(boot3, r"XuFS mounted on GPT partition \(lba=(\d+),", f"{arch}:p3-gpt-lba", eq_val=verified_root_lba)
             must_parse_int(boot3, r"(\d+) MiB\)\.", f"{arch}:p3-gpt-mib", min_val=210)
 
@@ -351,6 +373,7 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
             try:
                 boot_bios, _ = sess_bios.read_until_regex(prompt_re, timeout=60.0)
                 must_match_regex(boot_bios, r"\[BIOS\]\s+XUOS Legacy BIOS GPT Stage2", "x86_64:p5-bios-stage2")
+                must_match_regex(boot_bios, r"\[BIOS\]\s+Mounted XuFS v3 root lba=\d+", "x86_64:p5-bios-xufs")
                 must_match_regex(boot_bios, r"\[BIOS\]\s+Booting kernel entry=0x[0-9a-fA-F]+", "x86_64:p5-bios-entry")
                 must_parse_int(boot_bios, r"XuFS mounted on GPT partition \(lba=(\d+),", "x86_64:p5-bios-gpt-lba", eq_val=verified_root_lba)
 
