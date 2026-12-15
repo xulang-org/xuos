@@ -23,7 +23,7 @@
 
 ---
 
-**XUOS** (`xuos`, `v0.64.0`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.18.4+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
+**XUOS** (`xuos`, `v0.65.0`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.18.4+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
 
 The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provides capability-scoped objects (`HandleTable`, `Vmo`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `DmaFence`, `IommuDomain`), while 9 isolated userspace `.xapp` system daemons governed by **PID-1 `XuHerald`** host compositing, networking, cross-device XUNP transport, package lifecycle, audio mixing, power, and portal policy enforcement outside Ring 0 / EL1.
 
@@ -31,8 +31,8 @@ The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provide
 
 | Target | Architecture & Mode | Runtime Highlights | Verification Command |
 | :--- | :--- | :--- | :--- |
-| **`x64-none`** | x86_64 Long Mode (SMP 2, `128M`) | 14 MiB kernel window (`[18M, 32M)`), SMEP/SMAP/UMIP/PKU/XSAVE, MSI-X, VirtIO 1.0 + NVMe + AHCI + xHCI, 60-subsystem QEMU suite + release build | `make verify` / `make verify-release` |
-| **`arm64-none`** | AArch64 EL1/EL0 (`virt`, SMP 2, `512M`) | 48-bit 4 KiB MMU, GICv2/CNTV preemption, per-CPU `TTBR0` & kernel stack, SMMUv3 proxy, EL0 `.xex`/`.xapp` + Linux/macOS/Windows ARM64 guests (`desktop` & `mobile` profiles) | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
+| **`x64-none`** | x86_64 Long Mode (SMP 2, `128M`) | 14 MiB kernel window (`[18M, 32M)`), SMEP/SMAP/UMIP/PKU/XSAVE, MSI-X, VirtIO 1.0 + e1000e/VMXNET3 + NVMe + AHCI + xHCI, 60-subsystem QEMU suite + release build | `make verify` / `make verify-release` |
+| **`arm64-none`** | AArch64 EL1/EL0 (`virt`, SMP 2, `512M`) | 48-bit 4 KiB MMU, GICv2/GICv3 preemption, per-CPU `TTBR0` & kernel stack, SMMUv3 proxy, PCIe xHCI/SVGA3/e1000e/VMXNET3, EL0 `.xex`/`.xapp` + Linux/macOS/Windows ARM64 guests (`desktop` & `mobile` profiles) | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
 | **`esp32p4`** | Dual-Core RISC-V (`esp32p4`, rev 3.x) | CLIC interrupts, 1 ms `SYSTIMER` preemption, CPU1 SMP wakeup, optional ESP-IDF `xuos_kernel` + `freertos` replacement components | `make check-esp32p4` / `make esp32p4` |
 | **`rv32-none`** | 32-bit RISC-V (`virt`) | Cooperative & preemptive scheduler, PMP hardware domain table compilation, `xkernel` core self-tests | `make verify-embedded` |
 | **`thumb-none`** | ARM Cortex-M4 (`mps2-an386`) | MPU domain compilation (`<= 8` regions), `xkernel` core self-tests | `make verify-embedded` |
@@ -65,7 +65,7 @@ Supervised by **PID-1 `XuHerald`** (`services/herald/`) with ACL-enforced Servic
 
 ### Native `.xapp` Applications & Guest Personalities
 
-- **Native `.xapp` Suite (`apps/`, `shells/`)**: `XuDesktop` (1280×800 Ring 3 compositor studio), `XuAtelier` (`#ui/widgets` showcase), `XuFolio`, `XuForge`, `XuHallmark`, `XuPrompt`, `XuScope`, `XuNative`, `XuHosted`, plus mobile (`XuMobile`) and scanline-DMA embedded (`XuEmbedded`) shells.
+- **Native `.xapp` Suite (`apps/`, `shells/`)**: `XuDesktop` (adaptive-resolution Ring 3 compositor with auto-hide & drag-reorder Left Dock, auto-hide bottom 3-workspace switcher, draggable desktop icons, Aero Snap, and 6-tab System Settings), `XuInstaller` (graphical GPT + FAT32 + XuFS v3 disk installer), `XuAtelier` (`#ui/widgets` showcase), `XuFolio`, `XuForge`, `XuHallmark`, unified `XuPrompt` (with bundled native `/bin/xu` + stdlib), `XuScope`, `XuNative`, `XuHosted`, plus mobile (`XuMobile`) and scanline-DMA embedded (`XuEmbedded`) shells.
 - **Cross-OS Guest Execution (`proc/`, `bridge/`)**: Runs unmodified Static-PIE **Linux ELF64** binaries (`x86_64` and `arm64`), **macOS Mach-O** (`__DATA_CONST`, XNU Mach IPC, BSD `kqueue`/`kevent64`, GCD, CommPage, APFS, Seatbelt, Code Signing, `launchd`), and **Windows PE32+** apps & `.sys` miniport `WinDrvHost` drivers inside isolated per-OS/per-arch roots with capability-enforced VFS scopes.
 
 ## Security & Isolation
@@ -114,23 +114,23 @@ Every tagged release publishes verified bootable live ISOs (`xuos-<tag>-x86_64.i
 
 ```bash
 # x86_64 Bootable Live ISO (BIOS + UEFI, Desktop GUI & Serial Console GRUB menu)
-qemu-system-x86_64 -cdrom xuos-v0.64.0-x86_64.iso -m 512M -smp 2 -vga std
-# Or attach xuos-v0.64.0-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
+qemu-system-x86_64 -cdrom xuos-v0.65.0-x86_64.iso -m 512M -smp 2 -vga std
+# Or attach xuos-v0.65.0-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
 
 # AArch64 UEFI Bootable Live ISO (BOOTAA64.EFI + sparse XuFS RAM-disk + UEFI GOP / ramfb)
 qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
   -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.64.0-arm64.iso
-# Or attach xuos-v0.64.0-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.0-arm64.iso
+# Or attach xuos-v0.65.0-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
 
 # Direct QEMU multi-arch bundles (kernel + XuFS/NVMe/AHCI/9P images)
-tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu
+tar -xzf xuos-v0.65.0-x86_64-qemu.tar.gz && cd xuos-v0.65.0-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 
-tar -xzf xuos-v0.64.0-arm64-qemu.tar.gz && cd xuos-v0.64.0-arm64-qemu
+tar -xzf xuos-v0.65.0-arm64-qemu.tar.gz && cd xuos-v0.65.0-arm64-qemu
 ./run-qemu-arm64.sh    # shell | release | mobile | gui
 
-tar -xzf xuos-v0.64.0-embedded-qemu.tar.gz && cd xuos-v0.64.0-embedded-qemu
+tar -xzf xuos-v0.65.0-embedded-qemu.tar.gz && cd xuos-v0.65.0-embedded-qemu
 ./run-qemu-embedded.sh # rv32 | thumb
 ```
 

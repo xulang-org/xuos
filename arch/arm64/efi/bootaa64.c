@@ -117,6 +117,25 @@ typedef struct {
 } EFI_CONFIGURATION_TABLE;
 
 typedef struct {
+    uint16_t Year;
+    uint8_t Month;
+    uint8_t Day;
+    uint8_t Hour;
+    uint8_t Minute;
+    uint8_t Second;
+    uint8_t Pad1;
+    uint32_t Nanosecond;
+    int16_t TimeZone;
+    uint8_t Daylight;
+    uint8_t Pad2;
+} EFI_TIME;
+
+typedef struct {
+    EFI_TABLE_HEADER Hdr;
+    EFI_STATUS(EFIAPI *GetTime)(EFI_TIME *Time, void *Capabilities);
+} EFI_RUNTIME_SERVICES;
+
+typedef struct {
     EFI_TABLE_HEADER Hdr;
     CHAR16 *FirmwareVendor;
     uint32_t FirmwareRevision;
@@ -126,7 +145,7 @@ typedef struct {
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *ConOut;
     EFI_HANDLE StandardErrorHandle;
     EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *StdErr;
-    void *RuntimeServices;
+    EFI_RUNTIME_SERVICES *RuntimeServices;
     EFI_BOOT_SERVICES *BootServices;
     UINTN NumberOfTableEntries;
     EFI_CONFIGURATION_TABLE *ConfigurationTable;
@@ -238,10 +257,21 @@ static const EFI_GUID gEfiGraphicsOutputProtocolGuid = {
 static const EFI_GUID gEfiDtbTableGuid = {
     0xB1B621D5, 0xF19C, 0x41A5, {0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0}
 };
+static const EFI_GUID gEfiAcpi20TableGuid = {
+    0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}
+};
+static const EFI_GUID gEfiAcpi10TableGuid = {
+    0xEB9D2D30, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}
+};
 
 #include "../../common/efi_boot_ro.h"
 
 #define A64_EFI_BOOTINFO_MAGIC 0x5855413634454649ULL /* "XUA64EFI" */
+#define A64_BOOT_FLAG_EFI       (1U << 0)
+#define A64_BOOT_FLAG_ACPI      (1U << 1)
+#define A64_BOOT_FLAG_QEMU_VIRT (1U << 2)
+#define A64_BOOT_FLAG_PSCI_HVC  (1U << 3)
+#define A64_BOOT_FLAG_RELOCATED (1U << 4)
 
 typedef struct __attribute__((packed, aligned(8))) {
     uint64_t magic;
@@ -257,9 +287,37 @@ typedef struct __attribute__((packed, aligned(8))) {
     uint32_t flags;
     uint64_t dtb_pa;
     uint8_t bootargs[128];
+    /* v2 platform discovery extensions (offset 200..319) */
+    uint64_t ram_base_pa;
+    uint64_t uart_pa;
+    uint32_t uart_type; /* 0=none, 1=PL011, 2=16550 MMIO32 */
+    uint32_t gic_version; /* 0=unknown, 2=GICv2, 3=GICv3 */
+    uint64_t gicd_pa;
+    uint64_t gicc_pa;
+    uint64_t gicr_pa;
+    uint64_t gicr_size;
+    uint64_t ecam_pa;
+    uint32_t ecam_bus_end;
+    uint32_t cpu_count;
+    uint64_t secondary_mpidr;
+    uint64_t boot_unix_sec;
+    uint64_t boot_l0_pa;
+    uint64_t reserved[3];
 } Arm64EfiBootInfo;
 
-_Static_assert(sizeof(Arm64EfiBootInfo) == 200, "Arm64EfiBootInfo size mismatch");
+_Static_assert(sizeof(Arm64EfiBootInfo) == 320, "Arm64EfiBootInfo size mismatch");
+
+typedef struct __attribute__((packed, aligned(8))) {
+    uint64_t kernel_src;
+    uint64_t kernel_size;
+    uint64_t ramdisk_pa;
+    uint64_t ramdisk_size;
+    uint64_t dtb_src;
+    uint64_t dtb_size;
+    uint64_t bootinfo_src;
+    uint64_t phys_ram_base;
+    uint64_t boot_l0_pa;
+} A64HandoffArgs;
 
 typedef struct __attribute__((packed)) {
     uint8_t magic[8]; /* "XUSPARSE" */
@@ -268,15 +326,177 @@ typedef struct __attribute__((packed)) {
     uint32_t num_entries;
 } XuSparseHdr;
 
-extern void a64_efi_handoff(
-    uint64_t kernel_src,
-    uint64_t kernel_size,
-    uint64_t ramdisk_pa,
-    uint64_t ramdisk_size,
-    uint64_t dtb_src,
-    uint64_t dtb_size,
-    uint64_t bootinfo_src
-);
+extern void a64_efi_handoff(const A64HandoffArgs *args);
+
+typedef struct {
+    int has_acpi;
+    uint64_t uart_pa;
+    uint32_t uart_type;
+    uint32_t gic_version;
+    uint64_t gicd_pa;
+    uint64_t gicc_pa;
+    uint64_t gicr_pa;
+    uint64_t gicr_size;
+    uint64_t ecam_pa;
+    uint32_t ecam_bus_end;
+    uint32_t cpu_count;
+    uint64_t secondary_mpidr;
+    int psci_hvc;
+} AcpiPlatInfo;
+
+static inline uint16_t acpi_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t acpi_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint64_t acpi_u64(const uint8_t *p) {
+    return (uint64_t)acpi_u32(p) | ((uint64_t)acpi_u32(p + 4) << 32);
+}
+
+static int acpi_sig_eq(const uint8_t *p, const char *s4) {
+    return p[0] == (uint8_t)s4[0] && p[1] == (uint8_t)s4[1] &&
+           p[2] == (uint8_t)s4[2] && p[3] == (uint8_t)s4[3];
+}
+
+static uint64_t read_self_mpidr(void) {
+    uint64_t v = 0ULL;
+    __asm__ __volatile__("mrs %0, mpidr_el1" : "=r"(v));
+    return v & 0xFF00FFFFFFULL;
+}
+
+static void parse_acpi_tables(const uint8_t *rsdp, AcpiPlatInfo *out) {
+    if (!rsdp || !out) return;
+    if (rsdp[0] != 'R' || rsdp[1] != 'S' || rsdp[2] != 'D' || rsdp[3] != ' ' ||
+        rsdp[4] != 'P' || rsdp[5] != 'T' || rsdp[6] != 'R' || rsdp[7] != ' ') {
+        return;
+    }
+    uint8_t rev = rsdp[15];
+    uint64_t root_pa = 0ULL;
+    int use_xsdt = 0;
+    if (rev >= 2U) {
+        root_pa = acpi_u64(rsdp + 24);
+        use_xsdt = 1;
+    }
+    if (root_pa == 0ULL) {
+        root_pa = (uint64_t)acpi_u32(rsdp + 16);
+        use_xsdt = 0;
+    }
+    if (root_pa == 0ULL) return;
+    const uint8_t *rt = (const uint8_t *)(uintptr_t)root_pa;
+    uint32_t rt_len = acpi_u32(rt + 4);
+    if (rt_len < 36U || rt_len > 65536U) return;
+    out->has_acpi = 1;
+    out->psci_hvc = 1; /* Safe virtualized default when FADT omitted */
+
+    uint64_t self_mpidr = read_self_mpidr();
+    uint32_t esz = use_xsdt ? 8U : 4U;
+    uint32_t nent = (rt_len - 36U) / esz;
+    for (uint32_t i = 0U; i < nent && i < 128U; i++) {
+        uint64_t tbl_pa = use_xsdt ? acpi_u64(rt + 36U + i * 8U) : (uint64_t)acpi_u32(rt + 36U + i * 4U);
+        if (tbl_pa == 0ULL) continue;
+        const uint8_t *tbl = (const uint8_t *)(uintptr_t)tbl_pa;
+        uint32_t tlen = acpi_u32(tbl + 4);
+        if (tlen < 36U || tlen > 1048576U) continue;
+
+        if (acpi_sig_eq(tbl, "SPCR") && tlen >= 52U) {
+            uint8_t iface = tbl[36];
+            uint8_t aspace = tbl[40];
+            uint64_t uaddr = acpi_u64(tbl + 44);
+            if (aspace == 0U && uaddr != 0ULL) {
+                out->uart_pa = uaddr;
+                if (iface == 0x03U || iface == 0x0EU) {
+                    out->uart_type = 1U; /* PL011 / SBSA */
+                } else if (iface == 0x00U || iface == 0x12U) {
+                    out->uart_type = 2U; /* 16550 MMIO32 */
+                }
+            }
+        } else if (acpi_sig_eq(tbl, "APIC") && tlen >= 44U) {
+            uint32_t madt_gicc = acpi_u32(tbl + 36);
+            if (madt_gicc != 0U && out->gicc_pa == 0ULL) {
+                out->gicc_pa = (uint64_t)madt_gicc;
+            }
+            uint32_t off = 44U;
+            while (off + 2U <= tlen) {
+                uint8_t stype = tbl[off];
+                uint8_t slen = tbl[off + 1U];
+                if (slen < 2U || off + slen > tlen) break;
+                const uint8_t *sub = tbl + off;
+                if (stype == 0x0BU && slen >= 76U) {
+                    uint32_t gflags = acpi_u32(sub + 12);
+                    if ((gflags & 0x9U) != 0U) {
+                        out->cpu_count++;
+                        uint64_t gicr_fb = acpi_u64(sub + 60);
+                        uint64_t mpidr = acpi_u64(sub + 68) & 0xFF00FFFFFFULL;
+                        if (gicr_fb != 0ULL && out->gicr_pa == 0ULL) {
+                            out->gicr_pa = gicr_fb;
+                            if (out->gicr_size == 0ULL) out->gicr_size = 0x200000ULL;
+                        }
+                        if (mpidr != self_mpidr && out->secondary_mpidr == 0ULL) {
+                            out->secondary_mpidr = mpidr;
+                        }
+                    }
+                    uint64_t phys_gicc = acpi_u64(sub + 32);
+                    if (phys_gicc != 0ULL) out->gicc_pa = phys_gicc;
+                } else if (stype == 0x0CU && slen >= 24U) {
+                    uint64_t gicd_p = acpi_u64(sub + 8);
+                    if (gicd_p != 0ULL) out->gicd_pa = gicd_p;
+                    if (sub[20] >= 1U && sub[20] <= 4U) out->gic_version = sub[20];
+                } else if (stype == 0x0EU && slen >= 16U) {
+                    uint64_t rp = acpi_u64(sub + 4);
+                    uint32_t rsz = acpi_u32(sub + 12);
+                    if (rp != 0ULL) {
+                        out->gicr_pa = rp;
+                        out->gicr_size = (uint64_t)rsz;
+                    }
+                }
+                off += slen;
+            }
+        } else if (acpi_sig_eq(tbl, "MCFG") && tlen >= 60U) {
+            uint32_t off = 44U;
+            while (off + 16U <= tlen) {
+                uint64_t ebase = acpi_u64(tbl + off);
+                uint16_t seg = acpi_u16(tbl + off + 8);
+                uint8_t bend = tbl[off + 11U];
+                if (seg == 0U && ebase != 0ULL && out->ecam_pa == 0ULL) {
+                    out->ecam_pa = ebase;
+                    out->ecam_bus_end = (uint32_t)bend;
+                    break;
+                }
+                off += 16U;
+            }
+        } else if (acpi_sig_eq(tbl, "FACP") && tlen >= 132U) {
+            uint16_t arm_flags = acpi_u16(tbl + 129);
+            if ((arm_flags & 0x01U) != 0U) {
+                out->psci_hvc = ((arm_flags & 0x02U) != 0U) ? 1 : 0;
+            }
+        }
+    }
+    if (out->gic_version == 0U) {
+        if (out->gicr_pa != 0ULL) out->gic_version = 3U;
+        else if (out->gicd_pa != 0ULL) out->gic_version = 2U;
+    }
+}
+
+static uint64_t efi_time_to_unix(const EFI_TIME *t) {
+    if (!t || t->Year < 1970U || t->Year > 2100U || t->Month < 1U || t->Month > 12U ||
+        t->Day < 1U || t->Day > 31U || t->Hour > 23U || t->Minute > 59U || t->Second > 59U) {
+        return 0ULL;
+    }
+    static const uint16_t mdays[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    uint64_t days = 0ULL;
+    for (uint16_t y = 1970U; y < t->Year; y++) {
+        int leap = ((y % 4U) == 0U && ((y % 100U) != 0U || (y % 400U) == 0U));
+        days += leap ? 366ULL : 365ULL;
+    }
+    int cur_leap = ((t->Year % 4U) == 0U && ((t->Year % 100U) != 0U || (t->Year % 400U) == 0U));
+    days += (uint64_t)mdays[t->Month - 1U];
+    if (cur_leap && t->Month > 2U) days += 1ULL;
+    days += (uint64_t)(t->Day - 1U);
+    return days * 86400ULL + (uint64_t)t->Hour * 3600ULL + (uint64_t)t->Minute * 60ULL + (uint64_t)t->Second;
+}
 
 __attribute__((used)) void *memset(void *dst, int c, size_t n) {
     uint8_t *p = (uint8_t *)dst;
@@ -434,25 +654,356 @@ static EFI_STATUS load_file_high(
     return EFI_SUCCESS;
 }
 
-static uint64_t alloc_ramdisk_region(EFI_BOOT_SERVICES *bs, UINTN pages) {
-    static const uint64_t candidates[] = {
-        0x50000000ULL, 0x54000000ULL, 0x4C000000ULL, 0x48000000ULL,
-        0x46000000ULL, 0x58000000ULL, 0ULL
-    };
-    for (int i = 0; candidates[i] != 0; i++) {
-        uint64_t pa = candidates[i];
-        if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &pa))) {
-            return pa;
+static uint64_t alloc_outside_window(EFI_BOOT_SERVICES *bs, UINTN pages, uint64_t win_lo, uint64_t win_hi) {
+    uint64_t cands[16];
+    for (int i = 0; i < 16; i++) cands[i] = 0ULL;
+    int n = 0;
+    uint64_t picked = 0ULL;
+    for (int i = 0; i < 16; i++) {
+        uint64_t pa = 0ULL;
+        if (EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &pa)) || pa == 0ULL) {
+            break;
+        }
+        uint64_t end = pa + (uint64_t)pages * 4096ULL;
+        int hits_win = !(end <= win_lo || pa >= win_hi);
+        int hits_kva = (win_lo != 0x40000000ULL) && !(end <= 0x40000000ULL || pa >= 0x60000000ULL);
+        if (!hits_win && !hits_kva) {
+            picked = pa;
+            break;
+        }
+        cands[n++] = pa;
+    }
+    for (int i = 0; i < n; i++) {
+        bs->FreePages(cands[i], pages);
+    }
+    if (picked != 0ULL) return picked;
+
+    if (win_lo > 0x40000000ULL) {
+        uint64_t pa = win_lo - 1ULL;
+        if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, pages, &pa)) && pa != 0ULL) {
+            uint64_t end = pa + (uint64_t)pages * 4096ULL;
+            if (end <= 0x40000000ULL || pa >= 0x60000000ULL) {
+                return pa;
+            }
+            bs->FreePages(pa, pages);
         }
     }
-    uint64_t pa = 0x5FFFFFFFULL;
-    if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, pages, &pa))) {
-        return pa;
+
+    /* On 256 MiB relocated VMs, allow allocations above the low 34 MiB static kernel/PT area. */
+    uint64_t safe_lo = win_lo + 0x02200000ULL;
+    n = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t pa = 0ULL;
+        if (EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &pa)) || pa == 0ULL) {
+            break;
+        }
+        uint64_t end = pa + (uint64_t)pages * 4096ULL;
+        int hits_static = !(end <= win_lo || pa >= safe_lo);
+        int hits_kva = (win_lo != 0x40000000ULL) && !(end <= 0x40000000ULL || pa >= 0x60000000ULL);
+        if (!hits_static && !hits_kva) {
+            picked = pa;
+            break;
+        }
+        cands[n++] = pa;
     }
-    if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &pa))) {
-        return pa;
+    for (int i = 0; i < n; i++) {
+        bs->FreePages(cands[i], pages);
     }
+    if (picked != 0ULL) return picked;
+
+    uint64_t fallback = 0ULL;
+    if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &fallback))) {
+        return fallback;
+    }
+    return 0ULL;
+}
+
+static uint64_t alloc_ramdisk_region(EFI_BOOT_SERVICES *bs, UINTN pages, uint64_t phys_base, uint64_t win_sz) {
+    uint64_t bytes = (uint64_t)pages * 4096ULL;
+    uint64_t win_end = phys_base + win_sz;
+    uint64_t resv_lo = phys_base;
+    uint64_t resv_hi = phys_base + 0x02200000ULL;
+
+    static uint8_t rd_mmap[65536] __attribute__((aligned(16)));
+    UINTN mmap_sz = sizeof(rd_mmap);
+    UINTN map_key = 0, desc_sz = 0;
+    uint32_t desc_ver = 0;
+    if (!EFI_ERROR(bs->GetMemoryMap(&mmap_sz, (EFI_MEMORY_DESCRIPTOR *)rd_mmap, &map_key, &desc_sz, &desc_ver)) && desc_sz != 0) {
+        uint64_t best_in = 0ULL;
+        uint64_t best_out = 0ULL;
+        for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+            const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(rd_mmap + off);
+            if (d->Type != EFI_CONVENTIONAL_MEMORY) continue;
+            uint64_t ds = d->PhysicalStart;
+            uint64_t de = ds + d->NumberOfPages * 4096ULL;
+
+            /* Pass 1 (preferred): inside [resv_hi, win_end) within a single conventional descriptor */
+            uint64_t s = (ds < resv_hi) ? resv_hi : ds;
+            uint64_t e = (de > win_end) ? win_end : de;
+            s = (s + 4095ULL) & ~4095ULL;
+            e &= ~4095ULL;
+            if (e > s && (e - s) >= bytes) {
+                uint64_t cand = (e - bytes) & ~0xFFFULL;
+                if (cand > best_in) best_in = cand;
+            }
+
+            /* Pass 2 (fallback): completely outside [resv_lo, resv_hi) */
+            if (de <= resv_lo || ds >= resv_hi) {
+                uint64_t ds_al = (ds + 4095ULL) & ~4095ULL;
+                uint64_t de_al = de & ~4095ULL;
+                if (de_al > ds_al && (de_al - ds_al) >= bytes) {
+                    uint64_t cand_out = (de_al - bytes) & ~0xFFFULL;
+                    if (cand_out > best_out) best_out = cand_out;
+                }
+            }
+        }
+        if (best_in != 0ULL) {
+            uint64_t pa = best_in;
+            if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &pa))) {
+                return pa;
+            }
+        }
+        if (best_out != 0ULL) {
+            uint64_t pa = best_out;
+            if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ADDRESS, EFI_LOADER_DATA, pages, &pa))) {
+                return pa;
+            }
+        }
+    }
+
+    uint64_t pa = win_end - 1ULL;
+    if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, pages, &pa)) && pa != 0ULL) {
+        if (pa >= resv_hi && (pa + bytes) <= win_end) {
+            return pa;
+        }
+        bs->FreePages(pa, pages);
+    }
+
+    uint64_t cands[16];
+    for (int i = 0; i < 16; i++) cands[i] = 0ULL;
+    int n = 0;
+    uint64_t picked = 0ULL;
+    for (int i = 0; i < 16; i++) {
+        uint64_t cand = 0ULL;
+        if (EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &cand)) || cand == 0ULL) {
+            break;
+        }
+        uint64_t end = cand + bytes;
+        int overlaps_resv = !(end <= resv_lo || cand >= resv_hi);
+        if (!overlaps_resv) {
+            picked = cand;
+            break;
+        }
+        cands[n++] = cand;
+    }
+    for (int i = 0; i < n; i++) {
+        bs->FreePages(cands[i], pages);
+    }
+    return picked;
+}
+
+static int efi_type_is_boot_ram(uint32_t t) {
+    return (t >= 1U && t <= 4U) || t == EFI_CONVENTIONAL_MEMORY;
+}
+
+static void eval_reloc_ram_run(
+    uint64_t rs,
+    uint64_t re,
+    uint64_t img_start,
+    uint64_t img_end,
+    int force_reloc,
+    int avoid_40_win,
+    uint64_t *best_base,
+    uint64_t *best_span
+) {
+    uint64_t s = (rs + 0x1FFFFFULL) & ~0x1FFFFFULL;
+    uint64_t e = re & ~0x1FFFFFULL;
+    if (force_reloc && s < 0x80000000ULL) s = 0x80000000ULL;
+    if (avoid_40_win && s < 0x60000000ULL && e > 0x40000000ULL) {
+        if (s < 0x40000000ULL && e > 0x60000000ULL) {
+            s = (0x40000000ULL - s >= e - 0x60000000ULL) ? s : 0x60000000ULL;
+            if (s < 0x40000000ULL) e = 0x40000000ULL;
+        } else if (s < 0x40000000ULL) {
+            e = 0x40000000ULL;
+        } else if (e > 0x60000000ULL) {
+            s = 0x60000000ULL;
+        } else {
+            return;
+        }
+    }
+    if (e <= s) return;
+
+    /* Avoid placing the low 34 MiB static kernel/PT area over the running BOOTAA64.EFI image */
+    uint64_t cand_s = s, cand_e = e;
+    if (img_end > cand_s && img_start < cand_s + 0x02200000ULL) {
+        if (cand_e > img_end && (cand_e - img_end) >= 0x0A000000ULL) {
+            cand_s = img_end;
+        } else if (img_start > cand_s) {
+            cand_e = img_start;
+        } else {
+            return;
+        }
+    }
+    if (cand_e <= cand_s) return;
+    uint64_t span = cand_e - cand_s;
+    if (span > 0x20000000ULL) span = 0x20000000ULL;
+    if (span > *best_span) {
+        *best_span = span;
+        *best_base = cand_s;
+    }
+}
+
+static int select_phys_ram_window(
+    EFI_BOOT_SERVICES *bs,
+    uint64_t img_base,
+    uint64_t img_size,
+    int force_reloc,
+    uint64_t reserved_mmio_pa,
+    uint64_t *out_base,
+    uint64_t *out_win_sz
+) {
+    static uint8_t mmap_tmp[65536] __attribute__((aligned(16)));
+    UINTN mmap_sz = sizeof(mmap_tmp);
+    UINTN map_key = 0, desc_sz = 0;
+    uint32_t desc_ver = 0;
+    if (EFI_ERROR(bs->GetMemoryMap(&mmap_sz, (EFI_MEMORY_DESCRIPTOR *)mmap_tmp, &map_key, &desc_sz, &desc_ver)) || desc_sz == 0) {
+        *out_base = 0x40000000ULL;
+        *out_win_sz = 0x10000000ULL;
+        return 0;
+    }
+
+    int mmio_in_40 = (reserved_mmio_pa >= 0x40000000ULL && reserved_mmio_pa < 0x60000000ULL);
+    if (!force_reloc && !mmio_in_40) {
+        uint64_t max_40 = 0ULL;
+        uint64_t usable_40_bytes = 0ULL;
+        int has_kern_base = 0;
+        for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+            const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(mmap_tmp + off);
+            if (!efi_type_is_boot_ram(d->Type)) continue;
+            uint64_t s = d->PhysicalStart;
+            uint64_t e = s + d->NumberOfPages * 4096ULL;
+            if (e <= 0x40000000ULL || s >= 0x60000000ULL) continue;
+            if (s < 0x40000000ULL) s = 0x40000000ULL;
+            if (e > 0x60000000ULL) e = 0x60000000ULL;
+            if (e <= s) continue;
+            if (s <= 0x40080000ULL && e > 0x40080000ULL) has_kern_base = 1;
+            uint64_t lo_end = (e > 0x50000000ULL) ? 0x50000000ULL : e;
+            if (lo_end > s) usable_40_bytes += (lo_end - s);
+            if (e > max_40) max_40 = e;
+        }
+        if (has_kern_base && usable_40_bytes >= 0x09000000ULL && max_40 >= 0x4A000000ULL) {
+            *out_base = 0x40000000ULL;
+            *out_win_sz = max_40 - 0x40000000ULL;
+            return 0;
+        }
+    }
+
+    uint64_t best_base = 0ULL;
+    uint64_t best_span = 0ULL;
+    uint64_t img_end = (img_base + img_size + 0x1FFFFFULL) & ~0x1FFFFFULL;
+    uint64_t img_start = img_base & ~0x1FFFFFULL;
+
+    int have_run = 0;
+    uint64_t run_s = 0ULL, run_e = 0ULL;
+    for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+        const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(mmap_tmp + off);
+        if (!efi_type_is_boot_ram(d->Type)) {
+            if (have_run) {
+                eval_reloc_ram_run(run_s, run_e, img_start, img_end, force_reloc, mmio_in_40, &best_base, &best_span);
+                have_run = 0;
+            }
+            continue;
+        }
+        uint64_t ds = d->PhysicalStart;
+        uint64_t de = ds + d->NumberOfPages * 4096ULL;
+        if (have_run && ds == run_e) {
+            run_e = de;
+        } else {
+            if (have_run) {
+                eval_reloc_ram_run(run_s, run_e, img_start, img_end, force_reloc, mmio_in_40, &best_base, &best_span);
+            }
+            have_run = 1;
+            run_s = ds;
+            run_e = de;
+        }
+    }
+    if (have_run) {
+        eval_reloc_ram_run(run_s, run_e, img_start, img_end, force_reloc, mmio_in_40, &best_base, &best_span);
+    }
+
+    if (best_base != 0ULL && best_span >= 0x0A000000ULL) {
+        *out_base = best_base;
+        *out_win_sz = best_span;
+        return (best_base != 0x40000000ULL) ? 1 : 0;
+    }
+    if (mmio_in_40) {
+        return -1;
+    }
+    *out_base = 0x40000000ULL;
+    *out_win_sz = 0x10000000ULL;
     return 0;
+}
+
+static void reloc_map_id_2m(uint64_t *l1, uint64_t pt_base, int *next_l2, uint32_t mapped_kern_blocks, uint64_t pa_any) {
+    uint64_t blk = pa_any & ~0x1FFFFFULL;
+    uint32_t i1 = (uint32_t)(blk >> 30);
+    uint32_t i2 = (uint32_t)((blk >> 21) & 0x1FFU);
+    if (i1 == 0U || i1 >= 512U) return;
+    if (i1 == 1U) {
+        if (i2 < mapped_kern_blocks) return;
+        uint64_t *l2k = (uint64_t *)(uintptr_t)(l1[1] & 0x0000FFFFFFFFF000ULL);
+        l2k[i2] = blk | 0x0040000000000701ULL;
+        return;
+    }
+    uint64_t *l2 = NULL;
+    if ((l1[i1] & 3ULL) == 3ULL) {
+        l2 = (uint64_t *)(uintptr_t)(l1[i1] & 0x0000FFFFFFFFF000ULL);
+    } else {
+        if (*next_l2 >= 7) return;
+        uint64_t l2_pa = pt_base + (uint64_t)(*next_l2) * 4096ULL;
+        (*next_l2)++;
+        l1[i1] = l2_pa | 3ULL;
+        l2 = (uint64_t *)(uintptr_t)l2_pa;
+    }
+    l2[i2] = blk | 0x0040000000000701ULL;
+}
+
+static uint64_t build_reloc_boot_pt(EFI_BOOT_SERVICES *bs, uint64_t phys_ram_base, uint64_t ram_win_sz) {
+    uint64_t pt_pa = alloc_outside_window(bs, 8, phys_ram_base, phys_ram_base + ram_win_sz);
+    if (pt_pa == 0ULL) return 0ULL;
+    mem_zero((void *)(uintptr_t)pt_pa, 8U * 4096U);
+
+    uint64_t *l0 = (uint64_t *)(uintptr_t)(pt_pa + 0ULL * 4096ULL);
+    uint64_t *l1 = (uint64_t *)(uintptr_t)(pt_pa + 1ULL * 4096ULL);
+    uint64_t *l2_kern = (uint64_t *)(uintptr_t)(pt_pa + 2ULL * 4096ULL);
+    int next_l2 = 3;
+
+    l0[0] = (uint64_t)(uintptr_t)l1 | 3ULL;
+    l1[0] = 0x0060000000000405ULL; /* 0..1 GiB low Device-nGnRE */
+    l1[1] = (uint64_t)(uintptr_t)l2_kern | 3ULL; /* VA 0x4000_0000..0x5FFF_FFFF -> phys_ram_base */
+
+    uint32_t blocks = (uint32_t)(ram_win_sz >> 21);
+    if (blocks > 256U) blocks = 256U;
+    for (uint32_t i = 0U; i < blocks; i++) {
+        l2_kern[i] = (phys_ram_base + (uint64_t)i * 0x200000ULL) | 0x0040000000000701ULL;
+    }
+
+    /* Page 7 holds a guaranteed identity-mapped EL1 MMU-enable stub outside 0x4000_0000..0x5FFF_FFFF. */
+    uint32_t *el1_stub = (uint32_t *)(uintptr_t)(pt_pa + 7ULL * 4096ULL);
+    el1_stub[0] = 0xD518100EU; /* msr sctlr_el1, x14 */
+    el1_stub[1] = 0xD5033FDFU; /* isb */
+    el1_stub[2] = 0xD61F01E0U; /* br x15 */
+    el1_stub[3] = 0xD503201FU; /* nop */
+
+    /* Identity-map EL1 stub, a64_efi_handoff code, and first 16 MiB of phys_ram_base for AP MMU-on jump */
+    reloc_map_id_2m(l1, pt_pa, &next_l2, blocks, pt_pa + 7ULL * 4096ULL);
+    uint64_t tramp_pa = (uint64_t)(uintptr_t)(void *)&a64_efi_handoff;
+    reloc_map_id_2m(l1, pt_pa, &next_l2, blocks, tramp_pa);
+    reloc_map_id_2m(l1, pt_pa, &next_l2, blocks, tramp_pa + 4096ULL);
+    for (uint64_t off = 0ULL; off < 16ULL * 1024ULL * 1024ULL; off += 0x200000ULL) {
+        reloc_map_id_2m(l1, pt_pa, &next_l2, blocks, phys_ram_base + off);
+    }
+    return pt_pa;
 }
 
 static int file_exists(EFI_FILE_PROTOCOL *root, const CHAR16 *path) {
@@ -535,6 +1086,8 @@ static EFI_STATUS load_bytes_to_pages(
     const XuFsRoVol *xufs,
     EFI_FILE_PROTOCOL *root,
     const char *path,
+    uint64_t phys_base,
+    uint64_t ram_win_sz,
     uint64_t min_safe_pa,
     uint64_t preferred_pa,
     int is_ramdisk,
@@ -549,7 +1102,7 @@ static EFI_STATUS load_bytes_to_pages(
     } else if (root) {
         CHAR16 wpath[96];
         ascii_to_char16_path(path, wpath, 96);
-        return load_file_high(bs, root, wpath, is_ramdisk ? 0x40800000ULL : min_safe_pa, preferred_pa, out_pa, out_size);
+        return load_file_high(bs, root, wpath, is_ramdisk ? (phys_base + 0x00800000ULL) : min_safe_pa, preferred_pa, out_pa, out_size);
     } else {
         return 0x800000000000000EULL;
     }
@@ -560,6 +1113,12 @@ static EFI_STATUS load_bytes_to_pages(
         raw_pa = preferred_pa;
         if (EFI_ERROR(bs->AllocatePages(ALLOCATE_ADDRESS, EFI_LOADER_DATA, raw_pages, &raw_pa))) {
             raw_pa = 0ULL;
+        }
+    }
+    if (raw_pa == 0ULL && is_ramdisk) {
+        uint64_t max_raw = phys_base + 0x02200000ULL - 1ULL;
+        if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, raw_pages, &max_raw))) {
+            raw_pa = max_raw;
         }
     }
     if (raw_pa == 0ULL) {
@@ -586,7 +1145,7 @@ static EFI_STATUS load_bytes_to_pages(
         UINTN dst_pages = (UINTN)((out_sz + 4095U) / 4096U);
         uint64_t dst_pa = 0ULL;
         if (is_ramdisk) {
-            dst_pa = alloc_ramdisk_region(bs, dst_pages);
+            dst_pa = alloc_ramdisk_region(bs, dst_pages, phys_base, ram_win_sz);
         } else {
             if (preferred_pa != 0ULL && raw_pa != preferred_pa) {
                 dst_pa = preferred_pa;
@@ -599,10 +1158,10 @@ static EFI_STATUS load_bytes_to_pages(
                     bs->FreePages(raw_pa, raw_pages);
                     return 0x8000000000000009ULL;
                 }
-                if (min_safe_pa != 0ULL && dst_pa < min_safe_pa && (dst_pa + dst_pages * 4096ULL) > 0x40000000ULL) {
+                if (min_safe_pa != 0ULL && dst_pa < min_safe_pa && (dst_pa + dst_pages * 4096ULL) > phys_base) {
                     uint64_t alt = 0ULL;
                     if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, dst_pages, &alt)) &&
-                        (alt >= min_safe_pa || (alt + dst_pages * 4096ULL) <= 0x40000000ULL)) {
+                        (alt >= min_safe_pa || (alt + dst_pages * 4096ULL) <= phys_base)) {
                         bs->FreePages(dst_pa, dst_pages);
                         dst_pa = alt;
                     } else if (alt != 0ULL) {
@@ -639,7 +1198,7 @@ static EFI_STATUS load_bytes_to_pages(
 
     if (is_ramdisk) {
         UINTN dst_pages = raw_pages;
-        uint64_t dst_pa = alloc_ramdisk_region(bs, dst_pages);
+        uint64_t dst_pa = alloc_ramdisk_region(bs, dst_pages, phys_base, ram_win_sz);
         if (dst_pa == 0ULL) {
             bs->FreePages(raw_pa, raw_pages);
             return 0x8000000000000009ULL;
@@ -651,10 +1210,10 @@ static EFI_STATUS load_bytes_to_pages(
         return EFI_SUCCESS;
     }
 
-    if (min_safe_pa != 0ULL && raw_pa != preferred_pa && raw_pa < min_safe_pa && (raw_pa + raw_pages * 4096ULL) > 0x40000000ULL) {
+    if (min_safe_pa != 0ULL && raw_pa != preferred_pa && raw_pa < min_safe_pa && (raw_pa + raw_pages * 4096ULL) > phys_base) {
         uint64_t alt = 0ULL;
         if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, raw_pages, &alt))) {
-            if (alt >= min_safe_pa || (alt + raw_pages * 4096ULL) <= 0x40000000ULL) {
+            if (alt >= min_safe_pa || (alt + raw_pages * 4096ULL) <= phys_base) {
                 mem_copy((void *)(uintptr_t)alt, rb, raw_sz);
                 bs->FreePages(raw_pa, raw_pages);
                 raw_pa = alt;
@@ -752,11 +1311,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     int has_legacy_xus = (!use_iso && !use_xufs && root) ? file_exists(root, u"\\boot\\DISK.XUS") : 0;
     int installed_mode = use_xufs ? 1 : (use_iso ? 0 : (cfg_installed || !has_legacy_xus));
 
-    static BootEntry live_entries[4] = {
-        {"1. XUOS Desktop (Graphical 1280x800)", "/BOOT/ARM64.GZ", "ui"},
+    static BootEntry live_entries[5] = {
+        {"1. XUOS Desktop (Graphical Auto)", "/BOOT/ARM64.GZ", "ui"},
         {"2. XUOS Serial Console (Shell)", "/BOOT/ARM64.GZ", "shell"},
         {"3. XUOS Release Console (Production)", "/BOOT/RELEASE.GZ", "shell"},
         {"4. XUOS Mobile Shell (Production)", "/BOOT/MOBILE.GZ", "ui"},
+        {"5. Install XUOS to Disk (Graphical Installer)", "/BOOT/ARM64.GZ", "ui installer"},
     };
     static BootEntry inst_entries[2] = {
         {"1. XUOS Installed (Persistent GPT XuFS)", "/boot/ARM64.IMG", "ui root=gpt"},
@@ -767,13 +1327,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         live_entries[1].kernel_path = "\\boot\\ARM64.IMG";
         live_entries[2].kernel_path = "\\boot\\RELEASE.IMG";
         live_entries[3].kernel_path = "\\boot\\MOBILE.IMG";
+        live_entries[4].kernel_path = "\\boot\\ARM64.IMG";
     }
     inst_entries[0].kernel_path = cfg_kernel;
     inst_entries[0].bootargs = cfg_bootargs;
     inst_entries[1].kernel_path = cfg_kernel;
 
     BootEntry *entries = installed_mode ? inst_entries : live_entries;
-    int entry_count = installed_mode ? 2 : 4;
+    int entry_count = installed_mode ? 2 : 5;
     int timeout_ticks = installed_mode ? 20 : 50;
 
     con_puts(SystemTable, "\n====================================================\n");
@@ -791,9 +1352,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
     con_puts(SystemTable, installed_mode
         ? "\nPress 1-2 (or Enter for default [1] in 2s): "
-        : "\nPress 1-4 (or Enter for default [1] in 5s): ");
+        : "\nPress 1-4, or 5/I to Install XUOS (Enter for default [1] in 5s): ");
 
     int choice = 0;
+    int force_reloc_acpi = 0;
     if (SystemTable->ConIn) {
         EFI_INPUT_KEY dummy;
         while (!EFI_ERROR(SystemTable->ConIn->ReadKeyStroke(SystemTable->ConIn, &dummy))) {}
@@ -804,6 +1366,23 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                     choice = (int)(key.UnicodeChar - u'1');
                     char chs[3] = {(char)key.UnicodeChar, '\n', 0};
                     con_puts(SystemTable, chs);
+                    break;
+                }
+                if (!installed_mode && (key.UnicodeChar == u'i' || key.UnicodeChar == u'I')) {
+                    choice = 4;
+                    con_puts(SystemTable, "5\n");
+                    break;
+                }
+                if (key.UnicodeChar == u'r' || key.UnicodeChar == u'R') {
+                    choice = 0;
+                    force_reloc_acpi = 1;
+                    con_puts(SystemTable, "r\n");
+                    break;
+                }
+                if (key.UnicodeChar == u'c' || key.UnicodeChar == u'C') {
+                    choice = (entry_count > 1) ? 1 : 0;
+                    force_reloc_acpi = 1;
+                    con_puts(SystemTable, "c\n");
                     break;
                 }
                 if (key.UnicodeChar == u'\r' || key.UnicodeChar == u'\n') {
@@ -825,10 +1404,40 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_puts(SystemTable, entries[choice].label);
     con_puts(SystemTable, "\n");
 
+    /* Discover ACPI 2.0/1.0 hardware tables before picking the RAM window (ECAM may occupy 0x4000_0000). */
+    AcpiPlatInfo acpi_info;
+    mem_zero(&acpi_info, sizeof(acpi_info));
+    const uint8_t *acpi_rsdp = NULL;
+    for (UINTN i = 0; i < SystemTable->NumberOfTableEntries; i++) {
+        if (guid_eq(&SystemTable->ConfigurationTable[i].VendorGuid, &gEfiAcpi20TableGuid)) {
+            acpi_rsdp = (const uint8_t *)SystemTable->ConfigurationTable[i].VendorTable;
+        } else if (!acpi_rsdp && guid_eq(&SystemTable->ConfigurationTable[i].VendorGuid, &gEfiAcpi10TableGuid)) {
+            acpi_rsdp = (const uint8_t *)SystemTable->ConfigurationTable[i].VendorTable;
+        }
+    }
+    if (acpi_rsdp) {
+        parse_acpi_tables(acpi_rsdp, &acpi_info);
+    }
+
+    uint64_t phys_ram_base = 0x40000000ULL;
+    uint64_t ram_win_sz = 0x10000000ULL;
+    int is_relocated = select_phys_ram_window(
+        bs, (uint64_t)(uintptr_t)loaded->ImageBase, loaded->ImageSize,
+        force_reloc_acpi, acpi_info.ecam_pa, &phys_ram_base, &ram_win_sz
+    );
+    if (is_relocated < 0) {
+        bs->FreePages(bounce_pa, 16);
+        con_puts(SystemTable, "[UEFI] FATAL: no usable RAM window >= 160 MiB found (0x40000000 is ECAM)\n");
+        if (root) root->Close(root);
+        return 0x8000000000000009ULL;
+    }
+    uint64_t pref_kern_pa = (!is_relocated && phys_ram_base == 0x40000000ULL) ? 0x40080000ULL : 0ULL;
+    uint64_t min_safe_kern = phys_ram_base + 0x00800000ULL;
+
     uint64_t kern_pa = 0ULL, kern_sz = 0ULL;
     st = load_bytes_to_pages(
         bs, use_iso, &iso_vol, use_xufs, &xufs_vol, root,
-        entries[choice].kernel_path, 0x40800000ULL, 0x40080000ULL, 0,
+        entries[choice].kernel_path, phys_ram_base, ram_win_sz, min_safe_kern, pref_kern_pa, 0,
         &kern_pa, &kern_sz
     );
     if (EFI_ERROR(st)) {
@@ -849,7 +1458,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     if (!installed_mode && use_iso) {
         if (!EFI_ERROR(load_bytes_to_pages(
             bs, 1, &iso_vol, 0, &xufs_vol, NULL,
-            "/BOOT/DISK.GZ", 0x40800000ULL, 0ULL, 1,
+            "/BOOT/DISK.GZ", phys_ram_base, ram_win_sz, min_safe_kern, 0ULL, 1,
             &ramdisk_pa, &ramdisk_sz
         ))) {
             con_puts(SystemTable, "[UEFI] Expanded XuFS RAM-disk at ");
@@ -857,10 +1466,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             con_puts(SystemTable, " (");
             con_put_dec(SystemTable, ramdisk_sz / 1048576ULL);
             con_puts(SystemTable, " MiB)\n");
+        } else {
+            con_puts(SystemTable, "[UEFI] WARN: failed to expand XuFS RAM-disk\n");
         }
     } else if (!installed_mode && has_legacy_xus && root) {
         uint64_t sparse_pa = 0ULL, sparse_sz = 0ULL;
-        if (!EFI_ERROR(load_file_high(bs, root, u"\\boot\\DISK.XUS", 0x40800000ULL, 0, &sparse_pa, &sparse_sz)) &&
+        if (!EFI_ERROR(load_file_high(bs, root, u"\\boot\\DISK.XUS", min_safe_kern, 0, &sparse_pa, &sparse_sz)) &&
             sparse_sz >= sizeof(XuSparseHdr)) {
         const XuSparseHdr *hdr = (const XuSparseHdr *)(uintptr_t)sparse_pa;
         if (hdr->magic[0] == 'X' && hdr->magic[1] == 'U' && hdr->magic[2] == 'S' && hdr->magic[3] == 'P' &&
@@ -868,7 +1479,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             hdr->block_size == 4096U && hdr->total_size >= 512ULL &&
             (uint64_t)hdr->num_entries * 4100ULL + sizeof(XuSparseHdr) <= sparse_sz) {
             UINTN rd_pages = (UINTN)((hdr->total_size + 4095ULL) / 4096ULL);
-            ramdisk_pa = alloc_ramdisk_region(bs, rd_pages);
+            ramdisk_pa = alloc_ramdisk_region(bs, rd_pages, phys_ram_base, ram_win_sz);
             if (ramdisk_pa != 0) {
                 ramdisk_sz = hdr->total_size;
                 mem_zero((void *)(uintptr_t)ramdisk_pa, (size_t)ramdisk_sz);
@@ -895,25 +1506,47 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     if (root) root->Close(root);
     bs->FreePages(bounce_pa, 16);
 
-    /* Query UEFI GOP framebuffer (prefer 1280x800 32bpp BGRX/RGBX when available). */
+    /* Query UEFI GOP framebuffer: keep native >=1024x720 mode, else pick 1280x800 or best 32bpp mode. */
     uint64_t fb_pa = 0;
     uint32_t fb_w = 0, fb_h = 0, fb_pitch = 0, fb_bpp = 0, fb_fmt = 0;
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
     if (!EFI_ERROR(bs->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (void **)&gop)) &&
         gop && gop->Mode && gop->Mode->Info) {
-        if (!(gop->Mode->Info->HorizontalResolution == 1280 &&
-              gop->Mode->Info->VerticalResolution == 800 &&
-              (gop->Mode->Info->PixelFormat == 0 || gop->Mode->Info->PixelFormat == 1))) {
+        uint32_t cur_w = gop->Mode->Info->HorizontalResolution;
+        uint32_t cur_h = gop->Mode->Info->VerticalResolution;
+        int cur_fmt = gop->Mode->Info->PixelFormat;
+        int keep_cur = (cur_fmt == 0 || cur_fmt == 1) &&
+                       cur_w >= 1280U && cur_h >= 800U &&
+                       cur_w <= 3840U && cur_h <= 2160U;
+        if (!keep_cur) {
+            uint32_t best_mode = 0xFFFFFFFFU;
+            uint64_t best_area = 0ULL;
             for (uint32_t m = 0; m < gop->Mode->MaxMode; m++) {
                 EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi = NULL;
                 UINTN msz = 0;
                 if (!EFI_ERROR(gop->QueryMode(gop, m, &msz, &mi)) && mi) {
-                    if (mi->HorizontalResolution == 1280 && mi->VerticalResolution == 800 &&
-                        (mi->PixelFormat == 0 || mi->PixelFormat == 1)) {
-                        gop->SetMode(gop, m);
+                    if (mi->PixelFormat != 0 && mi->PixelFormat != 1) continue;
+                    if (mi->HorizontalResolution == 1440U && mi->VerticalResolution == 900U) {
+                        best_mode = m;
+                        best_area = 0xFFFFFFFFFFFFULL;
                         break;
                     }
+                    if (mi->HorizontalResolution == 1280U && mi->VerticalResolution == 800U && best_area < 1280ULL * 800ULL) {
+                        best_area = 1280ULL * 800ULL;
+                        best_mode = m;
+                    }
+                    if (mi->HorizontalResolution >= 800U && mi->VerticalResolution >= 600U &&
+                        mi->HorizontalResolution <= 1920U && mi->VerticalResolution <= 1200U) {
+                        uint64_t area = (uint64_t)mi->HorizontalResolution * (uint64_t)mi->VerticalResolution;
+                        if (area > best_area) {
+                            best_area = area;
+                            best_mode = m;
+                        }
+                    }
                 }
+            }
+            if (best_mode != 0xFFFFFFFFU) {
+                gop->SetMode(gop, best_mode);
             }
         }
         if (gop->Mode->FrameBufferBase != 0 &&
@@ -934,33 +1567,93 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
 
-    /* Copy Firmware DTB from ConfigurationTable if present. */
+    /* Locate firmware DTB (when on QEMU virt without forced reloc) using the chosen RAM window. */
     uint64_t dtb_src = 0, dtb_sz = 0;
     for (UINTN i = 0; i < SystemTable->NumberOfTableEntries; i++) {
-        if (guid_eq(&SystemTable->ConfigurationTable[i].VendorGuid, &gEfiDtbTableGuid)) {
+        if (!force_reloc_acpi && guid_eq(&SystemTable->ConfigurationTable[i].VendorGuid, &gEfiDtbTableGuid)) {
             const void *fdt = SystemTable->ConfigurationTable[i].VendorTable;
             if (fdt && be32(fdt) == 0xD00DFEEDU) {
                 uint32_t tsz = be32((const uint8_t *)fdt + 4);
                 if (tsz >= 64U && tsz <= 0x70000U) {
                     UINTN dpages = (UINTN)((tsz + 4095ULL) / 4096ULL);
-                    uint64_t dpa = 0;
-                    if (!EFI_ERROR(bs->AllocatePages(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, dpages, &dpa))) {
+                    uint64_t dpa = alloc_outside_window(bs, dpages, phys_ram_base, phys_ram_base + ram_win_sz);
+                    if (dpa != 0ULL) {
                         mem_copy((void *)(uintptr_t)dpa, fdt, tsz);
                         dtb_src = dpa;
                         dtb_sz = tsz;
                     }
                 }
             }
-            break;
         }
     }
 
-    /* Fetch UEFI Memory Map -> compute ram_end_pa -> ExitBootServices(). */
-    static uint8_t mmap_buf[32768] __attribute__((aligned(16)));
+    int is_qemu_virt = !force_reloc_acpi && (
+        dtb_sz != 0ULL ||
+        (acpi_info.has_acpi && phys_ram_base == 0x40000000ULL &&
+         acpi_info.gicd_pa == 0x08000000ULL && acpi_info.uart_pa == 0x09000000ULL)
+    );
+    if (is_qemu_virt) {
+        if (acpi_info.uart_pa == 0ULL) {
+            acpi_info.uart_pa = 0x09000000ULL;
+            acpi_info.uart_type = 1U;
+        }
+        if (acpi_info.gicd_pa == 0ULL) acpi_info.gicd_pa = 0x08000000ULL;
+        if (acpi_info.gicc_pa == 0ULL) acpi_info.gicc_pa = 0x08010000ULL;
+        if (acpi_info.gic_version == 0U) acpi_info.gic_version = 2U;
+        if (acpi_info.ecam_pa == 0ULL) {
+            acpi_info.ecam_pa = 0x4010000000ULL;
+            acpi_info.ecam_bus_end = 255U;
+        }
+        if (acpi_info.cpu_count == 0U) acpi_info.cpu_count = 2U;
+        if (acpi_info.secondary_mpidr == 0ULL) acpi_info.secondary_mpidr = 1ULL;
+        acpi_info.psci_hvc = 1;
+    }
+
+    uint64_t boot_l0_pa = 0ULL;
+    if (is_relocated || phys_ram_base != 0x40000000ULL) {
+        boot_l0_pa = build_reloc_boot_pt(bs, phys_ram_base, ram_win_sz);
+    }
+
+    uint64_t boot_unix_sec = 0ULL;
+    if (SystemTable->RuntimeServices && SystemTable->RuntimeServices->GetTime) {
+        EFI_TIME tm;
+        mem_zero(&tm, sizeof(tm));
+        if (!EFI_ERROR(SystemTable->RuntimeServices->GetTime(&tm, NULL))) {
+            boot_unix_sec = efi_time_to_unix(&tm);
+        }
+    }
+
+    con_puts(SystemTable, "[UEFI] Platform: phys_ram=");
+    con_put_hex(SystemTable, phys_ram_base);
+    con_puts(SystemTable, " size=");
+    con_put_dec(SystemTable, ram_win_sz / 1048576ULL);
+    con_puts(SystemTable, "MiB acpi=");
+    con_put_dec(SystemTable, acpi_info.has_acpi ? 1ULL : 0ULL);
+    con_puts(SystemTable, " gic=v");
+    con_put_dec(SystemTable, (uint64_t)acpi_info.gic_version);
+    con_puts(SystemTable, " uart=");
+    con_put_hex(SystemTable, acpi_info.uart_pa);
+    con_puts(SystemTable, " ecam=");
+    con_put_hex(SystemTable, acpi_info.ecam_pa);
+    con_puts(SystemTable, "\n");
+    con_puts(SystemTable, "[UEFI] Handoff: reloc=");
+    con_put_dec(SystemTable, (is_relocated || boot_l0_pa != 0ULL) ? 1ULL : 0ULL);
+    con_puts(SystemTable, " boot_l0=");
+    con_put_hex(SystemTable, boot_l0_pa);
+    con_puts(SystemTable, " gicd=");
+    con_put_hex(SystemTable, acpi_info.gicd_pa);
+    con_puts(SystemTable, " gicr=");
+    con_put_hex(SystemTable, acpi_info.gicr_pa);
+    con_puts(SystemTable, " cpus=");
+    con_put_dec(SystemTable, (uint64_t)acpi_info.cpu_count);
+    con_puts(SystemTable, "\n");
+
+    /* Fetch UEFI Memory Map -> finalize ram_end_pa -> ExitBootServices(). */
+    static uint8_t mmap_buf[65536] __attribute__((aligned(16)));
     UINTN mmap_sz = sizeof(mmap_buf);
     UINTN map_key = 0, desc_sz = 0;
     uint32_t desc_ver = 0;
-    uint64_t ram_end_pa = 0x50000000ULL;
+    uint64_t ram_end_pa = phys_ram_base + ram_win_sz;
 
     for (int attempt = 0; attempt < 2; attempt++) {
         mmap_sz = sizeof(mmap_buf);
@@ -969,20 +1662,22 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             con_puts(SystemTable, "[UEFI] FATAL: GetMemoryMap failed.\n");
             return st;
         }
-        uint64_t max_end = 0;
-        for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
-            const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(mmap_buf + off);
-            uint64_t seg_start = d->PhysicalStart;
-            uint64_t seg_end = seg_start + d->NumberOfPages * 4096ULL;
-            if (d->Type <= 7 || d->Type == 9) {
-                if (seg_start >= 0x40000000ULL && seg_start < 0x60000000ULL) {
-                    if (seg_end > 0x60000000ULL) seg_end = 0x60000000ULL;
-                    if (seg_end > max_end) max_end = seg_end;
+        if (!is_relocated && phys_ram_base == 0x40000000ULL) {
+            uint64_t max_end = 0;
+            for (UINTN off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+                const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(mmap_buf + off);
+                uint64_t seg_start = d->PhysicalStart;
+                uint64_t seg_end = seg_start + d->NumberOfPages * 4096ULL;
+                if (efi_type_is_boot_ram(d->Type)) {
+                    if (seg_start >= 0x40000000ULL && seg_start < 0x60000000ULL) {
+                        if (seg_end > 0x60000000ULL) seg_end = 0x60000000ULL;
+                        if (seg_end > max_end) max_end = seg_end;
+                    }
                 }
             }
-        }
-        if (max_end >= 0x50000000ULL) {
-            ram_end_pa = max_end;
+            if (max_end >= 0x4A000000ULL) {
+                ram_end_pa = max_end;
+            }
         }
         st = bs->ExitBootServices(ImageHandle, map_key);
         if (!EFI_ERROR(st)) {
@@ -1006,22 +1701,44 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     bi.fb_pitch = fb_pitch;
     bi.fb_bpp = fb_bpp;
     bi.fb_pixel_fmt = fb_fmt;
-    bi.flags = 1U;
-    bi.dtb_pa = (dtb_sz != 0) ? 0x40000000ULL : 0ULL;
+    bi.flags = A64_BOOT_FLAG_EFI;
+    if (acpi_info.has_acpi) bi.flags |= A64_BOOT_FLAG_ACPI;
+    if (is_qemu_virt) bi.flags |= A64_BOOT_FLAG_QEMU_VIRT;
+    if (acpi_info.psci_hvc) bi.flags |= A64_BOOT_FLAG_PSCI_HVC;
+    if (boot_l0_pa != 0ULL) bi.flags |= A64_BOOT_FLAG_RELOCATED;
+    bi.dtb_pa = (dtb_sz != 0ULL) ? 0x40000000ULL : 0ULL;
+
+    bi.ram_base_pa = phys_ram_base;
+    bi.uart_pa = acpi_info.uart_pa;
+    bi.uart_type = acpi_info.uart_type;
+    bi.gic_version = acpi_info.gic_version;
+    bi.gicd_pa = acpi_info.gicd_pa;
+    bi.gicc_pa = acpi_info.gicc_pa;
+    bi.gicr_pa = acpi_info.gicr_pa;
+    bi.gicr_size = acpi_info.gicr_size;
+    bi.ecam_pa = acpi_info.ecam_pa;
+    bi.ecam_bus_end = acpi_info.ecam_bus_end;
+    bi.cpu_count = acpi_info.cpu_count;
+    bi.secondary_mpidr = acpi_info.secondary_mpidr;
+    bi.boot_unix_sec = boot_unix_sec;
+    bi.boot_l0_pa = boot_l0_pa;
 
     const char *ba = entries[choice].bootargs;
     for (int i = 0; ba[i] && i < 127; i++) {
         bi.bootargs[i] = (uint8_t)ba[i];
     }
 
-    a64_efi_handoff(
-        kern_pa,
-        kern_sz,
-        ramdisk_pa,
-        ramdisk_sz,
-        dtb_src,
-        dtb_sz,
-        (uint64_t)(uintptr_t)&bi
-    );
+    static A64HandoffArgs ha __attribute__((aligned(16)));
+    ha.kernel_src = kern_pa;
+    ha.kernel_size = kern_sz;
+    ha.ramdisk_pa = ramdisk_pa;
+    ha.ramdisk_size = ramdisk_sz;
+    ha.dtb_src = dtb_src;
+    ha.dtb_size = dtb_sz;
+    ha.bootinfo_src = (uint64_t)(uintptr_t)&bi;
+    ha.phys_ram_base = phys_ram_base;
+    ha.boot_l0_pa = boot_l0_pa;
+
+    a64_efi_handoff(&ha);
     return EFI_SUCCESS;
 }

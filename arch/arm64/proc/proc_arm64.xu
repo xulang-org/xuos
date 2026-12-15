@@ -17,6 +17,7 @@ $freestanding
 #xuos/hal/pmm
 #xuos/fs
 #xuos/net
+vnet #xuos/drivers/net
 #xuos/xucore
 a64hal #xuos/arch/arm64/hal
 a64drv #xuos/arch/arm64/drivers
@@ -253,7 +254,7 @@ fn a64_ensure_user_page(page_va u64, for_write bool) u64 {
             if for_write && (pte & u64(0xC0)) == a64hal.PTE_AP_EL0_RO {
                 << u64(0)
             }
-            << pte & a64hal.VMM_PA_MASK
+            << a64hal.arm64_pa_to_kva(pte & a64hal.VMM_PA_MASK)
         }
         if !a64_demand_page_allowed(cur, page_va) {
             << u64(0)
@@ -1028,7 +1029,7 @@ fn a64_os_sync_handler(frame *raw task.Arm64TrapFrame) {
                 res := a64_os_syscall((*frame).x8, (*frame).x0, (*frame).x1, (*frame).x2, (*frame).x3, (*frame).x4)
                 (*frame).x0 = res
             } else {
-                a64_guest_handle_svc(frame, 0, (*cur).guest_abi)
+                a64_guest_handle_svc(frame, g_a64_depth, (*cur).guest_abi)
             }
             $kcode := u64(0)
             if !(*cur).exited && (*cur).pid != u32(0) && xkernel.proc_take_kill((*cur).pid, ($&kcode) as *raw u64) {
@@ -1049,6 +1050,7 @@ fn a64_os_sync_handler(frame *raw task.Arm64TrapFrame) {
                     <<
                 }
             }
+            a64drv.gop_console_set_active(true)
             a64hal.serial_puts("[ARM64-EL0] Contained Data Abort esr=")
             a64hal.serial_put_hex(esr)
             a64hal.serial_puts(" far=")
@@ -1077,6 +1079,7 @@ fn a64_os_sync_handler(frame *raw task.Arm64TrapFrame) {
             a64_redirect_exit_ctx(frame, cur)
             <<
         }
+        a64drv.gop_console_set_active(true)
         a64hal.serial_puts("[ARM64-EL0] Contained Trap ec=")
         a64hal.serial_put_hex(ec)
         a64hal.serial_puts(" esr=")
@@ -1226,29 +1229,43 @@ fn a64_load_xex_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *r
     << true
 }
 
+fn a64_log_xex_fail(step int) {
+    a64drv.gop_console_set_active(true)
+    a64hal.serial_puts("[XEX] load fail step=")
+    a64hal.serial_put_dec(step)
+    a64hal.serial_puts(" free=")
+    a64hal.serial_put_dec(pmm.pmm_free_frames())
+    a64hal.serial_puts("\n")
+}
+
 fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias *raw u64) u64 {
     fsize := fs.fs_file_size(epath, elen)
     if fsize <= 128 || fsize > 16777216 {
+        a64_log_xex_fail(1)
         << u64(0)
     }
     buf_pages := (fsize + 4095) / 4096
     bin_pa := pmm.pmm_alloc_contiguous(buf_pages)
     if bin_pa == u64(0) {
+        a64_log_xex_fail(2)
         << u64(0)
     }
     got := fs.fs_read(epath, elen, usize(bin_pa) as *raw u8, fsize)
     if got != fsize {
+        a64_log_xex_fail(3)
         pmm.pmm_free_contiguous(bin_pa, buf_pages)
         << u64(0)
     }
     user_l0 := a64hal.vmm_create_user_pml4()
     if user_l0 == u64(0) {
+        a64_log_xex_fail(4)
         pmm.pmm_free_contiguous(bin_pa, buf_pages)
         << u64(0)
     }
     ok := a64_load_xex_into_l0(usize(bin_pa) as *raw u8, fsize, user_l0, out_entry, out_bias)
     pmm.pmm_free_contiguous(bin_pa, buf_pages)
     if !ok {
+        a64_log_xex_fail(5)
         a64hal.vmm_destroy_user_pml4(user_l0)
         << u64(0)
     }
@@ -1260,11 +1277,13 @@ fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias
     for sp in 0:64 {
         sf := pmm.pmm_alloc_frame()
         if sf == u64(0) {
+            a64_log_xex_fail(6)
             a64hal.vmm_destroy_user_pml4(user_l0)
             << u64(0)
         }
         unsafe { mem.memset(usize(sf) as *raw u8, u8(0), 4096) }
         if !a64hal.vmm_map_page(user_l0, a64hal.USER_ELF_STACK_EAGER + u64(sp * 4096), sf, rw_nx) {
+            a64_log_xex_fail(6)
             pmm.pmm_free_frame(sf)
             a64hal.vmm_destroy_user_pml4(user_l0)
             << u64(0)
@@ -1274,6 +1293,7 @@ fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias
     // Map TLS page at USER_TLS_VA
     tf := pmm.pmm_alloc_frame()
     if tf == u64(0) {
+        a64_log_xex_fail(7)
         a64hal.vmm_destroy_user_pml4(user_l0)
         << u64(0)
     }
@@ -1398,6 +1418,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
         g_a64_procs[next_d].cwd[1] = u8(0)
         g_a64_procs[next_d].cwd_len = 1
 
+        prev_cur := a64_set_cur_proc(($&g_a64_procs[next_d]) as *raw A64ProcCtx)
         $peer_ep := u32(0)
         si_pa := a64hal.vmm_translate(child_l0, a64hal.USER_XEX_STARTINFO_VA)
         if si_pa != u64(0) {
@@ -1437,7 +1458,6 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
 
         a64hal.vmm_switch_pml4(child_l0)
         a64hal.arm64_write_tpidr_el0(a64hal.USER_TLS_VA)
-        prev_cur := a64_set_cur_proc(($&g_a64_procs[next_d]) as *raw A64ProcCtx)
 
         a64_os_enter_el0(
             (($&g_a64_procs[next_d].el1_ctx[0]) as *raw u64) as u64,
@@ -1705,22 +1725,249 @@ fn a64_exec_xu_subcmd(cmd_ptr *raw u8, cmd_len int, after_prog int) u64 {
     << rc
 }
 
-pub fn a64_exec_subapp_cmdline(cmd_ptr *raw u8, cmd_len int) u64 {
-    $s := 0
+fn a64_tokenize_cmdline(cmd_ptr *raw u8, cmd_len int, pool *raw u8, offs *raw int, lens *raw int) int {
+    if (cmd_ptr as usize) == usize(0) || cmd_len <= 0 { << 0 }
+    $i := 0
+    $ppos := 0
+    $argc := 0
     unsafe {
-        while s < cmd_len && *(((cmd_ptr as usize) + usize(s)) as *raw u8) == u8(32) { s += 1 }
-        $e := s
-        while e < cmd_len {
-            c := *(((cmd_ptr as usize) + usize(e)) as *raw u8)
-            if c == u8(32) || c == u8(10) || c == u8(13) || c == u8(0) { <- }
-            e += 1
+        while i < cmd_len && argc < 24 {
+            while i < cmd_len {
+                c := *(((cmd_ptr as usize) + usize(i)) as *raw u8)
+                if c != u8(32) && c != u8(9) && c != u8(10) && c != u8(13) && c != u8(0) { <- }
+                i += 1
+            }
+            if i >= cmd_len { <- }
+            start_pool := ppos
+            $q := u8(0)
+            while i < cmd_len {
+                c := *(((cmd_ptr as usize) + usize(i)) as *raw u8)
+                if q == u8(0) {
+                    if c == u8(32) || c == u8(9) || c == u8(10) || c == u8(13) || c == u8(0) { <- }
+                    if c == u8(34) || c == u8(39) {
+                        q = c
+                        i += 1
+                        ->
+                    }
+                } else if c == q {
+                    q = u8(0)
+                    i += 1
+                    ->
+                }
+                if ppos < 1020 {
+                    *(((pool as usize) + usize(ppos)) as *raw u8) = c
+                    ppos += 1
+                }
+                i += 1
+            }
+            *(((pool as usize) + usize(ppos)) as *raw u8) = u8(0)
+            *(((offs as usize) + usize(argc * sizeof(int))) as *raw int) = start_pool
+            *(((lens as usize) + usize(argc * sizeof(int))) as *raw int) = ppos - start_pool
+            ppos += 1
+            argc += 1
         }
-        tok_ptr := ((cmd_ptr as usize) + usize(s)) as *raw u8
-        tok_len := e - s
-        if tok_len <= 0 { << 0xFFFFFFFFFFFFFFEAu64 }
+    }
+    << argc
+}
+
+fn a64_lit_to_raw(lit &string, dst *raw u8, cap int) int {
+    $n := lit.len
+    if n >= cap { n = cap - 1 }
+    unsafe {
+        for i in 0:n {
+            *(((dst as usize) + usize(i)) as *raw u8) = u8(lit[i] & 255)
+        }
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+    }
+    << n
+}
+
+fn a64_exec_real_xu(argc int, pool *raw u8, offs *raw int, lens *raw int) u64 {
+    p_xu := "/bin/xu"
+    $xp := [16]u8{}
+    xp_ptr := ($&xp[0]) as *raw u8
+    xp_len := a64_lit_to_raw(&p_xu, xp_ptr, 16)
+    unsafe {
+        if argc <= 0 {
+            s_help := "--help"
+            $hp := [16]u8{}
+            _ := a64_lit_to_raw(&s_help, ($&hp[0]) as *raw u8, 16)
+            $lo := [2]int{0, 8}
+            $ll := [2]int{xp_len, s_help.len}
+            $ap := [32]u8{}
+            ap_raw := ($&ap[0]) as *raw u8
+            mem.memcpy(ap_raw, xp_ptr, xp_len + 1)
+            mem.memcpy(((ap_raw as usize) + usize(8)) as *raw u8, ($&hp[0]) as *raw u8, s_help.len + 1)
+            << a64_exec_guest_with_argv(xp_ptr, xp_len, 2, ap_raw, ($&lo[0]) as *raw int, ($&ll[0]) as *raw int, true, true)
+        }
+        s_run := "run"
+        arg1_ptr := ((pool as usize) + usize(*offs)) as *raw u8
+        _ := arg1_ptr
+        is_run := argc >= 3 && xucore.kbytes_eq_lit(((pool as usize) + usize(*(((offs as usize) + usize(sizeof(int))) as *raw int))) as *raw u8, *(((lens as usize) + usize(sizeof(int))) as *raw int), &s_run)
+        if !is_run {
+            << a64_exec_guest_with_argv(xp_ptr, xp_len, argc, pool, offs, lens, true, true)
+        }
+
+        // Two-stage `xu run`: Stage 1 builds `-o /tmp/.xu_run_bin`, Stage 2 executes output binary
+        $s2_pool := [1024]u8{}
+        $s2_offs := [24]int{}
+        $s2_lens := [24]int{}
+        sp := ($&s2_pool[0]) as *raw u8
+        so := ($&s2_offs[0]) as *raw int
+        sl := ($&s2_lens[0]) as *raw int
+        $bpos := 0
+        $bargc := 0
+
+        s_bld := "build"
+        s_tgt := "--target=linux-arm64"
+        s_tgt_pfx := "--target"
+        s_ddash := "--"
+        s_o := "-o"
+        s_out_bin := "/tmp/.xu_run_bin"
+
+        s2_offs[0] = bpos
+        ln0 := a64_lit_to_raw(&p_xu, ((sp as usize) + usize(bpos)) as *raw u8, 32)
+        s2_lens[0] = ln0
+        bpos += ln0 + 1
+
+        s2_offs[1] = bpos
+        ln1 := a64_lit_to_raw(&s_bld, ((sp as usize) + usize(bpos)) as *raw u8, 32)
+        s2_lens[1] = ln1
+        bpos += ln1 + 1
+        bargc = 2
+
+        $has_tgt := false
+        $dash_idx := -1
+        for ai in 2:argc {
+            ap := ((pool as usize) + usize(*(((offs as usize) + usize(ai * sizeof(int))) as *raw int))) as *raw u8
+            al := *(((lens as usize) + usize(ai * sizeof(int))) as *raw int)
+            if xucore.kbytes_eq_lit(ap, al, &s_ddash) {
+                dash_idx = ai
+                <-
+            }
+            if xucore.kbytes_has_prefix(ap, al, &s_tgt_pfx) {
+                has_tgt = true
+            }
+        }
+        if !has_tgt {
+            s2_offs[bargc] = bpos
+            lnt := a64_lit_to_raw(&s_tgt, ((sp as usize) + usize(bpos)) as *raw u8, 64)
+            s2_lens[bargc] = lnt
+            bpos += lnt + 1
+            bargc += 1
+        }
+        $end_bld := argc
+        if dash_idx >= 0 { end_bld = dash_idx }
+        for bi in 2:end_bld {
+            if bargc >= 22 { <- }
+            ap := ((pool as usize) + usize(*(((offs as usize) + usize(bi * sizeof(int))) as *raw int))) as *raw u8
+            al := *(((lens as usize) + usize(bi * sizeof(int))) as *raw int)
+            if bpos + al + 2 <= 960 {
+                s2_offs[bargc] = bpos
+                mem.memcpy(((sp as usize) + usize(bpos)) as *raw u8, ap, al)
+                s2_pool[bpos + al] = u8(0)
+                s2_lens[bargc] = al
+                bpos += al + 1
+                bargc += 1
+            }
+        }
+        s2_offs[bargc] = bpos
+        lno := a64_lit_to_raw(&s_o, ((sp as usize) + usize(bpos)) as *raw u8, 16)
+        s2_lens[bargc] = lno
+        bpos += lno + 1
+        bargc += 1
+
+        s2_offs[bargc] = bpos
+        lnb := a64_lit_to_raw(&s_out_bin, ((sp as usize) + usize(bpos)) as *raw u8, 64)
+        s2_lens[bargc] = lnb
+        bpos += lnb + 1
+        bargc += 1
+
+        $run_path := [32]u8{}
+        rp := ($&run_path[0]) as *raw u8
+        rp_len := a64_lit_to_raw(&s_out_bin, rp, 32)
+        _ := fs.fs_unlink(rp, rp_len)
+        _ := xucore.xucore_vfs_unlink_core(rp, rp_len)
+
+        rc1 := a64_exec_guest_with_argv(xp_ptr, xp_len, bargc, sp, so, sl, true, true)
+        if rc1 != u64(0) {
+            << rc1
+        }
+
+        // Check whether compiler produced an `.xex` (`XEX\0` = 0x00584558) or native ARM64 ELF64
+        $hdr := [4]u8{}
+        if fs.fs_read(rp, rp_len, ($&hdr[0]) as *raw u8, 4) == 4 &&
+           hdr[0] == u8(0x58) && hdr[1] == u8(0x45) && hdr[2] == u8(0x58) && hdr[3] == u8(0) {
+            << a64_exec_xex_path_caps(rp, rp_len, u32(0x1FF), 0 as *raw u8, 0, 0 as *raw u8, 0, true)
+        }
+
+        $rpos := 0
+        s2_offs[0] = 0
+        mem.memcpy(sp, rp, rp_len + 1)
+        s2_lens[0] = rp_len
+        rpos = rp_len + 1
+        $rargc := 1
+        if dash_idx >= 0 {
+            for ri in (dash_idx + 1):argc {
+                if rargc >= 24 { <- }
+                ap := ((pool as usize) + usize(*(((offs as usize) + usize(ri * sizeof(int))) as *raw int))) as *raw u8
+                al := *(((lens as usize) + usize(ri * sizeof(int))) as *raw int)
+                if rpos + al + 2 < 1020 {
+                    s2_offs[rargc] = rpos
+                    mem.memcpy(((sp as usize) + usize(rpos)) as *raw u8, ap, al)
+                    s2_pool[rpos + al] = u8(0)
+                    s2_lens[rargc] = al
+                    rpos += al + 1
+                    rargc += 1
+                }
+            }
+        }
+        << a64_exec_guest_with_argv(rp, rp_len, rargc, sp, so, sl, true, true)
+    }
+}
+
+pub fn a64_exec_subapp_cmdline(cmd_ptr *raw u8, cmd_len int) u64 {
+    $nbuf := [512]u8{}
+    $nlen := 0
+    $nrc := -1
+    unsafe {
+        nrc = net.net_cli_exec(cmd_ptr, cmd_len, ($&nbuf[0]) as *raw u8, 512, ($&nlen) as *raw int)
+    }
+    if nrc >= 0 {
+        prev := a64_app_cap_begin(true)
+        for ni in 0:nlen {
+            a64_app_cap_append(nbuf[ni])
+        }
+        a64_app_cap_end(prev, u64(nrc), true)
+        << u64(nrc)
+    }
+    $pool := [1024]u8{}
+    $offs := [24]int{}
+    $lens := [24]int{}
+    unsafe {
+        pp := ($&pool[0]) as *raw u8
+        op := ($&offs[0]) as *raw int
+        lp := ($&lens[0]) as *raw int
+        argc := a64_tokenize_cmdline(cmd_ptr, cmd_len, pp, op, lp)
+        if argc <= 0 { << 0xFFFFFFFFFFFFFFEAu64 }
+        tok_ptr := ((pp as usize) + usize(offs[0])) as *raw u8
+        tok_len := lens[0]
         p_bin_xu := "/bin/xu"
         p_xu := "xu"
         if xucore.kbytes_eq_lit(tok_ptr, tok_len, &p_bin_xu) || xucore.kbytes_eq_lit(tok_ptr, tok_len, &p_xu) {
+            $xb := [16]u8{}
+            xl := a64_lit_to_raw(&p_bin_xu, ($&xb[0]) as *raw u8, 16)
+            if fs.fs_file_size(($&xb[0]) as *raw u8, xl) > 64 {
+                << a64_exec_real_xu(argc, pp, op, lp)
+            }
+            $s := 0
+            while s < cmd_len && *(((cmd_ptr as usize) + usize(s)) as *raw u8) == u8(32) { s += 1 }
+            $e := s
+            while e < cmd_len {
+                c := *(((cmd_ptr as usize) + usize(e)) as *raw u8)
+                if c == u8(32) || c == u8(10) || c == u8(13) || c == u8(0) { <- }
+                e += 1
+            }
             << a64_exec_xu_subcmd(cmd_ptr, cmd_len, e)
         }
         suff_xapp := ".xapp"
@@ -1730,6 +1977,25 @@ pub fn a64_exec_subapp_cmdline(cmd_ptr *raw u8, cmd_len int) u64 {
         suff_xex := ".xex"
         if xucore.kbytes_has_suffix(tok_ptr, tok_len, &suff_xex) {
             << a64_exec_xex_path_caps(tok_ptr, tok_len, u32(0x1FF), 0 as *raw u8, 0, 0 as *raw u8, 0, true)
+        }
+        if fs.fs_file_size(tok_ptr, tok_len) > 64 {
+            $hdr := [4]u8{}
+            if fs.fs_read(tok_ptr, tok_len, ($&hdr[0]) as *raw u8, 4) == 4 &&
+               hdr[0] == u8(0x58) && hdr[1] == u8(0x45) && hdr[2] == u8(0x58) && hdr[3] == u8(0) {
+                << a64_exec_xex_path_caps(tok_ptr, tok_len, u32(0x1FF), 0 as *raw u8, 0, 0 as *raw u8, 0, true)
+            }
+            << a64_exec_guest_with_argv(tok_ptr, tok_len, argc, pp, op, lp, true, true)
+        }
+        if tok_len > 0 && *tok_ptr == u8(47) {
+            prev := a64_app_cap_begin(true)
+            msg := "not found: "
+            a64_cap_write_str(&msg)
+            for ni in 0:tok_len {
+                a64_app_cap_append(*(((tok_ptr as usize) + usize(ni)) as *raw u8))
+            }
+            a64_app_cap_append(u8(10))
+            a64_app_cap_end(prev, u64(127), true)
+            << u64(127)
         }
     }
     prev := a64_app_cap_begin(true)
@@ -1838,6 +2104,36 @@ pub fn proc_arm64_set_diag_hook(cb fn(int) u64) {
 }
 
 fn a64_dispatch_diag_syscall(diag_id int) u64 {
+    if diag_id == 3 {
+        ok := vnet.net_self_test()
+        prev := a64_app_cap_begin(true)
+        s0 := "[NET] "
+        a64_cap_write_str(&s0)
+        dname := vnet.net_backend_name()
+        a64_cap_write_str(&dname)
+        s1 := " ip="
+        a64_cap_write_str(&s1)
+        $ipb := [24]u8{}
+        unsafe {
+            il := vnet.net_fmt_ipv4(($&ipb[0]) as *raw u8, 24, vnet.net_guest_ip())
+            for i in 0:il { a64_app_cap_append(ipb[i]) }
+        }
+        s2 := " gw="
+        a64_cap_write_str(&s2)
+        unsafe {
+            gl := vnet.net_fmt_ipv4(($&ipb[0]) as *raw u8, 24, vnet.net_gw_ip())
+            for i in 0:gl { a64_app_cap_append(ipb[i]) }
+        }
+        $s3 := " arp+icmp=FAIL\n"
+        $rc := u64(1)
+        if ok {
+            s3 = " arp+icmp=OK\n"
+            rc = u64(0)
+        }
+        a64_cap_write_str(&s3)
+        a64_app_cap_end(prev, rc, true)
+        << rc
+    }
     unsafe {
         if g_a64_diag_hook_set {
             cb := g_a64_diag_syscall_cb
@@ -1938,7 +2234,11 @@ pub fn proc_arm64_init() bool {
     xkernel.hal_register_current_aspace(a64_arch_active_aspace)
     xkernel.hal_register_cpu_id(a64hal.smp_current_cpu_idx)
     xkernel.svc_set_active_profile(kconfig.OS_PROFILE_ID)
-    xkernel.display_master_configure(u32(hal.FB_WIDTH), u32(hal.FB_HEIGHT), u32(hal.FB_PITCH), xkernel.DISP_BACKEND_VIRTIO_GPU_MMIO)
+    $disp_backend := xkernel.DISP_BACKEND_VIRTIO_GPU_MMIO
+    if a64drv.fb_is_gop() {
+        disp_backend = xkernel.DISP_BACKEND_LFB_VBE
+    }
+    xkernel.display_master_configure(u32(hal.arch_fb_width()), u32(hal.arch_fb_height()), u32(hal.arch_fb_pitch()), disp_backend)
     xkernel.input_master_configure(xkernel.INPUT_BACKEND_VIRTIO_MMIO)
     xkernel.audio_master_configure(xkernel.AUDIO_BACKEND_VIRTIO_SND, u32(48000), u8(2), u8(16))
     xkernel.cap_register_drvhost_ops(drivers.global_drvhost_retain, drivers.global_drvhost_release)

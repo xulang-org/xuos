@@ -47,32 +47,36 @@ _efi_start:
     ldp x29, x30, [sp], #32
     ret
 
-/* void a64_efi_handoff(
- *   x0 = kernel_src,
- *   x1 = kernel_size,
- *   x2 = ramdisk_pa,
- *   x3 = ramdisk_size,
- *   x4 = dtb_src,
- *   x5 = dtb_size,
- *   x6 = bootinfo_src)
+/* void a64_efi_handoff(const A64HandoffArgs *args)
+ *   [x0 +  0] = kernel_src
+ *   [x0 +  8] = kernel_size
+ *   [x0 + 16] = ramdisk_pa
+ *   [x0 + 24] = ramdisk_size
+ *   [x0 + 32] = dtb_src
+ *   [x0 + 40] = dtb_size
+ *   [x0 + 48] = bootinfo_src
+ *   [x0 + 56] = phys_ram_base
+ *   [x0 + 64] = boot_l0_pa
  */
 .section .text
 .globl a64_efi_handoff
 a64_efi_handoff:
     msr daifset, #0xF
 
-    mov x19, x0                             /* kernel_src */
-    mov x20, x1                             /* kernel_size */
-    mov x21, x2                             /* ramdisk_pa */
-    mov x22, x3                             /* ramdisk_size */
-    mov x23, x4                             /* dtb_src */
-    mov x24, x5                             /* dtb_size */
-    mov x25, x6                             /* bootinfo_src */
+    ldr x19, [x0, #0]                       /* kernel_src */
+    ldr x20, [x0, #8]                       /* kernel_size */
+    ldr x21, [x0, #16]                      /* ramdisk_pa */
+    ldr x22, [x0, #24]                      /* ramdisk_size */
+    ldr x23, [x0, #32]                      /* dtb_src */
+    ldr x24, [x0, #40]                      /* dtb_size */
+    ldr x25, [x0, #48]                      /* bootinfo_src */
+    ldr x26, [x0, #56]                      /* phys_ram_base */
+    ldr x27, [x0, #64]                      /* boot_l0_pa */
 
-    /* Copy DTB to 0x40000000 if provided. */
+    /* Copy DTB to phys_ram_base if provided. */
     cbz x23, .Lskip_dtb
     cbz x24, .Lskip_dtb
-    mov x9, #0x40000000
+    mov x9, x26
     mov x10, #0
 .Lcopy_dtb:
     cmp x10, x24
@@ -83,11 +87,12 @@ a64_efi_handoff:
     b .Lcopy_dtb
 .Lskip_dtb:
 
-    /* Copy Arm64EfiBootInfo (256 bytes) to 0x4007F000. */
-    ldr x9, =0x4007F000
+    /* Copy Arm64EfiBootInfo (320 bytes) to phys_ram_base + 0x7F000. */
+    ldr x9, =0x0007F000
+    add x9, x26, x9
     mov x10, #0
 .Lcopy_bi:
-    cmp x10, #256
+    cmp x10, #320
     b.hs .Lbi_done
     ldr x11, [x25, x10]
     str x11, [x9, x10]
@@ -95,10 +100,23 @@ a64_efi_handoff:
     b .Lcopy_bi
 .Lbi_done:
 
-    /* Ensure kernel Image resides at 0x40080000. */
-    ldr x9, =0x40080000
+    /* Ensure kernel Image resides at phys_ram_base + 0x80000 (overlap-safe). */
+    add x9, x26, #0x80000
     cmp x19, x9
     b.eq .Lkern_in_place
+    b.hi .Lcopy_kern_fwd
+    add x12, x19, x20
+    cmp x12, x9
+    b.ls .Lcopy_kern_fwd
+    add x10, x20, #7
+    and x10, x10, #~7
+.Lcopy_kern_rev:
+    cbz x10, .Lkern_in_place
+    sub x10, x10, #8
+    ldr x11, [x19, x10]
+    str x11, [x9, x10]
+    b .Lcopy_kern_rev
+.Lcopy_kern_fwd:
     mov x10, #0
 .Lcopy_kern:
     cmp x10, x20
@@ -109,37 +127,84 @@ a64_efi_handoff:
     b .Lcopy_kern
 .Lkern_in_place:
 
-    /* Clean & invalidate D-cache over DTB + BootInfo + Kernel Image. */
-    mov x10, #0x40000000
-    ldr x11, =0x40080000
-    add x11, x11, x20
+    /* Clean D-cache by VA to PoC (dc cvac, no WnR=1 invalidation) over ONLY actually written regions. */
+    cbz x23, .Ldc_bi
+    cbz x24, .Ldc_bi
+    mov x10, x26
+    add x11, x26, x24
+    add x11, x11, #63
+    and x11, x11, #~63
+.Ldc_dtb:
+    cmp x10, x11
+    b.hs .Ldc_bi
+    dc cvac, x10
+    add x10, x10, #32
+    b .Ldc_dtb
+.Ldc_bi:
+    ldr x10, =0x0007F000
+    add x10, x26, x10
+    add x11, x10, #384
+.Ldc_bi_loop:
+    cmp x10, x11
+    b.hs .Ldc_kern_start
+    dc cvac, x10
+    add x10, x10, #32
+    b .Ldc_bi_loop
+.Ldc_kern_start:
+    add x10, x26, #0x80000
+    add x11, x10, x20
     add x11, x11, #63
     and x11, x11, #~63
 .Ldc_kern:
     cmp x10, x11
     b.hs .Ldc_kern_done
-    dc civac, x10
+    dc cvac, x10
     add x10, x10, #32
     b .Ldc_kern
 .Ldc_kern_done:
 
-    /* Clean & invalidate D-cache over decompressed XuFS RAM-disk if present. */
-    cbz x21, .Ldc_done
-    cbz x22, .Ldc_done
+    /* Clean D-cache over decompressed XuFS RAM-disk if present. */
+    cbz x21, .Ldc_rd_done
+    cbz x22, .Ldc_rd_done
     and x10, x21, #~63
     add x11, x21, x22
     add x11, x11, #63
     and x11, x11, #~63
 .Ldc_rd:
     cmp x10, x11
-    b.hs .Ldc_done
-    dc civac, x10
+    b.hs .Ldc_rd_done
+    dc cvac, x10
     add x10, x10, #32
     b .Ldc_rd
+.Ldc_rd_done:
+
+    /* Clean D-cache over boot page tables (32 KiB) if present. */
+    cbz x27, .Ldc_done
+    mov x10, x27
+    add x11, x27, #32768
+.Ldc_pt:
+    cmp x10, x11
+    b.hs .Ldc_done
+    dc cvac, x10
+    add x10, x10, #32
+    b .Ldc_pt
 .Ldc_done:
     dsb sy
 
-    /* Prepare kernel entry arguments: x0 = dtb_pa (0x40000000 or 0), x1 = bootinfo_pa. */
+    /* Preload MMU/jump constants before altering SCTLR_EL1.M. */
+    ldr x12, =0x00000000004404FF            /* MAIR: WB + Dev-nGnRE + Normal-NC */
+    mrs x13, id_aa64mmfr0_el1
+    and x13, x13, #7
+    cmp x13, #5
+    b.ls 2f
+    mov x13, #5
+2:
+    ldr x14, =0x0000000000803510
+    orr x13, x14, x13, lsl #32              /* Dynamic TCR_EL1 matching hardware PARange */
+    ldr x14, =0x30D01805                    /* SCTLR_EL1 M|C|I + RES1 (WXN=0, A=0) */
+    ldr x15, =0x40080000                    /* Kernel virtual entrypoint */
+
+    /* Prepare kernel entry arguments: x0 = dtb_va (0x40000000 or 0), x1 = bootinfo_va (0x4007F000). */
     mov x0, #0
     cbz x24, 1f
     mov x0, #0x40000000
@@ -153,7 +218,7 @@ a64_efi_handoff:
     cmp x9, #2
     b.eq .Lhandoff_el2
 
-    /* Entered at EL1: disable MMU/caches and jump directly to 0x40080000. */
+    /* Entered at EL1: disable UEFI MMU/caches cleanly. */
     mrs x10, sctlr_el1
     bic x10, x10, #(1 << 0)                 /* M */
     bic x10, x10, #(1 << 2)                 /* C */
@@ -161,13 +226,27 @@ a64_efi_handoff:
     msr sctlr_el1, x10
     isb
     ic iallu
+    tlbi vmalle1
     dsb sy
     isb
-    ldr x9, =0x40080000
-    br x9
+    cbz x27, .Lel1_jump
+
+    msr mair_el1, x12
+    msr tcr_el1, x13
+    msr ttbr0_el1, x27
+    msr ttbr1_el1, xzr
+    dsb sy
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    add x10, x27, #28672
+    br x10
+.Lel1_jump:
+    br x15
 
 .Lhandoff_el2:
-    /* Disable EL2 MMU/caches and drop cleanly into EL1h with MMU/caches off. */
+    /* Disable EL2 MMU/caches and drop cleanly into EL1h. */
     mrs x10, sctlr_el2
     bic x10, x10, #(1 << 0)
     bic x10, x10, #(1 << 2)
@@ -183,11 +262,26 @@ a64_efi_handoff:
     mov x10, #3                             /* CNTHCTL_EL2: allow EL1PCTEN & EL1PCEN */
     msr cnthctl_el2, x10
     msr cntvoff_el2, xzr
+    cbz x27, .Lel2_nommu
+
+    msr mair_el1, x12
+    msr tcr_el1, x13
+    msr ttbr0_el1, x27
+    msr ttbr1_el1, xzr
+    dsb sy
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    msr sctlr_el1, x14
+    b .Lel2_eret
+
+.Lel2_nommu:
     ldr x10, =0x30D00800                    /* SCTLR_EL1 reset (MMU/C/I disabled, little-endian) */
     msr sctlr_el1, x10
+.Lel2_eret:
     mov x10, #0x3C5                         /* SPSR_EL2: EL1h, DAIF masked */
     msr spsr_el2, x10
-    ldr x10, =0x40080000
-    msr elr_el2, x10
+    msr elr_el2, x15
     isb
     eret

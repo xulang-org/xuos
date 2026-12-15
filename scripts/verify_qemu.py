@@ -220,9 +220,11 @@ class QemuSession:
 
 
 def main() -> int:
-    with_horizon = os.environ.get("WITH_HORIZON", "0") == "1"
     root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     build_dir = os.path.join(root_dir, "build")
+    xubrowser_xex = os.path.join(build_dir, "xubrowser.xex")
+    env_wh = os.environ.get("WITH_HORIZON")
+    with_horizon = (env_wh == "1") if (env_wh is not None and env_wh != "") else os.path.isfile(xubrowser_xex)
     kernel = os.path.join(build_dir, "os.elf")
     hello_elf = os.path.join(build_dir, "hello.elf")
     fault_elf = os.path.join(build_dir, "fault.elf")

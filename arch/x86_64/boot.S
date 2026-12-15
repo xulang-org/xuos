@@ -185,6 +185,7 @@ _boot64:
     /* Extract mem_upper_kb from Multiboot1 info if valid. */
     mov $130048, %rcx              /* fallback: 127 MiB upper (128 MiB total) */
     movq $0, os_boot_auto_ui(%rip)
+    movq $0, os_boot_auto_installer(%rip)
     movq $0, os_boot_root_gpt(%rip)
     movq $0, os_boot_mmap_addr(%rip)
     movq $0, os_boot_mmap_len(%rip)
@@ -243,7 +244,7 @@ _boot64:
 .Lgpt_scan:
     mov (%rsi), %ah
     test %ah, %ah
-    jz .Lmb_chk_mmap
+    jz .Lmb_chk_installer
     cmp $0x20, %al
     jne .Lgpt_next
     cmpb $0x72, (%rsi)             /* 'r' */
@@ -269,11 +270,52 @@ _boot64:
     jne .Lgpt_next
 .Lgpt_found:
     movq $1, os_boot_root_gpt(%rip)
-    jmp .Lmb_chk_mmap
+    jmp .Lmb_chk_installer
 .Lgpt_next:
     mov %ah, %al
     inc %rsi
     jmp .Lgpt_scan
+.Lmb_chk_installer:
+    mov 16(%rdi), %esi
+    test %rsi, %rsi
+    jz .Lmb_chk_mmap
+    mov $0x20, %al
+.Linst_scan:
+    mov (%rsi), %ah
+    test %ah, %ah
+    jz .Lmb_chk_mmap
+    cmp $0x20, %al
+    jne .Linst_next
+    cmpb $0x69, (%rsi)             /* 'i' */
+    jne .Linst_next
+    cmpb $0x6E, 1(%rsi)            /* 'n' */
+    jne .Linst_next
+    cmpb $0x73, 2(%rsi)            /* 's' */
+    jne .Linst_next
+    cmpb $0x74, 3(%rsi)            /* 't' */
+    jne .Linst_next
+    cmpb $0x61, 4(%rsi)            /* 'a' */
+    jne .Linst_next
+    cmpb $0x6C, 5(%rsi)            /* 'l' */
+    jne .Linst_next
+    cmpb $0x6C, 6(%rsi)            /* 'l' */
+    jne .Linst_next
+    cmpb $0x65, 7(%rsi)            /* 'e' */
+    jne .Linst_next
+    cmpb $0x72, 8(%rsi)            /* 'r' */
+    jne .Linst_next
+    movb 9(%rsi), %dl
+    test %dl, %dl
+    jz .Linst_found
+    cmp $0x20, %dl
+    jne .Linst_next
+.Linst_found:
+    movq $1, os_boot_auto_installer(%rip)
+    jmp .Lmb_chk_mmap
+.Linst_next:
+    mov %ah, %al
+    inc %rsi
+    jmp .Linst_scan
 .Lmb_chk_mmap:
     testl $0x40, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MEM_MAP */
     jz .Lmb_chk_mods
@@ -311,6 +353,10 @@ _boot64:
     movq %rax, os_boot_fb_bpp(%rip)
     movzbl 109(%rdi), %eax         /* mb_info->framebuffer_type */
     movq %rax, os_boot_fb_type(%rip)
+    movzbl 110(%rdi), %eax         /* mb_info->framebuffer_red_field_position */
+    movq %rax, os_boot_fb_red_pos(%rip)
+    movzbl 114(%rdi), %eax         /* mb_info->framebuffer_blue_field_position */
+    movq %rax, os_boot_fb_blue_pos(%rip)
 .Lmb_done:
 
     /* Populate BootInfo directly in linked .bss.boot symbol os_boot_info. */
@@ -1193,6 +1239,9 @@ os_boot_info:
 .globl os_boot_auto_ui
 os_boot_auto_ui:
     .skip 8
+.globl os_boot_auto_installer
+os_boot_auto_installer:
+    .skip 8
 .globl os_boot_root_gpt
 os_boot_root_gpt:
     .skip 8
@@ -1225,6 +1274,12 @@ os_boot_fb_bpp:
     .skip 8
 .globl os_boot_fb_type
 os_boot_fb_type:
+    .skip 8
+.globl os_boot_fb_red_pos
+os_boot_fb_red_pos:
+    .skip 8
+.globl os_boot_fb_blue_pos
+os_boot_fb_blue_pos:
     .skip 8
 .align 4096
 boot_pml4:

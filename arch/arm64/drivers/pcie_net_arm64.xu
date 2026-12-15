@@ -1,0 +1,327 @@
+@xuos/arch/arm64/drivers
+$arm64
+$freestanding
+
+// ARM64 PCIe ECAM Network Controller Drivers (`e1000e`/`e1000`, `vmxnet3`, `virtio-net-pci`).
+// All descriptor rings and DMA buffer addresses are translated via `a64hal.arm64_kva_to_pa`
+// so relocated high-RAM guests (VMware Fusion ARM64 `phys_ram >= 0x80000000`) work seamlessly.
+
+#core/arch
+#core/mem
+#core/virtio
+#xuos/drivers
+#xuos/hal
+a64hal #xuos/arch/arm64/hal
+pmm #xuos/hal/pmm
+vnet #xuos/drivers/net
+
+const A64_VNET_Q_SZ      = 32
+const A64_VNET_HDR_SZ    = 12
+const A64_VNET_STRIDE    = 2048
+const A64_VNET_DMA_PAGES = 22
+
+struct A64VnetPciState {
+    pub ready bool
+    pub dma_kva u64
+    pub rx_desc_kva u64
+    pub rx_avail_kva u64
+    pub rx_used_kva u64
+    pub rx_buf_kva u64
+    pub tx_desc_kva u64
+    pub tx_avail_kva u64
+    pub tx_used_kva u64
+    pub tx_buf_kva u64
+    pub rx_notify u64
+    pub tx_notify u64
+    pub rx_avail_idx u16
+    pub rx_last_used u16
+    pub tx_avail_idx u16
+    pub tx_last_used u16
+}
+
+static $g_a64_vnet_pci A64VnetPciState
+
+fn a64_vnet_pci_tx(frame *raw u8, frame_len int) bool {
+    if (frame as usize) == usize(0) || frame_len <= 0 || frame_len > 1514 {
+        << false
+    }
+    unsafe {
+        if !g_a64_vnet_pci.ready { << false }
+        mem.memset(usize(g_a64_vnet_pci.tx_buf_kva) as *raw u8, u8(0), A64_VNET_HDR_SZ)
+        mem.memcpy(usize(g_a64_vnet_pci.tx_buf_kva + u64(A64_VNET_HDR_SZ)) as *raw u8, frame, frame_len)
+
+        slot := u16(u32(g_a64_vnet_pci.tx_avail_idx) & u32(A64_VNET_Q_SZ - 1))
+        d := usize(g_a64_vnet_pci.tx_desc_kva + u64(slot) * u64(16)) as *raw virtio.VirtqDesc
+        *d = virtio.VirtqDesc{
+            addr: a64hal.arm64_kva_to_pa(g_a64_vnet_pci.tx_buf_kva),
+            len: u32(A64_VNET_HDR_SZ + frame_len),
+            flags: u16(0),
+            next: u16(0)
+        }
+        volatile_write(usize(g_a64_vnet_pci.tx_avail_kva + u64(4) + u64(slot) * u64(2)) as *raw u16, slot)
+        arch.wmb()
+        nxt := u16((u32(g_a64_vnet_pci.tx_avail_idx) + u32(1)) & u32(0xFFFF))
+        g_a64_vnet_pci.tx_avail_idx = nxt
+        volatile_write(usize(g_a64_vnet_pci.tx_avail_kva + u64(2)) as *raw u16, nxt)
+        arch.mb()
+        volatile_write(usize(g_a64_vnet_pci.tx_notify) as *raw u16, u16(1))
+
+        dl := hal.arch_ticks() + u64(100)
+        used_idx_p := usize(g_a64_vnet_pci.tx_used_kva + u64(2)) as *raw u16
+        while hal.arch_ticks() < dl {
+            arch.rmb()
+            cur := volatile_read(used_idx_p)
+            if cur == nxt {
+                g_a64_vnet_pci.tx_last_used = cur
+                << true
+            }
+            arch.pause()
+        }
+    }
+    << false
+}
+
+fn a64_vnet_pci_rx(out_buf *raw u8, max_len int) int {
+    if (out_buf as usize) == usize(0) || max_len <= 0 { << -1 }
+    unsafe {
+        if !g_a64_vnet_pci.ready { << -1 }
+        used_idx_p := usize(g_a64_vnet_pci.rx_used_kva + u64(2)) as *raw u16
+        arch.rmb()
+        cur := volatile_read(used_idx_p)
+        if cur == g_a64_vnet_pci.rx_last_used {
+            << 0
+        }
+        uslot := u64(g_a64_vnet_pci.rx_last_used) & u64(A64_VNET_Q_SZ - 1)
+        ep := usize(g_a64_vnet_pci.rx_used_kva + u64(4) + uslot * u64(8)) as *raw virtio.VirtqUsedElem
+        elem := *ep
+        g_a64_vnet_pci.rx_last_used = u16((u32(g_a64_vnet_pci.rx_last_used) + u32(1)) & u32(0xFFFF))
+
+        desc_id := elem.id
+        $total_len := int(elem.len)
+        if total_len > A64_VNET_STRIDE { total_len = A64_VNET_STRIDE }
+        $copied := 0
+        if desc_id < u32(A64_VNET_Q_SZ) && total_len > A64_VNET_HDR_SZ {
+            $plen := total_len - A64_VNET_HDR_SZ
+            if plen > max_len { plen = max_len }
+            src := usize(g_a64_vnet_pci.rx_buf_kva + u64(desc_id) * u64(A64_VNET_STRIDE) + u64(A64_VNET_HDR_SZ)) as *raw u8
+            mem.memcpy(out_buf, src, plen)
+            copied = plen
+        }
+        if desc_id < u32(A64_VNET_Q_SZ) {
+            d := usize(g_a64_vnet_pci.rx_desc_kva + u64(desc_id) * u64(16)) as *raw virtio.VirtqDesc
+            *d = virtio.VirtqDesc{
+                addr: a64hal.arm64_kva_to_pa(g_a64_vnet_pci.rx_buf_kva + u64(desc_id) * u64(A64_VNET_STRIDE)),
+                len: u32(A64_VNET_STRIDE),
+                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                next: u16(0)
+            }
+            aslot := u64(g_a64_vnet_pci.rx_avail_idx) & u64(A64_VNET_Q_SZ - 1)
+            volatile_write(usize(g_a64_vnet_pci.rx_avail_kva + u64(4) + aslot * u64(2)) as *raw u16, u16(desc_id))
+            arch.wmb()
+            nxt := u16((u32(g_a64_vnet_pci.rx_avail_idx) + u32(1)) & u32(0xFFFF))
+            g_a64_vnet_pci.rx_avail_idx = nxt
+            volatile_write(usize(g_a64_vnet_pci.rx_avail_kva + u64(2)) as *raw u16, nxt)
+            arch.mb()
+            volatile_write(usize(g_a64_vnet_pci.rx_notify) as *raw u16, u16(0))
+        }
+        << copied
+    }
+}
+
+fn a64_vnet_pci_setup_q(common_cfg u64, notify_base u64, notify_mult u32, q_idx u16, desc_kva u64, avail_kva u64, used_kva u64, out_notify *raw u64) bool {
+    unsafe {
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SELECT)) as *raw u16, q_idx)
+        qmax := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16)
+        if qmax < u16(A64_VNET_Q_SZ) { << false }
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16, u16(A64_VNET_Q_SZ))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_MSIX)) as *raw u16, u16(0xFFFF))
+
+        desc_pa := a64hal.arm64_kva_to_pa(desc_kva)
+        avail_pa := a64hal.arm64_kva_to_pa(avail_kva)
+        used_pa := a64hal.arm64_kva_to_pa(used_kva)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+        qnoff := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        *out_notify = notify_base + u64(qnoff) * u64(notify_mult)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+    }
+    << true
+}
+
+fn a64_pcie_init_virtio_net(bus int, dev int, func int) bool {
+    $cap_ptr := int(a64_pcie_cfg_r8(bus, dev, func, PCI_REG_CAPPTR))
+    $common_cfg := u64(0)
+    $notify_base := u64(0)
+    $notify_mult := u32(0)
+    $dev_cfg := u64(0)
+    $hops := 0
+    while cap_ptr >= 0x40 && cap_ptr <= 0xFC && hops < 48 {
+        cid := a64_pcie_cfg_r8(bus, dev, func, cap_ptr)
+        nxt := int(a64_pcie_cfg_r8(bus, dev, func, cap_ptr + 1))
+        if cid == u8(0x09) {
+            cfg_type := a64_pcie_cfg_r8(bus, dev, func, cap_ptr + 3)
+            bar_idx := int(a64_pcie_cfg_r8(bus, dev, func, cap_ptr + 4))
+            bar_off := u64(a64_pcie_cfg_r32(bus, dev, func, cap_ptr + 8))
+            $bar_va := u64(0)
+            if cfg_type == u8(1) || cfg_type == u8(2) || cfg_type == u8(4) {
+                bar_va = a64_pcie_ensure_bar32(bus, dev, func, bar_idx)
+            }
+            if bar_va != u64(0) {
+                if cfg_type == u8(1) && common_cfg == u64(0) {
+                    common_cfg = bar_va + bar_off
+                } else if cfg_type == u8(2) && notify_base == u64(0) {
+                    notify_base = bar_va + bar_off
+                    notify_mult = a64_pcie_cfg_r32(bus, dev, func, cap_ptr + 16)
+                } else if cfg_type == u8(4) && dev_cfg == u64(0) {
+                    dev_cfg = bar_va + bar_off
+                }
+            }
+        }
+        if nxt == 0 || nxt == cap_ptr { <- }
+        cap_ptr = nxt
+        hops += 1
+    }
+    if common_cfg == u64(0) || notify_base == u64(0) || dev_cfg == u64(0) {
+        << false
+    }
+
+    dma_kva := pmm.pmm_alloc_contiguous(A64_VNET_DMA_PAGES)
+    if dma_kva == u64(0) { << false }
+
+    unsafe {
+        mem.memset(usize(dma_kva) as *raw u8, u8(0), A64_VNET_DMA_PAGES * 4096)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(0))
+        arch.mb()
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(0))
+        f0 := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, f0 & u32(0x20))
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+        f1 := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, f1 & u32(1))
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK))
+        st_chk := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8)
+        if (st_chk & u8(virtio.VIRTIO_STATUS_FEATURES_OK)) == u8(0) {
+            pmm.pmm_free_contiguous(dma_kva, A64_VNET_DMA_PAGES)
+            << false
+        }
+
+        $mac := [6]u8{}
+        if (f0 & u32(0x20)) != u32(0) {
+            for i in 0:6 {
+                mac[i] = volatile_read(usize(dev_cfg + u64(i)) as *raw u8)
+            }
+        } else {
+            mac[0] = u8(0x52)
+            mac[1] = u8(0x54)
+            mac[2] = u8(0x00)
+            mac[3] = u8(0x12)
+            mac[4] = u8(0x34)
+            mac[5] = u8(0x56)
+        }
+
+        rx_desc_kva := dma_kva
+        rx_avail_kva := dma_kva + u64(0x0400)
+        rx_used_kva := dma_kva + u64(0x0800)
+        tx_desc_kva := dma_kva + u64(0x1000)
+        tx_avail_kva := dma_kva + u64(0x1400)
+        tx_used_kva := dma_kva + u64(0x1800)
+        rx_buf_kva := dma_kva + u64(0x2000)
+        tx_buf_kva := dma_kva + u64(0x12000)
+
+        $rx_not := u64(0)
+        $tx_not := u64(0)
+        if !a64_vnet_pci_setup_q(common_cfg, notify_base, notify_mult, u16(0), rx_desc_kva, rx_avail_kva, rx_used_kva, ($&rx_not) as *raw u64) ||
+           !a64_vnet_pci_setup_q(common_cfg, notify_base, notify_mult, u16(1), tx_desc_kva, tx_avail_kva, tx_used_kva, ($&tx_not) as *raw u64) {
+            pmm.pmm_free_contiguous(dma_kva, A64_VNET_DMA_PAGES)
+            << false
+        }
+
+        for i in 0:A64_VNET_Q_SZ {
+            d := usize(rx_desc_kva + u64(i * 16)) as *raw virtio.VirtqDesc
+            *d = virtio.VirtqDesc{
+                addr: a64hal.arm64_kva_to_pa(rx_buf_kva + u64(i * A64_VNET_STRIDE)),
+                len: u32(A64_VNET_STRIDE),
+                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                next: u16(0)
+            }
+            volatile_write(usize(rx_avail_kva + u64(4 + i * 2)) as *raw u16, u16(i))
+        }
+        arch.wmb()
+        volatile_write(usize(rx_avail_kva + u64(2)) as *raw u16, u16(A64_VNET_Q_SZ))
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK | virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        g_a64_vnet_pci = A64VnetPciState{
+            ready: true,
+            dma_kva: dma_kva,
+            rx_desc_kva: rx_desc_kva,
+            rx_avail_kva: rx_avail_kva,
+            rx_used_kva: rx_used_kva,
+            rx_buf_kva: rx_buf_kva,
+            tx_desc_kva: tx_desc_kva,
+            tx_avail_kva: tx_avail_kva,
+            tx_used_kva: tx_used_kva,
+            tx_buf_kva: tx_buf_kva,
+            rx_notify: rx_not,
+            tx_notify: tx_not,
+            rx_avail_idx: u16(A64_VNET_Q_SZ),
+            rx_last_used: u16(0),
+            tx_avail_idx: u16(0),
+            tx_last_used: u16(0)
+        }
+        volatile_write(usize(rx_not) as *raw u16, u16(0))
+
+        vnet.net_register_ext_backend(vnet.NET_BACKEND_VIRTIO_PCI, ($&mac[0]) as *raw u8, a64_vnet_pci_tx, a64_vnet_pci_rx)
+    }
+    << true
+}
+
+pub fn a64_pcie_init_net(bus int, dev int, func int, vid u16, did u16) {
+    if vnet.net_is_ready() {
+        <<
+    }
+    a64_pcie_enable_mmio_busmaster(bus, dev, func)
+    $ok := false
+    $tag := ""
+    if vid == u16(0x8086) && (did == u16(0x10D3) || did == u16(0x100E) || did == u16(0x100F) || did == u16(0x10EA) || did == u16(0x153A)) {
+        bar0 := a64_pcie_ensure_bar_opts(bus, dev, func, 0, u64(0x20000), u64(0x40000), false)
+        if bar0 != u64(0) && vnet.e1000_init_mmio(bar0, did, a64hal.arm64_kva_to_pa) {
+            ok = true
+            tag = "e1000e"
+        }
+    } else if vid == u16(0x15AD) && did == u16(0x07B0) {
+        bar0 := a64_pcie_ensure_bar_opts(bus, dev, func, 0, u64(0x10000), u64(0x10000), false)
+        bar1 := a64_pcie_ensure_bar_opts(bus, dev, func, 1, u64(0x10000), u64(0x10000), false)
+        if bar0 != u64(0) && bar1 != u64(0) && vnet.vmxnet3_init_mmio(bar0, bar1, a64hal.arm64_kva_to_pa) {
+            ok = true
+            tag = "vmxnet3"
+        }
+    } else if vid == u16(0x1AF4) && (did == u16(0x1000) || did == u16(0x1041)) {
+        if a64_pcie_init_virtio_net(bus, dev, func) {
+            ok = true
+            tag = "virtio-net-pci"
+        }
+    }
+    if ok {
+        a64hal.serial_puts("[PCIE] ")
+        for ti in 0:tag.len {
+            a64hal.serial_putc(u8(tag[ti] & 255))
+        }
+        a64hal.serial_puts(" bus=")
+        a64hal.serial_put_dec(bus)
+        a64hal.serial_puts(" dev=")
+        a64hal.serial_put_dec(dev)
+        a64hal.serial_puts("\n")
+    }
+}

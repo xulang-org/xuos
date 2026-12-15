@@ -23,7 +23,7 @@
 
 ---
 
-**XUOS**（`xuos`，`v0.64.0`）是使用 **Xu（`Xu v0.18.4+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
+**XUOS**（`xuos`，`v0.65.0`）是使用 **Xu（`Xu v0.18.4+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
 
 内核核心（`@xuos/xkernel`、`@xuos/proc`、`@xuos/hal`、`@xuos/drivers`）负责能力对象治理（`HandleTable`、`Vmo`、`XuChannel`、`WaitSet`、`XuRing` SQPOLL、`DmaFence`、`IommuDomain`）；图形合成、网络协议栈、跨端 XUNP 传输、包管理、音频混音、电源与门户策略则由 **PID-1 `XuHerald`** 监管的 9 个用户态 `.xapp` 系统守护进程隔离承担，彻底迁出 Ring 0 / EL1 特权边界。
 
@@ -31,8 +31,8 @@
 
 | 目标架构 | 运行模式与平台配置 | 核心能力概要 | 验证命令 |
 | :--- | :--- | :--- | :--- |
-| **`x64-none`** | x86_64 长模式（SMP 双核，`128M`） | 14 MiB 独立内核窗口（`[18M, 32M)`）、SMEP/SMAP/UMIP/PKU/XSAVE、MSI-X、VirtIO 1.0 + NVMe + AHCI + xHCI、60 子系统 QEMU 全量套件与 Release 裁剪版 | `make verify` / `make verify-release` |
-| **`arm64-none`** | AArch64 EL1/EL0（`virt` SMP 双核，`512M`） | 48-bit 4 KiB MMU、GICv2/CNTV 抢占调度、每核独立 `TTBR0` 与内核栈、SMMUv3 代理、EL0 `.xex`/`.xapp` 及 Linux/macOS/Windows ARM64 客体应用（`desktop` / `mobile` 双形态） | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
+| **`x64-none`** | x86_64 长模式（SMP 双核，`128M`） | 14 MiB 独立内核窗口（`[18M, 32M)`）、SMEP/SMAP/UMIP/PKU/XSAVE、MSI-X、VirtIO 1.0 + e1000e/VMXNET3 + NVMe + AHCI + xHCI、60 子系统 QEMU 全量套件与 Release 裁剪版 | `make verify` / `make verify-release` |
+| **`arm64-none`** | AArch64 EL1/EL0（`virt` SMP 双核，`512M`） | 48-bit 4 KiB MMU、GICv2/GICv3 抢占调度、每核独立 `TTBR0` 与内核栈、SMMUv3 代理、PCIe xHCI/SVGA3/e1000e/VMXNET3、EL0 `.xex`/`.xapp` 及 Linux/macOS/Windows ARM64 客体应用（`desktop` / `mobile` 双形态） | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
 | **`esp32p4`** | 双核 RISC-V（`esp32p4` rev 3.x） | CLIC 中断、1 ms `SYSTIMER` 抢占调度、CPU1 SMP 启动，提供 ESP-IDF `xuos_kernel` 与 `freertos` 替换组件 | `make check-esp32p4` / `make esp32p4` |
 | **`rv32-none`** | 32 位 RISC-V（`virt`） | 协作/抢占调度、PMP 硬件域表编译与 `xkernel` 核心自检 | `make verify-embedded` |
 | **`thumb-none`** | ARM Cortex-M4（`mps2-an386`） | MPU 硬件域表编译（`<= 8` 区域）与 `xkernel` 核心自检 | `make verify-embedded` |
@@ -65,7 +65,7 @@
 
 ### 原生 `.xapp` 应用与跨生态客体兼容
 
-- **原生应用套件（`apps/`、`shells/`）**：`XuDesktop`（1280×800 Ring 3 合成桌面）、`XuAtelier`（`#ui/widgets` 组件工作室）、`XuFolio`、`XuForge`、`XuHallmark`、`XuPrompt`、`XuScope`、`XuNative`、`XuHosted`，以及手机壳 `XuMobile` 与扫描线 DMA 嵌入式壳 `XuEmbedded`。
+- **原生应用套件（`apps/`、`shells/`）**：`XuDesktop`（自适应分辨率 Ring 3 合成桌面：左侧自动隐藏与拖拽重排 Dock、底部自动隐藏三工作区切换条、可自由拖拽桌面图标、Aero Snap 与六分类系统设置）、`XuInstaller`（GPT + FAT32 + XuFS v3 图形磁盘安装器）、`XuAtelier`（`#ui/widgets` 组件工作室）、`XuFolio`、`XuForge`、`XuHallmark`、统一 `XuPrompt`（内置原生 `/bin/xu` 编译器与标准库）、`XuScope`、`XuNative`、`XuHosted`，以及手机壳 `XuMobile` 与扫描线 DMA 嵌入式壳 `XuEmbedded`。
 - **多生态客体运行（`proc/`、`bridge/`）**：隔离运行未修改 Static-PIE **Linux ELF64**（`x86_64`/`arm64`）、**macOS Mach-O**（`__DATA_CONST`、XNU Mach IPC、BSD `kqueue`/`kevent64`、GCD、CommPage、APFS、Seatbelt、代码签名与 `launchd`）及 **Windows PE32+** 程序与 `.sys` `WinDrvHost` 驱动宿主。
 
 ## 安全与内存隔离机制
@@ -114,23 +114,23 @@ make qemu                    # 无头 UART 命令行 Shell
 
 ```bash
 # x86_64 通用可启动光盘镜像（支持 BIOS 与 UEFI，GRUB 提供图形桌面与串口控制台入口）
-qemu-system-x86_64 -cdrom xuos-v0.64.0-x86_64.iso -m 512M -smp 2 -vga std
+qemu-system-x86_64 -cdrom xuos-v0.65.0-x86_64.iso -m 512M -smp 2 -vga std
 # 也可直接在 VMware / VirtualBox / UTM / Proxmox 中作为 CD/DVD 光驱挂载启动（建议内存 512 MiB，最低 256 MiB）。
 
 # AArch64 UEFI 可启动光盘镜像（自带 BOOTAA64.EFI + 稀疏 XuFS 内存盘 + UEFI GOP / ramfb）
 qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
   -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.64.0-arm64.iso
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.0-arm64.iso
 # 也可直接在 UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 中通过 UEFI 光驱启动。
 
 # 多架构 QEMU 直启镜像包（嵌入式均通过 QEMU 直启）
-tar -xzf xuos-v0.64.0-x86_64-qemu.tar.gz && cd xuos-v0.64.0-x86_64-qemu
+tar -xzf xuos-v0.65.0-x86_64-qemu.tar.gz && cd xuos-v0.65.0-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 
-tar -xzf xuos-v0.64.0-arm64-qemu.tar.gz && cd xuos-v0.64.0-arm64-qemu
+tar -xzf xuos-v0.65.0-arm64-qemu.tar.gz && cd xuos-v0.65.0-arm64-qemu
 ./run-qemu-arm64.sh    # shell | release | mobile | gui
 
-tar -xzf xuos-v0.64.0-embedded-qemu.tar.gz && cd xuos-v0.64.0-embedded-qemu
+tar -xzf xuos-v0.65.0-embedded-qemu.tar.gz && cd xuos-v0.65.0-embedded-qemu
 ./run-qemu-embedded.sh # rv32 | thumb
 ```
 

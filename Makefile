@@ -1,6 +1,8 @@
 HOST_XU_ROOT ?= $(abspath ../xu)
 HOST_XU_BIN := $(HOST_XU_ROOT)/bin/xu
 HOST_XU_LINUX_BIN ?= $(HOST_XU_ROOT)/bin/platform/linux-x64/xu
+HOST_XU_ARM64_BIN ?= $(HOST_XU_ROOT)/bin/platform/linux-arm64/xu
+HOST_XU_STDLIB_ROOT := $(HOST_XU_ROOT)/src
 ifeq ($(origin XU), undefined)
 ifneq ($(wildcard $(HOST_XU_BIN)),)
 XU := $(HOST_XU_BIN)
@@ -33,9 +35,9 @@ KERNEL_HAL_X64     := $(wildcard hal/x64/*.xu)
 KERNEL_DRV_BUS     := drivers/bus/pci.xu drivers/bus/xhci.xu
 KERNEL_DRV_BOARD   := drivers/board_x64/board_x64.xu
 KERNEL_DRV_STORAGE := drivers/storage/blk.xu drivers/storage/nvme.xu drivers/storage/ahci.xu
-KERNEL_DRV_DISPLAY := drivers/display/fb.xu drivers/display/vgpu.xu drivers/display/font.xu
+KERNEL_DRV_DISPLAY := drivers/display/fb.xu drivers/display/vgpu.xu drivers/display/font.xu drivers/display/fb_console.xu
 KERNEL_DRV_INPUT   := drivers/input/input.xu
-KERNEL_DRV_NET     := drivers/net/virtio_net.xu
+KERNEL_DRV_NET     := drivers/net/virtio_net.xu drivers/net/e1000.xu drivers/net/vmxnet3.xu
 KERNEL_DRV_AUDIO   := drivers/audio/audio.xu
 KERNEL_DRV_ENTROPY := drivers/entropy/rng.xu
 KERNEL_DRV_FS      := drivers/fs/v9p.xu
@@ -82,8 +84,8 @@ NETD_SRCS := services/netd/main.xu services/netd/xu.xun $(SYS_PKG_SRCS) $(SYSD_P
 AUDIOD_SRCS := services/audiod/main.xu services/audiod/xu.xun $(SYS_PKG_SRCS) $(AUDIO_PKG_SRCS)
 MOBILE_SHELL_SRCS := shells/mobile/main.xu shells/mobile/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 EMBEDDED_HMI_SRCS := shells/embedded/main.xu shells/embedded/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS) $(AUDIO_PKG_SRCS)
-WITH_HORIZON ?= 0
 HORIZON_ROOT ?= $(abspath ../horizon)
+WITH_HORIZON ?= $(if $(wildcard $(HORIZON_ROOT)/xu.xun),1,0)
 BROWSER_DIR := $(HORIZON_ROOT)
 ifeq ($(WITH_HORIZON),1)
 BROWSER_SRCS := $(shell find $(BROWSER_DIR) -maxdepth 3 -name '*.xu' ! -path '$(BROWSER_DIR)/tests/*' ! -name '*_test.xu') $(BROWSER_DIR)/xu.xun $(SYS_PKG_SRCS)
@@ -101,6 +103,22 @@ X64_HORIZON_DISK_ARGS :=
 ARM64_HORIZON_XEX :=
 ARM64_HORIZON_MANIFEST :=
 ARM64_HORIZON_DISK_ARGS :=
+endif
+WITH_XU ?= $(if $(and $(wildcard $(HOST_XU_ARM64_BIN)),$(wildcard $(HOST_XU_LINUX_BIN)),$(wildcard $(HOST_XU_STDLIB_ROOT)/runtime/core/core.xu)),1,0)
+ifeq ($(WITH_XU),1)
+ARM64_XU_DEPS := $(HOST_XU_ARM64_BIN) $(HOST_XU_STDLIB_ROOT)/runtime/core/core.xu
+ARM64_XU_DISK_ARGS := /bin/xu=$(HOST_XU_ARM64_BIN) --xu-stdlib $(HOST_XU_STDLIB_ROOT)
+X64_XU_DEPS := $(HOST_XU_LINUX_BIN) $(HOST_XU_STDLIB_ROOT)/runtime/core/core.xu
+X64_XU_DISK_ARGS := /bin/xu=$(HOST_XU_LINUX_BIN) --xu-stdlib $(HOST_XU_STDLIB_ROOT)
+X64_EXTRA_DESKTOP_DEPS :=
+X64_EXTRA_DESKTOP_ARGS :=
+else
+ARM64_XU_DEPS :=
+ARM64_XU_DISK_ARGS :=
+X64_XU_DEPS :=
+X64_XU_DISK_ARGS :=
+X64_EXTRA_DESKTOP_DEPS := build/desktop_linux build/desktop_macos
+X64_EXTRA_DESKTOP_ARGS := /bin/desktop_linux=build/desktop_linux /bin/desktop_macos=build/desktop_macos
 endif
 SCOPE_SRCS := apps/scope/main.xu apps/scope/i18n.xu apps/scope/xu.xun $(SYS_PKG_SRCS)
 FORGE_SRCS := apps/forge/main.xu apps/forge/i18n.xu apps/forge/xu.xun $(SYS_PKG_SRCS)
@@ -318,7 +336,7 @@ build/os64_release.elf: build/boot.o build/kernel_xu_release.o arch/x86_64/linke
 build/os_release.elf: build/os64_release.elf
 	$(CROSS_OBJCOPY) -O elf32-i386 build/os64_release.elf build/os_release.elf
 
-build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/virtio_drvhost.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xuinstaller.xex build/xudesktop.xex build/xudisplayd.xex build/xuherald.xex build/xulifecycled.xex build/xupowerd.xex build/xuportald.xex build/xuxunpd.xex build/xupkgd.xex build/xunetd.xex build/xuaudiod.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe build/desktop_linux build/desktop_macos assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
+build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_xnu.elf build/drvhost_c.elf build/virtio_rng_drv.elf build/virtio_drvhost.elf build/xucore_native.elf build/proccap.elf build/xucore_native.xex build/xuos_hosted_app.xex $(X64_HORIZON_DEPS) $(X64_XU_DEPS) build/xuscope.xex build/xuforge.xex build/xuprompt.xex build/xufolio.xex build/xuatelier.xex build/xuhallmark.xex build/xuinstaller.xex build/xudesktop.xex build/xudisplayd.xex build/xuherald.xex build/xulifecycled.xex build/xupowerd.xex build/xuportald.xex build/xuxunpd.xex build/xupkgd.xex build/xunetd.xex build/xuaudiod.xex build/xumobile.xex build/xuembedded.xex apps/native/manifest.xun apps/hosted/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun build/linux_app build/macos_app build/windows_app.exe $(X64_EXTRA_DESKTOP_DEPS) assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build
 	$(PYTHON) scripts/mkdisk.py build/disk.img \
 		/bin/hello.elf=build/hello.elf \
 		/bin/fault.elf=build/fault.elf \
@@ -376,8 +394,8 @@ build/disk.img: build/hello.elf build/fault.elf build/vfs_ipc.elf build/darwin_x
 		/bin/linux_app=build/linux_app \
 		/bin/macos_app=build/macos_app \
 		/bin/windows_app.exe=build/windows_app.exe \
-		/bin/desktop_linux=build/desktop_linux \
-		/bin/desktop_macos=build/desktop_macos \
+		$(X64_EXTRA_DESKTOP_ARGS) \
+		$(X64_XU_DISK_ARGS) \
 		/etc/font.ttf=assets/font.ttf \
 		/etc/mono.ttf=assets/mono.ttf \
 		/etc/cjk.ttf=assets/cjk.ttf \
@@ -448,7 +466,7 @@ gui: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/h
 gui-console: build/os.elf build/disk.img build/nvme.img build/sata.img build/hostshare/hello_host.txt
 	$(QEMU) -accel tcg,thread=multi -M pc,vmport=on -m 512M -cpu $(CPU_FLAGS) -smp 2 -vga std -global VGA.refresh_rate=120 -display cocoa,show-cursor=off -kernel build/os.elf -drive file=build/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=nvme0 -device nvme,serial=xuos0,drive=nvme0 -drive file=build/sata.img,if=none,format=raw,id=sata0 -device ich9-ahci,id=ahci -device ide-hd,drive=sata0,bus=ahci.0 -device virtio-rng-pci -device virtio-gpu-pci -device virtio-tablet-pci -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -audiodev coreaudio,id=snd0 -device AC97,audiodev=snd0 -fsdev local,id=fsdev0,path=build/hostshare,security_model=none -device virtio-9p-pci,fsdev=fsdev0,mount_tag=hostshare -netdev user,id=n0 -device virtio-net-pci,netdev=n0 -serial stdio -no-reboot
 
-verify: build/os.elf build/disk.img build/nvme.img build/sata.img
+verify: build/os.elf build/disk.img build/nvme.img build/sata.img build/desktop_linux build/desktop_macos
 	WITH_HORIZON=$(WITH_HORIZON) $(PYTHON) scripts/verify_qemu.py
 
 verify-release: build/os_release.elf build/disk.img build/nvme.img build/sata.img
@@ -777,13 +795,14 @@ ARM64_GUEST_BINS := build/arm64/linux_arm64_app build/arm64/macos_arm64_app buil
 
 ARM64_XEX_BINS := build/arm64/app_arm64.xex build/arm64/xucore_native_arm64.xex build/arm64/xuos_hosted_arm64.xex build/arm64/xudesktop_arm64.xex $(ARM64_HORIZON_XEX) build/arm64/xuscope_arm64.xex build/arm64/xuforge_arm64.xex build/arm64/xuprompt_arm64.xex build/arm64/xufolio_arm64.xex build/arm64/xuatelier_arm64.xex build/arm64/xuhallmark_arm64.xex build/arm64/xuinstaller_arm64.xex build/arm64/xudisplayd_arm64.xex build/arm64/xuherald_arm64.xex build/arm64/xulifecycled_arm64.xex build/arm64/xupowerd_arm64.xex build/arm64/xuportald_arm64.xex build/arm64/xuxunpd_arm64.xex build/arm64/xupkgd_arm64.xex build/arm64/xunetd_arm64.xex build/arm64/xuaudiod_arm64.xex build/arm64/xumobile_arm64.xex build/arm64/xuembedded_arm64.xex
 
-build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) build/arm64/virtio_drvhost_arm64.elf apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
+build/arm64/disk.img: $(ARM64_XEX_BINS) $(ARM64_GUEST_BINS) $(ARM64_XU_DEPS) build/arm64/virtio_drvhost_arm64.elf apps/native/manifest.xun apps/hosted/manifest.xun $(ARM64_HORIZON_MANIFEST) apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf scripts/mkdisk.py | build/arm64
 	$(PYTHON) scripts/mkdisk.py build/arm64/disk.img \
 		/bin/virtio_drvhost_arm64.elf=build/arm64/virtio_drvhost_arm64.elf \
 		/bin/xucore_native.xex=build/arm64/xucore_native_arm64.xex \
 		/bin/linux_arm64_app=build/arm64/linux_arm64_app \
 		/bin/macos_arm64_app=build/arm64/macos_arm64_app \
 		/bin/windows_arm64_app.exe=build/arm64/windows_arm64_app.exe \
+		$(ARM64_XU_DISK_ARGS) \
 		/apps/XuNative.xapp/manifest.xun=apps/native/manifest.xun \
 		/apps/XuNative.xapp/bin/main-arm64.xex=build/arm64/xucore_native_arm64.xex \
 		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
@@ -839,7 +858,7 @@ ARM64_COMMON_SHARED_SRCS := $(KERNEL_SHARED_HAL_SRCS) $(KERNEL_DRV_NET) $(KERNEL
 ARM64_RELEASE_DEPS := $(KERNEL_KCONFIG_SRCS) $(ARM64_COMMON_SHARED_SRCS) $(KERNEL_CORE_PKG_SRCS)
 ARM64_SHARED_DEPS := $(ARM64_RELEASE_DEPS) $(SURFACE_PKG_SRCS)
 ARM64_SHARED_SRCS := arch/embedded/hal.xu arch/embedded/scheduler.xu arch/embedded/preempt_sched.xu
-ARM64_PKG_CORE_SRCS := arch/arm64/hal/uart_mmu.xu arch/arm64/hal/smp_arm64.xu arch/arm64/drivers/virtio_arm64.xu arch/arm64/drivers/pcie_blk_arm64.xu arch/arm64/proc/proc_arm64.xu arch/arm64/proc/sched_arm64.xu arch/arm64/proc/drvhost_arm64.xu arch/arm64/proc/vfs_arm64.xu arch/arm64/proc/guest_arm64.xu arch/arm64/shell/shell_arm64.xu
+ARM64_PKG_CORE_SRCS := arch/arm64/hal/uart_mmu.xu arch/arm64/hal/smp_arm64.xu arch/arm64/drivers/virtio_arm64.xu arch/arm64/drivers/pcie_blk_arm64.xu arch/arm64/drivers/xhci_arm64.xu arch/arm64/drivers/gop_console_arm64.xu arch/arm64/drivers/vmware_svga3_arm64.xu arch/arm64/drivers/pcie_net_arm64.xu arch/arm64/proc/proc_arm64.xu arch/arm64/proc/sched_arm64.xu arch/arm64/proc/drvhost_arm64.xu arch/arm64/proc/vfs_arm64.xu arch/arm64/proc/guest_arm64.xu arch/arm64/shell/shell_arm64.xu
 ARM64_PKG_MOBILE_CORE_SRCS := $(filter-out arch/arm64/proc/guest_arm64.xu,$(ARM64_PKG_CORE_SRCS)) arch/arm64/proc/guest_stub_arm64.xu
 ARM64_PKG_DIAG_SRCS := arch/arm64/shell/diag_arm64.xu arch/arm64/shell/xex_arm64.xu
 ARM64_PKG_STUB_SRCS := arch/arm64/shell/diag_stub_arm64.xu

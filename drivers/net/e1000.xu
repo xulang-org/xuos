@@ -1,0 +1,331 @@
+@xuos/drivers/net
+$freestanding
+
+// Portable Intel e1000e (82574L) & e1000 (82540EM/82545EM) Polling Ethernet Driver.
+// Supports both 32-bit identity RAM (x86_64/QEMU) and relocated high PA DMA via `kva_to_pa`.
+
+#core/arch
+#core/mem
+#xuos/hal
+#xuos/hal/pmm
+
+const E1000_REG_CTRL   = 0x0000
+const E1000_REG_STATUS = 0x0008
+const E1000_REG_EERD   = 0x0014
+const E1000_REG_ICR    = 0x00C0
+const E1000_REG_IMS    = 0x00D0
+const E1000_REG_IMC    = 0x00D8
+const E1000_REG_RCTL   = 0x0100
+const E1000_REG_TCTL   = 0x0400
+const E1000_REG_TIPG   = 0x0410
+const E1000_REG_RDBAL  = 0x2800
+const E1000_REG_RDBAH  = 0x2804
+const E1000_REG_RDLEN  = 0x2808
+const E1000_REG_RDH    = 0x2810
+const E1000_REG_RDT    = 0x2818
+const E1000_REG_TDBAL  = 0x3800
+const E1000_REG_TDBAH  = 0x3804
+const E1000_REG_TDLEN  = 0x3808
+const E1000_REG_TDH    = 0x3810
+const E1000_REG_TDT    = 0x3818
+const E1000_REG_MTA    = 0x5200
+const E1000_REG_RAL0   = 0x5400
+const E1000_REG_RAH0   = 0x5404
+
+const E1000_RX_CNT     = 16
+const E1000_TX_CNT     = 8
+const E1000_DMA_PAGES  = 14 // 4K descs + 16*2K RX + 8*2K TX = 52 KiB
+
+@repr("C")
+struct E1000RxDesc {
+    pub addr u64
+    pub length u16
+    pub csum u16
+    pub status u8
+    pub errors u8
+    pub special u16
+}
+
+@repr("C")
+struct E1000TxDesc {
+    pub addr u64
+    pub length u16
+    pub cso u8
+    pub cmd u8
+    pub status u8
+    pub css u8
+    pub special u16
+}
+
+struct E1000State {
+    pub ready bool
+    pub mmio u64
+    pub dma_kva u64
+    pub rx_desc_kva u64
+    pub tx_desc_kva u64
+    pub rx_buf_kva u64
+    pub tx_buf_kva u64
+    pub rx_cur int
+    pub tx_cur int
+    pub kva_to_pa fn(u64) u64
+}
+
+static $g_e1000 E1000State
+
+fn e1000_r32(off int) u32 {
+    unsafe { << volatile_read(usize(g_e1000.mmio + u64(off)) as *raw u32) }
+}
+
+fn e1000_w32(off int, val u32) {
+    unsafe { volatile_write(usize(g_e1000.mmio + u64(off)) as *raw u32, val) }
+}
+
+fn e1000_delay_ms(ms u64) {
+    dl := hal.arch_ticks() + ms
+    while hal.arch_ticks() < dl {
+        arch.pause()
+    }
+}
+
+fn e1000_mac_valid(mac *raw u8) bool {
+    $all_zero := true
+    $all_ff := true
+    unsafe {
+        for i in 0:6 {
+            b := *(((mac as usize) + usize(i)) as *raw u8)
+            if b != u8(0) { all_zero = false }
+            if b != u8(0xFF) { all_ff = false }
+        }
+        if (*mac & u8(1)) != u8(0) { << false }
+    }
+    << !all_zero && !all_ff
+}
+
+fn e1000_read_mac_ral(mac *raw u8) bool {
+    ral := e1000_r32(E1000_REG_RAL0)
+    rah := e1000_r32(E1000_REG_RAH0)
+    unsafe {
+        *(((mac as usize) + usize(0)) as *raw u8) = u8(ral & u32(0xFF))
+        *(((mac as usize) + usize(1)) as *raw u8) = u8((ral >> u32(8)) & u32(0xFF))
+        *(((mac as usize) + usize(2)) as *raw u8) = u8((ral >> u32(16)) & u32(0xFF))
+        *(((mac as usize) + usize(3)) as *raw u8) = u8((ral >> u32(24)) & u32(0xFF))
+        *(((mac as usize) + usize(4)) as *raw u8) = u8(rah & u32(0xFF))
+        *(((mac as usize) + usize(5)) as *raw u8) = u8((rah >> u32(8)) & u32(0xFF))
+    }
+    << e1000_mac_valid(mac)
+}
+
+fn e1000_read_eeprom_word(word_idx u32, addr_shift u32, done_bit u32, out_val *raw u16) bool {
+    e1000_w32(E1000_REG_EERD, u32(1) | (word_idx << addr_shift))
+    dl := hal.arch_ticks() + u64(25)
+    while hal.arch_ticks() < dl {
+        v := e1000_r32(E1000_REG_EERD)
+        if (v & done_bit) != u32(0) {
+            unsafe { *out_val = u16((v >> u32(16)) & u32(0xFFFF)) }
+            << true
+        }
+        arch.pause()
+    }
+    << false
+}
+
+fn e1000_read_mac_eeprom(dev_id u16, mac *raw u8) bool {
+    is_e1000e := dev_id == u16(0x10D3) || dev_id == u16(0x10EA) || dev_id == u16(0x153A)
+    $addr_shift := u32(8)
+    $done_bit := u32(0x10)
+    if is_e1000e {
+        addr_shift = u32(2)
+        done_bit = u32(0x02)
+    }
+    $w0 := u16(0)
+    $w1 := u16(0)
+    $w2 := u16(0)
+    unsafe {
+        if !e1000_read_eeprom_word(u32(0), addr_shift, done_bit, ($&w0) as *raw u16) ||
+           !e1000_read_eeprom_word(u32(1), addr_shift, done_bit, ($&w1) as *raw u16) ||
+           !e1000_read_eeprom_word(u32(2), addr_shift, done_bit, ($&w2) as *raw u16) {
+            << false
+        }
+        *(((mac as usize) + usize(0)) as *raw u8) = u8(w0 & u16(0xFF))
+        *(((mac as usize) + usize(1)) as *raw u8) = u8((w0 >> u16(8)) & u16(0xFF))
+        *(((mac as usize) + usize(2)) as *raw u8) = u8(w1 & u16(0xFF))
+        *(((mac as usize) + usize(3)) as *raw u8) = u8((w1 >> u16(8)) & u16(0xFF))
+        *(((mac as usize) + usize(4)) as *raw u8) = u8(w2 & u16(0xFF))
+        *(((mac as usize) + usize(5)) as *raw u8) = u8((w2 >> u16(8)) & u16(0xFF))
+    }
+    << e1000_mac_valid(mac)
+}
+
+fn e1000_tx_frame(frame *raw u8, frame_len int) bool {
+    if (frame as usize) == usize(0) || frame_len <= 0 || frame_len > 1514 {
+        << false
+    }
+    unsafe {
+        if !g_e1000.ready { << false }
+        cur := g_e1000.tx_cur
+        buf_kva := g_e1000.tx_buf_kva + u64(cur * 2048)
+        mem.memcpy(usize(buf_kva) as *raw u8, frame, frame_len)
+        pa_fn := g_e1000.kva_to_pa
+        buf_pa := pa_fn(buf_kva)
+        d := usize(g_e1000.tx_desc_kva + u64(cur * 16)) as *raw E1000TxDesc
+        *d = E1000TxDesc{
+            addr: buf_pa,
+            length: u16(frame_len),
+            cso: u8(0),
+            cmd: u8(0x0B), // EOP | IFCS | RS
+            status: u8(0),
+            css: u8(0),
+            special: u16(0)
+        }
+        arch.wmb()
+        nxt := (cur + 1) % E1000_TX_CNT
+        g_e1000.tx_cur = nxt
+        e1000_w32(E1000_REG_TDT, u32(nxt))
+        arch.mb()
+
+        dl := hal.arch_ticks() + u64(100)
+        while hal.arch_ticks() < dl {
+            arch.rmb()
+            if ((*d).status & u8(1)) != u8(0) {
+                << true
+            }
+            arch.pause()
+        }
+    }
+    << false
+}
+
+fn e1000_rx_frame(out_buf *raw u8, max_len int) int {
+    if (out_buf as usize) == usize(0) || max_len <= 0 { << -1 }
+    unsafe {
+        if !g_e1000.ready { << -1 }
+        cur := g_e1000.rx_cur
+        d := usize(g_e1000.rx_desc_kva + u64(cur * 16)) as *raw E1000RxDesc
+        arch.rmb()
+        st := (*d).status
+        if (st & u8(1)) == u8(0) {
+            << 0
+        }
+        $copied := 0
+        if (st & u8(2)) != u8(0) && (*d).errors == u8(0) {
+            $plen := int((*d).length)
+            if plen > 0 {
+                if plen > max_len { plen = max_len }
+                if plen > 2048 { plen = 2048 }
+                src := usize(g_e1000.rx_buf_kva + u64(cur * 2048)) as *raw u8
+                mem.memcpy(out_buf, src, plen)
+                copied = plen
+            }
+        }
+        (*d).status = u8(0)
+        (*d).errors = u8(0)
+        (*d).length = u16(0)
+        arch.wmb()
+        g_e1000.rx_cur = (cur + 1) % E1000_RX_CNT
+        e1000_w32(E1000_REG_RDT, u32(cur))
+        arch.mb()
+        << copied
+    }
+}
+
+pub fn e1000_init_mmio(bar0_va u64, dev_id u16, kva_to_pa fn(u64) u64) bool {
+    if bar0_va == u64(0) { << false }
+    unsafe {
+        g_e1000.ready = false
+        g_e1000.mmio = bar0_va
+        g_e1000.kva_to_pa = kva_to_pa
+
+        $mac := [6]u8{}
+        $mac_ok := e1000_read_mac_ral(($&mac[0]) as *raw u8)
+
+        e1000_w32(E1000_REG_IMC, u32(0xFFFFFFFF))
+        _ := e1000_r32(E1000_REG_ICR)
+        ctrl := e1000_r32(E1000_REG_CTRL)
+        e1000_w32(E1000_REG_CTRL, ctrl | u32(0x04000000)) // RST
+        e1000_delay_ms(u64(10))
+        e1000_w32(E1000_REG_IMC, u32(0xFFFFFFFF))
+        _ := e1000_r32(E1000_REG_ICR)
+
+        $ctrl_up := e1000_r32(E1000_REG_CTRL)
+        ctrl_up = (ctrl_up & u32(0x3FFFFFF7)) | u32(0x00000060) // clear LRST/VME/PHY_RST; set SLU | ASDE
+        e1000_w32(E1000_REG_CTRL, ctrl_up)
+        e1000_delay_ms(u64(5))
+
+        if !e1000_read_mac_ral(($&mac[0]) as *raw u8) {
+            if !mac_ok {
+                mac_ok = e1000_read_mac_eeprom(dev_id, ($&mac[0]) as *raw u8)
+            }
+            if !mac_ok {
+                mac[0] = u8(0x52)
+                mac[1] = u8(0x54)
+                mac[2] = u8(0x00)
+                mac[3] = u8(0x12)
+                mac[4] = u8(0x34)
+                mac[5] = u8(0x58)
+            }
+        }
+        ral_v := u32(mac[0]) | (u32(mac[1]) << u32(8)) | (u32(mac[2]) << u32(16)) | (u32(mac[3]) << u32(24))
+        rah_v := u32(mac[4]) | (u32(mac[5]) << u32(8)) | u32(0x80000000)
+        e1000_w32(E1000_REG_RAL0, ral_v)
+        e1000_w32(E1000_REG_RAH0, rah_v)
+
+        for mi in 0:128 {
+            e1000_w32(E1000_REG_MTA + mi * 4, u32(0))
+        }
+
+        dma_kva := pmm.pmm_alloc_contiguous(E1000_DMA_PAGES)
+        if dma_kva == u64(0) { << false }
+        mem.memset(usize(dma_kva) as *raw u8, u8(0), E1000_DMA_PAGES * 4096)
+
+        rx_desc_kva := dma_kva
+        tx_desc_kva := dma_kva + u64(0x0800)
+        rx_buf_kva := dma_kva + u64(0x1000)
+        tx_buf_kva := dma_kva + u64(0x9000)
+
+        for ri in 0:E1000_RX_CNT {
+            rd := usize(rx_desc_kva + u64(ri * 16)) as *raw E1000RxDesc
+            (*rd).addr = kva_to_pa(rx_buf_kva + u64(ri * 2048))
+            (*rd).status = u8(0)
+        }
+        for ti in 0:E1000_TX_CNT {
+            td := usize(tx_desc_kva + u64(ti * 16)) as *raw E1000TxDesc
+            (*td).addr = kva_to_pa(tx_buf_kva + u64(ti * 2048))
+            (*td).status = u8(1)
+        }
+        arch.wmb()
+
+        rx_desc_pa := kva_to_pa(rx_desc_kva)
+        tx_desc_pa := kva_to_pa(tx_desc_kva)
+        e1000_w32(E1000_REG_RDBAL, u32(rx_desc_pa & u64(0xFFFFFFFF)))
+        e1000_w32(E1000_REG_RDBAH, u32(rx_desc_pa >> u64(32)))
+        e1000_w32(E1000_REG_RDLEN, u32(E1000_RX_CNT * 16))
+        e1000_w32(E1000_REG_RDH, u32(0))
+        e1000_w32(E1000_REG_RDT, u32(E1000_RX_CNT - 1))
+
+        e1000_w32(E1000_REG_TDBAL, u32(tx_desc_pa & u64(0xFFFFFFFF)))
+        e1000_w32(E1000_REG_TDBAH, u32(tx_desc_pa >> u64(32)))
+        e1000_w32(E1000_REG_TDLEN, u32(E1000_TX_CNT * 16))
+        e1000_w32(E1000_REG_TDH, u32(0))
+        e1000_w32(E1000_REG_TDT, u32(0))
+
+        // EN | SBP | UPE | MPE | BAM | SECRC
+        e1000_w32(E1000_REG_RCTL, u32(0x0400801E))
+        e1000_w32(E1000_REG_RDT, u32(E1000_RX_CNT - 1))
+        // EN | PSP | CT=0x10 | COLD=0x40
+        e1000_w32(E1000_REG_TCTL, u32(0x0004010A))
+        e1000_w32(E1000_REG_TIPG, u32(0x0060200A))
+        arch.mb()
+
+        g_e1000.dma_kva = dma_kva
+        g_e1000.rx_desc_kva = rx_desc_kva
+        g_e1000.tx_desc_kva = tx_desc_kva
+        g_e1000.rx_buf_kva = rx_buf_kva
+        g_e1000.tx_buf_kva = tx_buf_kva
+        g_e1000.rx_cur = 0
+        g_e1000.tx_cur = 0
+        g_e1000.ready = true
+
+        net_register_ext_backend(NET_BACKEND_E1000, ($&mac[0]) as *raw u8, e1000_tx_frame, e1000_rx_frame)
+    }
+    << true
+}

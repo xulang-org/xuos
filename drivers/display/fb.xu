@@ -39,6 +39,8 @@ pub struct FbState {
     pub hw_height int
     pub hw_pitch int
     pub is_multiboot int
+    pub scale int
+    pub swap_rb int
 }
 
 static $g_fb_state FbState
@@ -94,7 +96,7 @@ pub fn fb_is_multiboot() bool {
 
 fn fb_exact_hw_geometry(st *raw FbState) bool {
     unsafe {
-        << (*st).hw_pitch == hal.FB_PITCH && (*st).hw_width == hal.FB_WIDTH && (*st).hw_height == hal.FB_HEIGHT
+        << (*st).scale == 1 && (*st).hw_pitch == int(hal.arch_fb_pitch()) && (*st).hw_width == int(hal.arch_fb_width()) && (*st).hw_height == int(hal.arch_fb_height())
     }
 }
 
@@ -136,24 +138,70 @@ fn fb_copy_bytes_fast(dst usize, src usize, nbytes int) {
 
 fn fb_blit_rows_strided(st *raw FbState, y0 int, y1 int) {
     unsafe {
+        fw := int(hal.arch_fb_width())
+        fh := int(hal.arch_fb_height())
+        fpitch := int(hal.arch_fb_pitch())
+        $sc := (*st).scale
+        if sc < 1 { sc = 1 }
         $cy0 := y0
         $cy1 := y1
         if cy0 < 0 { cy0 = 0 }
-        if cy1 > hal.FB_HEIGHT { cy1 = hal.FB_HEIGHT }
-        if cy1 > (*st).hw_height { cy1 = (*st).hw_height }
+        if cy1 > fh { cy1 = fh }
+        max_hw_rows := (*st).hw_height / sc
+        if cy1 > max_hw_rows { cy1 = max_hw_rows }
         if cy0 >= cy1 { << }
-        $vis_w := hal.FB_WIDTH
-        if (*st).hw_width < vis_w { vis_w = (*st).hw_width }
+        $vis_w := fw
+        max_hw_cols := (*st).hw_width / sc
+        if max_hw_cols < vis_w { vis_w = max_hw_cols }
         if vis_w <= 0 { << }
-        row_bytes := vis_w * 4
         hw_pitch := (*st).hw_pitch
         bk_base := usize((*st).back_addr)
         fb_base := usize((*st).fb_phys)
+        swap_rb := (*st).swap_rb != 0
+        if sc == 1 {
+            if !swap_rb {
+                row_bytes := vis_w * 4
+                $py := cy0
+                while py < cy1 {
+                    src_row := bk_base + usize(py * fpitch)
+                    dst_row := fb_base + usize(py * hw_pitch)
+                    fb_copy_bytes_fast(dst_row, src_row, row_bytes)
+                    py += 1
+                }
+            } else {
+                $py := cy0
+                while py < cy1 {
+                    src_row := bk_base + usize(py * fpitch)
+                    dst_row := fb_base + usize(py * hw_pitch)
+                    $px := 0
+                    while px < vis_w {
+                        v := *((src_row + usize(px * 4)) as *raw u32)
+                        rgbx := (v & u32(0xFF00FF00)) | ((v & u32(0x000000FF)) << u32(16)) | ((v >> u32(16)) & u32(0x000000FF))
+                        *((dst_row + usize(px * 4)) as *raw u32) = rgbx
+                        px += 1
+                    }
+                    py += 1
+                }
+            }
+            <<
+        }
         $py := cy0
         while py < cy1 {
-            src_row := bk_base + usize(py * hal.FB_PITCH)
-            dst_row := fb_base + usize(py * hw_pitch)
-            fb_copy_bytes_fast(dst_row, src_row, row_bytes)
+            src_row := bk_base + usize(py * fpitch)
+            dst_r0 := fb_base + usize((py * 2) * hw_pitch)
+            dst_r1 := fb_base + usize((py * 2 + 1) * hw_pitch)
+            $px := 0
+            while px < vis_w {
+                $col := *((src_row + usize(px * 4)) as *raw u32)
+                if swap_rb {
+                    col = (col & u32(0xFF00FF00)) | ((col & u32(0x000000FF)) << u32(16)) | ((col >> u32(16)) & u32(0x000000FF))
+                }
+                pair := (u64(col) << u64(32)) | u64(col)
+                off := usize(px * 8)
+                *((dst_r0 + off) as *raw u64) = pair
+                *((dst_r1 + off) as *raw u64) = pair
+                px += 1
+            }
             py += 1
         }
     }
@@ -164,7 +212,7 @@ pub fn fb_blit_from(src_addr u64) {
     unsafe {
         st := fb_state()
         if (*st).ready == 0 { << }
-        mem.memcpy((*st).back_addr as *raw u8, src_addr as *raw u8, hal.FB_BYTES)
+        mem.memcpy((*st).back_addr as *raw u8, src_addr as *raw u8, hal.arch_fb_bytes())
     }
 }
 
@@ -217,6 +265,7 @@ pub fn fb_init() bool {
         << false
     }
 
+    hal.arch_fb_set_geometry(hal.FB_WIDTH, hal.FB_HEIGHT)
     vbe_write(u16(VBE_DISPI_INDEX_ENABLE), u16(0))
     vbe_write(u16(VBE_DISPI_INDEX_XRES), u16(hal.FB_WIDTH))
     vbe_write(u16(VBE_DISPI_INDEX_YRES), u16(hal.FB_HEIGHT))
@@ -230,8 +279,9 @@ pub fn fb_init() bool {
     // 4 KiB VGA VRAM dirty-page tracking never misses sub-page writes inside 2 MiB huge pages.
     pml4 := x64.vmm_kernel_pml4()
     mmio_flags := u64(x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_PWT | x64.VMM_PAGE_PCD) | x64.vmm_nx_bit()
+    fb_pages := hal.arch_fb_pages()
     $pg := 0
-    while pg < hal.FB_PAGES {
+    while pg < fb_pages {
         pa := fb_phys + u64(pg) * u64(4096)
         if !x64.vmm_map_page(pml4, pa, pa, mmio_flags) {
             << false
@@ -239,7 +289,7 @@ pub fn fb_init() bool {
         pg += 1
     }
 
-    back := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    back := pmm.pmm_alloc_contiguous(fb_pages)
     if back == u64(0) {
         << false
     }
@@ -260,8 +310,13 @@ pub fn fb_init() bool {
             hw_width: hal.FB_WIDTH,
             hw_height: hal.FB_HEIGHT,
             hw_pitch: hal.FB_PITCH,
-            is_multiboot: 0
+            is_multiboot: 0,
+            scale: 1,
+            swap_rb: 0
         }
+    }
+    if x64.boot_fb_addr() != u64(0) {
+        fb_console_init()
     }
     << true
 }
@@ -305,18 +360,39 @@ pub fn fb_init_multiboot() bool {
         }
         pg += 1
     }
-    back := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    $sc := 1
+    if hw_w >= 2560 && hw_h >= 1600 {
+        sc = 2
+    }
+    log_w := hw_w / sc
+    log_h := hw_h / sc
+    hal.arch_fb_set_geometry(log_w, log_h)
+    fb_pages := hal.arch_fb_pages()
+    fb_bytes := hal.arch_fb_bytes()
+    cur_w := int(hal.arch_fb_width())
+    cur_h := int(hal.arch_fb_height())
+    back := pmm.pmm_alloc_contiguous(fb_pages)
     if back == u64(0) {
         << false
     }
+    red_pos := int(x64.boot_fb_red_pos())
+    blue_pos := int(x64.boot_fb_blue_pos())
+    $swap_rb := 0
+    if red_pos == 0 && blue_pos == 16 {
+        swap_rb = 1
+    }
     unsafe {
-        mem.memset(back as *raw u8, u8(0), hal.FB_BYTES)
+        mem.memset(back as *raw u8, u8(0), fb_bytes)
+        $clr_px := u32(0xFF0A090D)
+        if swap_rb != 0 {
+            clr_px = u32(0xFF0D090A)
+        }
         $py := 0
         while py < hw_h {
             row_pa := fb_phys + u64(py) * u64(hw_pitch)
             $px := 0
             while px < hw_w {
-                *((row_pa + u64(px * 4)) as *raw u32) = u32(0)
+                *((row_pa + u64(px * 4)) as *raw u32) = clr_px
                 px += 1
             }
             py += 1
@@ -324,8 +400,8 @@ pub fn fb_init_multiboot() bool {
         st := fb_state()
         *st = FbState{
             ready: 1,
-            width: hal.FB_WIDTH,
-            height: hal.FB_HEIGHT,
+            width: cur_w,
+            height: cur_h,
             hw_cur_visible: 0,
             hw_cur_x: 0,
             hw_cur_y: 0,
@@ -336,9 +412,12 @@ pub fn fb_init_multiboot() bool {
             hw_width: hw_w,
             hw_height: hw_h,
             hw_pitch: hw_pitch,
-            is_multiboot: 1
+            is_multiboot: 1,
+            scale: sc,
+            swap_rb: swap_rb
         }
     }
+    fb_console_init()
     << true
 }
 
@@ -350,27 +429,31 @@ pub fn fb_is_ready() bool {
 }
 
 pub fn fb_put_pixel(x int, y int, color u32) {
-    if x < 0 || x >= hal.FB_WIDTH || y < 0 || y >= hal.FB_HEIGHT {
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
+    if x < 0 || x >= fw || y < 0 || y >= fh {
         <<
     }
     unsafe {
         st := fb_state()
         if (*st).ready == 0 { << }
-        p := ((*st).back_addr + u64((y * hal.FB_WIDTH + x) * 4)) as *raw u32
+        p := ((*st).back_addr + u64((y * fw + x) * 4)) as *raw u32
         *p = color
     }
 }
 
 pub fn fb_fill_rect(x int, y int, w int, h int, color u32) {
     if w <= 0 || h <= 0 { << }
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
     $x0 := x
     $y0 := y
     $x1 := x + w
     $y1 := y + h
     if x0 < 0 { x0 = 0 }
     if y0 < 0 { y0 = 0 }
-    if x1 > hal.FB_WIDTH { x1 = hal.FB_WIDTH }
-    if y1 > hal.FB_HEIGHT { y1 = hal.FB_HEIGHT }
+    if x1 > fw { x1 = fw }
+    if y1 > fh { y1 = fh }
     if x0 >= x1 || y0 >= y1 { << }
 
     cw := x1 - x0
@@ -381,7 +464,7 @@ pub fn fb_fill_rect(x int, y int, w int, h int, color u32) {
         base := (*st).back_addr
         $py := y0
         while py < y1 {
-            row_addr := base + u64((py * hal.FB_WIDTH + x0) * 4)
+            row_addr := base + u64((py * fw + x0) * 4)
             $col := 0
             if (row_addr & u64(7)) != u64(0) && col < cw {
                 *(row_addr as *raw u32) = color
@@ -408,14 +491,16 @@ pub fn fb_blend_rect(x int, y int, w int, h int, color u32, alpha int) {
         fb_fill_rect(x, y, w, h, color)
         <<
     }
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
     $x0 := x
     $y0 := y
     $x1 := x + w
     $y1 := y + h
     if x0 < 0 { x0 = 0 }
     if y0 < 0 { y0 = 0 }
-    if x1 > hal.FB_WIDTH { x1 = hal.FB_WIDTH }
-    if y1 > hal.FB_HEIGHT { y1 = hal.FB_HEIGHT }
+    if x1 > fw { x1 = fw }
+    if y1 > fh { y1 = fh }
     if x0 >= x1 || y0 >= y1 { << }
 
     sr := int((color >> u32(16)) & u32(0xFF)) * alpha
@@ -429,7 +514,7 @@ pub fn fb_blend_rect(x int, y int, w int, h int, color u32, alpha int) {
         base := (*st).back_addr
         $py := y0
         while py < y1 {
-            row_addr := base + u64((py * hal.FB_WIDTH) * 4)
+            row_addr := base + u64((py * fw) * 4)
             $px := x0
             while px < x1 {
                 p := (row_addr + u64(px * 4)) as *raw u32
@@ -623,21 +708,23 @@ pub fn fb_draw_char(x int, y int, ch u8, fg u32, bg u32, transparent_bg bool) {
     unsafe {
         st := fb_state()
         if (*st).ready == 0 { << }
+        fw := int(hal.arch_fb_width())
+        fh := int(hal.arch_fb_height())
         base := (*st).back_addr
         $row := 0
         while row < 8 {
             py := y + row
-            if py >= 0 && py < hal.FB_HEIGHT {
+            if py >= 0 && py < fh {
                 bits := int(font_glyph_row(ch, row))
                 $col := 0
                 while col < 8 {
                     px := x + col
-                    if px >= 0 && px < hal.FB_WIDTH {
+                    if px >= 0 && px < fw {
                         on := (bits & (128 >> col)) != 0
                         if on {
-                            *((base + u64((py * hal.FB_WIDTH + px) * 4)) as *raw u32) = fg
+                            *((base + u64((py * fw + px) * 4)) as *raw u32) = fg
                         } else if !transparent_bg {
-                            *((base + u64((py * hal.FB_WIDTH + px) * 4)) as *raw u32) = bg
+                            *((base + u64((py * fw + px) * 4)) as *raw u32) = bg
                         }
                     }
                     col += 1
@@ -751,6 +838,7 @@ pub fn fb_draw_hex(x int, y int, val u64, fg u32) {
 }
 
 pub fn fb_present() {
+    fb_console_set_active(false)
     unsafe {
         st := fb_state()
         if (*st).ready == 0 { << }
@@ -762,7 +850,7 @@ pub fn fb_present() {
         if fb_exact_hw_geometry(st) {
             fb := (*st).fb_phys
             bk := (*st).back_addr
-            qwords := hal.FB_BYTES / 8
+            qwords := hal.arch_fb_bytes() / 8
             $qi := 0
             while qi + 4 <= qwords {
                 o := u64(qi * 8)
@@ -778,7 +866,7 @@ pub fn fb_present() {
                 qi += 1
             }
         } else {
-            fb_blit_rows_strided(st, 0, hal.FB_HEIGHT)
+            fb_blit_rows_strided(st, 0, int(hal.arch_fb_height()))
         }
         (*st).presenting = 0
     }
@@ -934,6 +1022,10 @@ fn fb_blend_rgb(dst u32, src_rgb int, alpha int) u32 {
 
 fn fb_restore_hw_cursor(st *raw FbState) {
     unsafe {
+        fw := int(hal.arch_fb_width())
+        fh := int(hal.arch_fb_height())
+        $sc := (*st).scale
+        if sc < 1 { sc = 1 }
         ox := (*st).hw_cur_x
         oy := (*st).hw_cur_y
         fb := (*st).fb_phys
@@ -944,14 +1036,23 @@ fn fb_restore_hw_cursor(st *raw FbState) {
         $dy := -1
         while dy < 25 {
             py := oy + dy
-            if py >= 0 && py < hal.FB_HEIGHT && py < hw_h {
+            if py >= 0 && py < fh && py * sc + sc - 1 < hw_h {
                 $dx := -1
                 while dx < 19 {
                     px := ox + dx
-                    if px >= 0 && px < hal.FB_WIDTH && px < hw_w {
-                        bk_off := u64((py * hal.FB_WIDTH + px) * 4)
-                        fb_off := u64(py) * u64(hw_pitch) + u64(px * 4)
-                        *((fb + fb_off) as *raw u32) = *((bk + bk_off) as *raw u32)
+                    if px >= 0 && px < fw && px * sc + sc - 1 < hw_w {
+                        bk_off := u64((py * fw + px) * 4)
+                        pix := *((bk + bk_off) as *raw u32)
+                        if sc == 1 {
+                            fb_off := u64(py) * u64(hw_pitch) + u64(px * 4)
+                            *((fb + fb_off) as *raw u32) = pix
+                        } else {
+                            pair := (u64(pix) << u64(32)) | u64(pix)
+                            fb_off0 := u64(py * 2) * u64(hw_pitch) + u64(px * 8)
+                            fb_off1 := u64(py * 2 + 1) * u64(hw_pitch) + u64(px * 8)
+                            *((fb + fb_off0) as *raw u64) = pair
+                            *((fb + fb_off1) as *raw u64) = pair
+                        }
                     }
                     dx += 1
                 }
@@ -963,6 +1064,10 @@ fn fb_restore_hw_cursor(st *raw FbState) {
 
 fn fb_draw_hw_cursor(st *raw FbState, mx int, my int) {
     unsafe {
+        fw := int(hal.arch_fb_width())
+        fh := int(hal.arch_fb_height())
+        $sc := (*st).scale
+        if sc < 1 { sc = 1 }
         fb := (*st).fb_phys
         bk := (*st).back_addr
         hw_w := (*st).hw_width
@@ -971,13 +1076,12 @@ fn fb_draw_hw_cursor(st *raw FbState, mx int, my int) {
         $dy := -1
         while dy < 25 {
             py := my + dy
-            if py >= 0 && py < hal.FB_HEIGHT && py < hw_h {
+            if py >= 0 && py < fh && py * sc + sc - 1 < hw_h {
                 $dx := -1
                 while dx < 19 {
                     px := mx + dx
-                    if px >= 0 && px < hal.FB_WIDTH && px < hw_w {
-                        bk_off := u64((py * hal.FB_WIDTH + px) * 4)
-                        fb_off := u64(py) * u64(hw_pitch) + u64(px * 4)
+                    if px >= 0 && px < fw && px * sc + sc - 1 < hw_w {
+                        bk_off := u64((py * fw + px) * 4)
                         $px_col := *((bk + bk_off) as *raw u32)
 
                         // Soft multi-tap macOS pointer drop shadow
@@ -1013,7 +1117,16 @@ fn fb_draw_hw_cursor(st *raw FbState, mx int, my int) {
                                 px_col = fb_blend_rgb(px_col, 0xFFFFFF, 118)
                             }
                         }
-                        *((fb + fb_off) as *raw u32) = px_col
+                        if sc == 1 {
+                            fb_off := u64(py) * u64(hw_pitch) + u64(px * 4)
+                            *((fb + fb_off) as *raw u32) = px_col
+                        } else {
+                            pair := (u64(px_col) << u64(32)) | u64(px_col)
+                            fb_off0 := u64(py * 2) * u64(hw_pitch) + u64(px * 8)
+                            fb_off1 := u64(py * 2 + 1) * u64(hw_pitch) + u64(px * 8)
+                            *((fb + fb_off0) as *raw u64) = pair
+                            *((fb + fb_off1) as *raw u64) = pair
+                        }
                     }
                     dx += 1
                 }
@@ -1041,6 +1154,7 @@ pub fn fb_sync_hw_cursor(mx int, my int) {
 }
 
 pub fn fb_irq_sync_cursor(mx int, my int) {
+    if fb_console_is_active() { << }
     unsafe {
         st := fb_state()
         if (*st).ready == 0 || (*st).presenting != 0 {
@@ -1057,7 +1171,10 @@ pub fn fb_irq_sync_cursor(mx int, my int) {
 }
 
 pub fn fb_present_at(byte_off int, src *raw u8, nbytes int) bool {
-    if src == 0 as *raw u8 || byte_off < 0 || nbytes <= 0 || byte_off > hal.FB_BYTES || nbytes > hal.FB_BYTES - byte_off {
+    fb_console_set_active(false)
+    fb_bytes := hal.arch_fb_bytes()
+    fb_pitch := int(hal.arch_fb_pitch())
+    if src == 0 as *raw u8 || byte_off < 0 || nbytes <= 0 || byte_off > fb_bytes || nbytes > fb_bytes - byte_off {
         << false
     }
     unsafe {
@@ -1070,8 +1187,8 @@ pub fn fb_present_at(byte_off int, src *raw u8, nbytes int) bool {
         fb := usize((*st).fb_phys) + usize(byte_off)
         sa := src as usize
 
-        y0 := byte_off / hal.FB_PITCH
-        y1 := (byte_off + nbytes + hal.FB_PITCH - 1) / hal.FB_PITCH
+        y0 := byte_off / fb_pitch
+        y1 := (byte_off + nbytes + fb_pitch - 1) / fb_pitch
         cur_overlap := (*st).hw_cur_visible == 0 || (y1 >= (*st).hw_cur_y - 2 && y0 <= (*st).hw_cur_y + 26)
 
         if cur_overlap && (*st).hw_cur_visible != 0 {
@@ -1152,10 +1269,13 @@ pub fn fb_present_raw(src *raw u8, nbytes int) bool {
 
 /// Zero-copy present of rows [y0, y1) directly from shared kernel backbuffer to MMIO LFB.
 pub fn fb_present_back_rows(y0 int, y1 int) bool {
+    fb_console_set_active(false)
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
     $cy0 := y0
     $cy1 := y1
     if cy0 < 0 { cy0 = 0 }
-    if cy1 > hal.FB_HEIGHT { cy1 = hal.FB_HEIGHT }
+    if cy1 > fh { cy1 = fh }
     if cy0 >= cy1 {
         << true
     }
@@ -1172,8 +1292,8 @@ pub fn fb_present_back_rows(y0 int, y1 int) bool {
         }
         arch.sti()
         if fb_exact_hw_geometry(st) {
-            byte_off := usize(cy0 * hal.FB_PITCH)
-            nbytes := (cy1 - cy0) * hal.FB_PITCH
+            byte_off := usize(cy0 * fpitch)
+            nbytes := (cy1 - cy0) * fpitch
             bk := usize((*st).back_addr) + byte_off
             fb := usize((*st).fb_phys) + byte_off
             qwords := nbytes / 8

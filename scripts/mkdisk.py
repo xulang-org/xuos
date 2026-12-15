@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import struct
 import sys
 
@@ -272,6 +273,38 @@ def print_xufs_info(disk_path: str) -> int:
     return 0
 
 
+def collect_xu_stdlib_specs(src_root: str) -> list[tuple[str, str]]:
+    seeds = [
+        "runtime/core", "runtime", "errors", "unicode", "unicode/utf8",
+        "strings", "strconv", "math", "fmt", "io", "os",
+        "bytes", "cmp", "sort", "sync", "time",
+    ]
+    seen: set[str] = set()
+    queue = list(seeds)
+    specs: list[tuple[str, str]] = []
+    imp_re = re.compile(r"^(?:[a-zA-Z0-9_]+\s+)?#([a-zA-Z0-9_/]+)", re.M)
+    while queue:
+        pkg = queue.pop(0)
+        if pkg in seen:
+            continue
+        seen.add(pkg)
+        d = os.path.join(src_root, pkg)
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith(".xu"):
+                continue
+            hp = os.path.join(d, fn)
+            specs.append((f"/etc/xu/src/{pkg}/{fn}", hp))
+            with open(hp, encoding="utf-8", errors="ignore") as f:
+                txt = f.read()
+            for m in imp_re.finditer(txt):
+                imp = m.group(1)
+                if imp not in seen and os.path.isdir(os.path.join(src_root, imp)):
+                    queue.append(imp)
+    return specs
+
+
 def main() -> int:
     if len(sys.argv) == 4 and sys.argv[1] == "--read":
         data = read_xufs_file(sys.argv[2], sys.argv[3])
@@ -283,17 +316,28 @@ def main() -> int:
         return print_xufs_info(sys.argv[2])
     if len(sys.argv) < 3:
         print(
-            f"usage: {sys.argv[0]} <disk.img> <guest_path=host_file>... | --read <disk.img> <path> | --info <disk.img>",
+            f"usage: {sys.argv[0]} <disk.img> [<guest_path=host_file>|--xu-stdlib <src_dir>]... | --read <disk.img> <path> | --info <disk.img>",
             file=sys.stderr,
         )
         return 1
     specs: list[tuple[str, str]] = []
-    for arg in sys.argv[2:]:
+    argv = sys.argv[2:]
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--xu-stdlib":
+            if i + 1 >= len(argv):
+                print("missing directory after --xu-stdlib", file=sys.stderr)
+                return 1
+            specs.extend(collect_xu_stdlib_specs(argv[i + 1]))
+            i += 2
+            continue
         if "=" in arg:
             gp, hp = arg.split("=", 1)
             specs.append((gp, hp))
         else:
             specs.append((f"/bin/{os.path.basename(arg)}", arg))
+        i += 1
     build_disk(sys.argv[1], specs)
     return 0
 

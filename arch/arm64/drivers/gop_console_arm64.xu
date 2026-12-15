@@ -1,0 +1,748 @@
+@xuos/arch/arm64/drivers
+$arm64
+$freestanding
+
+// Lock-free UEFI GOP Linear Framebuffer 8x8 Text Console for ARM64.
+// Mirrors early boot logs, kernel panics, EL0 traps, and interactive shell
+// directly onto `hw_fb_pa` with zero-VRAM-read cell buffering, smooth upward
+// scrolling, dirty-cell diffing, and VT100/ANSI CSI sequence handling.
+
+#core/arch
+a64hal #xuos/arch/arm64/hal
+
+const GOP_CON_MAX_COLS = 256
+const GOP_CON_MAX_ROWS = 128
+const GOP_CON_CELLS = 32768
+
+static $g_gop_con_active int = 0
+static $g_gop_con_need_clear int = 0
+static $g_gop_con_col int = 0
+static $g_gop_con_row int = 0
+static $g_gop_con_wrap_pending int = 0
+static $g_gop_con_hw_w int = 0
+static $g_gop_con_hw_h int = 0
+static $g_gop_con_scale int = 0
+static $g_gop_con_fb u64 = u64(0)
+static $g_gop_con_esc int = 0
+static $g_gop_con_esc_p0 int = 0
+static $g_gop_con_esc_p1 int = 0
+static $g_gop_con_esc_pidx int = 0
+static $g_gop_con_esc_priv int = 0
+static $g_gop_con_fg_attr u8 = u8(0)
+static $g_gop_con_cells [GOP_CON_CELLS]u8
+static $g_gop_con_attr [GOP_CON_CELLS]u8
+
+// Classic 8x8 monochrome bitmap font for printable ASCII 32..126 (bit 7 = leftmost pixel).
+static a64_font8x8 [760]u8 = [
+    // 32 ' '
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    // 33 '!'
+    u8(0x18), u8(0x3C), u8(0x3C), u8(0x18), u8(0x18), u8(0x00), u8(0x18), u8(0x00),
+    // 34 '"'
+    u8(0x6C), u8(0x6C), u8(0x24), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    // 35 '#'
+    u8(0x6C), u8(0x6C), u8(0xFE), u8(0x6C), u8(0xFE), u8(0x6C), u8(0x6C), u8(0x00),
+    // 36 '$'
+    u8(0x18), u8(0x3E), u8(0x60), u8(0x3C), u8(0x06), u8(0x7C), u8(0x18), u8(0x00),
+    // 37 '%'
+    u8(0x00), u8(0xC6), u8(0xCC), u8(0x18), u8(0x30), u8(0x66), u8(0xC6), u8(0x00),
+    // 38 '&'
+    u8(0x38), u8(0x6C), u8(0x38), u8(0x76), u8(0xDC), u8(0xCC), u8(0x76), u8(0x00),
+    // 39 '''
+    u8(0x18), u8(0x18), u8(0x30), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    // 40 '('
+    u8(0x0C), u8(0x18), u8(0x30), u8(0x30), u8(0x30), u8(0x18), u8(0x0C), u8(0x00),
+    // 41 ')'
+    u8(0x30), u8(0x18), u8(0x0C), u8(0x0C), u8(0x0C), u8(0x18), u8(0x30), u8(0x00),
+    // 42 '*'
+    u8(0x00), u8(0x66), u8(0x3C), u8(0xFF), u8(0x3C), u8(0x66), u8(0x00), u8(0x00),
+    // 43 '+'
+    u8(0x00), u8(0x18), u8(0x18), u8(0x7E), u8(0x18), u8(0x18), u8(0x00), u8(0x00),
+    // 44 ','
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x18), u8(0x18), u8(0x30),
+    // 45 '-'
+    u8(0x00), u8(0x00), u8(0x00), u8(0x7E), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    // 46 '.'
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x18), u8(0x18), u8(0x00),
+    // 47 '/'
+    u8(0x06), u8(0x0C), u8(0x18), u8(0x30), u8(0x60), u8(0xC0), u8(0x80), u8(0x00),
+    // 48 '0'
+    u8(0x7C), u8(0xC6), u8(0xCE), u8(0xDE), u8(0xF6), u8(0xE6), u8(0x7C), u8(0x00),
+    // 49 '1'
+    u8(0x30), u8(0x70), u8(0x30), u8(0x30), u8(0x30), u8(0x30), u8(0xFC), u8(0x00),
+    // 50 '2'
+    u8(0x78), u8(0xCC), u8(0x0C), u8(0x38), u8(0x60), u8(0xCC), u8(0xFC), u8(0x00),
+    // 51 '3'
+    u8(0x78), u8(0xCC), u8(0x0C), u8(0x38), u8(0x0C), u8(0xCC), u8(0x78), u8(0x00),
+    // 52 '4'
+    u8(0x1C), u8(0x3C), u8(0x6C), u8(0xCC), u8(0xFE), u8(0x0C), u8(0x1E), u8(0x00),
+    // 53 '5'
+    u8(0xFC), u8(0xC0), u8(0xF8), u8(0x0C), u8(0x0C), u8(0xCC), u8(0x78), u8(0x00),
+    // 54 '6'
+    u8(0x38), u8(0x60), u8(0xC0), u8(0xF8), u8(0xCC), u8(0xCC), u8(0x78), u8(0x00),
+    // 55 '7'
+    u8(0xFC), u8(0xCC), u8(0x0C), u8(0x18), u8(0x30), u8(0x30), u8(0x30), u8(0x00),
+    // 56 '8'
+    u8(0x78), u8(0xCC), u8(0xCC), u8(0x78), u8(0xCC), u8(0xCC), u8(0x78), u8(0x00),
+    // 57 '9'
+    u8(0x78), u8(0xCC), u8(0xCC), u8(0x7C), u8(0x0C), u8(0x18), u8(0x70), u8(0x00),
+    // 58 ':'
+    u8(0x00), u8(0x18), u8(0x18), u8(0x00), u8(0x00), u8(0x18), u8(0x18), u8(0x00),
+    // 59 ';'
+    u8(0x00), u8(0x18), u8(0x18), u8(0x00), u8(0x00), u8(0x18), u8(0x18), u8(0x30),
+    // 60 '<'
+    u8(0x0C), u8(0x18), u8(0x30), u8(0x60), u8(0x30), u8(0x18), u8(0x0C), u8(0x00),
+    // 61 '='
+    u8(0x00), u8(0x00), u8(0x7E), u8(0x00), u8(0x00), u8(0x7E), u8(0x00), u8(0x00),
+    // 62 '>'
+    u8(0x60), u8(0x30), u8(0x18), u8(0x0C), u8(0x18), u8(0x30), u8(0x60), u8(0x00),
+    // 63 '?'
+    u8(0x78), u8(0xCC), u8(0x0C), u8(0x18), u8(0x30), u8(0x00), u8(0x30), u8(0x00),
+    // 64 '@'
+    u8(0x7C), u8(0xC6), u8(0xDE), u8(0xDE), u8(0xDE), u8(0xC0), u8(0x78), u8(0x00),
+    // 65 'A'
+    u8(0x30), u8(0x78), u8(0xCC), u8(0xCC), u8(0xFC), u8(0xCC), u8(0xCC), u8(0x00),
+    // 66 'B'
+    u8(0xFC), u8(0x66), u8(0x66), u8(0x7C), u8(0x66), u8(0x66), u8(0xFC), u8(0x00),
+    // 67 'C'
+    u8(0x3C), u8(0x66), u8(0xC0), u8(0xC0), u8(0xC0), u8(0x66), u8(0x3C), u8(0x00),
+    // 68 'D'
+    u8(0xF8), u8(0x6C), u8(0x66), u8(0x66), u8(0x66), u8(0x6C), u8(0xF8), u8(0x00),
+    // 69 'E'
+    u8(0xFE), u8(0x62), u8(0x68), u8(0x78), u8(0x68), u8(0x62), u8(0xFE), u8(0x00),
+    // 70 'F'
+    u8(0xFE), u8(0x62), u8(0x68), u8(0x78), u8(0x68), u8(0x60), u8(0xF0), u8(0x00),
+    // 71 'G'
+    u8(0x3C), u8(0x66), u8(0xC0), u8(0xC0), u8(0xCE), u8(0x66), u8(0x3E), u8(0x00),
+    // 72 'H'
+    u8(0xCC), u8(0xCC), u8(0xCC), u8(0xFC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x00),
+    // 73 'I'
+    u8(0x78), u8(0x30), u8(0x30), u8(0x30), u8(0x30), u8(0x30), u8(0x78), u8(0x00),
+    // 74 'J'
+    u8(0x1E), u8(0x0C), u8(0x0C), u8(0x0C), u8(0xCC), u8(0xCC), u8(0x78), u8(0x00),
+    // 75 'K'
+    u8(0xE6), u8(0x66), u8(0x6C), u8(0x78), u8(0x6C), u8(0x66), u8(0xE6), u8(0x00),
+    // 76 'L'
+    u8(0xF0), u8(0x60), u8(0x60), u8(0x60), u8(0x62), u8(0x66), u8(0xFE), u8(0x00),
+    // 77 'M'
+    u8(0xC6), u8(0xEE), u8(0xFE), u8(0xFE), u8(0xD6), u8(0xC6), u8(0xC6), u8(0x00),
+    // 78 'N'
+    u8(0xC6), u8(0xE6), u8(0xF6), u8(0xDE), u8(0xCE), u8(0xC6), u8(0xC6), u8(0x00),
+    // 79 'O'
+    u8(0x38), u8(0x6C), u8(0xC6), u8(0xC6), u8(0xC6), u8(0x6C), u8(0x38), u8(0x00),
+    // 80 'P'
+    u8(0xFC), u8(0x66), u8(0x66), u8(0x7C), u8(0x60), u8(0x60), u8(0xF0), u8(0x00),
+    // 81 'Q'
+    u8(0x78), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xDC), u8(0x78), u8(0x1C), u8(0x00),
+    // 82 'R'
+    u8(0xFC), u8(0x66), u8(0x66), u8(0x7C), u8(0x6C), u8(0x66), u8(0xE6), u8(0x00),
+    // 83 'S'
+    u8(0x78), u8(0xCC), u8(0xE0), u8(0x70), u8(0x1C), u8(0xCC), u8(0x78), u8(0x00),
+    // 84 'T'
+    u8(0xFC), u8(0xB4), u8(0x30), u8(0x30), u8(0x30), u8(0x30), u8(0x78), u8(0x00),
+    // 85 'U'
+    u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xFC), u8(0x00),
+    // 86 'V'
+    u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x78), u8(0x30), u8(0x00),
+    // 87 'W'
+    u8(0xC6), u8(0xC6), u8(0xC6), u8(0xD6), u8(0xFE), u8(0xEE), u8(0xC6), u8(0x00),
+    // 88 'X'
+    u8(0xC6), u8(0xC6), u8(0x6C), u8(0x38), u8(0x6C), u8(0xC6), u8(0xC6), u8(0x00),
+    // 89 'Y'
+    u8(0xCC), u8(0xCC), u8(0xCC), u8(0x78), u8(0x30), u8(0x30), u8(0x78), u8(0x00),
+    // 90 'Z'
+    u8(0xFE), u8(0xC6), u8(0x8C), u8(0x18), u8(0x32), u8(0x66), u8(0xFE), u8(0x00),
+    // 91 '['
+    u8(0x78), u8(0x60), u8(0x60), u8(0x60), u8(0x60), u8(0x60), u8(0x78), u8(0x00),
+    // 92 '\'
+    u8(0xC0), u8(0x60), u8(0x30), u8(0x18), u8(0x0C), u8(0x06), u8(0x02), u8(0x00),
+    // 93 ']'
+    u8(0x78), u8(0x18), u8(0x18), u8(0x18), u8(0x18), u8(0x18), u8(0x78), u8(0x00),
+    // 94 '^'
+    u8(0x10), u8(0x38), u8(0x6C), u8(0xC6), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    // 95 '_'
+    u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0xFF),
+    // 96 '`'
+    u8(0x30), u8(0x30), u8(0x18), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00),
+    // 97 'a'
+    u8(0x00), u8(0x00), u8(0x78), u8(0x0C), u8(0x7C), u8(0xCC), u8(0x76), u8(0x00),
+    // 98 'b'
+    u8(0xE0), u8(0x60), u8(0x60), u8(0x7C), u8(0x66), u8(0x66), u8(0xDC), u8(0x00),
+    // 99 'c'
+    u8(0x00), u8(0x00), u8(0x78), u8(0xCC), u8(0xC0), u8(0xCC), u8(0x78), u8(0x00),
+    // 100 'd'
+    u8(0x1C), u8(0x0C), u8(0x0C), u8(0x7C), u8(0xCC), u8(0xCC), u8(0x76), u8(0x00),
+    // 101 'e'
+    u8(0x00), u8(0x00), u8(0x78), u8(0xCC), u8(0xFC), u8(0xC0), u8(0x78), u8(0x00),
+    // 102 'f'
+    u8(0x38), u8(0x6C), u8(0x60), u8(0xF0), u8(0x60), u8(0x60), u8(0xF0), u8(0x00),
+    // 103 'g'
+    u8(0x00), u8(0x00), u8(0x76), u8(0xCC), u8(0xCC), u8(0x7C), u8(0x0C), u8(0xF8),
+    // 104 'h'
+    u8(0xE0), u8(0x60), u8(0x6C), u8(0x76), u8(0x66), u8(0x66), u8(0xE6), u8(0x00),
+    // 105 'i'
+    u8(0x30), u8(0x00), u8(0x70), u8(0x30), u8(0x30), u8(0x30), u8(0x78), u8(0x00),
+    // 106 'j'
+    u8(0x0C), u8(0x00), u8(0x0C), u8(0x0C), u8(0x0C), u8(0xCC), u8(0xCC), u8(0x78),
+    // 107 'k'
+    u8(0xE0), u8(0x60), u8(0x66), u8(0x6C), u8(0x78), u8(0x6C), u8(0xE6), u8(0x00),
+    // 108 'l'
+    u8(0x70), u8(0x30), u8(0x30), u8(0x30), u8(0x30), u8(0x30), u8(0x78), u8(0x00),
+    // 109 'm'
+    u8(0x00), u8(0x00), u8(0xCC), u8(0xFE), u8(0xFE), u8(0xD6), u8(0xC6), u8(0x00),
+    // 110 'n'
+    u8(0x00), u8(0x00), u8(0xF8), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x00),
+    // 111 'o'
+    u8(0x00), u8(0x00), u8(0x78), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x78), u8(0x00),
+    // 112 'p'
+    u8(0x00), u8(0x00), u8(0xDC), u8(0x66), u8(0x66), u8(0x7C), u8(0x60), u8(0xF0),
+    // 113 'q'
+    u8(0x00), u8(0x00), u8(0x76), u8(0xCC), u8(0xCC), u8(0x7C), u8(0x0C), u8(0x1E),
+    // 114 'r'
+    u8(0x00), u8(0x00), u8(0xDC), u8(0x76), u8(0x66), u8(0x60), u8(0xF0), u8(0x00),
+    // 115 's'
+    u8(0x00), u8(0x00), u8(0x7C), u8(0xC0), u8(0x78), u8(0x0C), u8(0xF8), u8(0x00),
+    // 116 't'
+    u8(0x10), u8(0x30), u8(0x7C), u8(0x30), u8(0x30), u8(0x34), u8(0x18), u8(0x00),
+    // 117 'u'
+    u8(0x00), u8(0x00), u8(0xCC), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x76), u8(0x00),
+    // 118 'v'
+    u8(0x00), u8(0x00), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x78), u8(0x30), u8(0x00),
+    // 119 'w'
+    u8(0x00), u8(0x00), u8(0xC6), u8(0xD6), u8(0xFE), u8(0xFE), u8(0x6C), u8(0x00),
+    // 120 'x'
+    u8(0x00), u8(0x00), u8(0xC6), u8(0x6C), u8(0x38), u8(0x6C), u8(0xC6), u8(0x00),
+    // 121 'y'
+    u8(0x00), u8(0x00), u8(0xCC), u8(0xCC), u8(0xCC), u8(0x7C), u8(0x0C), u8(0xF8),
+    // 122 'z'
+    u8(0x00), u8(0x00), u8(0xFC), u8(0x98), u8(0x30), u8(0x64), u8(0xFC), u8(0x00),
+    // 123 '{'
+    u8(0x1C), u8(0x30), u8(0x30), u8(0xE0), u8(0x30), u8(0x30), u8(0x1C), u8(0x00),
+    // 124 '|'
+    u8(0x18), u8(0x18), u8(0x18), u8(0x00), u8(0x18), u8(0x18), u8(0x18), u8(0x00),
+    // 125 '}'
+    u8(0xE0), u8(0x30), u8(0x30), u8(0x1C), u8(0x30), u8(0x30), u8(0xE0), u8(0x00),
+    // 126 '~'
+    u8(0x76), u8(0xDC), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00), u8(0x00)
+]
+
+fn gop_con_swap_rb(bgra u32) u32 {
+    << (bgra & u32(0xFF00FF00)) | ((bgra & u32(0x000000FF)) << u32(16)) | ((bgra >> u32(16)) & u32(0x000000FF))
+}
+
+fn gop_con_fg_color(attr u8) u32 {
+    a := int(attr)
+    if a == 1 { << u32(0xFFF87171) }
+    if a == 2 { << u32(0xFF34D399) }
+    if a == 3 { << u32(0xFFFBBF24) }
+    if a == 4 { << u32(0xFF60A5FA) }
+    if a == 5 { << u32(0xFFC084FC) }
+    if a == 6 { << u32(0xFF38BDF8) }
+    if a == 7 { << u32(0xFF94A3B8) }
+    << u32(0xFFECEFF4)
+}
+
+fn gop_con_geom_dims(hw_w int, hw_h int, scale int, out_cols *raw int, out_rows *raw int) {
+    $cw := 8
+    $ch_px := 10
+    $pad := 32
+    if scale == 2 {
+        cw = 16
+        ch_px = 20
+        pad = 64
+    }
+    $mc := (hw_w - pad) / cw
+    $mr := (hw_h - pad) / ch_px
+    if mc < 20 { mc = hw_w / cw }
+    if mr < 8 { mr = hw_h / ch_px }
+    if mc > GOP_CON_MAX_COLS { mc = GOP_CON_MAX_COLS }
+    if mr > GOP_CON_MAX_ROWS { mr = GOP_CON_MAX_ROWS }
+    unsafe {
+        *out_cols = mc
+        *out_rows = mr
+    }
+}
+
+fn gop_con_draw_cell(col int, row int, scale int, ch u8, attr u8) {
+    if col < 0 || col >= GOP_CON_MAX_COLS || row < 0 || row >= GOP_CON_MAX_ROWS {
+        <<
+    }
+    unsafe {
+        fb := g_a64_gpu.hw_fb_pa
+        pitch := g_a64_gpu.hw_pitch
+        hw_w := g_a64_gpu.hw_w
+        hw_h := g_a64_gpu.hw_h
+        if fb == u64(0) || pitch <= 0 { << }
+        swap_rb := g_a64_gpu.hw_fmt == 0
+        x0 := 16 * scale + col * 8 * scale
+        y0 := 16 * scale + row * 10 * scale
+        cell_w := 8 * scale
+        cell_h := 8 * scale
+        if x0 < 0 || y0 < 0 || x0 + cell_w > hw_w || y0 + cell_h > hw_h {
+            <<
+        }
+        $bg_px := u32(0xFF0A090D)
+        $fg_px := gop_con_fg_color(attr)
+        if swap_rb {
+            bg_px = gop_con_swap_rb(bg_px)
+            fg_px = gop_con_swap_rb(fg_px)
+        }
+        c := int(ch)
+        if c <= 32 || c > 126 {
+            $bg_pair := (u64(bg_px) << u64(32)) | u64(bg_px)
+            $line_off := u64(y0 * pitch + x0 * 4)
+            $dy := 0
+            while dy < cell_h {
+                row_ptr := fb + line_off
+                if ((row_ptr & u64(7)) == u64(0)) {
+                    $q := 0
+                    while q < cell_w / 2 {
+                        *(usize(row_ptr + u64(q * 8)) as *raw u64) = bg_pair
+                        q += 1
+                    }
+                } else {
+                    $dx := 0
+                    while dx < cell_w {
+                        *(usize(row_ptr + u64(dx * 4)) as *raw u32) = bg_px
+                        dx += 1
+                    }
+                }
+                line_off += u64(pitch)
+                dy += 1
+            }
+            <<
+        }
+        base := (c - 32) * 8
+        if scale == 1 {
+            $line_off := u64(y0 * pitch + x0 * 4)
+            $gy := 0
+            while gy < 8 {
+                bits := int(a64_font8x8[base + gy])
+                row_ptr := fb + line_off
+                $gx := 0
+                while gx < 8 {
+                    $px := bg_px
+                    if (bits & (1 << (7 - gx))) != 0 { px = fg_px }
+                    *(usize(row_ptr + u64(gx * 4)) as *raw u32) = px
+                    gx += 1
+                }
+                line_off += u64(pitch)
+                gy += 1
+            }
+            <<
+        }
+        fg_pair := (u64(fg_px) << u64(32)) | u64(fg_px)
+        bg_pair := (u64(bg_px) << u64(32)) | u64(bg_px)
+        $line_off := u64(y0 * pitch + x0 * 4)
+        $gy := 0
+        while gy < 8 {
+            bits := int(a64_font8x8[base + gy])
+            r0 := fb + line_off
+            r1 := r0 + u64(pitch)
+            if ((r0 & u64(7)) == u64(0)) && ((u64(pitch) & u64(7)) == u64(0)) {
+                $gx := 0
+                while gx < 8 {
+                    $pair := bg_pair
+                    if (bits & (1 << (7 - gx))) != 0 { pair = fg_pair }
+                    off := u64(gx * 8)
+                    *(usize(r0 + off) as *raw u64) = pair
+                    *(usize(r1 + off) as *raw u64) = pair
+                    gx += 1
+                }
+            } else {
+                $gx := 0
+                while gx < 8 {
+                    $px := bg_px
+                    if (bits & (1 << (7 - gx))) != 0 { px = fg_px }
+                    off0 := u64(gx * 8)
+                    *(usize(r0 + off0) as *raw u32) = px
+                    *(usize(r0 + off0 + u64(4)) as *raw u32) = px
+                    *(usize(r1 + off0) as *raw u32) = px
+                    *(usize(r1 + off0 + u64(4)) as *raw u32) = px
+                    gx += 1
+                }
+            }
+            line_off += u64(pitch * 2)
+            gy += 1
+        }
+    }
+}
+
+fn gop_con_clear_fb_pixels() {
+    unsafe {
+        fb := g_a64_gpu.hw_fb_pa
+        pitch := g_a64_gpu.hw_pitch
+        hw_w := g_a64_gpu.hw_w
+        hw_h := g_a64_gpu.hw_h
+        if fb == u64(0) || pitch <= 0 || hw_w <= 0 || hw_h <= 0 { << }
+        $bg_px := u32(0xFF0A090D)
+        if g_a64_gpu.hw_fmt == 0 {
+            bg_px = u32(0xFF0D090A)
+        }
+        bg_pair := (u64(bg_px) << u64(32)) | u64(bg_px)
+        q_cnt := hw_w / 2
+        $py := 0
+        while py < hw_h {
+            row_pa := fb + u64(py * pitch)
+            if ((row_pa & u64(7)) == u64(0)) {
+                $q := 0
+                while q < q_cnt {
+                    *(usize(row_pa + u64(q * 8)) as *raw u64) = bg_pair
+                    q += 1
+                }
+                if (hw_w & 1) != 0 {
+                    *(usize(row_pa + u64(q_cnt * 8)) as *raw u32) = bg_px
+                }
+            } else {
+                $px := 0
+                while px < hw_w {
+                    *(usize(row_pa + u64(px * 4)) as *raw u32) = bg_px
+                    px += 1
+                }
+            }
+            py += 1
+        }
+        arch.arm64_dsb_sy()
+    }
+}
+
+fn gop_con_reset_cells() {
+    unsafe {
+        $i := 0
+        while i < GOP_CON_CELLS {
+            g_gop_con_cells[i] = u8(32)
+            g_gop_con_attr[i] = u8(0)
+            i += 1
+        }
+    }
+}
+
+fn gop_con_clear_all() {
+    gop_con_clear_fb_pixels()
+    gop_con_reset_cells()
+    unsafe {
+        g_gop_con_col = 0
+        g_gop_con_row = 0
+        g_gop_con_wrap_pending = 0
+        g_gop_con_need_clear = 0
+    }
+}
+
+fn gop_con_repaint_all(scale int, max_cols int, max_rows int) {
+    gop_con_clear_fb_pixels()
+    unsafe {
+        $r := 0
+        while r < max_rows {
+            row_base := r * GOP_CON_MAX_COLS
+            $c := 0
+            while c < max_cols {
+                ch := g_gop_con_cells[row_base + c]
+                if ch != u8(32) {
+                    gop_con_draw_cell(c, r, scale, ch, g_gop_con_attr[row_base + c])
+                }
+                c += 1
+            }
+            r += 1
+        }
+        arch.arm64_dsb_sy()
+    }
+}
+
+fn gop_con_clear_line_span(row int, c0 int, c1 int, scale int) {
+    if row < 0 || row >= GOP_CON_MAX_ROWS { << }
+    $start := c0
+    $end := c1
+    if start < 0 { start = 0 }
+    if end > GOP_CON_MAX_COLS { end = GOP_CON_MAX_COLS }
+    unsafe {
+        row_base := row * GOP_CON_MAX_COLS
+        $c := start
+        while c < end {
+            if g_gop_con_cells[row_base + c] != u8(32) || g_gop_con_attr[row_base + c] != u8(0) {
+                g_gop_con_cells[row_base + c] = u8(32)
+                g_gop_con_attr[row_base + c] = u8(0)
+                gop_con_draw_cell(c, row, scale, u8(32), u8(0))
+            }
+            c += 1
+        }
+    }
+}
+
+fn gop_con_scroll_up(scale int, max_cols int, max_rows int) {
+    if max_rows <= 1 || max_cols <= 0 { << }
+    unsafe {
+        $r := 0
+        while r < max_rows - 1 {
+            dst_base := r * GOP_CON_MAX_COLS
+            src_base := (r + 1) * GOP_CON_MAX_COLS
+            $c := 0
+            while c < max_cols {
+                sch := g_gop_con_cells[src_base + c]
+                sattr := g_gop_con_attr[src_base + c]
+                dch := g_gop_con_cells[dst_base + c]
+                dattr := g_gop_con_attr[dst_base + c]
+                if sch != dch || sattr != dattr {
+                    g_gop_con_cells[dst_base + c] = sch
+                    g_gop_con_attr[dst_base + c] = sattr
+                    gop_con_draw_cell(c, r, scale, sch, sattr)
+                }
+                c += 1
+            }
+            r += 1
+        }
+        gop_con_clear_line_span(max_rows - 1, 0, max_cols, scale)
+        arch.arm64_dsb_sy()
+    }
+}
+
+fn gop_con_newline(scale int, max_cols int, max_rows int) {
+    unsafe {
+        g_gop_con_col = 0
+        g_gop_con_wrap_pending = 0
+        if g_gop_con_row + 1 < max_rows {
+            g_gop_con_row += 1
+            gop_con_clear_line_span(g_gop_con_row, 0, max_cols, scale)
+            arch.arm64_dsb_sy()
+            <<
+        }
+        g_gop_con_row = max_rows - 1
+        gop_con_scroll_up(scale, max_cols, max_rows)
+    }
+}
+
+fn gop_con_apply_sgr(code int) {
+    unsafe {
+        if code == 0 || code == 39 { g_gop_con_fg_attr = u8(0) }
+        else if code == 31 || code == 91 { g_gop_con_fg_attr = u8(1) }
+        else if code == 32 || code == 92 { g_gop_con_fg_attr = u8(2) }
+        else if code == 33 || code == 93 { g_gop_con_fg_attr = u8(3) }
+        else if code == 34 || code == 94 { g_gop_con_fg_attr = u8(4) }
+        else if code == 35 || code == 95 { g_gop_con_fg_attr = u8(5) }
+        else if code == 36 || code == 96 { g_gop_con_fg_attr = u8(6) }
+        else if code == 37 || code == 97 { g_gop_con_fg_attr = u8(0) }
+        else if code == 90 { g_gop_con_fg_attr = u8(7) }
+    }
+}
+
+fn gop_con_emit_printable(ch u8, scale int, max_cols int, max_rows int) {
+    unsafe {
+        if g_gop_con_wrap_pending != 0 {
+            g_gop_con_wrap_pending = 0
+            gop_con_newline(scale, max_cols, max_rows)
+        }
+        r := g_gop_con_row
+        c := g_gop_con_col
+        if r >= 0 && r < max_rows && c >= 0 && c < max_cols {
+            idx := r * GOP_CON_MAX_COLS + c
+            attr := g_gop_con_fg_attr
+            g_gop_con_cells[idx] = ch
+            g_gop_con_attr[idx] = attr
+            gop_con_draw_cell(c, r, scale, ch, attr)
+        }
+        if g_gop_con_col + 1 >= max_cols {
+            g_gop_con_wrap_pending = 1
+        } else {
+            g_gop_con_col += 1
+        }
+    }
+}
+
+fn gop_con_handle_csi(fin int, scale int, max_cols int, max_rows int) {
+    unsafe {
+        priv := g_gop_con_esc_priv
+        p0 := g_gop_con_esc_p0
+        p1 := g_gop_con_esc_p1
+        pidx := g_gop_con_esc_pidx
+        if priv != 0 { << }
+        if fin == 74 { // 'J'
+            if p0 == 2 || p0 == 3 {
+                gop_con_clear_all()
+            } else if p0 == 0 {
+                gop_con_clear_line_span(g_gop_con_row, g_gop_con_col, max_cols, scale)
+                $r := g_gop_con_row + 1
+                while r < max_rows {
+                    gop_con_clear_line_span(r, 0, max_cols, scale)
+                    r += 1
+                }
+                arch.arm64_dsb_sy()
+            }
+        } else if fin == 72 || fin == 102 { // 'H' / 'f'
+            $r := 0
+            $c := 0
+            if p0 > 0 { r = p0 - 1 }
+            if p1 > 0 { c = p1 - 1 }
+            if r < 0 { r = 0 }
+            if r >= max_rows { r = max_rows - 1 }
+            if c < 0 { c = 0 }
+            if c >= max_cols { c = max_cols - 1 }
+            g_gop_con_row = r
+            g_gop_con_col = c
+            g_gop_con_wrap_pending = 0
+        } else if fin == 75 { // 'K'
+            if p0 == 0 {
+                gop_con_clear_line_span(g_gop_con_row, g_gop_con_col, max_cols, scale)
+            } else if p0 == 1 {
+                gop_con_clear_line_span(g_gop_con_row, 0, g_gop_con_col + 1, scale)
+            } else if p0 == 2 {
+                gop_con_clear_line_span(g_gop_con_row, 0, max_cols, scale)
+            }
+            arch.arm64_dsb_sy()
+        } else if fin == 109 { // 'm'
+            gop_con_apply_sgr(p0)
+            if pidx >= 1 {
+                gop_con_apply_sgr(p1)
+            }
+        }
+    }
+}
+
+fn gop_console_putc(ch u8) {
+    unsafe {
+        if g_gop_con_active == 0 || g_a64_gpu.ready == 0 || g_a64_gpu.is_gop == 0 || g_a64_gpu.hw_fb_pa == u64(0) {
+            <<
+        }
+        $scale := 1
+        if g_a64_gpu.scale == 2 { scale = 2 }
+        hw_w := g_a64_gpu.hw_w
+        hw_h := g_a64_gpu.hw_h
+        fb := g_a64_gpu.hw_fb_pa
+        $max_cols := 0
+        $max_rows := 0
+        gop_con_geom_dims(hw_w, hw_h, scale, ($&max_cols) as *raw int, ($&max_rows) as *raw int)
+        if max_cols <= 0 || max_rows <= 0 { << }
+
+        if hw_w != g_gop_con_hw_w || hw_h != g_gop_con_hw_h || scale != g_gop_con_scale || fb != g_gop_con_fb {
+            prev_w := g_gop_con_hw_w
+            g_gop_con_hw_w = hw_w
+            g_gop_con_hw_h = hw_h
+            g_gop_con_scale = scale
+            g_gop_con_fb = fb
+            if g_gop_con_need_clear != 0 || prev_w == 0 {
+                gop_con_clear_all()
+            } else {
+                if g_gop_con_row >= max_rows { g_gop_con_row = max_rows - 1 }
+                if g_gop_con_col >= max_cols { g_gop_con_col = max_cols - 1 }
+                g_gop_con_wrap_pending = 0
+                gop_con_repaint_all(scale, max_cols, max_rows)
+            }
+        } else if g_gop_con_need_clear != 0 {
+            gop_con_clear_all()
+        }
+
+        c := int(ch)
+        if g_gop_con_esc == 1 {
+            if c == 91 { // '['
+                g_gop_con_esc = 2
+                g_gop_con_esc_p0 = 0
+                g_gop_con_esc_p1 = 0
+                g_gop_con_esc_pidx = 0
+                g_gop_con_esc_priv = 0
+                <<
+            }
+            g_gop_con_esc = 0
+            <<
+        }
+        if g_gop_con_esc == 2 {
+            if c >= 48 && c <= 57 {
+                d := c - 48
+                if g_gop_con_esc_pidx == 0 {
+                    if g_gop_con_esc_p0 < 999 { g_gop_con_esc_p0 = g_gop_con_esc_p0 * 10 + d }
+                } else if g_gop_con_esc_pidx == 1 {
+                    if g_gop_con_esc_p1 < 999 { g_gop_con_esc_p1 = g_gop_con_esc_p1 * 10 + d }
+                }
+                <<
+            }
+            if c == 59 { // ';'
+                g_gop_con_esc_pidx += 1
+                <<
+            }
+            if c == 63 || c == 62 { // '?' or '>'
+                g_gop_con_esc_priv = 1
+                <<
+            }
+            if c >= 64 && c <= 126 {
+                g_gop_con_esc = 0
+                gop_con_handle_csi(c, scale, max_cols, max_rows)
+                <<
+            }
+            g_gop_con_esc = 0
+            <<
+        }
+
+        if c == 27 { // ESC
+            g_gop_con_esc = 1
+            <<
+        }
+        if c == 13 { // '\r'
+            g_gop_con_col = 0
+            g_gop_con_wrap_pending = 0
+            <<
+        }
+        if c == 10 { // '\n'
+            gop_con_newline(scale, max_cols, max_rows)
+            <<
+        }
+        if c == 8 { // '\b'
+            if g_gop_con_wrap_pending != 0 {
+                g_gop_con_wrap_pending = 0
+                gop_con_clear_line_span(g_gop_con_row, g_gop_con_col, g_gop_con_col + 1, scale)
+                arch.arm64_dsb_sy()
+            } else if g_gop_con_col > 0 {
+                g_gop_con_col -= 1
+                gop_con_clear_line_span(g_gop_con_row, g_gop_con_col, g_gop_con_col + 1, scale)
+                arch.arm64_dsb_sy()
+            }
+            <<
+        }
+        if c == 9 { // '\t'
+            $spaces := 4 - (g_gop_con_col % 4)
+            if spaces <= 0 { spaces = 4 }
+            $k := 0
+            while k < spaces {
+                gop_con_emit_printable(u8(32), scale, max_cols, max_rows)
+                k += 1
+            }
+            arch.arm64_dsb_sy()
+            <<
+        }
+        if c >= 32 && c <= 126 {
+            gop_con_emit_printable(ch, scale, max_cols, max_rows)
+            arch.arm64_dsb_sy()
+        }
+    }
+}
+
+pub fn gop_console_set_active(on bool) {
+    unsafe {
+        if on {
+            if g_gop_con_active == 0 {
+                g_gop_con_need_clear = 1
+                g_gop_con_esc = 0
+                g_gop_con_fg_attr = u8(0)
+            }
+            g_gop_con_active = 1
+        } else {
+            g_gop_con_active = 0
+        }
+    }
+}
+
+pub fn gop_console_init() {
+    gop_con_reset_cells()
+    unsafe {
+        g_gop_con_col = 0
+        g_gop_con_row = 0
+        g_gop_con_wrap_pending = 0
+        g_gop_con_need_clear = 0
+        g_gop_con_esc = 0
+        g_gop_con_fg_attr = u8(0)
+        $sc := 1
+        if g_a64_gpu.scale == 2 { sc = 2 }
+        g_gop_con_hw_w = g_a64_gpu.hw_w
+        g_gop_con_hw_h = g_a64_gpu.hw_h
+        g_gop_con_scale = sc
+        g_gop_con_fb = g_a64_gpu.hw_fb_pa
+        g_gop_con_active = 1
+    }
+    a64hal.a64_register_fb_console_putc(gop_console_putc)
+}

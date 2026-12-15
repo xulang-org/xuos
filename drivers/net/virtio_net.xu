@@ -23,6 +23,14 @@ const NET_HDR_LEGACY = 10
 
 pub const NET_GUEST_IP = 0x0A00020F
 pub const NET_GW_IP = 0x0A000202
+pub const NET_DEFAULT_NETMASK = 0xFFFFFF00
+pub const NET_DEFAULT_DNS_IP = 0x0A000203
+
+pub const NET_BACKEND_NONE = u32(0)
+pub const NET_BACKEND_VIRTIO_PCI = u32(1)
+pub const NET_BACKEND_VIRTIO_MMIO = u32(2)
+pub const NET_BACKEND_E1000 = u32(3)
+pub const NET_BACKEND_VMXNET3 = u32(4)
 
 pub const NET_ETHERTYPE_IPV4 = 0x0800
 const NET_ETHERTYPE_ARP = 0x0806
@@ -79,6 +87,91 @@ static $g_net_msix_hook *raw u8
 static $g_net_rx_irq_flag sync.AtomicU64
 static $g_net_rx_irq_count sync.AtomicU64
 static $g_net_saved_mmio u64 = u64(0)
+static $g_net_ext_active u32 = u32(0)
+static $g_net_ext_kind u32 = u32(0)
+static $g_net_ext_tx fn(*raw u8, int) bool
+static $g_net_ext_rx fn(*raw u8, int) int
+static $g_net_guest_ip u32 = u32(NET_GUEST_IP)
+static $g_net_netmask u32 = u32(NET_DEFAULT_NETMASK)
+static $g_net_gw_ip u32 = u32(NET_GW_IP)
+static $g_net_dns_ip u32 = u32(NET_DEFAULT_DNS_IP)
+static $g_net_dhcp_ok bool = false
+static $g_net_cfg_gen u32 = u32(1)
+
+fn net_kva_identity(va u64) u64 {
+    << va
+}
+
+pub fn net_guest_ip() u32 {
+    unsafe { << g_net_guest_ip }
+}
+
+pub fn net_netmask() u32 {
+    unsafe { << g_net_netmask }
+}
+
+pub fn net_gw_ip() u32 {
+    unsafe { << g_net_gw_ip }
+}
+
+pub fn net_dns_ip() u32 {
+    unsafe { << g_net_dns_ip }
+}
+
+pub fn net_dhcp_ok() bool {
+    unsafe { << g_net_dhcp_ok }
+}
+
+pub fn net_cfg_gen() u32 {
+    unsafe { << g_net_cfg_gen }
+}
+
+pub fn net_set_ipv4_cfg(ip u32, mask u32, gw u32, dns u32, from_dhcp bool) {
+    unsafe {
+        if ip != u32(0) { g_net_guest_ip = ip }
+        if mask != u32(0) { g_net_netmask = mask }
+        if gw != u32(0) { g_net_gw_ip = gw }
+        if dns != u32(0) { g_net_dns_ip = dns }
+        g_net_dhcp_ok = from_dhcp
+        g_net_cfg_gen += u32(1)
+    }
+}
+
+pub fn net_next_hop_ip(dst_ip u32) u32 {
+    unsafe {
+        m := g_net_netmask
+        if m != u32(0) && (dst_ip & m) == (g_net_guest_ip & m) {
+            << dst_ip
+        }
+        << g_net_gw_ip
+    }
+}
+
+pub fn net_register_ext_backend(kind u32, mac *raw u8, op_tx fn(*raw u8, int) bool, op_rx fn(*raw u8, int) int) {
+    unsafe {
+        g_net_state.lock = sync.irq_spinlock_new()
+        _g := g_net_state.lock.acquire()
+        if (mac as usize) != usize(0) {
+            for i in 0:6 {
+                g_net_state.mac[i] = *(((mac as usize) + usize(i)) as *raw u8)
+            }
+        }
+        g_net_ext_kind = kind
+        g_net_ext_tx = op_tx
+        g_net_ext_rx = op_rx
+        g_net_ext_active = u32(1)
+        g_net_state.ready = u64(1)
+    }
+}
+
+pub fn net_backend_name() string {
+    k := net_backend_kind()
+    if k == NET_BACKEND_VIRTIO_PCI { << "virtio-net-pci" }
+    if k == NET_BACKEND_VIRTIO_MMIO { << "virtio-net-mmio" }
+    if k == NET_BACKEND_E1000 { << "e1000e" }
+    if k == NET_BACKEND_VMXNET3 { << "vmxnet3" }
+    << "none"
+}
 
 pub fn net_register_msix_setup_hook(f fn(u8, u8, u8, u64) bool) {
     unsafe {
@@ -590,9 +683,10 @@ pub fn net_is_ready() bool {
 
 pub fn net_backend_kind() u32 {
     unsafe {
-        if g_net_state.ready == u64(0) { << u32(0) }
-        if g_net_state.is_modern == u32(2) { << u32(2) }
-        << u32(1)
+        if g_net_state.ready == u64(0) { << NET_BACKEND_NONE }
+        if g_net_ext_active != u32(0) { << g_net_ext_kind }
+        if g_net_state.is_modern == u32(2) { << NET_BACKEND_VIRTIO_MMIO }
+        << NET_BACKEND_VIRTIO_PCI
     }
 }
 
@@ -639,6 +733,36 @@ pub fn net_init() bool {
         found = net_find_virtio_net(($&vdev) as *raw pci.PciDevice)
     }
     if !found {
+        if hal.arch_id() == hal.ARCH_ID_X86_64 {
+            for ei in 0:5 {
+                $did := u16(0x10D3)
+                if ei == 1 { did = u16(0x100E) }
+                else if ei == 2 { did = u16(0x100F) }
+                else if ei == 3 { did = u16(0x10EA) }
+                else if ei == 4 { did = u16(0x153A) }
+                if pci.pci_find_device(u16(0x8086), did, ($&vdev) as *raw pci.PciDevice) {
+                    bar0 := net_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, u8(0))
+                    if bar0 != u64(0) && net_map_mmio_span(net_align_down_4k(bar0), u64(0x40000)) {
+                        pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+                        if e1000_init_mmio(bar0, did, net_kva_identity) {
+                            << true
+                        }
+                    }
+                }
+            }
+            if pci.pci_find_device(u16(0x15AD), u16(0x07B0), ($&vdev) as *raw pci.PciDevice) {
+                bar0 := net_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, u8(0))
+                bar1 := net_read_mmio_bar(vdev.bus, vdev.dev, vdev.func, u8(1))
+                if bar0 != u64(0) && bar1 != u64(0) &&
+                   net_map_mmio_span(net_align_down_4k(bar0), u64(0x10000)) &&
+                   net_map_mmio_span(net_align_down_4k(bar1), u64(0x10000)) {
+                    pci.pci_enable_bus_master(vdev.bus, vdev.dev, vdev.func)
+                    if vmxnet3_init_mmio(bar0, bar1, net_kva_identity) {
+                        << true
+                    }
+                }
+            }
+        }
         << false
     }
 
@@ -841,8 +965,15 @@ pub fn net_send_frame(frame *raw u8, frame_len int) bool {
             << false
         }
         guard := g_net_state.lock.acquire()
+        if g_net_state.ready == u64(0) {
+            << false
+        }
+        if g_net_ext_active != u32(0) {
+            tx_fn := g_net_ext_tx
+            << tx_fn(frame, frame_len)
+        }
         hdr_sz := int(g_net_state.hdr_size)
-        if g_net_state.ready == u64(0) || g_net_state.tx_buf_base < g_net_state.dma_base ||
+        if g_net_state.tx_buf_base < g_net_state.dma_base ||
            g_net_state.tx_buf_base + u64(NET_BUF_STRIDE) > g_net_state.dma_base + u64(NET_DMA_BYTES) ||
            hdr_sz <= 0 || hdr_sz + frame_len > NET_BUF_STRIDE {
             << false
@@ -894,64 +1025,109 @@ pub fn net_send_frame(frame *raw u8, frame_len int) bool {
     << true
 }
 
+fn net_maybe_reply_arp(pkt *raw u8, pkt_len int) {
+    if (pkt as usize) == usize(0) || pkt_len < 42 { << }
+    if net_get_be16(pkt, 12) != u16(NET_ETHERTYPE_ARP) { << }
+    if net_get_be16(pkt, 14) != u16(1) || net_get_be16(pkt, 16) != u16(NET_ETHERTYPE_IPV4) { << }
+    if net_get_be16(pkt, 20) != u16(NET_ARP_OP_REQ) { << }
+    my_ip := net_guest_ip()
+    if net_get_be32(pkt, 38) != my_ip { << }
+    $rep := [42]u8{}
+    unsafe {
+        rp := ($&rep[0]) as *raw u8
+        mem.memset(rp, u8(0), 42)
+        for i in 0:6 {
+            *(((rp as usize) + usize(i)) as *raw u8) = *(((pkt as usize) + usize(22 + i)) as *raw u8)
+            *(((rp as usize) + usize(6 + i)) as *raw u8) = g_net_state.mac[i]
+            *(((rp as usize) + usize(22 + i)) as *raw u8) = g_net_state.mac[i]
+            *(((rp as usize) + usize(32 + i)) as *raw u8) = *(((pkt as usize) + usize(22 + i)) as *raw u8)
+        }
+        net_put_be16(rp, 12, u16(NET_ETHERTYPE_ARP))
+        net_put_be16(rp, 14, u16(1))
+        net_put_be16(rp, 16, u16(NET_ETHERTYPE_IPV4))
+        *(((rp as usize) + usize(18)) as *raw u8) = u8(6)
+        *(((rp as usize) + usize(19)) as *raw u8) = u8(4)
+        net_put_be16(rp, 20, u16(NET_ARP_OP_REPLY))
+        net_put_be32(rp, 28, my_ip)
+        sender_ip := net_get_be32(pkt, 28)
+        net_put_be32(rp, 38, sender_ip)
+        _ := net_send_frame(rp, 42)
+    }
+}
+
 pub fn net_poll_rx_frame(out_buf *raw u8, max_len int) int {
     if (out_buf as usize) == usize(0) || max_len <= 0 {
         << -1
     }
+    $ret := 0
     unsafe {
-        guard := g_net_state.lock.acquire()
-        if g_net_state.ready == u64(0) || g_net_state.dma_base == u64(0) || g_net_state.rx_used == u64(0) {
-            << -1
-        }
-        g_net_rx_irq_flag.store(u64(0))
-        used_idx_p := usize(g_net_state.rx_used + u64(2)) as *raw u16
-        arch.rmb()
-        cur_used := volatile_read(used_idx_p)
-        if cur_used == g_net_state.rx_last_used {
-            << 0
-        }
-
-        used_slot := u64(g_net_state.rx_last_used) & u64(g_net_state.rx_q_size - u32(1))
-        elem_p := usize(g_net_state.rx_used + u64(4) + used_slot * u64(8)) as *raw virtio.VirtqUsedElem
-        elem := *elem_p
-        g_net_state.rx_last_used = u16((u32(g_net_state.rx_last_used) + u32(1)) & u32(0xFFFF))
-
-        desc_id := elem.id
-        $total_len := int(elem.len)
-        if total_len > NET_BUF_STRIDE {
-            total_len = NET_BUF_STRIDE
-        }
-        hdr_sz := int(g_net_state.hdr_size)
-        $copied := 0
-        if desc_id < g_net_state.rx_buf_count && total_len > hdr_sz {
-            $pkt_len := total_len - hdr_sz
-            if pkt_len > max_len {
-                pkt_len = max_len
+        if true {
+            guard := g_net_state.lock.acquire()
+            if g_net_state.ready == u64(0) {
+                << -1
             }
-            src := usize(g_net_state.rx_buf_base + u64(desc_id) * u64(NET_BUF_STRIDE) + u64(hdr_sz)) as *raw u8
-            mem.memcpy(out_buf, src, pkt_len)
-            copied = pkt_len
-        }
+            if g_net_ext_active != u32(0) {
+                rx_fn := g_net_ext_rx
+                ret = rx_fn(out_buf, max_len)
+            } else {
+                if g_net_state.dma_base == u64(0) || g_net_state.rx_used == u64(0) {
+                    << -1
+                }
+                g_net_rx_irq_flag.store(u64(0))
+                used_idx_p := usize(g_net_state.rx_used + u64(2)) as *raw u16
+                arch.rmb()
+                cur_used := volatile_read(used_idx_p)
+                if cur_used == g_net_state.rx_last_used {
+                    << 0
+                }
 
-        if desc_id < g_net_state.rx_buf_count {
-            d := usize(g_net_state.rx_desc + u64(desc_id) * u64(16)) as *raw virtio.VirtqDesc
-            *d = virtio.VirtqDesc{
-                addr: g_net_state.rx_buf_base + u64(desc_id) * u64(NET_BUF_STRIDE),
-                len: u32(NET_BUF_STRIDE),
-                flags: u16(virtio.VIRTQ_DESC_F_WRITE),
-                next: u16(0)
+                used_slot := u64(g_net_state.rx_last_used) & u64(g_net_state.rx_q_size - u32(1))
+                elem_p := usize(g_net_state.rx_used + u64(4) + used_slot * u64(8)) as *raw virtio.VirtqUsedElem
+                elem := *elem_p
+                g_net_state.rx_last_used = u16((u32(g_net_state.rx_last_used) + u32(1)) & u32(0xFFFF))
+
+                desc_id := elem.id
+                $total_len := int(elem.len)
+                if total_len > NET_BUF_STRIDE {
+                    total_len = NET_BUF_STRIDE
+                }
+                hdr_sz := int(g_net_state.hdr_size)
+                $copied := 0
+                if desc_id < g_net_state.rx_buf_count && total_len > hdr_sz {
+                    $pkt_len := total_len - hdr_sz
+                    if pkt_len > max_len {
+                        pkt_len = max_len
+                    }
+                    src := usize(g_net_state.rx_buf_base + u64(desc_id) * u64(NET_BUF_STRIDE) + u64(hdr_sz)) as *raw u8
+                    mem.memcpy(out_buf, src, pkt_len)
+                    copied = pkt_len
+                }
+
+                if desc_id < g_net_state.rx_buf_count {
+                    d := usize(g_net_state.rx_desc + u64(desc_id) * u64(16)) as *raw virtio.VirtqDesc
+                    *d = virtio.VirtqDesc{
+                        addr: g_net_state.rx_buf_base + u64(desc_id) * u64(NET_BUF_STRIDE),
+                        len: u32(NET_BUF_STRIDE),
+                        flags: u16(virtio.VIRTQ_DESC_F_WRITE),
+                        next: u16(0)
+                    }
+                    avail_slot := u64(g_net_state.rx_avail_idx) & u64(g_net_state.rx_q_size - u32(1))
+                    volatile_write(usize(g_net_state.rx_avail + u64(4) + avail_slot * u64(2)) as *raw u16, u16(desc_id))
+                    arch.wmb()
+                    next_avail := u16((u32(g_net_state.rx_avail_idx) + u32(1)) & u32(0xFFFF))
+                    g_net_state.rx_avail_idx = next_avail
+                    volatile_write(usize(g_net_state.rx_avail + u64(2)) as *raw u16, next_avail)
+                    arch.mb()
+                    net_notify_queue(u16(NET_RX_QUEUE))
+                }
+                ret = copied
             }
-            avail_slot := u64(g_net_state.rx_avail_idx) & u64(g_net_state.rx_q_size - u32(1))
-            volatile_write(usize(g_net_state.rx_avail + u64(4) + avail_slot * u64(2)) as *raw u16, u16(desc_id))
-            arch.wmb()
-            next_avail := u16((u32(g_net_state.rx_avail_idx) + u32(1)) & u32(0xFFFF))
-            g_net_state.rx_avail_idx = next_avail
-            volatile_write(usize(g_net_state.rx_avail + u64(2)) as *raw u16, next_avail)
-            arch.mb()
-            net_notify_queue(u16(NET_RX_QUEUE))
         }
-        << copied
     }
+    if ret > 0 {
+        net_maybe_reply_arp(out_buf, ret)
+    }
+    << ret
 }
 
 pub fn net_put_be16(buf *raw u8, off int, v u16) {
@@ -1046,7 +1222,66 @@ fn net_put_mac(mac *raw u8) {
     }
 }
 
-pub fn net_build_arp_request(pkt *raw u8) {
+pub fn net_put_ipv4(ip u32) {
+    hal.arch_serial_put_dec(int((ip >> u32(24)) & u32(0xFF)))
+    hal.arch_serial_putc(u8(46))
+    hal.arch_serial_put_dec(int((ip >> u32(16)) & u32(0xFF)))
+    hal.arch_serial_putc(u8(46))
+    hal.arch_serial_put_dec(int((ip >> u32(8)) & u32(0xFF)))
+    hal.arch_serial_putc(u8(46))
+    hal.arch_serial_put_dec(int(ip & u32(0xFF)))
+}
+
+pub fn net_fmt_ipv4(buf *raw u8, cap int, ip u32) int {
+    if (buf as usize) == usize(0) || cap < 16 { << 0 }
+    $pos := 0
+    for oi in 0:4 {
+        if oi > 0 {
+            unsafe { *(((buf as usize) + usize(pos)) as *raw u8) = u8(46) }
+            pos += 1
+        }
+        oct := int((ip >> u32((3 - oi) * 8)) & u32(0xFF))
+        if oct >= 100 {
+            unsafe { *(((buf as usize) + usize(pos)) as *raw u8) = u8(48 + (oct / 100)) }
+            pos += 1
+        }
+        if oct >= 10 {
+            unsafe { *(((buf as usize) + usize(pos)) as *raw u8) = u8(48 + ((oct / 10) % 10)) }
+            pos += 1
+        }
+        unsafe { *(((buf as usize) + usize(pos)) as *raw u8) = u8(48 + (oct % 10)) }
+        pos += 1
+    }
+    unsafe { *(((buf as usize) + usize(pos)) as *raw u8) = u8(0) }
+    << pos
+}
+
+pub fn net_fmt_mac(buf *raw u8, cap int, mac *raw u8) int {
+    if (buf as usize) == usize(0) || (mac as usize) == usize(0) || cap < 18 { << 0 }
+    $pos := 0
+    unsafe {
+        for i in 0:6 {
+            if i > 0 {
+                *(((buf as usize) + usize(pos)) as *raw u8) = u8(58)
+                pos += 1
+            }
+            v := *(((mac as usize) + usize(i)) as *raw u8)
+            hi := int((v >> u8(4)) & u8(0xF))
+            lo := int(v & u8(0xF))
+            $hc := 48 + hi
+            if hi >= 10 { hc = 87 + hi }
+            $lc := 48 + lo
+            if lo >= 10 { lc = 87 + lo }
+            *(((buf as usize) + usize(pos)) as *raw u8) = u8(hc)
+            *(((buf as usize) + usize(pos + 1)) as *raw u8) = u8(lc)
+            pos += 2
+        }
+        *(((buf as usize) + usize(pos)) as *raw u8) = u8(0)
+    }
+    << pos
+}
+
+pub fn net_build_arp_request_for(pkt *raw u8, target_ip u32) {
     if (pkt as usize) == usize(0) { << }
     unsafe {
         mem.memset(pkt, u8(0), 42)
@@ -1061,12 +1296,16 @@ pub fn net_build_arp_request(pkt *raw u8) {
         *(((pkt as usize) + usize(18)) as *raw u8) = u8(6)
         *(((pkt as usize) + usize(19)) as *raw u8) = u8(4)
         net_put_be16(pkt, 20, u16(NET_ARP_OP_REQ))
-        net_put_be32(pkt, 28, u32(NET_GUEST_IP))
-        net_put_be32(pkt, 38, u32(NET_GW_IP))
+        net_put_be32(pkt, 28, net_guest_ip())
+        net_put_be32(pkt, 38, target_ip)
     }
 }
 
-fn net_build_icmp_echo(pkt *raw u8, gw_mac *raw u8) int {
+pub fn net_build_arp_request(pkt *raw u8) {
+    net_build_arp_request_for(pkt, net_gw_ip())
+}
+
+fn net_build_icmp_echo_to(pkt *raw u8, gw_mac *raw u8, dst_ip u32) int {
     if (pkt as usize) == usize(0) || (gw_mac as usize) == usize(0) {
         << 0
     }
@@ -1089,8 +1328,8 @@ fn net_build_icmp_echo(pkt *raw u8, gw_mac *raw u8) int {
         *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
         *(((pkt as usize) + usize(23)) as *raw u8) = u8(NET_IP_PROTO_ICMP)
         net_put_be16(pkt, 24, u16(0))
-        net_put_be32(pkt, 26, u32(NET_GUEST_IP))
-        net_put_be32(pkt, 30, u32(NET_GW_IP))
+        net_put_be32(pkt, 26, net_guest_ip())
+        net_put_be32(pkt, 30, dst_ip)
         ip_csum := net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
         net_put_be16(pkt, 24, ip_csum)
 
@@ -1108,7 +1347,11 @@ fn net_build_icmp_echo(pkt *raw u8, gw_mac *raw u8) int {
     << total_len
 }
 
-pub fn net_check_arp_reply(pkt *raw u8, pkt_len int, out_gw_mac *raw u8) bool {
+fn net_build_icmp_echo(pkt *raw u8, gw_mac *raw u8) int {
+    << net_build_icmp_echo_to(pkt, gw_mac, net_gw_ip())
+}
+
+pub fn net_check_arp_reply_for(pkt *raw u8, pkt_len int, expect_ip u32, out_gw_mac *raw u8) bool {
     if (pkt as usize) == usize(0) || (out_gw_mac as usize) == usize(0) || pkt_len < 42 {
         << false
     }
@@ -1127,7 +1370,7 @@ pub fn net_check_arp_reply(pkt *raw u8, pkt_len int, out_gw_mac *raw u8) bool {
     if net_get_be16(pkt, 20) != u16(NET_ARP_OP_REPLY) {
         << false
     }
-    if net_get_be32(pkt, 28) != u32(NET_GW_IP) || net_get_be32(pkt, 38) != u32(NET_GUEST_IP) {
+    if net_get_be32(pkt, 28) != expect_ip || net_get_be32(pkt, 38) != net_guest_ip() {
         << false
     }
     unsafe {
@@ -1138,7 +1381,11 @@ pub fn net_check_arp_reply(pkt *raw u8, pkt_len int, out_gw_mac *raw u8) bool {
     << true
 }
 
-fn net_check_icmp_reply(pkt *raw u8, pkt_len int) bool {
+pub fn net_check_arp_reply(pkt *raw u8, pkt_len int, out_gw_mac *raw u8) bool {
+    << net_check_arp_reply_for(pkt, pkt_len, net_gw_ip(), out_gw_mac)
+}
+
+fn net_check_icmp_reply_from(pkt *raw u8, pkt_len int, expect_ip u32) bool {
     if (pkt as usize) == usize(0) || pkt_len < 42 {
         << false
     }
@@ -1157,7 +1404,7 @@ fn net_check_icmp_reply(pkt *raw u8, pkt_len int) bool {
         if *(((pkt as usize) + usize(23)) as *raw u8) != u8(NET_IP_PROTO_ICMP) {
             << false
         }
-        if net_get_be32(pkt, 26) != u32(NET_GW_IP) || net_get_be32(pkt, 30) != u32(NET_GUEST_IP) {
+        if net_get_be32(pkt, 26) != expect_ip || net_get_be32(pkt, 30) != net_guest_ip() {
             << false
         }
         icmp_off := 14 + ihl
@@ -1173,6 +1420,10 @@ fn net_check_icmp_reply(pkt *raw u8, pkt_len int) bool {
     << true
 }
 
+fn net_check_icmp_reply(pkt *raw u8, pkt_len int) bool {
+    << net_check_icmp_reply_from(pkt, pkt_len, net_gw_ip())
+}
+
 pub fn net_self_test() bool {
     if !net_init() {
         hal.arch_serial_puts("[NET] FAIL: VirtIO-Net PCI initialization failed\n")
@@ -1184,28 +1435,36 @@ pub fn net_self_test() bool {
     $gw_mac := [6]u8{}
     $arp_ok := false
     $icmp_ok := false
+    gw_ip := net_gw_ip()
 
     unsafe {
         tx_ptr := ($&tx_pkt[0]) as *raw u8
         rx_ptr := ($&rx_pkt[0]) as *raw u8
         gw_ptr := ($&gw_mac[0]) as *raw u8
 
-        net_build_arp_request(tx_ptr)
-        if !net_send_frame(tx_ptr, 42) {
-            hal.arch_serial_puts("[NET] FAIL: ARP request TX failed\n")
-            << false
-        }
-
-        for _ in 0:500000 {
-            n := net_poll_rx_frame(rx_ptr, 1600)
-            if n > 0 && net_check_arp_reply(rx_ptr, n, gw_ptr) {
-                arp_ok = true
-                <-
+        for attempt in 0:2 {
+            _ := attempt
+            net_build_arp_request_for(tx_ptr, gw_ip)
+            if !net_send_frame(tx_ptr, 42) {
+                hal.arch_serial_puts("[NET] FAIL: ARP request TX failed\n")
+                << false
             }
-            arch.pause()
+
+            arp_dl := hal.arch_ticks() + u64(1000)
+            while hal.arch_ticks() < arp_dl {
+                n := net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && net_check_arp_reply_for(rx_ptr, n, gw_ip, gw_ptr) {
+                    arp_ok = true
+                    <-
+                }
+                arch.pause()
+            }
+            if arp_ok { <- }
         }
         if !arp_ok {
-            hal.arch_serial_puts("[NET] FAIL: ARP reply timeout for 10.0.2.2\n")
+            hal.arch_serial_puts("[NET] FAIL: ARP reply timeout for ")
+            net_put_ipv4(gw_ip)
+            hal.arch_serial_puts("\n")
             << false
         }
 
@@ -1215,7 +1474,8 @@ pub fn net_self_test() bool {
             << false
         }
 
-        for _ in 0:500000 {
+        icmp_dl := hal.arch_ticks() + u64(1000)
+        while hal.arch_ticks() < icmp_dl {
             n := net_poll_rx_frame(rx_ptr, 1600)
             if n > 0 && net_check_icmp_reply(rx_ptr, n) {
                 icmp_ok = true
@@ -1224,16 +1484,139 @@ pub fn net_self_test() bool {
             arch.pause()
         }
         if !icmp_ok {
-            hal.arch_serial_puts("[NET] FAIL: ICMP echo reply timeout from 10.0.2.2\n")
+            hal.arch_serial_puts("[NET] FAIL: ICMP echo reply timeout from ")
+            net_put_ipv4(gw_ip)
+            hal.arch_serial_puts("\n")
             << false
         }
 
-        hal.arch_serial_puts("[NET] virtio-net-pci mac=")
+        k := net_backend_kind()
+        if k == NET_BACKEND_E1000 {
+            hal.arch_serial_puts("[NET] e1000e mac=")
+        } else if k == NET_BACKEND_VMXNET3 {
+            hal.arch_serial_puts("[NET] vmxnet3 mac=")
+        } else {
+            hal.arch_serial_puts("[NET] virtio-net-pci mac=")
+        }
         net_put_mac(($&g_net_state.mac[0]) as *raw u8)
-        hal.arch_serial_puts(" arp=10.0.2.2->")
+        hal.arch_serial_puts(" arp=")
+        net_put_ipv4(gw_ip)
+        hal.arch_serial_puts("->")
         net_put_mac(gw_ptr)
         hal.arch_serial_puts(" icmp_echo=OK\n")
     }
     << true
+}
+
+fn net_buf_put_str(buf *raw u8, pos int, cap int, s &string) int {
+    $p := pos
+    unsafe {
+        for i in 0:s.len {
+            if p >= cap { <- }
+            *(((buf as usize) + usize(p)) as *raw u8) = u8(s[i] & 255)
+            p += 1
+        }
+    }
+    << p
+}
+
+pub fn net_fmt_proc_telemetry(buf *raw u8, cap int) int {
+    if (buf as usize) == usize(0) || cap <= 0 { << 0 }
+    ready := net_is_ready()
+    $p := 0
+    $mac := [6]u8{}
+    if ready {
+        unsafe { net_get_mac(($&mac[0]) as *raw u8) }
+    }
+    $s_nr := " net_ready=0"
+    if ready { s_nr = " net_ready=1" }
+    p = net_buf_put_str(buf, p, cap, &s_nr)
+    s_nd := " net_drv="
+    p = net_buf_put_str(buf, p, cap, &s_nd)
+    dname := net_backend_name()
+    p = net_buf_put_str(buf, p, cap, &dname)
+    s_nm := " net_mac="
+    p = net_buf_put_str(buf, p, cap, &s_nm)
+    unsafe {
+        mlen := net_fmt_mac(((buf as usize) + usize(p)) as *raw u8, cap - p, ($&mac[0]) as *raw u8)
+        p += mlen
+    }
+    $ip := u32(0)
+    $mask := u32(0)
+    $gw := u32(0)
+    $dns := u32(0)
+    if ready {
+        ip = net_guest_ip()
+        mask = net_netmask()
+        gw = net_gw_ip()
+        dns = net_dns_ip()
+    }
+    s_ni := " net_ip="
+    p = net_buf_put_str(buf, p, cap, &s_ni)
+    unsafe { p += net_fmt_ipv4(((buf as usize) + usize(p)) as *raw u8, cap - p, ip) }
+    s_nk := " net_mask="
+    p = net_buf_put_str(buf, p, cap, &s_nk)
+    unsafe { p += net_fmt_ipv4(((buf as usize) + usize(p)) as *raw u8, cap - p, mask) }
+    s_ng := " net_gw="
+    p = net_buf_put_str(buf, p, cap, &s_ng)
+    unsafe { p += net_fmt_ipv4(((buf as usize) + usize(p)) as *raw u8, cap - p, gw) }
+    s_ns := " net_dns="
+    p = net_buf_put_str(buf, p, cap, &s_ns)
+    unsafe { p += net_fmt_ipv4(((buf as usize) + usize(p)) as *raw u8, cap - p, dns) }
+    $s_np := " net_dhcp=0"
+    if ready && net_dhcp_ok() { s_np = " net_dhcp=1" }
+    p = net_buf_put_str(buf, p, cap, &s_np)
+    << p
+}
+
+pub fn net_ping_target(dst_ip u32) int {
+    if !net_init() { << -1 }
+    if dst_ip == u32(0) { << -1 }
+    if dst_ip == net_guest_ip() || dst_ip == u32(0x7F000001) { << 0 }
+
+    $tx_pkt := [128]u8{}
+    $rx_pkt := [1600]u8{}
+    $gw_mac := [6]u8{}
+    $arp_ok := false
+    nh_ip := net_next_hop_ip(dst_ip)
+    if nh_ip == u32(0) { << -2 }
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        gw_ptr := ($&gw_mac[0]) as *raw u8
+
+        for _ in 0:2 {
+            net_build_arp_request_for(tx_ptr, nh_ip)
+            if !net_send_frame(tx_ptr, 42) { << -3 }
+            dl := hal.arch_ticks() + u64(500)
+            while hal.arch_ticks() < dl {
+                n := net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && net_check_arp_reply_for(rx_ptr, n, nh_ip, gw_ptr) {
+                    arp_ok = true
+                    <-
+                }
+                arch.pause()
+            }
+            if arp_ok { <- }
+        }
+        if !arp_ok { << -2 }
+
+        icmp_len := net_build_icmp_echo_to(tx_ptr, gw_ptr, dst_ip)
+        if icmp_len <= 0 || !net_send_frame(tx_ptr, icmp_len) { << -3 }
+
+        t0 := hal.arch_ticks()
+        dl := t0 + u64(1500)
+        while hal.arch_ticks() < dl {
+            n := net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_icmp_reply_from(rx_ptr, n, dst_ip) {
+                $dt := int(hal.arch_ticks() - t0)
+                if dt < 0 { dt = 0 }
+                << dt
+            }
+            arch.pause()
+        }
+    }
+    << -4
 }
 

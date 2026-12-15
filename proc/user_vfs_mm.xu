@@ -14,6 +14,7 @@ $x64
 #xuos/kconfig
 #xuos/fs
 #xuos/net
+vnet #xuos/drivers/net
 #xuos/xucore
 #xuos/drivers/display
 v9p #xuos/drivers/fs
@@ -860,7 +861,7 @@ fn ufd_xufs_read_at(slot int, offset int, user_buf u64, len u64) u64 {
 }
 
 fn ufd_xufs_write_at(slot int, offset int, user_buf u64, count int) u64 {
-    if slot < 0 || slot >= USER_MAX_FILES || offset < 0 || count < 0 || offset + count > 262144 {
+    if slot < 0 || slot >= USER_MAX_FILES || offset < 0 || count < 0 || offset + count > 16777216 {
         << 0xFFFFFFFFFFFFFFEAu64
     }
     if count == 0 {
@@ -901,36 +902,40 @@ fn ufd_xufs_write_at(slot int, offset int, user_buf u64, count int) u64 {
         if cur_size < 0 {
             << 0xFFFFFFFFFFFFFFFEu64
         }
-        $final_size := cur_size
-        if offset + count > final_size {
-            final_size = offset + count
-        }
-        $pages := (final_size + 4095) / 4096
-        if pages < 1 { pages = 1 }
-        tmp_pa := pmm.pmm_alloc_contiguous(pages)
+        tmp_pa := pmm.pmm_alloc_frame()
         if tmp_pa == u64(0) {
             << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM
         }
-        mem.memset(tmp_pa as *raw u8, u8(0), pages * 4096)
+        $done := 0
         $ok := true
-        if cur_size > 0 {
-            if fs.fs_read(kp, klen, tmp_pa as *raw u8, cur_size) != cur_size {
-                ok = false
+        while done < count {
+            $chk := count - done
+            if chk > 4096 { chk = 4096 }
+            if !user_copy_from_user(tmp_pa as *raw u8, user_buf + u64(done), usize(chk)) {
+                pmm.pmm_free_frame(tmp_pa)
+                << 0xFFFFFFFFFFFFFFF2u64
             }
+            wrote := fs.fs_write_at(kp, klen, offset + done, tmp_pa as *raw u8, chk, false)
+            if wrote != chk {
+                ok = false
+                <-
+            }
+            done += chk
         }
-        if ok && !user_copy_from_user((tmp_pa + u64(offset)) as *raw u8, user_buf, usize(count)) {
-            pmm.pmm_free_contiguous(tmp_pa, pages)
-            << 0xFFFFFFFFFFFFFFF2u64
-        }
-        if ok && !fs.fs_write(kp, klen, tmp_pa as *raw u8, final_size) {
-            ok = false
-        }
-        if ok {
-            vfs_mirror_xufs_tmp_write(kp, klen, tmp_pa as *raw u8, final_size)
-        }
-        pmm.pmm_free_contiguous(tmp_pa, pages)
+        pmm.pmm_free_frame(tmp_pa)
         if !ok {
             << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+        }
+        new_sz := fs.fs_file_size(kp, klen)
+        if new_sz > 0 && new_sz <= 262144 && v9p.v9p_is_ready() {
+            $mp := (new_sz + 4095) / 4096
+            mpa := pmm.pmm_alloc_contiguous(mp)
+            if mpa != u64(0) {
+                if fs.fs_read(kp, klen, mpa as *raw u8, new_sz) == new_sz {
+                    vfs_mirror_xufs_tmp_write(kp, klen, mpa as *raw u8, new_sz)
+                }
+                pmm.pmm_free_contiguous(mpa, mp)
+            }
         }
         << u64(count)
     }
@@ -1031,7 +1036,7 @@ fn sys_pwrite64(fd u64, buf u64, len u64, pos u64) u64 {
     if len == u64(0) {
         << u64(0)
     }
-    if !user_range_ok(buf, len, u64(1048576)) {
+    if !user_range_ok(buf, len, u64(16777216)) {
         << 0xFFFFFFFFFFFFFFF2u64
     }
     unsafe {
@@ -1040,7 +1045,7 @@ fn sys_pwrite64(fd u64, buf u64, len u64, pos u64) u64 {
             << 0xFFFFFFFFFFFFFFF7u64
         }
         if (*ps).ufd_table[fdi].kind == u8(UFD_XUFS) {
-            if pos > u64(262144) || len > u64(262144) {
+            if pos > u64(16777216) || len > u64(16777216) {
                 << 0xFFFFFFFFFFFFFFEAu64
             }
             << ufd_xufs_write_at(int((*ps).ufd_table[fdi].slot), int(pos), buf, int(len))
@@ -1547,7 +1552,7 @@ pub fn sys_write_fd(fd u64, buf u64, len u64) u64 {
                     if ((*ps).ufd_table[ufdi].flags & u32(3)) == u32(0) {
                         << 0xFFFFFFFFFFFFFFF7u64
                     }
-                    if !user_range_ok(buf, len, u64(262144)) {
+                    if !user_range_ok(buf, len, u64(16777216)) {
                         cl := cpu_local()
                         (*cl).rejected_ptrs += u64(1)
                         << 0xFFFFFFFFFFFFFFF2u64
@@ -3290,7 +3295,17 @@ fn user_run_kernel_diag(diag_id int) u64 {
         } else if diag_id == 2 {
             if ok { fb.write_str("[GCD-QOS] Dual-Core 4-Band QoS (UI>IN>UT>BG) + Serial FIFO + 64x apply OK\n") } else { fb.write_str("[GCD-QOS] FAIL\n") }
         } else if diag_id == 3 {
-            if ok { fb.write_str("[NET] VirtIO-Net en0 ARP + ICMP Echo 10.0.2.2 OK\n") } else { fb.write_str("[NET] FAIL\n") }
+            fb.write_str("[NET] ")
+            dname := vnet.net_backend_name()
+            for di in 0:dname.len { fb.write_byte(u8(dname[di] & 255)) }
+            fb.write_str(" ip=")
+            $nbuf := [24]u8{}
+            il := vnet.net_fmt_ipv4(($&nbuf[0]) as *raw u8, 24, vnet.net_guest_ip())
+            for ni in 0:il { fb.write_byte(nbuf[ni]) }
+            fb.write_str(" gw=")
+            gl := vnet.net_fmt_ipv4(($&nbuf[0]) as *raw u8, 24, vnet.net_gw_ip())
+            for ni in 0:gl { fb.write_byte(nbuf[ni]) }
+            if ok { fb.write_str(" ARP+ICMP OK\n") } else { fb.write_str(" FAIL\n") }
         } else if diag_id == 4 {
             if ok { fb.write_str("[CODESIGN] SuperBlob 0xFADE0CC0 SHA-256 4K Pages & CS_HARD|CS_KILL OK\n") } else { fb.write_str("[CODESIGN] FAIL\n") }
         } else if diag_id == 5 {
@@ -3415,6 +3430,11 @@ fn user_format_telemetry(kind int, pbuf *raw u8) int {
             fb.write_u64(u64(xkernel.vfs_ext2_free_inodes()))
             fb.write_str(" ext2_groups=")
             fb.write_u64(u64(xkernel.vfs_ext2_group_count()))
+            $nbuf := [224]u8{}
+            nn := vnet.net_fmt_proc_telemetry(($&nbuf[0]) as *raw u8, 224)
+            for ni in 0:nn {
+                fb.write_byte(nbuf[ni])
+            }
             fb.write_str(" abi=")
             if (*cl).guest_abi == u64(4) {
                 fb.write_str("xuos")

@@ -104,6 +104,10 @@ struct Arm64GpuDev {
     resp_pa u64
     back_pa u64
     scanout_pa u64
+    back_cap_pages int
+    vgpu_cfg_gen u32
+    vgpu_res_id u32
+    vgpu_last_poll_cntpct u64
     cur_x int
     cur_y int
     cur_shape int
@@ -113,6 +117,7 @@ struct Arm64GpuDev {
     hw_h int
     hw_pitch int
     hw_fmt int
+    scale int
     lock sync.IrqSpinlock
 }
 
@@ -283,16 +288,19 @@ fn vmmio_setup_queue_2p(base u64, ver int, q_idx u32, q_two_pages_pa u64, req_q 
     if q > u32(64) { q = u32(64) }
     if q > qmax { q = qmax }
 
-    desc_pa := q_two_pages_pa
-    avail_pa := q_two_pages_pa + u64(q) * u64(16)
-    used_pa := q_two_pages_pa + u64(0x1000)
+    desc_pa := a64hal.arm64_kva_to_pa(q_two_pages_pa)
+    avail_kva := q_two_pages_pa + u64(q) * u64(16)
+    used_kva := q_two_pages_pa + u64(0x1000)
+    avail_pa := a64hal.arm64_kva_to_pa(avail_kva)
+    used_pa := a64hal.arm64_kva_to_pa(used_kva)
 
     unsafe {
         mem.memset(usize(q_two_pages_pa) as *raw u8, u8(0), 8192)
-        *out_avail = avail_pa
-        *out_used = used_pa
+        *out_avail = avail_kva
+        *out_used = used_kva
+        arch.fence()
+        arch.arm64_dsb_sy()
     }
-    arch.fence()
 
     vmmio_w32(base, virtio.VIRTIO_MMIO_QUEUE_NUM, q)
     if ver == 2 {
@@ -482,9 +490,9 @@ fn blk_submit_chunk_idx(idx int, sector u64, count int, buf *raw u8, is_write bo
         d0 := usize(desc_pa) as *raw virtio.VirtqDesc
         d1 := usize(desc_pa + u64(16)) as *raw virtio.VirtqDesc
         d2 := usize(desc_pa + u64(32)) as *raw virtio.VirtqDesc
-        *d0 = virtio.VirtqDesc{addr: req_pa, len: u32(16), flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
-        *d1 = virtio.VirtqDesc{addr: data_pa, len: u32(nbytes), flags: d1_flags, next: u16(2)}
-        *d2 = virtio.VirtqDesc{addr: status_pa, len: u32(1), flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
+        *d0 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(req_pa), len: u32(16), flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
+        *d1 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(data_pa), len: u32(nbytes), flags: d1_flags, next: u16(2)}
+        *d2 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(status_pa), len: u32(1), flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
 
         slot := u64(g_a64_blks[idx].avail_idx) & u64(g_a64_blks[idx].q_size - u32(1))
         volatile_write(usize(avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
@@ -882,8 +890,8 @@ fn gpu_submit_cmd(cmd_len u32, resp_len u32) u32 {
 
         d0 := usize(g_a64_gpu.desc_pa) as *raw virtio.VirtqDesc
         d1 := usize(g_a64_gpu.desc_pa + u64(16)) as *raw virtio.VirtqDesc
-        *d0 = virtio.VirtqDesc{addr: g_a64_gpu.cmd_pa, len: cmd_len, flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
-        *d1 = virtio.VirtqDesc{addr: g_a64_gpu.resp_pa, len: resp_len, flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
+        *d0 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(g_a64_gpu.cmd_pa), len: cmd_len, flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
+        *d1 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(g_a64_gpu.resp_pa), len: resp_len, flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
 
         slot := u64(g_a64_gpu.avail_idx) & u64(g_a64_gpu.q_size - u32(1))
         volatile_write(usize(g_a64_gpu.avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
@@ -922,18 +930,24 @@ fn gpu_init_one(mmio_base u64) bool {
     if ver == 0 {
         << false
     }
+    hal.arch_fb_set_geometry(hal.FB_WIDTH, hal.FB_HEIGHT)
+    fb_pages := hal.arch_fb_pages()
+    fb_bytes := hal.arch_fb_bytes()
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
     ctrl_pa := pmm.pmm_alloc_contiguous(3)
     if ctrl_pa == u64(0) {
         << false
     }
-    back_pa := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    back_pa := pmm.pmm_alloc_contiguous(fb_pages)
     if back_pa == u64(0) {
         pmm.pmm_free_contiguous(ctrl_pa, 3)
         << false
     }
-    scanout_pa := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    scanout_pa := pmm.pmm_alloc_contiguous(fb_pages)
     if scanout_pa == u64(0) {
-        pmm.pmm_free_contiguous(back_pa, hal.FB_PAGES)
+        pmm.pmm_free_contiguous(back_pa, fb_pages)
         pmm.pmm_free_contiguous(ctrl_pa, 3)
         << false
     }
@@ -942,14 +956,14 @@ fn gpu_init_one(mmio_base u64) bool {
     unsafe {
         q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), ctrl_pa, u32(16), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
         if q < u32(4) {
-            pmm.pmm_free_contiguous(scanout_pa, hal.FB_PAGES)
-            pmm.pmm_free_contiguous(back_pa, hal.FB_PAGES)
+            pmm.pmm_free_contiguous(scanout_pa, fb_pages)
+            pmm.pmm_free_contiguous(back_pa, fb_pages)
             pmm.pmm_free_contiguous(ctrl_pa, 3)
             << false
         }
         vmmio_finish_init(mmio_base, ver)
-        mem.memset(usize(back_pa) as *raw u8, u8(0x12), hal.FB_BYTES)
-        mem.memset(usize(scanout_pa) as *raw u8, u8(0x12), hal.FB_BYTES)
+        mem.memset(usize(back_pa) as *raw u8, u8(0x12), fb_bytes)
+        mem.memset(usize(scanout_pa) as *raw u8, u8(0x12), fb_bytes)
 
         g_a64_gpu = Arm64GpuDev{
             ready: 0,
@@ -965,15 +979,20 @@ fn gpu_init_one(mmio_base u64) bool {
             resp_pa: ctrl_pa + u64(0x2800),
             back_pa: back_pa,
             scanout_pa: scanout_pa,
-            cur_x: 640,
-            cur_y: 400,
+            back_cap_pages: fb_pages,
+            vgpu_cfg_gen: vmmio_r32(mmio_base, 0xFC),
+            vgpu_res_id: u32(1),
+            vgpu_last_poll_cntpct: u64(0),
+            cur_x: fw / 2,
+            cur_y: fh / 2,
             cur_shape: 0,
             is_gop: 0,
             hw_fb_pa: u64(0),
-            hw_w: hal.FB_WIDTH,
-            hw_h: hal.FB_HEIGHT,
-            hw_pitch: hal.FB_PITCH,
+            hw_w: fw,
+            hw_h: fh,
+            hw_pitch: fpitch,
             hw_fmt: 0,
+            scale: 1,
             lock: sync.irq_spinlock_new()
         }
 
@@ -982,20 +1001,18 @@ fn gpu_init_one(mmio_base u64) bool {
             flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
         }
 
-        // 1. RESOURCE_CREATE_2D (resource_id=1, 1280x800, B8G8R8X8_UNORM)
         c2d := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuResourceCreate2d
         *c2d = virtio.VirtioGpuResourceCreate2d{
             hdr: zero_hdr,
             resource_id: u32(1),
             format: u32(virtio.VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM),
-            width: u32(hal.FB_WIDTH),
-            height: u32(hal.FB_HEIGHT)
+            width: u32(fw),
+            height: u32(fh)
         }
         if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceCreate2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
             << false
         }
 
-        // 2. RESOURCE_ATTACH_BACKING (1 contiguous 4,096,000-byte entry)
         ab := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuAttachBacking
         *ab = virtio.VirtioGpuAttachBacking{
             hdr: virtio.VirtioGpuCtrlHdr{
@@ -1006,19 +1023,18 @@ fn gpu_init_one(mmio_base u64) bool {
             nr_entries: u32(1)
         }
         me := usize(g_a64_gpu.cmd_pa + u64(sizeof(virtio.VirtioGpuAttachBacking))) as *raw virtio.VirtioGpuMemEntry
-        *me = virtio.VirtioGpuMemEntry{addr: scanout_pa, length: u32(hal.FB_BYTES), padding: u32(0)}
+        *me = virtio.VirtioGpuMemEntry{addr: a64hal.arm64_kva_to_pa(scanout_pa), length: u32(fb_bytes), padding: u32(0)}
         if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuAttachBacking) + sizeof(virtio.VirtioGpuMemEntry)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
             << false
         }
 
-        // 3. SET_SCANOUT (scanout_id=0 -> resource_id=1)
         ss := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuSetScanout
         *ss = virtio.VirtioGpuSetScanout{
             hdr: virtio.VirtioGpuCtrlHdr{
                 cmd_type: u32(virtio.VIRTIO_GPU_CMD_SET_SCANOUT),
                 flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
             },
-            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(hal.FB_WIDTH), height: u32(hal.FB_HEIGHT)},
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(fw), height: u32(fh)},
             scanout_id: u32(0),
             resource_id: u32(1)
         }
@@ -1028,7 +1044,7 @@ fn gpu_init_one(mmio_base u64) bool {
 
         g_a64_gpu.ready = 1
     }
-    _ := fb_present_back_rows(0, hal.FB_HEIGHT)
+    _ := fb_present_back_rows(0, fh)
     << true
 }
 
@@ -1036,15 +1052,18 @@ fn gpu_overlay_cursor_rows(y0 int, y1 int, cx int, cy int) {
     if cy + 18 <= y0 || cy >= y1 {
         <<
     }
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
     unsafe {
         for r in 0:18 {
             py := cy + r
-            if py >= y0 && py < y1 && py >= 0 && py < hal.FB_HEIGHT {
+            if py >= y0 && py < y1 && py >= 0 && py < fh {
                 row_bits := a64_cursor_rows[r]
-                row_pa := g_a64_gpu.scanout_pa + u64(py * hal.FB_PITCH)
+                row_pa := g_a64_gpu.scanout_pa + u64(py * fpitch)
                 for c in 0:12 {
                     px := cx + c
-                    if px >= 0 && px < hal.FB_WIDTH {
+                    if px >= 0 && px < fw {
                         code := (row_bits >> u32(c * 2)) & u32(3)
                         if code == u32(1) {
                             *(usize(row_pa + u64(px * 4)) as *raw u32) = u32(0xFF0A0A0E)
@@ -1059,11 +1078,14 @@ fn gpu_overlay_cursor_rows(y0 int, y1 int, cx int, cy int) {
 }
 
 fn gpu_transfer_and_flush_locked(y0 int, y1 int) bool {
-    if y0 < 0 || y1 > hal.FB_HEIGHT || y0 >= y1 {
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
+    if y0 < 0 || y1 > fh || y0 >= y1 {
         << false
     }
     h := u32(y1 - y0)
-    off := u64(y0) * u64(hal.FB_PITCH)
+    off := u64(y0) * u64(fpitch)
     unsafe {
         tr := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuTransferToHost2d
         *tr = virtio.VirtioGpuTransferToHost2d{
@@ -1071,9 +1093,9 @@ fn gpu_transfer_and_flush_locked(y0 int, y1 int) bool {
                 cmd_type: u32(virtio.VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D),
                 flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
             },
-            r: virtio.VirtioGpuRect{x: u32(0), y: u32(y0), width: u32(hal.FB_WIDTH), height: h},
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(y0), width: u32(fw), height: h},
             offset: off,
-            resource_id: u32(1),
+            resource_id: g_a64_gpu.vgpu_res_id,
             padding: u32(0)
         }
         if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuTransferToHost2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
@@ -1086,8 +1108,8 @@ fn gpu_transfer_and_flush_locked(y0 int, y1 int) bool {
                 cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_FLUSH),
                 flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)
             },
-            r: virtio.VirtioGpuRect{x: u32(0), y: u32(y0), width: u32(hal.FB_WIDTH), height: h},
-            resource_id: u32(1),
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(y0), width: u32(fw), height: h},
+            resource_id: g_a64_gpu.vgpu_res_id,
             padding: u32(0)
         }
         << gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceFlush)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) == u32(virtio.VIRTIO_GPU_RESP_OK_NODATA)
@@ -1114,7 +1136,10 @@ pub fn a64_fb_init_gop() bool {
     if fb_is_ready() {
         << true
     }
-    fb_pa := a64hal.efi_fb_addr()
+    $fb_pa := a64hal.efi_fb_va()
+    if fb_pa == u64(0) {
+        fb_pa = a64hal.efi_fb_addr()
+    }
     hw_w := a64hal.efi_fb_width()
     hw_h := a64hal.efi_fb_height()
     hw_pitch := a64hal.efi_fb_pitch()
@@ -1126,24 +1151,39 @@ pub fn a64_fb_init_gop() bool {
     if hw_pitch < hw_w * 4 || hw_pitch > 32768 {
         << false
     }
-    back_pa := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    $sc := 1
+    if hw_w >= 2560 && hw_h >= 1600 {
+        sc = 2
+    }
+    log_w := hw_w / sc
+    log_h := hw_h / sc
+    hal.arch_fb_set_geometry(log_w, log_h)
+    fb_pages := hal.arch_fb_pages()
+    fb_bytes := hal.arch_fb_bytes()
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
+    back_pa := pmm.pmm_alloc_contiguous(fb_pages)
     if back_pa == u64(0) {
         << false
     }
-    scanout_pa := pmm.pmm_alloc_contiguous(hal.FB_PAGES)
+    scanout_pa := pmm.pmm_alloc_contiguous(fb_pages)
     if scanout_pa == u64(0) {
-        pmm.pmm_free_contiguous(back_pa, hal.FB_PAGES)
+        pmm.pmm_free_contiguous(back_pa, fb_pages)
         << false
     }
     unsafe {
-        mem.memset(usize(back_pa) as *raw u8, u8(0), hal.FB_BYTES)
-        mem.memset(usize(scanout_pa) as *raw u8, u8(0), hal.FB_BYTES)
+        mem.memset(usize(back_pa) as *raw u8, u8(0), fb_bytes)
+        mem.memset(usize(scanout_pa) as *raw u8, u8(0), fb_bytes)
+        $clr_px := u32(0xFF0A090D)
+        if hw_fmt == 0 {
+            clr_px = u32(0xFF0D090A)
+        }
         $py := 0
         while py < hw_h {
             row_pa := fb_pa + u64(py) * u64(hw_pitch)
             $px := 0
             while px < hw_w {
-                *(usize(row_pa + u64(px * 4)) as *raw u32) = u32(0)
+                *(usize(row_pa + u64(px * 4)) as *raw u32) = clr_px
                 px += 1
             }
             py += 1
@@ -1163,8 +1203,12 @@ pub fn a64_fb_init_gop() bool {
             resp_pa: u64(0),
             back_pa: back_pa,
             scanout_pa: scanout_pa,
-            cur_x: 640,
-            cur_y: 400,
+            back_cap_pages: fb_pages,
+            vgpu_cfg_gen: u32(0),
+            vgpu_res_id: u32(1),
+            vgpu_last_poll_cntpct: u64(0),
+            cur_x: fw / 2,
+            cur_y: fh / 2,
             cur_shape: 0,
             is_gop: 1,
             hw_fb_pa: fb_pa,
@@ -1172,39 +1216,70 @@ pub fn a64_fb_init_gop() bool {
             hw_h: hw_h,
             hw_pitch: hw_pitch,
             hw_fmt: hw_fmt,
+            scale: sc,
             lock: sync.irq_spinlock_new()
         }
     }
+    gop_console_init()
     << true
 }
 
 fn gop_blit_rows_locked(y0 int, y1 int) {
     unsafe {
+        fw := int(hal.arch_fb_width())
+        fh := int(hal.arch_fb_height())
+        fpitch := int(hal.arch_fb_pitch())
+        $sc := g_a64_gpu.scale
+        if sc < 1 { sc = 1 }
         $ry0 := y0
         $ry1 := y1
         if ry0 < 0 { ry0 = 0 }
-        if ry1 > hal.FB_HEIGHT { ry1 = hal.FB_HEIGHT }
-        if ry1 > g_a64_gpu.hw_h { ry1 = g_a64_gpu.hw_h }
+        if ry1 > fh { ry1 = fh }
+        max_hw_rows := g_a64_gpu.hw_h / sc
+        if ry1 > max_hw_rows { ry1 = max_hw_rows }
         if ry0 >= ry1 { << }
-        $vis_w := hal.FB_WIDTH
-        if g_a64_gpu.hw_w < vis_w { vis_w = g_a64_gpu.hw_w }
+        $vis_w := fw
+        max_hw_cols := g_a64_gpu.hw_w / sc
+        if max_hw_cols < vis_w { vis_w = max_hw_cols }
         if vis_w <= 0 { << }
         hw_pitch := g_a64_gpu.hw_pitch
         fb_base := g_a64_gpu.hw_fb_pa
         sc_base := g_a64_gpu.scanout_pa
-        swap_rb := g_a64_gpu.hw_fmt == 1
+        swap_rb := g_a64_gpu.hw_fmt == 0
         $py := ry0
         while py < ry1 {
-            src_row := sc_base + u64(py * hal.FB_PITCH)
-            dst_row := fb_base + u64(py * hw_pitch)
-            if !swap_rb {
-                mem.memcpy(usize(dst_row) as *raw u8, usize(src_row) as *raw u8, vis_w * 4)
+            src_row := sc_base + u64(py * fpitch)
+            if sc == 1 {
+                dst_row := fb_base + u64(py * hw_pitch)
+                if !swap_rb {
+                    $px := 0
+                    while px < vis_w {
+                        off := u64(px * 4)
+                        *(usize(dst_row + off) as *raw u32) = *(usize(src_row + off) as *raw u32)
+                        px += 1
+                    }
+                } else {
+                    $px := 0
+                    while px < vis_w {
+                        v := *(usize(src_row + u64(px * 4)) as *raw u32)
+                        rgbx := (v & u32(0xFF00FF00)) | ((v & u32(0x000000FF)) << u32(16)) | ((v >> u32(16)) & u32(0x000000FF))
+                        *(usize(dst_row + u64(px * 4)) as *raw u32) = rgbx
+                        px += 1
+                    }
+                }
             } else {
+                dst_r0 := fb_base + u64((py * 2) * hw_pitch)
+                dst_r1 := fb_base + u64((py * 2 + 1) * hw_pitch)
                 $px := 0
                 while px < vis_w {
-                    v := *(usize(src_row + u64(px * 4)) as *raw u32)
-                    rgbx := (v & u32(0xFF00FF00)) | ((v & u32(0x000000FF)) << u32(16)) | ((v >> u32(16)) & u32(0x000000FF))
-                    *(usize(dst_row + u64(px * 4)) as *raw u32) = rgbx
+                    $v := *(usize(src_row + u64(px * 4)) as *raw u32)
+                    if swap_rb {
+                        v = (v & u32(0xFF00FF00)) | ((v & u32(0x000000FF)) << u32(16)) | ((v >> u32(16)) & u32(0x000000FF))
+                    }
+                    pair := (u64(v) << u64(32)) | u64(v)
+                    off := u64(px * 8)
+                    *(usize(dst_r0 + off) as *raw u64) = pair
+                    *(usize(dst_r1 + off) as *raw u64) = pair
                     px += 1
                 }
             }
@@ -1223,21 +1298,24 @@ pub fn fb_set_cursor_shape(shape int) {
 }
 
 pub fn fb_present_back_rows(y0 int, y1 int) bool {
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
     $ry0 := y0
     $ry1 := y1
     if ry0 < 0 { ry0 = 0 }
-    if ry1 > hal.FB_HEIGHT { ry1 = hal.FB_HEIGHT }
+    if ry1 > fh { ry1 = fh }
     if ry0 >= ry1 { << false }
     unsafe {
         _g := g_a64_gpu.lock.acquire()
         if g_a64_gpu.ready == 0 {
             << false
         }
-        off := u64(ry0) * u64(hal.FB_PITCH)
-        nbytes := (ry1 - ry0) * hal.FB_PITCH
+        off := u64(ry0) * u64(fpitch)
+        nbytes := (ry1 - ry0) * fpitch
         mem.memcpy(usize(g_a64_gpu.scanout_pa + off) as *raw u8, usize(g_a64_gpu.back_pa + off) as *raw u8, nbytes)
         gpu_overlay_cursor_rows(ry0, ry1, g_a64_gpu.cur_x, g_a64_gpu.cur_y)
         if g_a64_gpu.is_gop != 0 {
+            gop_console_set_active(false)
             gop_blit_rows_locked(ry0, ry1)
             << true
         }
@@ -1245,7 +1323,202 @@ pub fn fb_present_back_rows(y0 int, y1 int) bool {
     }
 }
 
+pub fn a64_fb_apply_resize(hw_w int, hw_h int, hw_pitch int, hw_fb_va u64, hw_fmt int) bool {
+    if hw_fb_va == u64(0) || hw_w < 640 || hw_h < 480 || hw_w > 4096 || hw_h > 4096 {
+        << false
+    }
+    if hw_pitch < hw_w * 4 || hw_pitch > 32768 {
+        << false
+    }
+    $sc := 1
+    if hw_w >= 2560 && hw_h >= 1600 {
+        sc = 2
+    }
+    $log_w := hw_w / sc
+    $log_h := hw_h / sc
+    if log_w < 640 { log_w = 640 }
+    if log_w > 2560 { log_w = 2560 }
+    if log_h < 480 { log_h = 480 }
+    if log_h > 1600 { log_h = 1600 }
+    new_bytes := log_w * log_h * 4
+    new_pages := (new_bytes + 4095) / 4096
+
+    unsafe {
+        _g := g_a64_gpu.lock.acquire()
+        if g_a64_gpu.ready == 0 {
+            << false
+        }
+        if new_pages > g_a64_gpu.back_cap_pages {
+            new_back := pmm.pmm_alloc_contiguous(new_pages)
+            if new_back == u64(0) {
+                << false
+            }
+            new_scan := pmm.pmm_alloc_contiguous(new_pages)
+            if new_scan == u64(0) {
+                pmm.pmm_free_contiguous(new_back, new_pages)
+                << false
+            }
+            old_back := g_a64_gpu.back_pa
+            old_scan := g_a64_gpu.scanout_pa
+            old_cap := g_a64_gpu.back_cap_pages
+            g_a64_gpu.back_pa = new_back
+            g_a64_gpu.scanout_pa = new_scan
+            g_a64_gpu.back_cap_pages = new_pages
+            if old_scan != u64(0) && old_cap > 0 {
+                pmm.pmm_free_contiguous(old_scan, old_cap)
+            }
+            if old_back != u64(0) && old_cap > 0 {
+                pmm.pmm_free_contiguous(old_back, old_cap)
+            }
+        }
+        mem.memset(usize(g_a64_gpu.back_pa) as *raw u8, u8(0), new_bytes)
+        mem.memset(usize(g_a64_gpu.scanout_pa) as *raw u8, u8(0), new_bytes)
+        $clr_px := u32(0xFF0A090D)
+        if hw_fmt == 0 { clr_px = u32(0xFF0D090A) }
+        $py := 0
+        while py < hw_h {
+            row_pa := hw_fb_va + u64(py) * u64(hw_pitch)
+            $px := 0
+            while px < hw_w {
+                *(usize(row_pa + u64(px * 4)) as *raw u32) = clr_px
+                px += 1
+            }
+            py += 1
+        }
+        arch.arm64_dsb_sy()
+        g_a64_gpu.hw_fb_pa = hw_fb_va
+        g_a64_gpu.hw_w = hw_w
+        g_a64_gpu.hw_h = hw_h
+        g_a64_gpu.hw_pitch = hw_pitch
+        g_a64_gpu.hw_fmt = hw_fmt
+        g_a64_gpu.scale = sc
+        g_a64_gpu.cur_x = log_w / 2
+        g_a64_gpu.cur_y = log_h / 2
+    }
+    hal.arch_fb_set_geometry(log_w, log_h)
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
+    xkernel.display_master_configure(u32(fw), u32(fh), u32(fpitch), xkernel.DISP_BACKEND_LFB_VBE)
+    << true
+}
+
+fn vgpu_query_display_size_locked(out_w *raw int, out_h *raw int) {
+    unsafe {
+        _g := g_a64_gpu.lock.acquire()
+        gh := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuCtrlHdr
+        *gh = virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_GET_DISPLAY_INFO), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)}
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuCtrlHdr)), u32(sizeof(virtio.VirtioGpuRespDisplayInfo))) == u32(virtio.VIRTIO_GPU_RESP_OK_DISPLAY_INFO) {
+            ri := usize(g_a64_gpu.resp_pa) as *raw virtio.VirtioGpuRespDisplayInfo
+            if (*ri).pmodes[0].enabled != u32(0) {
+                *out_w = int((*ri).pmodes[0].r.width)
+                *out_h = int((*ri).pmodes[0].r.height)
+            }
+        }
+    }
+}
+
+fn vgpu_apply_resize_locked(req_w int, req_h int, new_bytes int, new_pages int) bool {
+    unsafe {
+        _g := g_a64_gpu.lock.acquire()
+        if new_pages > g_a64_gpu.back_cap_pages {
+            nb := pmm.pmm_alloc_contiguous(new_pages)
+            if nb == u64(0) { << false }
+            ns := pmm.pmm_alloc_contiguous(new_pages)
+            if ns == u64(0) {
+                pmm.pmm_free_contiguous(nb, new_pages)
+                << false
+            }
+            ob := g_a64_gpu.back_pa
+            os := g_a64_gpu.scanout_pa
+            oc := g_a64_gpu.back_cap_pages
+            g_a64_gpu.back_pa = nb
+            g_a64_gpu.scanout_pa = ns
+            g_a64_gpu.back_cap_pages = new_pages
+            if os != u64(0) && oc > 0 { pmm.pmm_free_contiguous(os, oc) }
+            if ob != u64(0) && oc > 0 { pmm.pmm_free_contiguous(ob, oc) }
+        }
+        mem.memset(usize(g_a64_gpu.back_pa) as *raw u8, u8(0), new_bytes)
+        mem.memset(usize(g_a64_gpu.scanout_pa) as *raw u8, u8(0), new_bytes)
+        next_rid := g_a64_gpu.vgpu_res_id + u32(1)
+        c2d := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuResourceCreate2d
+        *c2d = virtio.VirtioGpuResourceCreate2d{
+            hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_CREATE_2D), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
+            resource_id: next_rid, format: u32(virtio.VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM),
+            width: u32(req_w), height: u32(req_h)
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceCreate2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+        ab := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuAttachBacking
+        *ab = virtio.VirtioGpuAttachBacking{
+            hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
+            resource_id: next_rid, nr_entries: u32(1)
+        }
+        me := usize(g_a64_gpu.cmd_pa + u64(sizeof(virtio.VirtioGpuAttachBacking))) as *raw virtio.VirtioGpuMemEntry
+        *me = virtio.VirtioGpuMemEntry{addr: a64hal.arm64_kva_to_pa(g_a64_gpu.scanout_pa), length: u32(new_bytes), padding: u32(0)}
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuAttachBacking) + sizeof(virtio.VirtioGpuMemEntry)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+        ss := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuSetScanout
+        *ss = virtio.VirtioGpuSetScanout{
+            hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_SET_SCANOUT), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(req_w), height: u32(req_h)},
+            scanout_id: u32(0), resource_id: next_rid
+        }
+        if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuSetScanout)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
+            << false
+        }
+        g_a64_gpu.vgpu_res_id = next_rid
+        g_a64_gpu.hw_w = req_w
+        g_a64_gpu.hw_h = req_h
+        g_a64_gpu.hw_pitch = req_w * 4
+        << true
+    }
+}
+
+fn a64_vgpu_poll_resize() {
+    unsafe {
+        if g_a64_gpu.ready == 0 || g_a64_gpu.is_gop != 0 || g_a64_gpu.mmio_base == u64(0) {
+            <<
+        }
+        now := arch.arm64_cntpct()
+        $frq := arch.arm64_cntfrq()
+        if frq < u64(1000) { frq = u64(62500000) }
+        if now >= g_a64_gpu.vgpu_last_poll_cntpct && (now - g_a64_gpu.vgpu_last_poll_cntpct) < (frq / u64(6)) {
+            <<
+        }
+        g_a64_gpu.vgpu_last_poll_cntpct = now
+
+        cgen := vmmio_r32(g_a64_gpu.mmio_base, 0xFC)
+        if cgen == g_a64_gpu.vgpu_cfg_gen {
+            <<
+        }
+        g_a64_gpu.vgpu_cfg_gen = cgen
+
+        $req_w := 0
+        $req_h := 0
+        vgpu_query_display_size_locked(($&req_w) as *raw int, ($&req_h) as *raw int)
+        if req_w < 640 || req_w > 2560 || req_h < 480 || req_h > 1600 {
+            <<
+        }
+        if req_w == int(hal.arch_fb_width()) && req_h == int(hal.arch_fb_height()) {
+            <<
+        }
+        new_bytes := req_w * req_h * 4
+        new_pages := (new_bytes + 4095) / 4096
+        if !vgpu_apply_resize_locked(req_w, req_h, new_bytes, new_pages) {
+            <<
+        }
+        hal.arch_fb_set_geometry(req_w, req_h)
+        xkernel.display_master_configure(u32(req_w), u32(req_h), u32(req_w * 4), xkernel.DISP_BACKEND_VIRTIO_GPU_MMIO)
+        _ := fb_present_back_rows(0, req_h)
+    }
+}
+
 pub fn fb_sync_hw_cursor(mx int, my int) {
+    fh := int(hal.arch_fb_height())
+    fpitch := int(hal.arch_fb_pitch())
     unsafe {
         _g := g_a64_gpu.lock.acquire()
         if g_a64_gpu.ready == 0 {
@@ -1263,10 +1536,10 @@ pub fn fb_sync_hw_cursor(mx int, my int) {
         $max_y := old_y + 18
         if my + 18 > max_y { max_y = my + 18 }
         if min_y < 0 { min_y = 0 }
-        if max_y > hal.FB_HEIGHT { max_y = hal.FB_HEIGHT }
+        if max_y > fh { max_y = fh }
         if min_y < max_y {
-            off := u64(min_y) * u64(hal.FB_PITCH)
-            nbytes := (max_y - min_y) * hal.FB_PITCH
+            off := u64(min_y) * u64(fpitch)
+            nbytes := (max_y - min_y) * fpitch
             mem.memcpy(usize(g_a64_gpu.scanout_pa + off) as *raw u8, usize(g_a64_gpu.back_pa + off) as *raw u8, nbytes)
             gpu_overlay_cursor_rows(min_y, max_y, mx, my)
             if g_a64_gpu.is_gop != 0 {
@@ -1309,7 +1582,7 @@ fn vinp_init_one(mmio_base u64) bool {
         while i < q {
             d := usize(dma_pa + u64(i) * u64(16)) as *raw virtio.VirtqDesc
             *d = virtio.VirtqDesc{
-                addr: ev_pa + u64(i) * u64(8),
+                addr: a64hal.arm64_kva_to_pa(ev_pa + u64(i) * u64(8)),
                 len: u32(8),
                 flags: u16(virtio.VIRTQ_DESC_F_WRITE),
                 next: u16(0)
@@ -1381,12 +1654,14 @@ fn vinp_handle_event_locked(etype int, code int, val int) {
         // EV_SYN (0) -> flush accumulated pointer movement / wheel
         if etype == 0 {
             if g_pending_dx != 0 || g_pending_dy != 0 || g_pending_abs != 0 {
+                fw := int(hal.arch_fb_width())
+                fh := int(hal.arch_fb_height())
                 $nx := g_mouse_x + g_pending_dx
                 $ny := g_mouse_y + g_pending_dy
                 if nx < 0 { nx = 0 }
-                if nx >= hal.FB_WIDTH { nx = hal.FB_WIDTH - 1 }
+                if nx >= fw { nx = fw - 1 }
                 if ny < 0 { ny = 0 }
-                if ny >= hal.FB_HEIGHT { ny = hal.FB_HEIGHT - 1 }
+                if ny >= fh { ny = fh - 1 }
                 g_mouse_x = nx
                 g_mouse_y = ny
                 g_pending_dx = 0
@@ -1417,16 +1692,18 @@ fn vinp_handle_event_locked(etype int, code int, val int) {
 
         // EV_ABS (3): QEMU virtio-tablet uses [0..32767] for ABS_X (0) and ABS_Y (1)
         if etype == 3 {
+            fw := int(hal.arch_fb_width())
+            fh := int(hal.arch_fb_height())
             if code == 0 {
-                $ax := (val * hal.FB_WIDTH) / 32768
+                $ax := (val * fw) / 32768
                 if ax < 0 { ax = 0 }
-                if ax >= hal.FB_WIDTH { ax = hal.FB_WIDTH - 1 }
+                if ax >= fw { ax = fw - 1 }
                 g_mouse_x = ax
                 g_pending_abs = 1
             } else if code == 1 {
-                $ay := (val * hal.FB_HEIGHT) / 32768
+                $ay := (val * fh) / 32768
                 if ay < 0 { ay = 0 }
-                if ay >= hal.FB_HEIGHT { ay = hal.FB_HEIGHT - 1 }
+                if ay >= fh { ay = fh - 1 }
                 g_mouse_y = ay
                 g_pending_abs = 1
             }
@@ -1524,7 +1801,17 @@ fn vinp_handle_event_locked(etype int, code int, val int) {
     }
 }
 
+pub fn a64_input_push_evdev(etype int, code int, val int) {
+    unsafe {
+        _g := g_inp_lock.acquire()
+        vinp_handle_event_locked(etype, code, val)
+    }
+}
+
 pub fn input_poll_hw() {
+    a64_xhci_poll_input()
+    a64_svga3_poll_resize()
+    a64_vgpu_poll_resize()
     unsafe {
         if g_a64_vinp_count <= 0 {
             <<
@@ -1590,6 +1877,24 @@ pub fn input_read_events(out *raw u8, max_bytes int) int {
         }
     }
     << copied * rec_sz
+}
+
+pub fn input_try_getc() int {
+    input_poll_hw()
+    unsafe {
+        _g := g_inp_lock.acquire()
+        while g_ev_tail != g_ev_head {
+            ev := g_ev_ring[g_ev_tail]
+            g_ev_tail = (g_ev_tail + 1) & (EV_RING_SIZE - 1)
+            if ev.kind == i32(6) {
+                ch := int(ev.val & i32(0xFFFF))
+                if ch >= 1 && ch < 127 {
+                    << ch
+                }
+            }
+        }
+    }
+    << -1
 }
 
 pub fn mouse_get_x() int {
@@ -1705,11 +2010,13 @@ pub fn gpu_reclaim_kernel() bool {
         g_a64_gpu.last_used = u16(0)
         g_a64_gpu.avail_pa = avail_pa
         g_a64_gpu.used_pa = used_pa
+        fw := int(hal.arch_fb_width())
+        fh := int(hal.arch_fb_height())
         c2d := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuResourceCreate2d
         *c2d = virtio.VirtioGpuResourceCreate2d{
             hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_RESOURCE_CREATE_2D), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
             resource_id: u32(1), format: u32(virtio.VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM),
-            width: u32(hal.FB_WIDTH), height: u32(hal.FB_HEIGHT)
+            width: u32(fw), height: u32(fh)
         }
         if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuResourceCreate2d)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
             << false
@@ -1720,14 +2027,14 @@ pub fn gpu_reclaim_kernel() bool {
             resource_id: u32(1), nr_entries: u32(1)
         }
         me := usize(g_a64_gpu.cmd_pa + u64(sizeof(virtio.VirtioGpuAttachBacking))) as *raw virtio.VirtioGpuMemEntry
-        *me = virtio.VirtioGpuMemEntry{addr: g_a64_gpu.scanout_pa, length: u32(hal.FB_BYTES), padding: u32(0)}
+        *me = virtio.VirtioGpuMemEntry{addr: a64hal.arm64_kva_to_pa(g_a64_gpu.scanout_pa), length: u32(hal.arch_fb_bytes()), padding: u32(0)}
         if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuAttachBacking) + sizeof(virtio.VirtioGpuMemEntry)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
             << false
         }
         ss := usize(g_a64_gpu.cmd_pa) as *raw virtio.VirtioGpuSetScanout
         *ss = virtio.VirtioGpuSetScanout{
             hdr: virtio.VirtioGpuCtrlHdr{cmd_type: u32(virtio.VIRTIO_GPU_CMD_SET_SCANOUT), flags: u32(0), fence_id: u64(0), ctx_id: u32(0), padding: u32(0)},
-            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(hal.FB_WIDTH), height: u32(hal.FB_HEIGHT)},
+            r: virtio.VirtioGpuRect{x: u32(0), y: u32(0), width: u32(fw), height: u32(fh)},
             scanout_id: u32(0), resource_id: u32(1)
         }
         if gpu_submit_cmd(u32(sizeof(virtio.VirtioGpuSetScanout)), u32(sizeof(virtio.VirtioGpuCtrlHdr))) != u32(virtio.VIRTIO_GPU_RESP_OK_NODATA) {
@@ -1735,7 +2042,7 @@ pub fn gpu_reclaim_kernel() bool {
         }
         g_a64_gpu.ready = 1
     }
-    _ := fb_present_back_rows(0, hal.FB_HEIGHT)
+    _ := fb_present_back_rows(0, int(hal.arch_fb_height()))
     << true
 }
 
@@ -1893,7 +2200,7 @@ pub fn rng_fill_bytes(dst *raw u8, len int) int {
                 if chunk > 256 { chunk = 256 }
                 d0 := usize(g_a64_rng.desc_pa) as *raw virtio.VirtqDesc
                 *d0 = virtio.VirtqDesc{
-                    addr: g_a64_rng.buf_pa,
+                    addr: a64hal.arm64_kva_to_pa(g_a64_rng.buf_pa),
                     len: u32(chunk),
                     flags: u16(virtio.VIRTQ_DESC_F_WRITE),
                     next: u16(0)
@@ -2020,7 +2327,7 @@ fn a64_cls_disp_flush(priv u32, xy u64, wh u64) bool {
     _ := priv
     _ := xy
     _ := wh
-    << fb_present_back_rows(0, 800)
+    << fb_present_back_rows(0, int(hal.arch_fb_height()))
 }
 
 fn a64_cls_input_read(priv u32, out *raw u8, max_bytes int) int {
@@ -2102,7 +2409,7 @@ fn a64_probe_vgpu(dev *raw drivers.DeviceNode) int {
     }
     n := "fb0"
     unsafe {
-        _ := drivers.global_class_register_disp((*dev).id, &n, u32(hal.FB_WIDTH), u32(hal.FB_HEIGHT), u32(hal.FB_PITCH), u8(hal.FB_BPP), fb_back_addr(), u32(0), (a64_cls_disp_flush) as *raw u8)
+        _ := drivers.global_class_register_disp((*dev).id, &n, u32(hal.arch_fb_width()), u32(hal.arch_fb_height()), u32(hal.arch_fb_pitch()), u8(hal.FB_BPP), fb_back_addr(), u32(0), (a64_cls_disp_flush) as *raw u8)
     }
     << 0
 }
@@ -2253,72 +2560,74 @@ pub fn arm64_init_hardware_drivers() {
     _ := drivers.global_devmgr_add_device(plat_bus_id, &rtc_nd)
 
     $blk_seen := 0
-    for slot in 0:a64hal.VIRTIO_MMIO_SLOTS {
-        base := a64hal.VIRTIO_MMIO_BASE + u64(slot) * a64hal.VIRTIO_MMIO_STRIDE
-        irq := u16(48 + slot)
-        if vmmio_r32(base, virtio.VIRTIO_MMIO_MAGIC_VALUE) == u32(virtio.VIRTIO_MAGIC) {
-            dev_id := vmmio_r32(base, virtio.VIRTIO_MMIO_DEVICE_ID)
-            if dev_id != u32(0) {
-                $nd := drivers.empty_device_node()
-                nd.bus = drivers.BUS_VIRTIO
-                nd.vendor_id = u16(0x1AF4)
-                nd.device_id = u16(dev_id)
-                nd.bus_addr = u32(slot)
-                nd.res_base = base
-                nd.res_size = a64hal.VIRTIO_MMIO_STRIDE
-                nd.irq_domain = drivers.IRQ_DOMAIN_ARM_GICV3
-                nd.irq_line = irq
-                nd.irq_flags = drivers.IRQ_FLAG_LEVEL_HIGH
-                $add_ok := false
-                if dev_id == u32(virtio.VIRTIO_DEV_BLK) && blk_seen < MAX_A64_BLK_DEVS {
-                    nd.dev_class = drivers.DRV_CLASS_STORAGE
-                    nd.power_dom = pd_mmio
-                    nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_SQPOLL_ASYNC
-                    $bname := "virtio-mmio-blk0"
-                    if blk_seen == 1 { bname = "virtio-mmio-blk1" }
-                    else if blk_seen == 2 { bname = "virtio-mmio-blk2" }
-                    else if blk_seen >= 3 { bname = "virtio-mmio-blk3" }
-                    drivers.devmgr_set_node_name($&nd, &bname)
-                    blk_seen += 1
-                    add_ok = true
-                } else if dev_id == u32(virtio.VIRTIO_DEV_GPU) {
-                    nd.dev_class = drivers.DRV_CLASS_DISPLAY
-                    nd.power_dom = pd_disp
-                    nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_ZERO_COPY_VMO | drivers.DRV_CAP_LOW_POWER
-                    gn := "virtio-mmio-gpu2d"
-                    drivers.devmgr_set_node_name($&nd, &gn)
-                    add_ok = true
-                } else if dev_id == u32(virtio.VIRTIO_DEV_INPUT) {
-                    nd.dev_class = drivers.DRV_CLASS_INPUT
-                    nd.power_dom = pd_mmio
-                    nd.caps = drivers.DRV_CAP_LOW_POWER
-                    vmmio_w32(base, virtio.VIRTIO_MMIO_CONFIG, u32(0x12))
-                    arch.mb()
-                    abs_cfg := vmmio_r32(base, virtio.VIRTIO_MMIO_CONFIG)
-                    vmmio_w32(base, virtio.VIRTIO_MMIO_CONFIG, u32(0))
-                    $inp_n := "virtio-mmio-input"
-                    if ((abs_cfg >> u32(16)) & u32(0xFF)) > u32(0) {
-                        inp_n = "virtio-mmio-touch"
+    if a64hal.arm64_is_qemu_virt() {
+        for slot in 0:a64hal.VIRTIO_MMIO_SLOTS {
+            base := a64hal.VIRTIO_MMIO_BASE + u64(slot) * a64hal.VIRTIO_MMIO_STRIDE
+            irq := u16(48 + slot)
+            if vmmio_r32(base, virtio.VIRTIO_MMIO_MAGIC_VALUE) == u32(virtio.VIRTIO_MAGIC) {
+                dev_id := vmmio_r32(base, virtio.VIRTIO_MMIO_DEVICE_ID)
+                if dev_id != u32(0) {
+                    $nd := drivers.empty_device_node()
+                    nd.bus = drivers.BUS_VIRTIO
+                    nd.vendor_id = u16(0x1AF4)
+                    nd.device_id = u16(dev_id)
+                    nd.bus_addr = u32(slot)
+                    nd.res_base = base
+                    nd.res_size = a64hal.VIRTIO_MMIO_STRIDE
+                    nd.irq_domain = drivers.IRQ_DOMAIN_ARM_GICV3
+                    nd.irq_line = irq
+                    nd.irq_flags = drivers.IRQ_FLAG_LEVEL_HIGH
+                    $add_ok := false
+                    if dev_id == u32(virtio.VIRTIO_DEV_BLK) && blk_seen < MAX_A64_BLK_DEVS {
+                        nd.dev_class = drivers.DRV_CLASS_STORAGE
+                        nd.power_dom = pd_mmio
+                        nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_SQPOLL_ASYNC
+                        $bname := "virtio-mmio-blk0"
+                        if blk_seen == 1 { bname = "virtio-mmio-blk1" }
+                        else if blk_seen == 2 { bname = "virtio-mmio-blk2" }
+                        else if blk_seen >= 3 { bname = "virtio-mmio-blk3" }
+                        drivers.devmgr_set_node_name($&nd, &bname)
+                        blk_seen += 1
+                        add_ok = true
+                    } else if dev_id == u32(virtio.VIRTIO_DEV_GPU) {
+                        nd.dev_class = drivers.DRV_CLASS_DISPLAY
+                        nd.power_dom = pd_disp
+                        nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_ZERO_COPY_VMO | drivers.DRV_CAP_LOW_POWER
+                        gn := "virtio-mmio-gpu2d"
+                        drivers.devmgr_set_node_name($&nd, &gn)
+                        add_ok = true
+                    } else if dev_id == u32(virtio.VIRTIO_DEV_INPUT) {
+                        nd.dev_class = drivers.DRV_CLASS_INPUT
+                        nd.power_dom = pd_mmio
+                        nd.caps = drivers.DRV_CAP_LOW_POWER
+                        vmmio_w32(base, virtio.VIRTIO_MMIO_CONFIG, u32(0x12))
+                        arch.mb()
+                        abs_cfg := vmmio_r32(base, virtio.VIRTIO_MMIO_CONFIG)
+                        vmmio_w32(base, virtio.VIRTIO_MMIO_CONFIG, u32(0))
+                        $inp_n := "virtio-mmio-input"
+                        if ((abs_cfg >> u32(16)) & u32(0xFF)) > u32(0) {
+                            inp_n = "virtio-mmio-touch"
+                        }
+                        drivers.devmgr_set_node_name($&nd, &inp_n)
+                        add_ok = true
+                    } else if dev_id == u32(virtio.VIRTIO_DEV_NET) {
+                        nd.dev_class = drivers.DRV_CLASS_NET
+                        nd.power_dom = pd_mmio
+                        nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_SQPOLL_ASYNC
+                        net_n := "virtio-mmio-net"
+                        drivers.devmgr_set_node_name($&nd, &net_n)
+                        add_ok = true
+                    } else if dev_id == u32(virtio.VIRTIO_DEV_RNG) {
+                        nd.dev_class = drivers.DRV_CLASS_CRYPTO_RNG
+                        nd.power_dom = pd_mmio
+                        nd.caps = drivers.DRV_CAP_DMA
+                        rng_n := "virtio-mmio-rng"
+                        drivers.devmgr_set_node_name($&nd, &rng_n)
+                        add_ok = true
                     }
-                    drivers.devmgr_set_node_name($&nd, &inp_n)
-                    add_ok = true
-                } else if dev_id == u32(virtio.VIRTIO_DEV_NET) {
-                    nd.dev_class = drivers.DRV_CLASS_NET
-                    nd.power_dom = pd_mmio
-                    nd.caps = drivers.DRV_CAP_DMA | drivers.DRV_CAP_SQPOLL_ASYNC
-                    net_n := "virtio-mmio-net"
-                    drivers.devmgr_set_node_name($&nd, &net_n)
-                    add_ok = true
-                } else if dev_id == u32(virtio.VIRTIO_DEV_RNG) {
-                    nd.dev_class = drivers.DRV_CLASS_CRYPTO_RNG
-                    nd.power_dom = pd_mmio
-                    nd.caps = drivers.DRV_CAP_DMA
-                    rng_n := "virtio-mmio-rng"
-                    drivers.devmgr_set_node_name($&nd, &rng_n)
-                    add_ok = true
-                }
-                if add_ok {
-                    _ := drivers.global_devmgr_add_device(vmmio_bus_id, &nd)
+                    if add_ok {
+                        _ := drivers.global_devmgr_add_device(vmmio_bus_id, &nd)
+                    }
                 }
             }
         }
@@ -2341,6 +2650,9 @@ pub fn arm64_init_hardware_drivers() {
     }
 
     _ := drivers.global_devmgr_probe_all()
+    if !fb_is_ready() && a64hal.efi_fb_addr() != u64(0) {
+        _ := a64_fb_init_gop()
+    }
     a64_pcie_probe_storage()
     tok_rgpt := "root=gpt"
     root_gpt := a64hal.arm64_bootargs_has(&tok_rgpt)
@@ -2360,9 +2672,6 @@ pub fn arm64_init_hardware_drivers() {
                 g_a64_root_part_sectors = g_a64_ramdisk_sectors
             }
         }
-    }
-    if !fb_is_ready() && a64hal.efi_fb_addr() != u64(0) {
-        _ := a64_fb_init_gop()
     }
 }
 

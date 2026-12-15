@@ -55,8 +55,15 @@ XEX_FILES = [
 ]
 
 
+def detect_with_horizon(xex_path: Path) -> bool:
+    env_val = os.environ.get("WITH_HORIZON")
+    if env_val is not None and env_val != "":
+        return env_val == "1"
+    return xex_path.is_file()
+
+
 def active_xex_files() -> list[Path]:
-    with_horizon = os.environ.get("WITH_HORIZON", "0") == "1"
+    with_horizon = detect_with_horizon(BUILD_ARM64 / "xubrowser_arm64.xex")
     if with_horizon:
         return list(XEX_FILES)
     return [p for p in XEX_FILES if p.name != "xubrowser_arm64.xex"]
@@ -633,9 +640,19 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         must_match_regex(out, r"XUOS-ARM64\s+VIRTIO-NET:\s+PASS", "arm64_net")
         must_match_regex(out, r"XUOS-ARM64\s+XUNATIVE\.XAPP:\s+PASS", "arm64_xunative")
         must_match_regex(out, r"XUOS-ARM64\s+XUHOSTED\.XAPP:\s+PASS", "arm64_xuhosted")
-        want_gui = 11 if os.environ.get("WITH_HORIZON", "0") == "1" else 10
-        if want_gui != 10:
+        with_horizon = detect_with_horizon(BUILD_ARM64 / "xubrowser_arm64.xex")
+        want_gui = 11 if with_horizon else 10
+        if not with_horizon:
             must_parse_kv(out, "XUBROWSER", "arm64_xubrowser_skip", eq={"external": "absent"})
+        else:
+            must_parse_kv(
+                out,
+                "XUBROWSER",
+                "arm64_xubrowser",
+                eq={"ABI": "xuos"},
+                eq_ints={"zcfb": 1, "ninp": 1, "nloc": 1, "npwr": 1, "nnet": 1, "ntel": 1, "nipc": 1, "nvfs": 1},
+                min_ints={"h1": 1},
+            )
         must_parse_kv(out, "DESKTOP-COMP", "arm64_desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
         must_parse_kv(out, "DISPLAYD", "arm64_displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
         must_parse_kv(out, "EMBEDDED-HMI", "arm64_embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})

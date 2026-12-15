@@ -715,11 +715,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     int has_ramdisk_file = (!use_iso && !use_xufs && root) ? file_exists(root, u"\\boot\\DISK.XUS") : 0;
     int installed_mode = use_xufs ? 1 : (use_iso ? 0 : (cfg_installed || !has_ramdisk_file));
 
-    static BootEntry live_entries[4] = {
-        {"1. XUOS Desktop (Graphical 1280x800)", "/BOOT/OS.GZ", "ui"},
+    static BootEntry live_entries[5] = {
+        {"1. XUOS Desktop (Graphical Auto)", "/BOOT/OS.GZ", "ui"},
         {"2. XUOS Serial Console / Installer", "/BOOT/OS.GZ", ""},
         {"3. XUOS Release Desktop (Production)", "/BOOT/OS_REL.GZ", "ui"},
         {"4. XUOS Release Console (Production)", "/BOOT/OS_REL.GZ", ""},
+        {"5. Install XUOS to Disk (Graphical Installer)", "/BOOT/OS.GZ", "ui installer"},
     };
     static BootEntry inst_entries[2] = {
         {"1. XUOS Installed (Persistent GPT XuFS)", "/boot/OS.ELF", "ui root=gpt"},
@@ -730,13 +731,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         live_entries[1].kernel_path = "\\boot\\OS.ELF";
         live_entries[2].kernel_path = "\\boot\\OS_REL.ELF";
         live_entries[3].kernel_path = "\\boot\\OS_REL.ELF";
+        live_entries[4].kernel_path = "\\boot\\OS.ELF";
     }
     inst_entries[0].kernel_path = cfg_kernel;
     inst_entries[0].bootargs = cfg_bootargs;
     inst_entries[1].kernel_path = cfg_kernel;
 
     BootEntry *entries = installed_mode ? inst_entries : live_entries;
-    int entry_count = installed_mode ? 2 : 4;
+    int entry_count = installed_mode ? 2 : 5;
     int timeout_ticks = installed_mode ? 20 : 50;
 
     con_puts(SystemTable, "\n====================================================\n");
@@ -754,7 +756,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
     con_puts(SystemTable, installed_mode
         ? "\nPress 1-2 (or Enter for default [1] in 2s): "
-        : "\nPress 1-4 (or Enter for default [1] in 5s): ");
+        : "\nPress 1-4, or 5/I to Install XUOS (Enter for default [1] in 5s): ");
 
     int choice = 0;
     if (SystemTable->ConIn) {
@@ -767,6 +769,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                     choice = (int)(key.UnicodeChar - u'1');
                     char chs[3] = {(char)key.UnicodeChar, '\n', 0};
                     con_puts(SystemTable, chs);
+                    break;
+                }
+                if (!installed_mode && (key.UnicodeChar == u'i' || key.UnicodeChar == u'I')) {
+                    choice = 4;
+                    con_puts(SystemTable, "5\n");
                     break;
                 }
                 if (key.UnicodeChar == u'\r' || key.UnicodeChar == u'\n') {
@@ -912,25 +919,47 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     if (root) root->Close(root);
     bs->FreePages(bounce_pa, 16);
 
-    /* Query UEFI GOP framebuffer (prefer 1280x800 32bpp). */
+    /* Query UEFI GOP framebuffer: keep native >=1024x720 mode, else pick 1280x800 or best 32bpp mode. */
     uint64_t fb_pa = 0;
-    uint32_t fb_w = 0, fb_h = 0, fb_pitch = 0, fb_bpp = 0;
+    uint32_t fb_w = 0, fb_h = 0, fb_pitch = 0, fb_bpp = 0, fb_fmt = 1U;
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
     if (!EFI_ERROR(bs->LocateProtocol(&gEfiGraphicsOutputProtocolGuid, NULL, (void **)&gop)) &&
         gop && gop->Mode && gop->Mode->Info) {
-        if (!(gop->Mode->Info->HorizontalResolution == 1280 &&
-              gop->Mode->Info->VerticalResolution == 800 &&
-              (gop->Mode->Info->PixelFormat == 0 || gop->Mode->Info->PixelFormat == 1))) {
+        uint32_t cur_w = gop->Mode->Info->HorizontalResolution;
+        uint32_t cur_h = gop->Mode->Info->VerticalResolution;
+        int cur_fmt = gop->Mode->Info->PixelFormat;
+        int keep_cur = (cur_fmt == 0 || cur_fmt == 1) &&
+                       cur_w >= 1280U && cur_h >= 800U &&
+                       cur_w <= 3840U && cur_h <= 2160U;
+        if (!keep_cur) {
+            uint32_t best_mode = 0xFFFFFFFFU;
+            uint64_t best_area = 0ULL;
             for (uint32_t m = 0; m < gop->Mode->MaxMode; m++) {
                 EFI_GRAPHICS_OUTPUT_MODE_INFORMATION *mi = NULL;
                 UINTN msz = 0;
                 if (!EFI_ERROR(gop->QueryMode(gop, m, &msz, &mi)) && mi) {
-                    if (mi->HorizontalResolution == 1280 && mi->VerticalResolution == 800 &&
-                        (mi->PixelFormat == 0 || mi->PixelFormat == 1)) {
-                        gop->SetMode(gop, m);
+                    if (mi->PixelFormat != 0 && mi->PixelFormat != 1) continue;
+                    if (mi->HorizontalResolution == 1440U && mi->VerticalResolution == 900U) {
+                        best_mode = m;
+                        best_area = 0xFFFFFFFFFFFFULL;
                         break;
                     }
+                    if (mi->HorizontalResolution == 1280U && mi->VerticalResolution == 800U && best_area < 1280ULL * 800ULL) {
+                        best_area = 1280ULL * 800ULL;
+                        best_mode = m;
+                    }
+                    if (mi->HorizontalResolution >= 800U && mi->VerticalResolution >= 600U &&
+                        mi->HorizontalResolution <= 1920U && mi->VerticalResolution <= 1200U) {
+                        uint64_t area = (uint64_t)mi->HorizontalResolution * (uint64_t)mi->VerticalResolution;
+                        if (area > best_area) {
+                            best_area = area;
+                            best_mode = m;
+                        }
+                    }
                 }
+            }
+            if (best_mode != 0xFFFFFFFFU) {
+                gop->SetMode(gop, best_mode);
             }
         }
         if (gop->Mode->FrameBufferBase != 0 &&
@@ -940,6 +969,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             fb_h = gop->Mode->Info->VerticalResolution;
             fb_pitch = gop->Mode->Info->PixelsPerScanLine * 4U;
             fb_bpp = 32U;
+            fb_fmt = (uint32_t)gop->Mode->Info->PixelFormat;
         }
     }
 
@@ -1035,6 +1065,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         *(uint32_t *)(mb_raw + 104) = fb_h;
         *(uint8_t *)(mb_raw + 108) = (uint8_t)fb_bpp;
         *(uint8_t *)(mb_raw + 109) = 1U;
+        *(uint8_t *)(mb_raw + 110) = (fb_fmt == 0U) ? 0U : 16U;
+        *(uint8_t *)(mb_raw + 111) = 8U;
+        *(uint8_t *)(mb_raw + 112) = 8U;
+        *(uint8_t *)(mb_raw + 113) = 8U;
+        *(uint8_t *)(mb_raw + 114) = (fb_fmt == 0U) ? 16U : 0U;
+        *(uint8_t *)(mb_raw + 115) = 8U;
 
         st = bs->ExitBootServices(ImageHandle, map_key);
         if (!EFI_ERROR(st)) break;

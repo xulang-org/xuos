@@ -1,0 +1,494 @@
+@xuos/arch/arm64/drivers
+$arm64
+$freestanding
+
+// VMware SVGA3 (PCI 15AD:0406) MMIO Mode-Set & ARM64 Backdoor TCLO/RPCI Driver
+// Enables dynamic host-window resolution resizing ("Autofit Guest") in VMware Fusion
+// on Apple Silicon while preserving UEFI GOP linear framebuffer scanout (`CONFIG_DONE = 0`).
+// NEVER executes Backdoor instructions unless PCI 15AD:0406 is present.
+
+#core/arch
+a64hal #xuos/arch/arm64/hal
+
+const SVGA3_REG_ID            = 0
+const SVGA3_REG_ENABLE        = 1
+const SVGA3_REG_WIDTH         = 2
+const SVGA3_REG_HEIGHT        = 3
+const SVGA3_REG_MAX_WIDTH     = 4
+const SVGA3_REG_MAX_HEIGHT    = 5
+const SVGA3_REG_BITS_PER_PIX  = 7
+const SVGA3_REG_BYTES_PER_LINE = 12
+const SVGA3_REG_FB_OFFSET     = 14
+const SVGA3_REG_VRAM_SIZE     = 15
+
+const SVGA_ID_2               = 0x90000002
+const SVGA_ID_3               = 0x90000003
+
+const BDOOR_MAGIC             = 0x564D5868
+const BDOOR_PORT              = 0x5658
+const BDOOR_CMD_GETVERSION    = 10
+const BDOOR_CMD_MESSAGE       = 30
+
+const MSG_TYPE_OPEN           = 0
+const MSG_TYPE_SENDSIZE       = 1
+const MSG_TYPE_SENDPAYLOAD    = 2
+const MSG_TYPE_RECVSIZE       = 3
+const MSG_TYPE_RECVPAYLOAD    = 4
+const MSG_TYPE_RECVSTATUS     = 5
+const MSG_TYPE_CLOSE          = 6
+
+const MSG_STATUS_SUCCESS      = 0x0001
+const MSG_STATUS_DORECV       = 0x0002
+const MSG_STATUS_CPT          = 0x0010
+const GUESTMSG_FLAG_COOKIE    = 0x80000000
+
+const PROTO_RPCI              = 0x49435052 // "RPCI"
+const PROTO_TCLO              = 0x4F4C4354 // "TCLO"
+
+const X86_IO_MAGIC_W7_IN32    = 0x000000860000000Eu64 // X86_IO_MAGIC << 32 | SIZE(2) | DIR(IN) | WITH_DX
+
+struct A64Svga3State {
+    ready int
+    rmmio_va u64
+    vram_va u64
+    vram_span u64
+    max_w int
+    max_h int
+    cur_w int
+    cur_h int
+    bdoor_ok int
+    tclo_open int
+    tclo_chan u32
+    tclo_cookie_lo u64
+    tclo_cookie_hi u64
+    last_poll_cntpct u64
+}
+
+static $g_svga3 A64Svga3State
+
+@naked
+fn a64_vmware_bdoor_raw(regs *raw u64) {
+    _ := regs
+    unsafe {
+        // stp x19, x20, [sp, #-16]! ; mov x19, x0
+        // ldp x2, x3, [x19, #16] ; ldp x4, x5, [x19, #32] ; ldp x6, x7, [x19, #48] ; ldp x0, x1, [x19]
+        // mrs xzr, mdccsr_el0
+        // stp x0, x1, [x19] ; stp x2, x3, [x19, #16] ; stp x4, x5, [x19, #32]
+        // ldp x19, x20, [sp], #16 ; ret
+        asm!(".u32 0xA9BF53F3; .u32 0xAA0003F3; .u32 0xA9410E62; .u32 0xA9421664; .u32 0xA9431E66; .u32 0xA9400660; .u32 0xD533011F; .u32 0xA9000660; .u32 0xA9010E62; .u32 0xA9021664; .u32 0xA8C153F3; .u32 0xD65F03C0")
+    }
+}
+
+fn svga3_r32(reg_idx int) u32 {
+    unsafe {
+        if g_svga3.rmmio_va == u64(0) { << u32(0) }
+        << volatile_read(usize(g_svga3.rmmio_va + u64(reg_idx * 4)) as *raw u32)
+    }
+}
+
+fn svga3_w32(reg_idx int, val u32) {
+    unsafe {
+        if g_svga3.rmmio_va == u64(0) { << }
+        volatile_write(usize(g_svga3.rmmio_va + u64(reg_idx * 4)) as *raw u32, val)
+    }
+}
+
+fn bdoor_msg_call(regs $&[8]u64, cmd u32, param u32, port_hi u32, c_lo u64, c_hi u64) {
+    regs[0] = u64(BDOOR_MAGIC)
+    regs[1] = u64(param)
+    regs[2] = u64(cmd)
+    regs[3] = u64(BDOOR_PORT) | (u64(port_hi & u32(0xFFFF)) << u64(16))
+    regs[4] = c_lo
+    regs[5] = c_hi
+    regs[6] = u64(0)
+    regs[7] = X86_IO_MAGIC_W7_IN32
+    unsafe {
+        a64_vmware_bdoor_raw(($&regs[0]) as *raw u64)
+    }
+}
+
+fn rpc_open(proto u32, out_chan $&u32, out_c_lo $&u64, out_c_hi $&u64) bool {
+    $regs := [8]u64{}
+    bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_OPEN) << u32(16)), proto | u32(GUESTMSG_FLAG_COOKIE), u32(0), u64(0), u64(0))
+    $st := (u32(regs[2] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+    if (st & u32(MSG_STATUS_SUCCESS)) == u32(0) {
+        bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_OPEN) << u32(16)), proto, u32(0), u64(0), u64(0))
+        st = (u32(regs[2] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+        if (st & u32(MSG_STATUS_SUCCESS)) == u32(0) {
+            << false
+        }
+        *out_c_lo = u64(0)
+        *out_c_hi = u64(0)
+    } else {
+        *out_c_lo = regs[4]
+        *out_c_hi = regs[5]
+    }
+    *out_chan = (u32(regs[3] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+    << true
+}
+
+fn rpc_close(cid u32, c_lo u64, c_hi u64) {
+    $regs := [8]u64{}
+    bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_CLOSE) << u32(16)), u32(0), cid, c_lo, c_hi)
+}
+
+fn rpc_send_bytes(cid u32, c_lo u64, c_hi u64, buf *raw u8, len int) bool {
+    $regs := [8]u64{}
+    bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_SENDSIZE) << u32(16)), u32(len), cid, c_lo, c_hi)
+    st0 := (u32(regs[2] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+    if (st0 & u32(MSG_STATUS_SUCCESS)) == u32(0) {
+        << false
+    }
+    if len <= 0 { << true }
+    $off := 0
+    unsafe {
+        while off < len {
+            $w := u32(0)
+            for b in 0:4 {
+                if off + b < len {
+                    bv := *(((buf as usize) + usize(off + b)) as *raw u8)
+                    w = w | (u32(bv) << u32(b * 8))
+                }
+            }
+            bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_SENDPAYLOAD) << u32(16)), w, cid, c_lo, c_hi)
+            st := (u32(regs[2] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+            if (st & u32(MSG_STATUS_SUCCESS)) == u32(0) {
+                << false
+            }
+            off += 4
+        }
+    }
+    << true
+}
+
+fn rpc_send_str(cid u32, c_lo u64, c_hi u64, s &string) bool {
+    $buf := [128]u8{}
+    $n := s.len
+    if n > 127 { n = 127 }
+    for i in 0:n {
+        buf[i] = u8(s[i] & 255)
+    }
+    unsafe {
+        << rpc_send_bytes(cid, c_lo, c_hi, ($&buf[0]) as *raw u8, n)
+    }
+}
+
+fn rpci_send(cmd &string) {
+    $ch := u32(0)
+    $clo := u64(0)
+    $chi := u64(0)
+    if !rpc_open(u32(PROTO_RPCI), $&ch, $&clo, $&chi) {
+        <<
+    }
+    _ := rpc_send_str(ch, clo, chi, cmd)
+    $regs := [8]u64{}
+    bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVSIZE) << u32(16)), u32(MSG_STATUS_SUCCESS), ch, clo, chi)
+    st := (u32(regs[2] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+    if (st & u32(MSG_STATUS_DORECV)) != u32(0) {
+        $rl := int(u32(regs[1] & u64(0xFFFFFFFF)))
+        if rl > 256 { rl = 256 }
+        $ro := 0
+        while ro < rl {
+            bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVPAYLOAD) << u32(16)), u32(MSG_STATUS_SUCCESS), ch, clo, chi)
+            ro += 4
+        }
+        bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVSTATUS) << u32(16)), u32(MSG_STATUS_SUCCESS), ch, clo, chi)
+    }
+    rpc_close(ch, clo, chi)
+}
+
+fn svga3_send_caps() {
+    c1 := "tools.capability.resolution_set 1"
+    c2 := "tools.capability.display_topology_set 1"
+    c3 := "tools.set.version 2147483647"
+    rpci_send(&c1)
+    rpci_send(&c2)
+    rpci_send(&c3)
+}
+
+pub fn a64_svga3_set_mode(req_w int, req_h int) bool {
+    unsafe {
+        if g_svga3.ready == 0 || g_svga3.rmmio_va == u64(0) || g_svga3.vram_va == u64(0) {
+            << false
+        }
+        $w := req_w & -2
+        $h := req_h
+        if w < 640 { w = 640 }
+        if h < 480 { h = 480 }
+        $mw := g_svga3.max_w
+        $mh := g_svga3.max_h
+        if mw <= 0 || mw > 3840 { mw = 3840 }
+        if mh <= 0 || mh > 2160 { mh = 2160 }
+        if w > mw { w = mw }
+        if h > mh { h = mh }
+        if w == g_svga3.cur_w && h == g_svga3.cur_h {
+            << true
+        }
+        if u64(w) * u64(h) * u64(4) > g_svga3.vram_span {
+            << false
+        }
+
+        svga3_w32(SVGA3_REG_ENABLE, u32(0))
+        svga3_w32(SVGA3_REG_WIDTH, u32(w))
+        svga3_w32(SVGA3_REG_HEIGHT, u32(h))
+        svga3_w32(SVGA3_REG_BITS_PER_PIX, u32(32))
+        svga3_w32(SVGA3_REG_ENABLE, u32(1))
+        arch.arm64_dsb_sy()
+
+        aw := int(svga3_r32(SVGA3_REG_WIDTH))
+        ah := int(svga3_r32(SVGA3_REG_HEIGHT))
+        apitch := int(svga3_r32(SVGA3_REG_BYTES_PER_LINE))
+        fb_off := u64(svga3_r32(SVGA3_REG_FB_OFFSET))
+        if aw < 640 || ah < 480 || apitch < aw * 4 || fb_off + u64(apitch) * u64(ah) > g_svga3.vram_span {
+            << false
+        }
+        if a64_fb_apply_resize(aw, ah, apitch, g_svga3.vram_va + fb_off, 1) {
+            g_svga3.cur_w = aw
+            g_svga3.cur_h = ah
+            a64hal.serial_puts("[SVGA3] resize ")
+            a64hal.serial_put_dec(aw)
+            a64hal.serial_puts("x")
+            a64hal.serial_put_dec(ah)
+            a64hal.serial_puts(" pitch=")
+            a64hal.serial_put_dec(apitch)
+            a64hal.serial_puts("\n")
+            << true
+        }
+        << false
+    }
+}
+
+fn svga3_starts_with(buf &[256]u8, n int, pat &string) bool {
+    if n < pat.len { << false }
+    for i in 0:pat.len {
+        if buf[i] != u8(pat[i] & 255) { << false }
+    }
+    << true
+}
+
+fn svga3_parse_next_int(buf &[256]u8, n int, pos $&int, out_v $&int) bool {
+    $i := *pos
+    while i < n {
+        c := buf[i]
+        if (c >= u8(48) && c <= u8(57)) || c == u8(45) { <- }
+        i += 1
+    }
+    if i >= n { << false }
+    $neg := false
+    if buf[i] == u8(45) {
+        neg = true
+        i += 1
+    }
+    if i >= n || buf[i] < u8(48) || buf[i] > u8(57) { << false }
+    $v := 0
+    while i < n && buf[i] >= u8(48) && buf[i] <= u8(57) {
+        v = v * 10 + int(buf[i] - u8(48))
+        i += 1
+    }
+    if neg { v = 0 - v }
+    *pos = i
+    *out_v = v
+    << true
+}
+
+fn svga3_handle_tclo_msg(buf &[256]u8, n int) {
+    p_rst := "reset"
+    p_ping := "ping"
+    p_cap := "Capabilities_Register"
+    p_res := "Resolution_Set "
+    p_top := "DisplayTopology_Set "
+
+    unsafe {
+        if svga3_starts_with(buf, n, &p_rst) {
+            r := "ATR toolbox"
+            _ := rpc_send_str(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, &r)
+            <<
+        }
+        if svga3_starts_with(buf, n, &p_ping) {
+            r := "OK "
+            _ := rpc_send_str(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, &r)
+            <<
+        }
+        if svga3_starts_with(buf, n, &p_cap) {
+            svga3_send_caps()
+            r := "OK "
+            _ := rpc_send_str(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, &r)
+            <<
+        }
+        if svga3_starts_with(buf, n, &p_res) {
+            $pos := p_res.len
+            $rw := 0
+            $rh := 0
+            if svga3_parse_next_int(buf, n, $&pos, $&rw) && svga3_parse_next_int(buf, n, $&pos, $&rh) {
+                r := "OK "
+                _ := rpc_send_str(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, &r)
+                _ := a64_svga3_set_mode(rw, rh)
+                <<
+            }
+        }
+        if svga3_starts_with(buf, n, &p_top) {
+            $pos := p_top.len
+            $cnt := 0
+            $dx := 0
+            $dy := 0
+            $dw := 0
+            $dh := 0
+            if svga3_parse_next_int(buf, n, $&pos, $&cnt) && cnt >= 1 &&
+               svga3_parse_next_int(buf, n, $&pos, $&dx) &&
+               svga3_parse_next_int(buf, n, $&pos, $&dy) &&
+               svga3_parse_next_int(buf, n, $&pos, $&dw) &&
+               svga3_parse_next_int(buf, n, $&pos, $&dh) {
+                r := "OK "
+                _ := rpc_send_str(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, &r)
+                _ := a64_svga3_set_mode(dw, dh)
+                <<
+            }
+        }
+        err := "ERROR Unknown command"
+        _ := rpc_send_str(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, &err)
+    }
+}
+
+pub fn a64_svga3_init_pci(bus int, dev int, func int) bool {
+    unsafe {
+        if g_svga3.ready != 0 { << true }
+    }
+    rmmio_va := a64_pcie_ensure_bar_opts(bus, dev, func, 0, u64(0x10000), u64(0x00100000), false)
+    $vram_va := a64_pcie_ensure_bar_opts(bus, dev, func, 2, u64(0x02000000), u64(0x02800000), true)
+    if vram_va == u64(0) && a64hal.efi_fb_addr() != u64(0) {
+        vram_va = a64hal.arm64_map_mmio_region(a64hal.efi_fb_addr(), u64(0x02000000), true)
+    }
+    if rmmio_va == u64(0) || vram_va == u64(0) {
+        << false
+    }
+    unsafe {
+        g_svga3.rmmio_va = rmmio_va
+        g_svga3.vram_va = vram_va
+        g_svga3.vram_span = u64(0x02000000)
+    }
+    svga_id := svga3_r32(SVGA3_REG_ID)
+    if svga_id != u32(SVGA_ID_3) && svga_id != u32(SVGA_ID_2) {
+        unsafe { g_svga3.rmmio_va = u64(0) }
+        << false
+    }
+    max_w := int(svga3_r32(SVGA3_REG_MAX_WIDTH))
+    max_h := int(svga3_r32(SVGA3_REG_MAX_HEIGHT))
+    vsz := u64(svga3_r32(SVGA3_REG_VRAM_SIZE))
+
+    $regs := [8]u64{}
+    bdoor_msg_call($&regs, u32(BDOOR_CMD_GETVERSION), u32(0xFFFFFFFF), u32(0), u64(0), u64(0))
+    $bdoor_ok := 0
+    if u32(regs[1] & u64(0xFFFFFFFF)) == u32(BDOOR_MAGIC) {
+        bdoor_ok = 1
+    }
+
+    unsafe {
+        g_svga3.max_w = max_w
+        g_svga3.max_h = max_h
+        if vsz >= u64(0x02800000) { g_svga3.vram_span = u64(0x02800000) }
+        else if vsz >= u64(0x01000000) && vsz < g_svga3.vram_span { g_svga3.vram_span = vsz }
+        g_svga3.cur_w = fb_hw_width()
+        g_svga3.cur_h = fb_hw_height()
+        g_svga3.bdoor_ok = bdoor_ok
+        g_svga3.tclo_open = 0
+        g_svga3.last_poll_cntpct = arch.arm64_cntpct()
+        g_svga3.ready = 1
+    }
+
+    if bdoor_ok != 0 {
+        $ch := u32(0)
+        $clo := u64(0)
+        $chi := u64(0)
+        if rpc_open(u32(PROTO_TCLO), $&ch, $&clo, $&chi) {
+            unsafe {
+                g_svga3.tclo_chan = ch
+                g_svga3.tclo_cookie_lo = clo
+                g_svga3.tclo_cookie_hi = chi
+                g_svga3.tclo_open = 1
+                _ := rpc_send_bytes(ch, clo, chi, 0 as *raw u8, 0)
+            }
+            svga3_send_caps()
+        }
+    }
+
+    a64hal.serial_puts("[SVGA3] id=")
+    a64hal.serial_put_hex(u64(svga_id))
+    a64hal.serial_puts(" max=")
+    a64hal.serial_put_dec(max_w)
+    a64hal.serial_puts("x")
+    a64hal.serial_put_dec(max_h)
+    a64hal.serial_puts(" bdoor=")
+    a64hal.serial_put_dec(bdoor_ok)
+    unsafe {
+        a64hal.serial_puts(" tclo=")
+        a64hal.serial_put_dec(g_svga3.tclo_open)
+    }
+    a64hal.serial_puts("\n")
+    << true
+}
+
+pub fn a64_svga3_poll_resize() {
+    unsafe {
+        if g_svga3.ready == 0 || g_svga3.bdoor_ok == 0 || g_svga3.tclo_open == 0 {
+            <<
+        }
+        now := arch.arm64_cntpct()
+        $frq := arch.arm64_cntfrq()
+        if frq < u64(1000) { frq = u64(62500000) }
+        interval := frq / u64(10)
+        if now >= g_svga3.last_poll_cntpct && (now - g_svga3.last_poll_cntpct) < interval {
+            <<
+        }
+        g_svga3.last_poll_cntpct = now
+
+        $guard := 0
+        while guard < 4 {
+            $regs := [8]u64{}
+            bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVSIZE) << u32(16)), u32(MSG_STATUS_SUCCESS), g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi)
+            st := (u32(regs[2] & u64(0xFFFFFFFF)) >> u32(16)) & u32(0xFFFF)
+            if (st & u32(MSG_STATUS_CPT)) != u32(0) {
+                rpc_close(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi)
+                g_svga3.tclo_open = 0
+                $ch := u32(0)
+                $clo := u64(0)
+                $chi := u64(0)
+                if rpc_open(u32(PROTO_TCLO), $&ch, $&clo, $&chi) {
+                    g_svga3.tclo_chan = ch
+                    g_svga3.tclo_cookie_lo = clo
+                    g_svga3.tclo_cookie_hi = chi
+                    g_svga3.tclo_open = 1
+                    _ := rpc_send_bytes(ch, clo, chi, 0 as *raw u8, 0)
+                    svga3_send_caps()
+                }
+                <-
+            }
+            if (st & u32(MSG_STATUS_DORECV)) == u32(0) {
+                <-
+            }
+            $mlen := int(u32(regs[1] & u64(0xFFFFFFFF)))
+            if mlen <= 0 {
+                bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVSTATUS) << u32(16)), u32(MSG_STATUS_SUCCESS), g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi)
+                _ := rpc_send_bytes(g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi, 0 as *raw u8, 0)
+                guard += 1
+                ->
+            }
+            $buf := [256]u8{}
+            $copy_len := mlen
+            if copy_len > 255 { copy_len = 255 }
+            $off := 0
+            while off < mlen {
+                bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVPAYLOAD) << u32(16)), u32(MSG_STATUS_SUCCESS), g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi)
+                w := u32(regs[1] & u64(0xFFFFFFFF))
+                for b in 0:4 {
+                    if off + b < copy_len {
+                        buf[off + b] = u8((w >> u32(b * 8)) & u32(0xFF))
+                    }
+                }
+                off += 4
+            }
+            bdoor_msg_call($&regs, u32(BDOOR_CMD_MESSAGE) | (u32(MSG_TYPE_RECVSTATUS) << u32(16)), u32(MSG_STATUS_SUCCESS), g_svga3.tclo_chan, g_svga3.tclo_cookie_lo, g_svga3.tclo_cookie_hi)
+            svga3_handle_tclo_msg(&buf, copy_len)
+            guard += 1
+        }
+    }
+}
