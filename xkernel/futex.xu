@@ -1,0 +1,408 @@
+@xuos/xkernel
+$freestanding
+
+// Lightning-Speed Sharded Futex Engine (`#xuos/xkernel`):
+// Implements O(1) 32-bucket sharded wait queues with `sync.WaitQueue` Abort Gate
+// (`abort_epoch` pre-lock fast reject), O(1) bulk detachment under broadcast wakes,
+// split chain wake-up outside queue locks, and strict zero heap allocation.
+
+#core/sync
+
+pub const FUTEX_BUCKETS = 32
+pub const FUTEX_MAX_WAITERS = 64
+
+pub const FUTEX_WAIT_OK = 0
+pub const FUTEX_WAIT_AGAIN = -7
+pub const FUTEX_WAIT_ABORTED = -14
+pub const FUTEX_WAIT_BUSY = -13
+
+pub const FUTEX_BITSET_MATCH_ANY = u32(0xFFFFFFFF)
+
+const FUTEX_WAIT_TAG_BASE = u32(0xF7000000)
+
+@repr("C")
+pub struct FutexWaiter {
+    pub node sync.WaitNode
+    pub key_hi u64
+    pub key_lo u64
+    pub bitset u32
+    pub tid u32
+    pub in_use u8
+    pub woken u8
+    pub bucket_idx u8
+    pub slot_idx u8
+    pub pad0 u32
+}
+
+struct FutexBucket {
+    wq sync.WaitQueue
+}
+
+pub struct FutexMetrics {
+    pub wait_calls u64
+    pub wake_calls u64
+    pub abort_gate_hits u64
+    pub bulk_detaches u64
+    pub split_wakes u64
+    pub woken_total u64
+    pub active_waiters u32
+    pub pad0 u32
+}
+
+static $g_futex_pool_lock sync.IrqSpinlock
+static $g_futex_buckets [FUTEX_BUCKETS]FutexBucket
+static $g_futex_waiters [FUTEX_MAX_WAITERS]FutexWaiter
+static $g_futex_inited bool = false
+
+static $g_futex_wait_calls u64 = u64(0)
+static $g_futex_wake_calls u64 = u64(0)
+static $g_futex_abort_hits u64 = u64(0)
+static $g_futex_bulk_detaches u64 = u64(0)
+static $g_futex_split_wakes u64 = u64(0)
+static $g_futex_woken_total u64 = u64(0)
+
+pub fn futex_bucket_index(key_hi u64, key_lo u64) int {
+    h := (key_hi * 0x9E3779B97F4A7C15u64) ^ ((key_lo >> u64(2)) * 0xBF58476D1CE4E5B9u64)
+    << int((h ^ (h >> u64(32))) & u64(FUTEX_BUCKETS - 1))
+}
+
+fn futex_clear_waiter(w $&FutexWaiter, slot_idx int) {
+    w.node = sync.wait_node_new(u64(0))
+    w.key_hi = u64(0)
+    w.key_lo = u64(0)
+    w.bitset = u32(0)
+    w.tid = u32(0)
+    w.in_use = u8(0)
+    w.woken = u8(0)
+    w.bucket_idx = u8(0)
+    w.slot_idx = u8(slot_idx)
+    w.pad0 = u32(0)
+}
+
+fn futex_init_all_locked() {
+    unsafe {
+        $i := 0
+        while i < FUTEX_BUCKETS {
+            g_futex_buckets[i].wq = sync.wait_queue_new()
+            i += 1
+        }
+        $s := 0
+        while s < FUTEX_MAX_WAITERS {
+            futex_clear_waiter($&g_futex_waiters[s], s)
+            s += 1
+        }
+        g_futex_wait_calls = u64(0)
+        g_futex_wake_calls = u64(0)
+        g_futex_abort_hits = u64(0)
+        g_futex_bulk_detaches = u64(0)
+        g_futex_split_wakes = u64(0)
+        g_futex_woken_total = u64(0)
+        g_futex_inited = true
+    }
+}
+
+fn futex_ensure_init() {
+    unsafe {
+        if true {
+            _g := g_futex_pool_lock.acquire()
+            if !g_futex_inited {
+                futex_init_all_locked()
+            }
+        }
+    }
+}
+
+pub fn futex_reset() {
+    unsafe {
+        _g := g_futex_pool_lock.acquire()
+        futex_init_all_locked()
+    }
+}
+
+pub fn futex_bucket_epoch(key_hi u64, key_lo u64) u32 {
+    futex_ensure_init()
+    bidx := futex_bucket_index(key_hi, key_lo)
+    unsafe {
+        wqp := (&g_futex_buckets[bidx].wq) as *raw sync.WaitQueue
+        << (*wqp).abort_epoch()
+    }
+}
+
+pub fn futex_prepare_wait(key_hi u64, key_lo u64, cur_val u32, expected u32, bitset u32, tid u32, expected_epoch u32) int {
+    futex_ensure_init()
+    unsafe {
+        if true {
+            _g := g_futex_pool_lock.acquire()
+            g_futex_wait_calls += u64(1)
+        }
+    }
+    if bitset == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    if cur_val != expected {
+        << FUTEX_WAIT_AGAIN
+    }
+
+    bidx := futex_bucket_index(key_hi, key_lo)
+    $slot := -1
+    unsafe {
+        if true {
+            _g := g_futex_pool_lock.acquire()
+            $s := 0
+            while s < FUTEX_MAX_WAITERS && slot < 0 {
+                if g_futex_waiters[s].in_use == u8(0) {
+                    futex_clear_waiter($&g_futex_waiters[s], s)
+                    g_futex_waiters[s].node = sync.wait_node_new(u64(tid))
+                    g_futex_waiters[s].key_hi = key_hi
+                    g_futex_waiters[s].key_lo = key_lo
+                    g_futex_waiters[s].bitset = bitset
+                    g_futex_waiters[s].tid = tid
+                    g_futex_waiters[s].in_use = u8(1)
+                    g_futex_waiters[s].woken = u8(0)
+                    g_futex_waiters[s].bucket_idx = u8(bidx)
+                    g_futex_waiters[s].slot_idx = u8(s)
+                    slot = s
+                }
+                s += 1
+            }
+        }
+    }
+    if slot < 0 {
+        << FUTEX_WAIT_BUSY
+    }
+
+    $st := u32(sync.WAIT_IDLE)
+    unsafe {
+        wqp := (&g_futex_buckets[bidx].wq) as *raw sync.WaitQueue
+        np := (&g_futex_waiters[slot].node) as *raw sync.WaitNode
+        st = (*wqp).enqueue_checked(np, u64(tid), expected_epoch)
+    }
+    if st == u32(sync.WAIT_ABORTED) {
+        unsafe {
+            _g := g_futex_pool_lock.acquire()
+            futex_clear_waiter($&g_futex_waiters[slot], slot)
+            g_futex_abort_hits += u64(1)
+        }
+        << FUTEX_WAIT_ABORTED
+    }
+    if st != u32(sync.WAIT_QUEUED) {
+        unsafe {
+            _g := g_futex_pool_lock.acquire()
+            futex_clear_waiter($&g_futex_waiters[slot], slot)
+        }
+        << FUTEX_WAIT_BUSY
+    }
+    << slot
+}
+
+pub fn futex_cancel_wait(slot int) bool {
+    if slot < 0 || slot >= FUTEX_MAX_WAITERS {
+        << false
+    }
+    futex_ensure_init()
+    $bidx := -1
+    unsafe {
+        if true {
+            _g := g_futex_pool_lock.acquire()
+            if g_futex_waiters[slot].in_use == u8(0) {
+                << false
+            }
+            bidx = int(g_futex_waiters[slot].bucket_idx)
+        }
+    }
+    if bidx < 0 || bidx >= FUTEX_BUCKETS {
+        << false
+    }
+    $removed := false
+    unsafe {
+        wqp := (&g_futex_buckets[bidx].wq) as *raw sync.WaitQueue
+        np := (&g_futex_waiters[slot].node) as *raw sync.WaitNode
+        removed = (*wqp).remove(np)
+    }
+    if removed {
+        unsafe {
+            _g := g_futex_pool_lock.acquire()
+            futex_clear_waiter($&g_futex_waiters[slot], slot)
+        }
+    }
+    << removed
+}
+
+pub fn futex_wait_task(key_hi u64, key_lo u64, cur_val u32, expected u32, bitset u32, tid u32, wake_tick u64, expected_epoch u32) int {
+    slot := futex_prepare_wait(key_hi, key_lo, cur_val, expected, bitset, tid, expected_epoch)
+    if slot < 0 {
+        << slot
+    }
+    if tid != u32(0) {
+        rc := xtask_block_wait(tid, FUTEX_WAIT_TAG_BASE | u32(slot), wake_tick)
+        if rc != KERR_OK {
+            _ := futex_cancel_wait(slot)
+            << rc
+        }
+    }
+    << FUTEX_WAIT_OK
+}
+
+fn futex_process_detached_chain(chain *raw sync.WaitNode, bidx int, key_hi u64, key_lo u64) int {
+    $cur := chain
+    $woken := 0
+    unsafe {
+        wqp := (&g_futex_buckets[bidx].wq) as *raw sync.WaitQueue
+        while cur != 0 as *raw sync.WaitNode {
+            nxt := (*cur).next
+            (*cur).next = 0 as *raw sync.WaitNode
+            (*cur).prev = 0 as *raw sync.WaitNode
+            w := cur as *raw FutexWaiter
+            if (*w).key_hi == key_hi && (*w).key_lo == key_lo {
+                (*cur).wake_arg = u64(1)
+                (*cur).state = u32(sync.WAIT_WOKEN)
+                wtid := (*w).tid
+                wslot := int((*w).slot_idx)
+                if true {
+                    _g := g_futex_pool_lock.acquire()
+                    if wslot >= 0 && wslot < FUTEX_MAX_WAITERS {
+                        g_futex_waiters[wslot].woken = u8(1)
+                        g_futex_waiters[wslot].in_use = u8(0)
+                    } else {
+                        (*w).woken = u8(1)
+                        (*w).in_use = u8(0)
+                    }
+                }
+                if wtid != u32(0) {
+                    _ := xtask_unblock(wtid)
+                }
+                woken += 1
+            } else {
+                // Hash collision for a different futex key: restore it cleanly into the bucket.
+                (*cur).state = u32(sync.WAIT_IDLE)
+                _ := (*wqp).enqueue(cur, u64((*w).tid))
+            }
+            cur = nxt
+        }
+    }
+    << woken
+}
+
+pub fn futex_wake(key_hi u64, key_lo u64, max_wake int, bitset u32) int {
+    futex_ensure_init()
+    unsafe {
+        if true {
+            _g := g_futex_pool_lock.acquire()
+            g_futex_wake_calls += u64(1)
+        }
+    }
+    if max_wake <= 0 || bitset == u32(0) {
+        << 0
+    }
+    bidx := futex_bucket_index(key_hi, key_lo)
+
+    // Path A: Broadcast wake-all uses Abort Gate + O(1) bulk detach + split wake outside locks.
+    if max_wake >= FUTEX_MAX_WAITERS && bitset == FUTEX_BITSET_MATCH_ANY {
+        $head := 0 as *raw sync.WaitNode
+        unsafe {
+            wqp := (&g_futex_buckets[bidx].wq) as *raw sync.WaitQueue
+            head = (*wqp).abort_and_detach_all()
+            if true {
+                _g := g_futex_pool_lock.acquire()
+                g_futex_bulk_detaches += u64(1)
+            }
+        }
+        if head == 0 as *raw sync.WaitNode {
+            << 0
+        }
+        sp := sync.wait_chain_split(head)
+        if sp.second != 0 as *raw sync.WaitNode {
+            unsafe {
+                _g := g_futex_pool_lock.acquire()
+                g_futex_split_wakes += u64(1)
+            }
+        }
+        w1 := futex_process_detached_chain(sp.first, bidx, key_hi, key_lo)
+        w2 := futex_process_detached_chain(sp.second, bidx, key_hi, key_lo)
+        total := w1 + w2
+        if total > 0 {
+            unsafe {
+                _g := g_futex_pool_lock.acquire()
+                g_futex_woken_total += u64(total)
+            }
+        }
+        << total
+    }
+
+    // Path B: Bounded or selective bitset wake — detach matching nodes under bucket lock only,
+    // then update waiter pool & wake tasks outside bucket lock to uphold strict lock ordering.
+    $wake_slots := [FUTEX_MAX_WAITERS]int{}
+    $wake_tids := [FUTEX_MAX_WAITERS]u32{}
+    $woken := 0
+    unsafe {
+        wqp := (&g_futex_buckets[bidx].wq) as *raw sync.WaitQueue
+        lp := (&(*wqp).lock) as *raw sync.IrqSpinlock
+        (*lp).lock()
+        $cur := (*wqp).head
+        while cur != 0 as *raw sync.WaitNode && woken < max_wake && woken < FUTEX_MAX_WAITERS {
+            nxt := (*cur).next
+            w := cur as *raw FutexWaiter
+            if (*w).key_hi == key_hi && (*w).key_lo == key_lo && ((*w).bitset & bitset) != u32(0) {
+                (*wqp).unlink_node_locked(cur)
+                (*cur).wake_arg = u64(1)
+                (*cur).state = u32(sync.WAIT_WOKEN)
+                wake_slots[woken] = int((*w).slot_idx)
+                wake_tids[woken] = (*w).tid
+                woken += 1
+            }
+            cur = nxt
+        }
+        (*lp).unlock()
+    }
+    if woken > 0 {
+        unsafe {
+            if true {
+                _g := g_futex_pool_lock.acquire()
+                $k := 0
+                while k < woken {
+                    ws := wake_slots[k]
+                    if ws >= 0 && ws < FUTEX_MAX_WAITERS {
+                        g_futex_waiters[ws].woken = u8(1)
+                        g_futex_waiters[ws].in_use = u8(0)
+                    }
+                    k += 1
+                }
+                g_futex_woken_total += u64(woken)
+            }
+        }
+        $t := 0
+        while t < woken {
+            if wake_tids[t] != u32(0) {
+                _ := xtask_unblock(wake_tids[t])
+            }
+            t += 1
+        }
+    }
+    << woken
+}
+
+pub fn futex_metrics(out *raw FutexMetrics) {
+    if (out as usize) == usize(0) {
+        <<
+    }
+    futex_ensure_init()
+    unsafe {
+        _g := g_futex_pool_lock.acquire()
+        $act := u32(0)
+        $s := 0
+        while s < FUTEX_MAX_WAITERS {
+            if g_futex_waiters[s].in_use != u8(0) {
+                act += u32(1)
+            }
+            s += 1
+        }
+        (*out).wait_calls = g_futex_wait_calls
+        (*out).wake_calls = g_futex_wake_calls
+        (*out).abort_gate_hits = g_futex_abort_hits
+        (*out).bulk_detaches = g_futex_bulk_detaches
+        (*out).split_wakes = g_futex_split_wakes
+        (*out).woken_total = g_futex_woken_total
+        (*out).active_waiters = act
+        (*out).pad0 = u32(0)
+    }
+}
