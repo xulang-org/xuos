@@ -194,7 +194,7 @@ def expected_pkg_of(path: str) -> str | None:
         return "xuos/embedded"
     if path.startswith("drivers/") and path.count("/") == 1:
         return "xuos/drivers"
-    if path == "surfaces/mod.xu":
+    if path.startswith("surfaces/") and path.count("/") == 1:
         return "xuos/surfaces"
     for prefix in (
         "kconfig/",
@@ -549,7 +549,7 @@ def main() -> int:
     rel_diag_forbidden = sorted(RELEASE_EXCLUDED_DIAG_FILES - {"kconfig/diag_on.xu"})
 
     rel_all = set(expand_make_var(mk_vars, "XU_RELEASE_SRCS").split())
-    for forbidden_file in [*rel_diag_forbidden, "surfaces/mod.xu"]:
+    for forbidden_file in [*rel_diag_forbidden, "surfaces/mod.xu", "surfaces/perception_ring.xu"]:
         if forbidden_file in rel_all:
             errors.append(f"XU_RELEASE_SRCS unexpectedly includes {forbidden_file}")
 
@@ -561,7 +561,7 @@ def main() -> int:
     for req_shared in ("hal/arch.xu", "hal/pmm/pmm.xu", "xucore/xucore_vfs.xu", "xucore/xucore_sys.xu"):
         if req_shared not in arm64_rel_deps:
             errors.append(f"ARM64_RELEASE_DEPS missing shared {req_shared}")
-    for forbidden_arm in (*rel_diag_forbidden, "arch/arm64/shell/diag_arm64.xu", "arch/arm64/shell/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu"):
+    for forbidden_arm in (*rel_diag_forbidden, "arch/arm64/shell/diag_arm64.xu", "arch/arm64/shell/xex_arm64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu", "surfaces/perception_ring.xu"):
         if forbidden_arm in arm64_rel_deps:
             errors.append(f"ARM64 release deps unexpectedly include {forbidden_arm}")
 
@@ -574,7 +574,7 @@ def main() -> int:
         errors.append(f"ESP32P4_RELEASE_XU_SRCS must be {{'arch/esp32p4/main.xu'}}, got {sorted(p4_rel_cli)}")
 
     p4_rel_deps = set(expand_make_var(mk_vars, "ESP32P4_RELEASE_DEPS").split()) | set(expand_make_var(mk_vars, "EMBEDDED_CORE_XU_SRCS").split())
-    for forbidden_p4 in (*rel_diag_forbidden, "arch/esp32p4/diag/diag_p4.xu", "arch/embedded/selftest.xu", "surfaces/mod.xu"):
+    for forbidden_p4 in (*rel_diag_forbidden, "arch/esp32p4/diag/diag_p4.xu", "arch/embedded/selftest.xu", "surfaces/mod.xu", "surfaces/perception_ring.xu"):
         if forbidden_p4 in p4_rel_deps:
             errors.append(f"ESP32-P4 release build unexpectedly includes {forbidden_p4}")
 

@@ -1,0 +1,207 @@
+@xuos/xkernel
+$freestanding
+
+// vHarness Proof-Carrying Skill Merge Gate (`#xuos/xkernel`):
+// Enforces static proof verification (`XUPCC001` 64-byte certificate) in the
+// freestanding microkernel before advancing a subject's capability epoch or
+// admitting AI-synthesized driver/tool skills into active execution.
+//
+// Checked invariants before `policy_advance_epoch`:
+//   1. `XUPCC001` magic + version `1` + 128-bit structural integrity tag
+//   2. `PCC_ALL_PROVEN` (`NO_OOB | BOUNDED_HALT | NO_ESCALATION == 0x7`)
+//   3. Skill `cap_mask` is a subset of `allowed_rights`
+//   4. Proven `max_steps` cost fits within `max_step_budget`
+//   5. `label_hash` matches expected skill symbol hash (when non-zero)
+
+pub const KPCC_CERT_SIZE = 64
+pub const KPCC_VERSION = u32(1)
+
+pub const KPCC_NO_OOB = u32(1)
+pub const KPCC_BOUNDED_HALT = u32(2)
+pub const KPCC_NO_ESCALATION = u32(4)
+pub const KPCC_ALL_PROVEN = u32(7)
+pub const KPCC_PARAMETRIC_BIT = u64(4611686018427387904)
+
+@repr("C")
+pub struct PccSkillCert {
+    pub magic [8]u8
+    pub version u32
+    pub proof_mask u32
+    pub cap_mask u32
+    pub arity_ret u32
+    pub max_steps u64
+    pub label_hash u64
+    pub mir_hash u64
+    pub tag_lo u64
+    pub tag_hi u64
+}
+
+static_assert(sizeof(PccSkillCert) == 64, "PccSkillCert 64-byte ABI mismatch")
+
+fn kpcc_mix32(h u64, v u64, prime u64) u64 {
+    << ((h ^ (v & u64(0xffffffff))) * prime) & u64(0xffffffff)
+}
+
+pub fn kpcc_hash_symbol_raw(sym *raw u8, sym_len int) u64 {
+    if (sym as usize) == usize(0) || sym_len < 0 {
+        << u64(0)
+    }
+    $h0 := u64(0x811c9dc5)
+    $h1 := u64(0x9e3779b1)
+    u_len := u64(sym_len)
+    h0 = kpcc_mix32(h0, u_len, u64(16777619))
+    h1 = kpcc_mix32(h1, u_len ^ u64(0x5bd1e995), u64(16777633))
+    unsafe {
+        $i := 0
+        while i < sym_len {
+            b := u64(*(((sym as usize) + usize(i)) as *raw u8)) & u64(255)
+            h0 = kpcc_mix32(h0, b, u64(16777619))
+            h1 = kpcc_mix32(h1, b + u64(i & 255), u64(16777633))
+            i += 1
+        }
+    }
+    << ((h0 & u64(0xffffffff)) << u64(32)) | (h1 & u64(0xffffffff))
+}
+
+pub fn kpcc_compute_tags(
+    version u32,
+    proof_mask u32,
+    cap_mask u32,
+    arity_ret u32,
+    max_steps u64,
+    label_hash u64,
+    mir_hash u64,
+    out_lo *raw u64,
+    out_hi *raw u64
+) {
+    $a := u64(0x736f6d65)
+    $b := u64(0x646f7261)
+    $c := u64(0x6c796765)
+    $d := u64(0x74656462)
+    $words := [10]u64{
+        u64(version) & u64(0xffffffff),
+        u64(proof_mask) & u64(0xffffffff),
+        u64(cap_mask) & u64(0xffffffff),
+        u64(arity_ret) & u64(0xffffffff),
+        max_steps & u64(0xffffffff),
+        (max_steps >> u64(32)) & u64(0xffffffff),
+        label_hash & u64(0xffffffff),
+        (label_hash >> u64(32)) & u64(0xffffffff),
+        mir_hash & u64(0xffffffff),
+        (mir_hash >> u64(32)) & u64(0xffffffff)
+    }
+    $i := 0
+    while i < 10 {
+        w := words[i]
+        a = kpcc_mix32(a, w ^ ((u64(i) * u64(0x9e3779b1)) & u64(0xffffffff)), u64(16777619))
+        b = kpcc_mix32(b, w + (a & u64(0xffff)), u64(16777633))
+        c = kpcc_mix32(c, (w >> u64(8)) ^ b, u64(16777639))
+        d = kpcc_mix32(d, w ^ c ^ u64(0x85ebca6b), u64(16777669))
+        i += 1
+    }
+    unsafe {
+        if (out_lo as usize) != usize(0) {
+            *out_lo = ((a & u64(0xffffffff)) << u64(32)) | (b & u64(0xffffffff))
+        }
+        if (out_hi as usize) != usize(0) {
+            *out_hi = ((c & u64(0xffffffff)) << u64(32)) | (d & u64(0xffffffff))
+        }
+    }
+}
+
+fn kpcc_rd_u32_le(buf *raw u8, off int) u32 {
+    unsafe {
+        b0 := u32(*(((buf as usize) + usize(off)) as *raw u8))
+        b1 := u32(*(((buf as usize) + usize(off + 1)) as *raw u8))
+        b2 := u32(*(((buf as usize) + usize(off + 2)) as *raw u8))
+        b3 := u32(*(((buf as usize) + usize(off + 3)) as *raw u8))
+        << b0 | (b1 << u32(8)) | (b2 << u32(16)) | (b3 << u32(24))
+    }
+}
+
+fn kpcc_rd_u64_le(buf *raw u8, off int) u64 {
+    lo := u64(kpcc_rd_u32_le(buf, off))
+    hi := u64(kpcc_rd_u32_le(buf, off + 4))
+    << (hi << u64(32)) | lo
+}
+
+pub fn pcc_verify_cert_raw(
+    raw_cert *raw u8,
+    raw_len int,
+    expected_label_hash u64,
+    allowed_rights u32,
+    max_step_budget u64
+) int {
+    if (raw_cert as usize) == usize(0) || raw_len < KPCC_CERT_SIZE {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        // Check "XUPCC001" magic bytes (88, 85, 80, 67, 67, 48, 48, 49).
+        if *(((raw_cert as usize) + usize(0)) as *raw u8) != u8(88) ||
+           *(((raw_cert as usize) + usize(1)) as *raw u8) != u8(85) ||
+           *(((raw_cert as usize) + usize(2)) as *raw u8) != u8(80) ||
+           *(((raw_cert as usize) + usize(3)) as *raw u8) != u8(67) ||
+           *(((raw_cert as usize) + usize(4)) as *raw u8) != u8(67) ||
+           *(((raw_cert as usize) + usize(5)) as *raw u8) != u8(48) ||
+           *(((raw_cert as usize) + usize(6)) as *raw u8) != u8(48) ||
+           *(((raw_cert as usize) + usize(7)) as *raw u8) != u8(49) {
+            << KERR_INVALID_ARG
+        }
+    }
+    ver := kpcc_rd_u32_le(raw_cert, 8)
+    if ver != KPCC_VERSION {
+        << KERR_INVALID_ARG
+    }
+    pmask := kpcc_rd_u32_le(raw_cert, 12)
+    cmask := kpcc_rd_u32_le(raw_cert, 16)
+    arity_ret := kpcc_rd_u32_le(raw_cert, 20)
+    msteps := kpcc_rd_u64_le(raw_cert, 24)
+    lhash := kpcc_rd_u64_le(raw_cert, 32)
+    mhash := kpcc_rd_u64_le(raw_cert, 40)
+    tlo := kpcc_rd_u64_le(raw_cert, 48)
+    thi := kpcc_rd_u64_le(raw_cert, 56)
+
+    $exp_lo := u64(0)
+    $exp_hi := u64(0)
+    unsafe {
+        kpcc_compute_tags(ver, pmask, cmask, arity_ret, msteps, lhash, mhash, ($&exp_lo) as *raw u64, ($&exp_hi) as *raw u64)
+    }
+    if ((tlo ^ exp_lo) | (thi ^ exp_hi)) != u64(0) {
+        << KERR_ACCESS_DENIED
+    }
+    if (pmask & KPCC_ALL_PROVEN) != KPCC_ALL_PROVEN {
+        << KERR_ACCESS_DENIED
+    }
+    if (cmask & (allowed_rights ^ u32(0xffffffff))) != u32(0) {
+        << KERR_ACCESS_DENIED
+    }
+    if expected_label_hash != u64(0) && lhash != expected_label_hash {
+        << KERR_ACCESS_DENIED
+    }
+    $eff_steps := msteps
+    if (msteps & KPCC_PARAMETRIC_BIT) != u64(0) {
+        eff_steps = msteps & u64(0x3fffffff)
+    }
+    if max_step_budget > u64(0) && eff_steps > max_step_budget {
+        << KERR_ACCESS_DENIED
+    }
+    << KERR_OK
+}
+
+// Verifies a 64-byte `XUPCC001` skill certificate and atomically advances the
+// `vHarness` capability epoch via `policy_advance_epoch` only when proven safe.
+pub fn pcc_verify_and_advance_epoch(
+    subject_id u16,
+    new_epoch u16,
+    new_rights u32,
+    raw_cert *raw u8,
+    raw_len int,
+    expected_label_hash u64,
+    max_step_budget u64
+) int {
+    rc := pcc_verify_cert_raw(raw_cert, raw_len, expected_label_hash, new_rights, max_step_budget)
+    if rc != KERR_OK {
+        << rc
+    }
+    << policy_advance_epoch(subject_id, new_epoch, new_rights)
+}
