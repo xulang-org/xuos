@@ -1,0 +1,236 @@
+@xuos/xkernel
+$freestanding
+
+// Zero-Allocation Value-Type Async/Sync Direct Return State Machine (`IoStep#T`):
+// Fast-path kernel & driver operations that complete synchronously return
+// `IoStep#T.Ready(val)` directly by value without touching WaitSet, scheduler
+// parking, or heap allocations; operations that would block return `Pending(IoWaitTicket)`
+// so the caller can bind cleanly to `WaitSetRef` or XuRing.
+
+pub const IO_STEP_ERR_NONE = 0
+
+@repr("C")
+pub struct IoWaitTicket {
+    pub src_kind u8
+    pub pad0 u8
+    pub pad1 u16
+    pub ep_id u32
+    pub wait_key u64
+}
+
+static_assert(sizeof(IoWaitTicket) == 16, "IoWaitTicket ABI layout mismatch")
+
+pub struct IoStepMetrics {
+    pub sync_fast u64
+    pub async_pending u64
+    pub errors u64
+}
+
+pub enum IoStep#T {
+    Ready(T)
+    Pending(IoWaitTicket)
+    Err(int)
+}
+
+pub fn io_step_metrics_new() IoStepMetrics {
+    << IoStepMetrics{sync_fast: u64(0), async_pending: u64(0), errors: u64(0)}
+}
+
+pub fn io_step_ready#T(val T) IoStep#T {
+    << IoStep#T.Ready(val)
+}
+
+pub fn io_step_pending#T(tk IoWaitTicket) IoStep#T {
+    << IoStep#T.Pending(tk)
+}
+
+pub fn io_step_err#T(code int) IoStep#T {
+    << IoStep#T.Err(code)
+}
+
+pub fn io_wait_ticket(src_kind u8, ep_id u32, wait_key u64) IoWaitTicket {
+    << IoWaitTicket{
+        src_kind: src_kind,
+        pad0: u8(0),
+        pad1: u16(0),
+        ep_id: ep_id,
+        wait_key: wait_key
+    }
+}
+
+pub fn io_step_is_ready#T(st IoStep#T) bool {
+    match st {
+        IoStep.Ready(_) { << true }
+        IoStep.Pending(_) { << false }
+        IoStep.Err(_) { << false }
+    }
+    << false
+}
+
+pub fn io_step_is_pending#T(st IoStep#T) bool {
+    match st {
+        IoStep.Ready(_) { << false }
+        IoStep.Pending(_) { << true }
+        IoStep.Err(_) { << false }
+    }
+    << false
+}
+
+pub fn io_step_is_err#T(st IoStep#T) bool {
+    match st {
+        IoStep.Ready(_) { << false }
+        IoStep.Pending(_) { << false }
+        IoStep.Err(_) { << true }
+    }
+    << false
+}
+
+pub fn io_step_err_code#T(st IoStep#T) int {
+    match st {
+        IoStep.Ready(_) { << KERR_OK }
+        IoStep.Pending(_) { << KERR_WOULD_BLOCK }
+        IoStep.Err(code) { << code }
+    }
+    << KERR_INVALID_ARG
+}
+
+pub fn io_step_ticket#T(st IoStep#T) IoWaitTicket {
+    match st {
+        IoStep.Ready(_) { << io_wait_ticket(WAIT_SRC_NONE, u32(0), u64(0)) }
+        IoStep.Pending(tk) { << tk }
+        IoStep.Err(_) { << io_wait_ticket(WAIT_SRC_NONE, u32(0), u64(0)) }
+    }
+    << io_wait_ticket(WAIT_SRC_NONE, u32(0), u64(0))
+}
+
+pub fn io_step_record#T(m $&IoStepMetrics, st IoStep#T) {
+    match st {
+        IoStep.Ready(_) { m.sync_fast += u64(1) }
+        IoStep.Pending(_) { m.async_pending += u64(1) }
+        IoStep.Err(_) { m.errors += u64(1) }
+    }
+}
+
+pub fn io_step_bind_waitset#T(ws &WaitSetRef, st IoStep#T, interest u32) int {
+    match st {
+        IoStep.Ready(_) { << KERR_OK }
+        IoStep.Err(code) { << code }
+        IoStep.Pending(tk) {
+            if tk.src_kind == WAIT_SRC_CHANNEL {
+                << ws.bind_channel(tk.ep_id, interest, tk.wait_key)
+            } else if tk.src_kind == WAIT_SRC_XURING {
+                << ws.bind_xuring(tk.ep_id, interest, tk.wait_key)
+            } else if tk.src_kind == WAIT_SRC_FENCE {
+                << ws.bind_fence(tk.ep_id, interest, tk.wait_key)
+            } else if tk.src_kind == WAIT_SRC_IRQ {
+                << ws.bind_irq(tk.ep_id, tk.wait_key)
+            } else if tk.src_kind == WAIT_SRC_PROC {
+                << ws.bind_proc(tk.ep_id, interest, tk.wait_key)
+            }
+            << KERR_INVALID_ARG
+        }
+    }
+    << KERR_INVALID_ARG
+}
+
+/// Sync-first channel send returning `Ready(len)` immediately or `Pending(WAIT_SRC_CHANNEL)`.
+pub fn chan_try_send_step(ep_id u32, tag u32, data *raw u8, len int) IoStep#int {
+    rc := chan_send_raw(ep_id, tag, data, len, u32(0))
+    if rc == KERR_OK {
+        << IoStep#int.Ready(len)
+    }
+    if rc == KERR_WOULD_BLOCK {
+        << IoStep#int.Pending(io_wait_ticket(WAIT_SRC_CHANNEL, ep_id, u64(ep_id)))
+    }
+    << IoStep#int.Err(rc)
+}
+
+/// Sync-first channel receive returning `Ready(rx_len)` immediately or `Pending(WAIT_SRC_CHANNEL)`.
+pub fn chan_try_recv_step(ep_id u32, out_tag *raw u32, out_buf *raw u8, cap int) IoStep#int {
+    $rx_len := 0
+    $rc := KERR_OK
+    unsafe {
+        rc = chan_recv_raw(ep_id, out_tag, out_buf, cap, ($&rx_len) as *raw int, 0 as *raw u32)
+    }
+    if rc == KERR_OK {
+        << IoStep#int.Ready(rx_len)
+    }
+    if rc == KERR_WOULD_BLOCK {
+        << IoStep#int.Pending(io_wait_ticket(WAIT_SRC_CHANNEL, ep_id, u64(ep_id)))
+    }
+    << IoStep#int.Err(rc)
+}
+
+/// Sync-first fence poll returning `Ready(seq)` when signaled, `Pending(WAIT_SRC_FENCE)`, or `Err`.
+pub fn fence_try_poll_step(fence_id u32) IoStep#u64 {
+    $info := XuFenceInfo{
+        state: u8(0),
+        pad0: u8(0),
+        pad1: u16(0),
+        error_code: i32(0),
+        seq: u64(0),
+        signaled_tick: u64(0),
+        owner_pid: u32(0),
+        pad2: u32(0)
+    }
+    $rc := KERR_OK
+    unsafe {
+        rc = fence_query_raw(fence_id, ($&info) as *raw XuFenceInfo)
+    }
+    if rc != KERR_OK {
+        << io_step_err#u64(rc)
+    }
+    if info.state == FENCE_SIGNALED {
+        << io_step_ready(info.seq)
+    }
+    if info.state == FENCE_ABORTED {
+        $ec := int(info.error_code)
+        if ec >= 0 {
+            ec = KERR_CANCELED
+        }
+        << io_step_err#u64(ec)
+    }
+    << io_step_pending#u64(io_wait_ticket(WAIT_SRC_FENCE, fence_id, u64(fence_id)))
+}
+
+/// Sync-first single-SQE XuRing execution: returns `Ready(XuCqe)` directly when completed
+/// synchronously, or `Pending(WAIT_SRC_XURING)` when deferred (e.g., `XURING_OP_TIMEOUT`).
+pub fn xuring_try_exec_step(ring_id u32, ht_id u32, sqe &XuSqe) IoStep#XuCqe {
+    ht := handle_table_ref(ht_id)
+    if !ht.is_valid() {
+        << IoStep#XuCqe.Err(KERR_BAD_HANDLE)
+    }
+    $vmo_id := u32(0)
+    $rc := KERR_OK
+    unsafe {
+        rc = xuring_claim_slot(ring_id, true, ($&vmo_id) as *raw u32, 0 as *raw u32)
+    }
+    if rc != KERR_OK {
+        << IoStep#XuCqe.Err(rc)
+    }
+    pa := vmo_page_pa_by_id(vmo_id, 0)
+    if pa == u64(0) {
+        xuring_unclaim_slot(ring_id)
+        << IoStep#XuCqe.Err(KERR_BAD_HANDLE)
+    }
+    $aux := u64(0)
+    $res := i64(0)
+    unsafe {
+        res = xuring_exec_sqe_mode(
+            ring_id,
+            pa,
+            &ht,
+            sqe,
+            ($&aux) as *raw u64,
+            false,
+            syscall_session_is_sandboxed(),
+            syscall_session_cap_mask(),
+            hal_ticks()
+        )
+    }
+    xuring_unclaim_slot(ring_id)
+    if res == XURING_DEFERRED_CQE {
+        << IoStep#XuCqe.Pending(io_wait_ticket(WAIT_SRC_XURING, ring_id, sqe.user_data))
+    }
+    << IoStep#XuCqe.Ready(XuCqe{user_data: sqe.user_data, res: res, aux: aux})
+}

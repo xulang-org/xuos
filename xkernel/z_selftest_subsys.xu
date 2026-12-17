@@ -1933,3 +1933,200 @@ pub fn audio_master_self_test() bool {
     audio_master_configure(saved.backend, saved.sample_rate, saved.channels, saved.bits_per_sample)
     << ok
 }
+
+/// Architecture-independent self-test of zero-allocation `IoStep#T`:
+/// verifies synchronous `Ready` fast paths (channel, fence, XuRing NOP/CLOCK_NOW),
+/// `Pending(IoWaitTicket)` binding to `WaitSetRef`, deferred XuRing timeout, `Err` path,
+/// and strict zero frame/handle leak cleanup.
+pub fn iostep_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+    chan_before := chan_active_pairs()
+    ws_before := waitset_active_count()
+    fence_before := fence_active_count()
+    ring_before := xuring_active_count()
+    $ok := true
+
+    if true {
+        $m := io_step_metrics_new()
+        ws := waitset_create()
+        if !ws.is_valid() {
+            << false
+        }
+        wsr := waitset_ref(u32(ws.id))
+
+        // 1. Channel empty -> Pending -> bind_waitset -> send Ready -> poll -> recv Ready
+        $ea := u32(0)
+        $eb := u32(0)
+        unsafe {
+            if chan_create_pair_raw(($&ea) as *raw u32, ($&eb) as *raw u32) != KERR_OK {
+                << false
+            }
+        }
+        $rx_buf := [16]u8{}
+        $rx_tag := u32(0)
+        $st_empty := IoStep#int.Err(KERR_INVALID_ARG)
+        unsafe {
+            st_empty = chan_try_recv_step(eb, ($&rx_tag) as *raw u32, ($&rx_buf[0]) as *raw u8, 16)
+        }
+        if !io_step_is_pending(st_empty) {
+            ok = false
+        }
+        io_step_record($&m, st_empty)
+        if io_step_bind_waitset(&wsr, st_empty, SIG_READABLE | SIG_PEER_CLOSED) != KERR_OK {
+            ok = false
+        }
+
+        $tx_msg := [4]u8{u8(0x49), u8(0x4F), u8(0x53), u8(0x54)}
+        $st_send := IoStep#int.Err(KERR_INVALID_ARG)
+        unsafe {
+            st_send = chan_try_send_step(ea, u32(7), ($&tx_msg[0]) as *raw u8, 4)
+        }
+        if !io_step_is_ready(st_send) {
+            ok = false
+        }
+        io_step_record($&m, st_send)
+
+        $evs := [4]WaitEvent{}
+        unsafe {
+            if ws.poll(($&evs[0]) as *raw WaitEvent, 4) != 1 || evs[0].key != u64(eb) || (evs[0].signals & SIG_READABLE) == u32(0) {
+                ok = false
+            }
+            st_recv := chan_try_recv_step(eb, ($&rx_tag) as *raw u32, ($&rx_buf[0]) as *raw u8, 16)
+            match st_recv {
+                IoStep.Ready(got_len) {
+                    if got_len != 4 || rx_tag != u32(7) || rx_buf[0] != u8(0x49) || rx_buf[3] != u8(0x54) {
+                        ok = false
+                    }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+        }
+        _ := wsr.unbind_channel(eb)
+
+        // Closing ea makes empty eb report Err(KERR_PEER_CLOSED)
+        chan_release_ep(ea)
+        unsafe {
+            st_closed := chan_try_recv_step(eb, ($&rx_tag) as *raw u32, ($&rx_buf[0]) as *raw u8, 16)
+            if !io_step_is_err(st_closed) || io_step_err_code(st_closed) != KERR_PEER_CLOSED {
+                ok = false
+            }
+            io_step_record($&m, st_closed)
+        }
+        chan_release_ep(eb)
+
+        // 2. Fence unsignaled -> Pending -> bind_waitset -> signal -> poll -> Ready(seq=77)
+        $fid := u32(0)
+        unsafe {
+            if fence_create_raw(u32(0), u32(0), u64(1), ($&fid) as *raw u32) != KERR_OK {
+                ok = false
+            }
+        }
+        if fid != u32(0) {
+            st_f0 := fence_try_poll_step(fid)
+            if !io_step_is_pending(st_f0) {
+                ok = false
+            }
+            io_step_record($&m, st_f0)
+            if io_step_bind_waitset(&wsr, st_f0, SIG_FENCE_SIGNALED) != KERR_OK {
+                ok = false
+            }
+            if fence_signal_raw(fid, u64(77), i32(0)) != KERR_OK {
+                ok = false
+            }
+            unsafe {
+                if ws.poll(($&evs[0]) as *raw WaitEvent, 4) != 1 || evs[0].key != u64(fid) || (evs[0].signals & SIG_FENCE_SIGNALED) == u32(0) {
+                    ok = false
+                }
+            }
+            st_f1 := fence_try_poll_step(fid)
+            match st_f1 {
+                IoStep.Ready(seq) {
+                    if seq != u64(77) { ok = false }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+            _ := wsr.unbind_fence(fid)
+            fence_release_id(fid)
+        }
+
+        // 3. XuRing direct step: NOP/CLOCK_NOW -> Ready(XuCqe) synchronously, future TIMEOUT -> Pending
+        ht := handle_table_create()
+        $ring_id := u32(0)
+        $ring_vmo := u32(0)
+        if !ht.is_valid() {
+            ok = false
+        }
+        unsafe {
+            if xuring_create_raw(($&ring_id) as *raw u32, ($&ring_vmo) as *raw u32) != KERR_OK {
+                ok = false
+            }
+        }
+        if ring_id != u32(0) {
+            sqe_nop := XuSqe{
+                opcode: XURING_OP_NOP, flags: u8(0), pad0: u16(0), handle: i32(0),
+                arg0: u64(0), addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(101)
+            }
+            st_nop := xuring_try_exec_step(ring_id, u32(ht.id), &sqe_nop)
+            match st_nop {
+                IoStep.Ready(cqe) {
+                    if cqe.user_data != u64(101) || cqe.res < i64(0) { ok = false }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+
+            sqe_clk := XuSqe{
+                opcode: XURING_OP_CLOCK_NOW, flags: u8(0), pad0: u16(0), handle: i32(0),
+                arg0: u64(0), addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(102)
+            }
+            st_clk := xuring_try_exec_step(ring_id, u32(ht.id), &sqe_clk)
+            match st_clk {
+                IoStep.Ready(cqe) {
+                    if cqe.user_data != u64(102) || cqe.res < i64(0) { ok = false }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+
+            sqe_tm := XuSqe{
+                opcode: XURING_OP_TIMEOUT, flags: u8(0), pad0: XURING_TIMEOUT_TICKS, handle: i32(0),
+                arg0: u64(50000), addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(103)
+            }
+            st_tm := xuring_try_exec_step(ring_id, u32(ht.id), &sqe_tm)
+            if !io_step_is_pending(st_tm) {
+                ok = false
+            }
+            tk_tm := io_step_ticket(st_tm)
+            if tk_tm.src_kind != WAIT_SRC_XURING || tk_tm.ep_id != ring_id || tk_tm.wait_key != u64(103) {
+                ok = false
+            }
+            io_step_record($&m, st_tm)
+
+            xuring_release_id(ring_id)
+        }
+        if ring_vmo != u32(0) {
+            vmo_release_id(ring_vmo)
+        }
+        if m.sync_fast != u64(5) || m.async_pending != u64(3) || m.errors != u64(1) {
+            ok = false
+        }
+    }
+
+    if hal_free_frames() != free_before ||
+       chan_active_pairs() != chan_before ||
+       waitset_active_count() != ws_before ||
+       fence_active_count() != fence_before ||
+       xuring_active_count() != ring_before {
+        ok = false
+    }
+    << ok
+}
