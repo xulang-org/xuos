@@ -1933,3 +1933,516 @@ pub fn audio_master_self_test() bool {
     audio_master_configure(saved.backend, saved.sample_rate, saved.channels, saved.bits_per_sample)
     << ok
 }
+
+/// Architecture-independent self-test of zero-allocation `IoStep#T`:
+/// verifies synchronous `Ready` fast paths (channel, fence, XuRing NOP/CLOCK_NOW),
+/// `Pending(IoWaitTicket)` binding to `WaitSetRef`, deferred XuRing timeout, `Err` path,
+/// and strict zero frame/handle leak cleanup.
+pub fn iostep_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+    chan_before := chan_active_pairs()
+    ws_before := waitset_active_count()
+    fence_before := fence_active_count()
+    ring_before := xuring_active_count()
+    $ok := true
+
+    if true {
+        $m := io_step_metrics_new()
+        ws := waitset_create()
+        if !ws.is_valid() {
+            << false
+        }
+        wsr := waitset_ref(u32(ws.id))
+
+        // 1. Channel empty -> Pending -> bind_waitset -> send Ready -> poll -> recv Ready
+        $ea := u32(0)
+        $eb := u32(0)
+        unsafe {
+            if chan_create_pair_raw(($&ea) as *raw u32, ($&eb) as *raw u32) != KERR_OK {
+                << false
+            }
+        }
+        $rx_buf := [16]u8{}
+        $rx_tag := u32(0)
+        $st_empty := IoStep#int.Err(KERR_INVALID_ARG)
+        unsafe {
+            st_empty = chan_try_recv_step(eb, ($&rx_tag) as *raw u32, ($&rx_buf[0]) as *raw u8, 16)
+        }
+        if !io_step_is_pending(st_empty) {
+            ok = false
+        }
+        io_step_record($&m, st_empty)
+        if io_step_bind_waitset(&wsr, st_empty, SIG_READABLE | SIG_PEER_CLOSED) != KERR_OK {
+            ok = false
+        }
+
+        $tx_msg := [4]u8{u8(0x49), u8(0x4F), u8(0x53), u8(0x54)}
+        $st_send := IoStep#int.Err(KERR_INVALID_ARG)
+        unsafe {
+            st_send = chan_try_send_step(ea, u32(7), ($&tx_msg[0]) as *raw u8, 4)
+        }
+        if !io_step_is_ready(st_send) {
+            ok = false
+        }
+        io_step_record($&m, st_send)
+
+        $evs := [4]WaitEvent{}
+        unsafe {
+            if ws.poll(($&evs[0]) as *raw WaitEvent, 4) != 1 || evs[0].key != u64(eb) || (evs[0].signals & SIG_READABLE) == u32(0) {
+                ok = false
+            }
+            st_recv := chan_try_recv_step(eb, ($&rx_tag) as *raw u32, ($&rx_buf[0]) as *raw u8, 16)
+            match st_recv {
+                IoStep.Ready(got_len) {
+                    if got_len != 4 || rx_tag != u32(7) || rx_buf[0] != u8(0x49) || rx_buf[3] != u8(0x54) {
+                        ok = false
+                    }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+        }
+        _ := wsr.unbind_channel(eb)
+
+        // Closing ea makes empty eb report Err(KERR_PEER_CLOSED)
+        chan_release_ep(ea)
+        unsafe {
+            st_closed := chan_try_recv_step(eb, ($&rx_tag) as *raw u32, ($&rx_buf[0]) as *raw u8, 16)
+            if !io_step_is_err(st_closed) || io_step_err_code(st_closed) != KERR_PEER_CLOSED {
+                ok = false
+            }
+            io_step_record($&m, st_closed)
+        }
+        chan_release_ep(eb)
+
+        // 2. Fence unsignaled -> Pending -> bind_waitset -> signal -> poll -> Ready(seq=77)
+        $fid := u32(0)
+        unsafe {
+            if fence_create_raw(u32(0), u32(0), u64(1), ($&fid) as *raw u32) != KERR_OK {
+                ok = false
+            }
+        }
+        if fid != u32(0) {
+            st_f0 := fence_try_poll_step(fid)
+            if !io_step_is_pending(st_f0) {
+                ok = false
+            }
+            io_step_record($&m, st_f0)
+            if io_step_bind_waitset(&wsr, st_f0, SIG_FENCE_SIGNALED) != KERR_OK {
+                ok = false
+            }
+            if fence_signal_raw(fid, u64(77), i32(0)) != KERR_OK {
+                ok = false
+            }
+            unsafe {
+                if ws.poll(($&evs[0]) as *raw WaitEvent, 4) != 1 || evs[0].key != u64(fid) || (evs[0].signals & SIG_FENCE_SIGNALED) == u32(0) {
+                    ok = false
+                }
+            }
+            st_f1 := fence_try_poll_step(fid)
+            match st_f1 {
+                IoStep.Ready(seq) {
+                    if seq != u64(77) { ok = false }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+            _ := wsr.unbind_fence(fid)
+            fence_release_id(fid)
+        }
+
+        // 3. XuRing direct step: NOP/CLOCK_NOW -> Ready(XuCqe) synchronously, future TIMEOUT -> Pending
+        ht := handle_table_create()
+        $ring_id := u32(0)
+        $ring_vmo := u32(0)
+        if !ht.is_valid() {
+            ok = false
+        }
+        unsafe {
+            if xuring_create_raw(($&ring_id) as *raw u32, ($&ring_vmo) as *raw u32) != KERR_OK {
+                ok = false
+            }
+        }
+        if ring_id != u32(0) {
+            sqe_nop := XuSqe{
+                opcode: XURING_OP_NOP, flags: u8(0), pad0: u16(0), handle: i32(0),
+                arg0: u64(0), addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(101)
+            }
+            st_nop := xuring_try_exec_step(ring_id, u32(ht.id), &sqe_nop)
+            match st_nop {
+                IoStep.Ready(cqe) {
+                    if cqe.user_data != u64(101) || cqe.res < i64(0) { ok = false }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+
+            sqe_clk := XuSqe{
+                opcode: XURING_OP_CLOCK_NOW, flags: u8(0), pad0: u16(0), handle: i32(0),
+                arg0: u64(0), addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(102)
+            }
+            st_clk := xuring_try_exec_step(ring_id, u32(ht.id), &sqe_clk)
+            match st_clk {
+                IoStep.Ready(cqe) {
+                    if cqe.user_data != u64(102) || cqe.res < i64(0) { ok = false }
+                    m.sync_fast += u64(1)
+                }
+                IoStep.Pending(_) { ok = false }
+                IoStep.Err(_) { ok = false }
+            }
+
+            sqe_tm := XuSqe{
+                opcode: XURING_OP_TIMEOUT, flags: u8(0), pad0: XURING_TIMEOUT_TICKS, handle: i32(0),
+                arg0: u64(50000), addr: u64(0), len: u32(0), attach_h: i32(0), user_data: u64(103)
+            }
+            st_tm := xuring_try_exec_step(ring_id, u32(ht.id), &sqe_tm)
+            if !io_step_is_pending(st_tm) {
+                ok = false
+            }
+            tk_tm := io_step_ticket(st_tm)
+            if tk_tm.src_kind != WAIT_SRC_XURING || tk_tm.ep_id != ring_id || tk_tm.wait_key != u64(103) {
+                ok = false
+            }
+            io_step_record($&m, st_tm)
+
+            xuring_release_id(ring_id)
+        }
+        if ring_vmo != u32(0) {
+            vmo_release_id(ring_vmo)
+        }
+        if m.sync_fast != u64(5) || m.async_pending != u64(3) || m.errors != u64(1) {
+            ok = false
+        }
+    }
+
+    if hal_free_frames() != free_before ||
+       chan_active_pairs() != chan_before ||
+       waitset_active_count() != ws_before ||
+       fence_active_count() != fence_before ||
+       xuring_active_count() != ring_before {
+        ok = false
+    }
+    << ok
+}
+
+/// Architecture-independent self-test of the Lightning-Speed Sharded Futex Engine:
+/// verifies EAGAIN value mismatch, pre-lock Abort Gate fast reject, sharded bucket
+/// collision preservation, bounded wake, O(1) bulk detach + split wake, bitset filtering,
+/// wait cancellation, and strict zero frame/waiter leak.
+pub fn futex_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+    futex_reset()
+    $ok := true
+
+    key_a_hi := u64(1)
+    key_a_lo := u64(0x1000)
+    bidx_a := futex_bucket_index(key_a_hi, key_a_lo)
+
+    // 1. Value mismatch returns FUTEX_WAIT_AGAIN without allocating a waiter.
+    ep_init := futex_bucket_epoch(key_a_hi, key_a_lo)
+    if futex_prepare_wait(key_a_hi, key_a_lo, u32(9), u32(10), FUTEX_BITSET_MATCH_ANY, u32(0), ep_init) != FUTEX_WAIT_AGAIN {
+        ok = false
+    }
+
+    // 2. Abort Gate: wake-all bumps bucket epoch so stale-epoch waiter aborts without queuing.
+    _ := futex_wake(key_a_hi, key_a_lo, FUTEX_MAX_WAITERS, FUTEX_BITSET_MATCH_ANY)
+    if futex_prepare_wait(key_a_hi, key_a_lo, u32(10), u32(10), FUTEX_BITSET_MATCH_ANY, u32(0), ep_init) != FUTEX_WAIT_ABORTED {
+        ok = false
+    }
+
+    // 3. Find a colliding key in the same bucket and a distinct-bucket key.
+    $kb_lo := u64(0)
+    $cand_b := u64(0x2000)
+    $steps := 0
+    while steps < 512 && kb_lo == u64(0) {
+        if futex_bucket_index(key_a_hi, cand_b) == bidx_a {
+            kb_lo = cand_b
+        }
+        cand_b += u64(4)
+        steps += 1
+    }
+    $kc_lo := u64(0)
+    $cand_c := u64(0x1004)
+    $csteps := 0
+    while csteps < 128 && kc_lo == u64(0) {
+        if futex_bucket_index(key_a_hi, cand_c) != bidx_a {
+            kc_lo = cand_c
+        }
+        cand_c += u64(4)
+        csteps += 1
+    }
+    if kb_lo == u64(0) || kc_lo == u64(0) {
+        ok = false
+    }
+
+    ep_a := futex_bucket_epoch(key_a_hi, key_a_lo)
+    ep_b := futex_bucket_epoch(key_a_hi, kb_lo)
+    ep_c := futex_bucket_epoch(key_a_hi, kc_lo)
+
+    s0 := futex_prepare_wait(key_a_hi, key_a_lo, u32(1), u32(1), u32(0x3), u32(0), ep_a)
+    s1 := futex_prepare_wait(key_a_hi, key_a_lo, u32(1), u32(1), u32(0x3), u32(0), ep_a)
+    s2 := futex_prepare_wait(key_a_hi, key_a_lo, u32(1), u32(1), u32(0x3), u32(0), ep_a)
+    sb0 := futex_prepare_wait(key_a_hi, kb_lo, u32(2), u32(2), u32(0x1), u32(0), ep_b)
+    sb1 := futex_prepare_wait(key_a_hi, kb_lo, u32(2), u32(2), u32(0x1), u32(0), ep_b)
+    sc0 := futex_prepare_wait(key_a_hi, kc_lo, u32(3), u32(3), u32(0x4), u32(0), ep_c)
+    if s0 < 0 || s1 < 0 || s2 < 0 || sb0 < 0 || sb1 < 0 || sc0 < 0 {
+        ok = false
+    }
+
+    $m := FutexMetrics{
+        wait_calls: u64(0), wake_calls: u64(0), abort_gate_hits: u64(0),
+        bulk_detaches: u64(0), split_wakes: u64(0), woken_total: u64(0),
+        active_waiters: u32(0), pad0: u32(0)
+    }
+    unsafe { futex_metrics(($&m) as *raw FutexMetrics) }
+    if m.active_waiters != u32(6) || m.abort_gate_hits < u64(1) {
+        ok = false
+    }
+
+    // Bounded wake 1 on key A leaves 2 on key A + 2 colliding on key B + 1 on key C (= 5 active).
+    if futex_wake(key_a_hi, key_a_lo, 1, FUTEX_BITSET_MATCH_ANY) != 1 {
+        ok = false
+    }
+    unsafe { futex_metrics(($&m) as *raw FutexMetrics) }
+    if m.active_waiters != u32(5) {
+        ok = false
+    }
+
+    // Broadcast wake-all on key A triggers bulk detach + split wake of the 4 remaining nodes in bucket A,
+    // waking the 2 key-A waiters and re-queuing the 2 colliding key-B waiters cleanly.
+    if futex_wake(key_a_hi, key_a_lo, FUTEX_MAX_WAITERS, FUTEX_BITSET_MATCH_ANY) != 2 {
+        ok = false
+    }
+    unsafe { futex_metrics(($&m) as *raw FutexMetrics) }
+    if m.active_waiters != u32(3) || m.bulk_detaches < u64(2) || m.split_wakes < u64(1) {
+        ok = false
+    }
+
+    // Bitset selective wake on colliding key B: mask 0x2 wakes 0, mask 0x1 wakes both.
+    if futex_wake(key_a_hi, kb_lo, 4, u32(0x2)) != 0 {
+        ok = false
+    }
+    if futex_wake(key_a_hi, kb_lo, 4, u32(0x1)) != 2 {
+        ok = false
+    }
+    unsafe { futex_metrics(($&m) as *raw FutexMetrics) }
+    if m.active_waiters != u32(1) {
+        ok = false
+    }
+
+    // Cancel remaining key-C waiter.
+    if !futex_cancel_wait(sc0) {
+        ok = false
+    }
+    unsafe { futex_metrics(($&m) as *raw FutexMetrics) }
+    if m.active_waiters != u32(0) {
+        ok = false
+    }
+
+    futex_reset()
+    if hal_free_frames() != free_before {
+        ok = false
+    }
+    << ok
+}
+
+/// Deterministic interleaved state-transition self-test for the vHarness run-to-completion
+/// capability policy kernel (`AsyncCapTicket` + `IoStep#AsyncCapTicket`).
+pub fn vharness_policy_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+    policy_reset()
+    $ok := true
+
+    s1 := u16(10)
+    s2 := u16(20)
+    if policy_register_subject(s1, u16(1), u32(0x7)) != KERR_OK { ok = false }
+    if policy_register_subject(s2, u16(1), u32(0x1)) != KERR_OK { ok = false }
+
+    // Unauthorized issue rejected at admission.
+    st_bad := policy_issue(s2, u16(1), u32(0x2), POLICY_OP_DMA, u64(0xB00))
+    if !io_step_is_err(st_bad) || io_step_err_code(st_bad) != KERR_ACCESS_DENIED {
+        ok = false
+    }
+
+    empty_tk := AsyncCapTicket{
+        subject_id: u16(0), gen_epoch: u16(0), op_kind: u8(0), slot_idx: u8(0), pad0: u16(0),
+        req_rights: u32(0), reserved: u32(0), ticket_id: u64(0), resource_key: u64(0)
+    }
+    $t1 := empty_tk
+    $t2 := empty_tk
+    $t3 := empty_tk
+    $t6 := empty_tk
+
+    match policy_issue(s1, u16(1), u32(0x1), POLICY_OP_MMIO, u64(0x10)) {
+        IoStep.Ready(tk) { t1 = tk }
+        IoStep.Pending(_) { ok = false }
+        IoStep.Err(_) { ok = false }
+    }
+    match policy_issue(s1, u16(1), u32(0x2), POLICY_OP_IRQ, u64(0x20)) {
+        IoStep.Ready(tk) { t2 = tk }
+        IoStep.Pending(_) { ok = false }
+        IoStep.Err(_) { ok = false }
+    }
+    match policy_issue(s1, u16(1), u32(0x4), POLICY_OP_DMA, u64(0x30)) {
+        IoStep.Ready(tk) { t3 = tk }
+        IoStep.Pending(_) { ok = false }
+        IoStep.Err(_) { ok = false }
+    }
+    match policy_issue(s2, u16(1), u32(0x1), POLICY_OP_TOOL, u64(0x40)) {
+        IoStep.Ready(tk) { t6 = tk }
+        IoStep.Pending(_) { ok = false }
+        IoStep.Err(_) { ok = false }
+    }
+
+    // Valid commit followed by replay rejection.
+    if policy_commit(&t1) != KERR_OK { ok = false }
+    if policy_commit(&t1) != KERR_ALREADY_EXISTS { ok = false }
+
+    // Attenuate rights on s1 (drop 0x2) while T2 is inflight -> fail closed.
+    if policy_attenuate_rights(s1, u32(0x5)) != KERR_OK { ok = false }
+    // Tampered ticket with lowered req_rights must fail integrity check rather than bypassing attenuation.
+    forged_t2 := AsyncCapTicket{
+        subject_id: t2.subject_id, gen_epoch: t2.gen_epoch, op_kind: t2.op_kind,
+        slot_idx: t2.slot_idx, pad0: t2.pad0, req_rights: u32(0), reserved: t2.reserved,
+        ticket_id: t2.ticket_id, resource_key: t2.resource_key
+    }
+    if policy_commit(&forged_t2) != KERR_INVALID_ARG { ok = false }
+    if policy_commit(&t2) != KERR_ACCESS_DENIED { ok = false }
+
+    // Advance epoch on s1 (1 -> 2) while T3 is inflight -> stale epoch rejected, new T4 commits.
+    if policy_advance_epoch(s1, u16(2), u32(0x5)) != KERR_OK { ok = false }
+    if policy_commit(&t3) != KERR_CANCELED { ok = false }
+
+    $t4 := empty_tk
+    match policy_issue(s1, u16(2), u32(0x4), POLICY_OP_DMA, u64(0x50)) {
+        IoStep.Ready(tk) { t4 = tk }
+        IoStep.Pending(_) { ok = false }
+        IoStep.Err(_) { ok = false }
+    }
+    if policy_commit(&t4) != KERR_OK { ok = false }
+
+    // Revoke s1 while T5 is inflight -> fail closed + post-revoke issue rejected, while s2 stays isolated & commits.
+    $t5 := empty_tk
+    match policy_issue(s1, u16(2), u32(0x1), POLICY_OP_MMIO, u64(0x60)) {
+        IoStep.Ready(tk) { t5 = tk }
+        IoStep.Pending(_) { ok = false }
+        IoStep.Err(_) { ok = false }
+    }
+    if policy_revoke_subject(s1) != KERR_OK { ok = false }
+    if policy_commit(&t5) != KERR_CANCELED { ok = false }
+    st_rev := policy_issue(s1, u16(2), u32(0x1), POLICY_OP_MMIO, u64(0x70))
+    if !io_step_is_err(st_rev) || io_step_err_code(st_rev) != KERR_ACCESS_DENIED {
+        ok = false
+    }
+    if policy_commit(&t6) != KERR_OK { ok = false }
+
+    $m := PolicyMetrics{
+        issued: u64(0), committed: u64(0), denied_issue: u64(0),
+        denied_epoch: u64(0), denied_rights: u64(0), denied_revoked: u64(0),
+        denied_replay: u64(0), revocations: u64(0), inflight: u32(0), pad0: u32(0)
+    }
+    unsafe { policy_metrics(($&m) as *raw PolicyMetrics) }
+    if m.issued != u64(6) || m.committed != u64(3) || m.inflight != u32(0) ||
+       m.denied_issue != u64(2) || m.denied_replay != u64(1) ||
+       m.denied_rights != u64(1) || m.denied_epoch != u64(1) ||
+       m.revocations != u64(1) || m.denied_revoked < u64(1) {
+        ok = false
+    }
+
+    policy_reset()
+    if hal_free_frames() != free_before {
+        ok = false
+    }
+    << ok
+}
+
+/// Deterministic self-test for the Proof-Carrying Skill (`XUPCC001`) microkernel merge gate:
+/// verifies valid certificate epoch advancement, tampered tag rejection, capability escalation
+/// rejection, and step-budget overflow rejection.
+pub fn pcc_gate_self_test() bool {
+    if !is_ready() {
+        << false
+    }
+    free_before := hal_free_frames()
+    policy_reset()
+    $ok := true
+
+    subj := u16(42)
+    if policy_register_subject(subj, u16(1), u32(0x3)) != KERR_OK {
+        << false
+    }
+
+    sym_s := "skill_step"
+    $sym_b := [16]u8{}
+    for i in 0:sym_s.len { sym_b[i] = u8(sym_s[i] & 255) }
+    lhash := kpcc_hash_symbol_raw(($&sym_b[0]) as *raw u8, sym_s.len)
+    mhash := u64(0x1122334455667788)
+    arity_ret := u32(2) | (u32(4) << u32(16))
+    msteps := u64(128)
+    $tlo := u64(0)
+    $thi := u64(0)
+    unsafe {
+        kpcc_compute_tags(KPCC_VERSION, KPCC_ALL_PROVEN, u32(0x1), arity_ret, msteps, lhash, mhash, ($&tlo) as *raw u64, ($&thi) as *raw u64)
+    }
+
+    $cert := [64]u8{}
+    magic := "XUPCC001"
+    for i in 0:8 { cert[i] = u8(magic[i] & 255) }
+    cert[8] = u8(1)
+    cert[12] = u8(KPCC_ALL_PROVEN)
+    cert[16] = u8(1)
+    cert[20] = u8(arity_ret & u32(255))
+    cert[21] = u8((arity_ret >> u32(8)) & u32(255))
+    cert[22] = u8((arity_ret >> u32(16)) & u32(255))
+    cert[23] = u8((arity_ret >> u32(24)) & u32(255))
+    cert[24] = u8(128)
+    for k in 0:8 {
+        cert[32 + k] = u8((lhash >> u64(k * 8)) & u64(255))
+        cert[40 + k] = u8((mhash >> u64(k * 8)) & u64(255))
+        cert[48 + k] = u8((tlo >> u64(k * 8)) & u64(255))
+        cert[56 + k] = u8((thi >> u64(k * 8)) & u64(255))
+    }
+
+    unsafe {
+        cp := ($&cert[0]) as *raw u8
+        if pcc_verify_and_advance_epoch(subj, u16(2), u32(0x3), cp, 64, lhash, u64(1024)) != KERR_OK {
+            ok = false
+        }
+        if pcc_verify_and_advance_epoch(subj, u16(3), u32(0x3), cp, 64, lhash, u64(64)) != KERR_ACCESS_DENIED {
+            ok = false
+        }
+        if pcc_verify_and_advance_epoch(subj, u16(3), u32(0x2), cp, 64, lhash, u64(1024)) != KERR_ACCESS_DENIED {
+            ok = false
+        }
+        cert[50] = cert[50] ^ u8(0x01)
+        if pcc_verify_and_advance_epoch(subj, u16(3), u32(0x3), cp, 64, lhash, u64(1024)) != KERR_ACCESS_DENIED {
+            ok = false
+        }
+        cert[50] = cert[50] ^ u8(0x01)
+
+        if io_step_is_err(policy_issue(subj, u16(2), u32(0x1), POLICY_OP_TOOL, u64(0x99))) {
+            ok = false
+        }
+        if !io_step_is_err(policy_issue(subj, u16(3), u32(0x1), POLICY_OP_TOOL, u64(0x99))) {
+            ok = false
+        }
+    }
+
+    policy_reset()
+    if hal_free_frames() != free_before {
+        ok = false
+    }
+    << ok
+}
