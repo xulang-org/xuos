@@ -23,7 +23,7 @@
 
 ---
 
-**XUOS**（`xuos`，`v0.65.1`）是使用 **Xu（`Xu v0.19.0+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
+**XUOS**（`xuos`，`v0.65.2`）是使用 **Xu（`Xu v0.19.0+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
 
 内核核心（`@xuos/xkernel`、`@xuos/proc`、`@xuos/hal`、`@xuos/drivers`）负责能力对象治理（`HandleTable`、`Vmo`、`XuChannel`、`WaitSet`、`XuRing` SQPOLL、`DmaFence`、`IommuDomain`）；图形合成、网络协议栈、跨端 XUNP 传输、包管理、音频混音、电源与门户策略则由 **PID-1 `XuHerald`** 监管的 9 个用户态 `.xapp` 系统守护进程隔离承担，彻底迁出 Ring 0 / EL1 特权边界。
 
@@ -114,23 +114,23 @@ make qemu                    # 无头 UART 命令行 Shell
 
 ```bash
 # x86_64 通用可启动光盘镜像（支持 BIOS 与 UEFI，GRUB 提供图形桌面与串口控制台入口）
-qemu-system-x86_64 -cdrom xuos-v0.65.1-x86_64.iso -m 512M -smp 2 -vga std
+qemu-system-x86_64 -cdrom xuos-v0.65.2-x86_64.iso -m 512M -smp 2 -vga std
 # 也可直接在 VMware / VirtualBox / UTM / Proxmox 中作为 CD/DVD 光驱挂载启动（建议内存 512 MiB，最低 256 MiB）。
 
 # AArch64 UEFI 可启动光盘镜像（自带 BOOTAA64.EFI + 稀疏 XuFS 内存盘 + UEFI GOP / ramfb）
 qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
   -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.1-arm64.iso
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.2-arm64.iso
 # 也可直接在 UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 中通过 UEFI 光驱启动。
 
 # 多架构 QEMU 直启镜像包（嵌入式均通过 QEMU 直启）
-tar -xzf xuos-v0.65.1-x86_64-qemu.tar.gz && cd xuos-v0.65.1-x86_64-qemu
+tar -xzf xuos-v0.65.2-x86_64-qemu.tar.gz && cd xuos-v0.65.2-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 
-tar -xzf xuos-v0.65.1-arm64-qemu.tar.gz && cd xuos-v0.65.1-arm64-qemu
+tar -xzf xuos-v0.65.2-arm64-qemu.tar.gz && cd xuos-v0.65.2-arm64-qemu
 ./run-qemu-arm64.sh    # shell | release | mobile | gui
 
-tar -xzf xuos-v0.65.1-embedded-qemu.tar.gz && cd xuos-v0.65.1-embedded-qemu
+tar -xzf xuos-v0.65.2-embedded-qemu.tar.gz && cd xuos-v0.65.2-embedded-qemu
 ./run-qemu-embedded.sh # rv32 | thumb
 ```
 

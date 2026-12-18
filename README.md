@@ -23,7 +23,7 @@
 
 ---
 
-**XUOS** (`xuos`, `v0.65.1`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.19.0+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
+**XUOS** (`xuos`, `v0.65.2`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.19.0+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
 
 The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provides capability-scoped objects (`HandleTable`, `Vmo`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `DmaFence`, `IommuDomain`), while 9 isolated userspace `.xapp` system daemons governed by **PID-1 `XuHerald`** host compositing, networking, cross-device XUNP transport, package lifecycle, audio mixing, power, and portal policy enforcement outside Ring 0 / EL1.
 
@@ -114,23 +114,23 @@ Every tagged release publishes verified bootable live ISOs (`xuos-<tag>-x86_64.i
 
 ```bash
 # x86_64 Bootable Live ISO (BIOS + UEFI, Desktop GUI & Serial Console GRUB menu)
-qemu-system-x86_64 -cdrom xuos-v0.65.1-x86_64.iso -m 512M -smp 2 -vga std
-# Or attach xuos-v0.65.1-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
+qemu-system-x86_64 -cdrom xuos-v0.65.2-x86_64.iso -m 512M -smp 2 -vga std
+# Or attach xuos-v0.65.2-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
 
 # AArch64 UEFI Bootable Live ISO (BOOTAA64.EFI + sparse XuFS RAM-disk + UEFI GOP / ramfb)
 qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
   -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.1-arm64.iso
-# Or attach xuos-v0.65.1-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.2-arm64.iso
+# Or attach xuos-v0.65.2-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
 
 # Direct QEMU multi-arch bundles (kernel + XuFS/NVMe/AHCI/9P images)
-tar -xzf xuos-v0.65.1-x86_64-qemu.tar.gz && cd xuos-v0.65.1-x86_64-qemu
+tar -xzf xuos-v0.65.2-x86_64-qemu.tar.gz && cd xuos-v0.65.2-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 
-tar -xzf xuos-v0.65.1-arm64-qemu.tar.gz && cd xuos-v0.65.1-arm64-qemu
+tar -xzf xuos-v0.65.2-arm64-qemu.tar.gz && cd xuos-v0.65.2-arm64-qemu
 ./run-qemu-arm64.sh    # shell | release | mobile | gui
 
-tar -xzf xuos-v0.65.1-embedded-qemu.tar.gz && cd xuos-v0.65.1-embedded-qemu
+tar -xzf xuos-v0.65.2-embedded-qemu.tar.gz && cd xuos-v0.65.2-embedded-qemu
 ./run-qemu-embedded.sh # rv32 | thumb
 ```
 
