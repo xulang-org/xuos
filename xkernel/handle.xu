@@ -1,0 +1,588 @@
+@xuos/xkernel
+$freestanding
+
+// XuCore Capability Handle, Borrowed HandleTableRef & Owning HandleTable (Zero-GC RAII).
+// Every kernel object (VMO, Channel, WaitSet, XuRing) is referenced via a generational
+// capability handle carrying explicit least-privilege rights bits, enforcing monotonic
+// rights attenuation across duplication and cross-channel capability transfer.
+
+#core/mem
+#core/sync
+
+pub const RIGHT_READ = u8(1)
+pub const RIGHT_WRITE = u8(2)
+pub const RIGHT_TRANSFER = u8(4)
+pub const RIGHT_WAIT = u8(8)
+pub const RIGHT_MAP = u8(16)
+pub const RIGHT_DUP = u8(32)
+pub const RIGHT_ALL = u8(63)
+
+pub const OBJ_NONE = u8(0)
+pub const OBJ_VMO = u8(1)
+pub const OBJ_CHANNEL = u8(2)
+pub const OBJ_WAITSET = u8(3)
+pub const OBJ_XURING = u8(4)
+pub const OBJ_DRVHOST = u8(5)
+pub const OBJ_PROC = u8(6)
+pub const OBJ_VNODE = u8(7)
+pub const OBJ_FENCE = u8(8)
+
+pub const HANDLE_TABLE_MAX = 16
+pub const HANDLE_SLOTS = 32
+
+@repr("C")
+struct HandleSlot {
+    kind u8
+    rights u8
+    gen u16
+    obj_id u32
+}
+
+@repr("C")
+struct HandleTablePoolEntry {
+    active u8
+    pad0 u8
+    open_count u16
+    pad1 u32
+    slots [HANDLE_SLOTS]HandleSlot
+}
+
+static $g_ht_lock sync.IrqSpinlock
+static $g_hts [HANDLE_TABLE_MAX]HandleTablePoolEntry
+static $g_ht_active_count u32 = u32(0)
+static $g_drvhost_retain_fn fn(u32) bool
+static $g_drvhost_release_fn fn(u32)
+static $g_drvhost_hooks_ready int = 0
+
+pub fn cap_register_drvhost_ops(retain fn(u32) bool, release fn(u32)) {
+    unsafe {
+        g_drvhost_retain_fn = retain
+        g_drvhost_release_fn = release
+        g_drvhost_hooks_ready = 1
+    }
+}
+
+pub fn handle_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_hts[0]) as *raw HandleTablePoolEntry) as *raw u8, u8(0), sizeof([HANDLE_TABLE_MAX]HandleTablePoolEntry))
+        g_ht_lock = sync.irq_spinlock_new()
+        g_ht_active_count = u32(0)
+    }
+}
+
+pub fn handle_table_active_count() u32 {
+    unsafe {
+        _g := g_ht_lock.acquire()
+        << g_ht_active_count
+    }
+}
+
+pub fn cap_retain_object(kind u8, obj_id u32) bool {
+    if kind == OBJ_VMO {
+        << vmo_retain_id(obj_id)
+    }
+    if kind == OBJ_CHANNEL {
+        << chan_retain_ep(obj_id)
+    }
+    if kind == OBJ_WAITSET {
+        << waitset_retain_id(obj_id)
+    }
+    if kind == OBJ_XURING {
+        << xuring_retain_id(obj_id)
+    }
+    if kind == OBJ_DRVHOST {
+        unsafe {
+            if g_drvhost_hooks_ready != 0 {
+                f := g_drvhost_retain_fn
+                << f(obj_id)
+            }
+        }
+        << obj_id != u32(0)
+    }
+    if kind == OBJ_PROC {
+        << proc_retain_pid(obj_id)
+    }
+    if kind == OBJ_VNODE {
+        << vnode_retain(obj_id)
+    }
+    if kind == OBJ_FENCE {
+        << fence_retain_id(obj_id)
+    }
+    << false
+}
+
+pub fn cap_release_object(kind u8, obj_id u32) {
+    if kind == OBJ_VMO {
+        vmo_release_id(obj_id)
+    } else if kind == OBJ_CHANNEL {
+        chan_release_ep(obj_id)
+    } else if kind == OBJ_WAITSET {
+        waitset_release_id(obj_id)
+    } else if kind == OBJ_XURING {
+        xuring_release_id(obj_id)
+    } else if kind == OBJ_DRVHOST {
+        unsafe {
+            if g_drvhost_hooks_ready != 0 {
+                f := g_drvhost_release_fn
+                f(obj_id)
+            }
+        }
+    } else if kind == OBJ_PROC {
+        proc_release_pid(obj_id)
+    } else if kind == OBJ_VNODE {
+        vnode_release(obj_id)
+    } else if kind == OBJ_FENCE {
+        fence_release_id(obj_id)
+    }
+}
+
+fn encode_handle(slot int, gen u16) int {
+    << (int(gen) << 8) | (slot & 0xFF)
+}
+
+fn decode_handle_slot(h int) int {
+    if h <= 0 {
+        << -1
+    }
+    slot := h & 0xFF
+    if slot < 0 || slot >= HANDLE_SLOTS {
+        << -1
+    }
+    << slot
+}
+
+fn decode_handle_gen(h int) u16 {
+    << u16((h >> 8) & 0xFFFF)
+}
+
+// ===== Zero-Destructor Borrowed View: HandleTableRef (No drop(), Zero State Spill) =====
+
+pub struct HandleTableRef {
+    pub id u64
+}
+
+pub fn handle_table_ref(id u32) HandleTableRef {
+    << HandleTableRef{id: u64(id)}
+}
+
+pub fn (ht &HandleTableRef) is_valid() bool {
+    << ht.id != u64(0) && ht.id <= u64(HANDLE_TABLE_MAX)
+}
+
+/// Inserts an owned object ID into the capability table. Transfers 1 ref into the table.
+pub fn (ht &HandleTableRef) insert(kind u8, obj_id u32, rights u8) int {
+    if !ht.is_valid() || kind == OBJ_NONE || obj_id == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        $s := 0
+        while s < HANDLE_SLOTS {
+            if g_hts[tidx].slots[s].kind == OBJ_NONE {
+                g := g_hts[tidx].slots[s].gen
+                g_hts[tidx].slots[s].kind = kind
+                g_hts[tidx].slots[s].rights = rights & RIGHT_ALL
+                g_hts[tidx].slots[s].obj_id = obj_id
+                g_hts[tidx].open_count += u16(1)
+                << encode_handle(s, g)
+            }
+            s += 1
+        }
+    }
+    << KERR_NO_SPACE
+}
+
+/// Resolves a capability handle, enforcing generation match, object kind, and required rights.
+pub fn (ht &HandleTableRef) resolve(h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+    << ht.resolve_full(h, want_kind, req_rights, 0 as *raw u8, 0 as *raw u8, out_obj_id)
+}
+
+/// Inspects raw slot `slot` (`0..HANDLE_SLOTS-1`) for hardware PMP/MPU capability domain synthesis.
+pub fn (ht &HandleTableRef) inspect_slot(slot int, out_kind *raw u8, out_rights *raw u8, out_obj_id *raw u32) bool {
+    if !ht.is_valid() || slot < 0 || slot >= HANDLE_SLOTS {
+        << false
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << false
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.obj_id == u32(0) {
+            << false
+        }
+        if (out_kind as usize) != usize(0) { *out_kind = ent.kind }
+        if (out_rights as usize) != usize(0) { *out_rights = ent.rights }
+        if (out_obj_id as usize) != usize(0) { *out_obj_id = ent.obj_id }
+    }
+    << true
+}
+
+/// Resolves a capability handle and outputs its exact `(kind, rights, obj_id)` for attenuated transfer.
+pub fn (ht &HandleTableRef) resolve_full(h int, want_kind u8, req_rights u8,
+                                         out_kind *raw u8, out_rights *raw u8, out_obj_id *raw u32) int {
+    if !ht.is_valid() || (out_obj_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    slot := decode_handle_slot(h)
+    gen := decode_handle_gen(h)
+    if slot < 0 || gen == u16(0) {
+        << KERR_BAD_HANDLE
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.gen != gen {
+            << KERR_BAD_HANDLE
+        }
+        if want_kind != OBJ_NONE && ent.kind != want_kind {
+            << KERR_BAD_HANDLE
+        }
+        if (ent.rights & req_rights) != req_rights {
+            << KERR_ACCESS_DENIED
+        }
+        if (out_kind as usize) != usize(0) {
+            *out_kind = ent.kind
+        }
+        if (out_rights as usize) != usize(0) {
+            *out_rights = ent.rights
+        }
+        *out_obj_id = ent.obj_id
+    }
+    << KERR_OK
+}
+
+/// Atomically resolves a handle and retains a strong reference to its underlying kernel object
+/// under `g_ht_lock` so concurrent `close()` cannot free the object mid-operation.
+/// Caller MUST pair success (`KERR_OK`) with `cap_release_object(want_kind, *out_obj_id)`.
+pub fn (ht &HandleTableRef) resolve_full_retain(h int, want_kind u8, req_rights u8,
+                                                out_kind *raw u8, out_rights *raw u8, out_obj_id *raw u32) int {
+    if !ht.is_valid() || (out_obj_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    slot := decode_handle_slot(h)
+    gen := decode_handle_gen(h)
+    if slot < 0 || gen == u16(0) {
+        << KERR_BAD_HANDLE
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.gen != gen {
+            << KERR_BAD_HANDLE
+        }
+        if want_kind != OBJ_NONE && ent.kind != want_kind {
+            << KERR_BAD_HANDLE
+        }
+        if (ent.rights & req_rights) != req_rights {
+            << KERR_ACCESS_DENIED
+        }
+        if !cap_retain_object(ent.kind, ent.obj_id) {
+            << KERR_BAD_HANDLE
+        }
+        if (out_kind as usize) != usize(0) { *out_kind = ent.kind }
+        if (out_rights as usize) != usize(0) { *out_rights = ent.rights }
+        *out_obj_id = ent.obj_id
+    }
+    << KERR_OK
+}
+
+pub fn (ht &HandleTableRef) resolve_and_retain(h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+    if !ht.is_valid() || want_kind == OBJ_NONE || (out_obj_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    slot := decode_handle_slot(h)
+    gen := decode_handle_gen(h)
+    if slot < 0 || gen == u16(0) {
+        << KERR_BAD_HANDLE
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.gen != gen || ent.kind != want_kind {
+            << KERR_BAD_HANDLE
+        }
+        if (ent.rights & req_rights) != req_rights {
+            << KERR_ACCESS_DENIED
+        }
+        if !cap_retain_object(ent.kind, ent.obj_id) {
+            << KERR_BAD_HANDLE
+        }
+        *out_obj_id = ent.obj_id
+    }
+    << KERR_OK
+}
+
+/// Duplicates a handle with strictly attenuated rights under one atomic lock acquisition.
+pub fn (ht &HandleTableRef) dup_with_rights(h int, new_rights u8) int {
+    if !ht.is_valid() {
+        << KERR_INVALID_ARG
+    }
+    slot := decode_handle_slot(h)
+    gen := decode_handle_gen(h)
+    if slot < 0 || gen == u16(0) {
+        << KERR_BAD_HANDLE
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.gen != gen {
+            << KERR_BAD_HANDLE
+        }
+        if (ent.rights & RIGHT_DUP) == u8(0) {
+            << KERR_ACCESS_DENIED
+        }
+        // Reject any requested right bit not present in source handle
+        if (new_rights & (ent.rights ^ u8(0xFF))) != u8(0) {
+            << KERR_ACCESS_DENIED
+        }
+        eff_rights := (new_rights & ent.rights) & RIGHT_ALL
+        $new_slot := -1
+        $s := 0
+        while s < HANDLE_SLOTS {
+            if g_hts[tidx].slots[s].kind == OBJ_NONE {
+                new_slot = s
+                <-
+            }
+            s += 1
+        }
+        if new_slot < 0 {
+            << KERR_NO_SPACE
+        }
+        if !cap_retain_object(ent.kind, ent.obj_id) {
+            << KERR_BAD_HANDLE
+        }
+        g := g_hts[tidx].slots[new_slot].gen
+        g_hts[tidx].slots[new_slot].kind = ent.kind
+        g_hts[tidx].slots[new_slot].rights = eff_rights
+        g_hts[tidx].slots[new_slot].obj_id = ent.obj_id
+        g_hts[tidx].open_count += u16(1)
+        << encode_handle(new_slot, g)
+    }
+}
+
+/// Atomically removes a handle slot and transfers its object reference to the caller
+/// (does NOT call `cap_release_object`).
+pub fn (ht &HandleTableRef) take_handle(h int, want_kind u8, req_rights u8,
+                                        out_kind *raw u8, out_obj_id *raw u32) int {
+    if !ht.is_valid() || (out_obj_id as usize) == usize(0) {
+        << KERR_INVALID_ARG
+    }
+    slot := decode_handle_slot(h)
+    gen := decode_handle_gen(h)
+    if slot < 0 || gen == u16(0) {
+        << KERR_BAD_HANDLE
+    }
+    tidx := int(ht.id) - 1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        if g_hts[tidx].active == u8(0) {
+            << KERR_BAD_HANDLE
+        }
+        ent := g_hts[tidx].slots[slot]
+        if ent.kind == OBJ_NONE || ent.gen != gen {
+            << KERR_BAD_HANDLE
+        }
+        if want_kind != OBJ_NONE && ent.kind != want_kind {
+            << KERR_BAD_HANDLE
+        }
+        if (ent.rights & req_rights) != req_rights {
+            << KERR_ACCESS_DENIED
+        }
+        if (out_kind as usize) != usize(0) {
+            *out_kind = ent.kind
+        }
+        *out_obj_id = ent.obj_id
+        g_hts[tidx].slots[slot].kind = OBJ_NONE
+        g_hts[tidx].slots[slot].rights = u8(0)
+        g_hts[tidx].slots[slot].obj_id = u32(0)
+        $next_gen := g_hts[tidx].slots[slot].gen + u16(1)
+        if next_gen == u16(0) {
+            next_gen = u16(1)
+        }
+        g_hts[tidx].slots[slot].gen = next_gen
+        if g_hts[tidx].open_count > u16(0) {
+            g_hts[tidx].open_count -= u16(1)
+        }
+    }
+    << KERR_OK
+}
+
+/// Closes a handle, bumping its generation so stale handles are immediately rejected.
+pub fn (ht &HandleTableRef) close(h int) int {
+    if !ht.is_valid() {
+        << KERR_INVALID_ARG
+    }
+    slot := decode_handle_slot(h)
+    gen := decode_handle_gen(h)
+    if slot < 0 || gen == u16(0) {
+        << KERR_BAD_HANDLE
+    }
+    tidx := int(ht.id) - 1
+    $kind := OBJ_NONE
+    $obj_id := u32(0)
+    unsafe {
+        if true {
+            _g := g_ht_lock.acquire()
+            if g_hts[tidx].active == u8(0) {
+                << KERR_BAD_HANDLE
+            }
+            if g_hts[tidx].slots[slot].kind == OBJ_NONE || g_hts[tidx].slots[slot].gen != gen {
+                << KERR_BAD_HANDLE
+            }
+            kind = g_hts[tidx].slots[slot].kind
+            obj_id = g_hts[tidx].slots[slot].obj_id
+            g_hts[tidx].slots[slot].kind = OBJ_NONE
+            g_hts[tidx].slots[slot].rights = u8(0)
+            g_hts[tidx].slots[slot].obj_id = u32(0)
+            $next_gen := g_hts[tidx].slots[slot].gen + u16(1)
+            if next_gen == u16(0) {
+                next_gen = u16(1)
+            }
+            g_hts[tidx].slots[slot].gen = next_gen
+            if g_hts[tidx].open_count > u16(0) {
+                g_hts[tidx].open_count -= u16(1)
+            }
+        }
+    }
+    cap_release_object(kind, obj_id)
+    << KERR_OK
+}
+
+// ===== Owning RAII HandleTable =====
+
+pub struct HandleTable {
+    pub id u64
+}
+
+pub fn handle_table_create() HandleTable {
+    $slot := -1
+    unsafe {
+        _g := g_ht_lock.acquire()
+        $i := 0
+        while i < HANDLE_TABLE_MAX {
+            if g_hts[i].active == u8(0) {
+                mem.memset((($&g_hts[i]) as *raw HandleTablePoolEntry) as *raw u8, u8(0), sizeof(HandleTablePoolEntry))
+                g_hts[i].active = u8(1)
+                $s := 0
+                while s < HANDLE_SLOTS {
+                    g_hts[i].slots[s].gen = u16(1)
+                    s += 1
+                }
+                g_ht_active_count += u32(1)
+                slot = i
+                <-
+            }
+            i += 1
+        }
+    }
+    if slot < 0 {
+        << HandleTable{id: u64(0)}
+    }
+    << HandleTable{id: u64(slot + 1)}
+}
+
+pub fn (ht &HandleTable) as_ref() HandleTableRef {
+    << HandleTableRef{id: ht.id}
+}
+
+pub fn (ht &HandleTable) is_valid() bool {
+    << ht.id != u64(0) && ht.id <= u64(HANDLE_TABLE_MAX)
+}
+
+pub fn (ht &HandleTable) insert(kind u8, obj_id u32, rights u8) int {
+    r := HandleTableRef{id: ht.id}
+    << r.insert(kind, obj_id, rights)
+}
+
+pub fn (ht &HandleTable) resolve(h int, want_kind u8, req_rights u8, out_obj_id *raw u32) int {
+    r := HandleTableRef{id: ht.id}
+    << r.resolve(h, want_kind, req_rights, out_obj_id)
+}
+
+pub fn (ht &HandleTable) dup_with_rights(h int, new_rights u8) int {
+    r := HandleTableRef{id: ht.id}
+    << r.dup_with_rights(h, new_rights)
+}
+
+pub fn (ht &HandleTable) close(h int) int {
+    r := HandleTableRef{id: ht.id}
+    << r.close(h)
+}
+
+pub fn (ht $&HandleTable) into_raw() u32 {
+    raw := u32(ht.id)
+    ht.id = u64(0)
+    << raw
+}
+
+/// Deterministic Zero-GC destructor: closes all remaining handles and reclaims all owned objects.
+pub fn (ht $&HandleTable) drop() {
+    if !ht.is_valid() {
+        <<
+    }
+    raw_ht_id := u32(ht.id)
+    tidx := int(ht.id) - 1
+    ht.id = u64(0)
+    // Detach any SQPOLL XuRings, registered services, unsignaled fences, and display mastership first.
+    xuring_detach_ht(raw_ht_id)
+    _ := svc_unregister_by_ht(raw_ht_id)
+    _ := fence_abort_by_ht(raw_ht_id)
+    display_master_release_by_ht(raw_ht_id)
+    net_master_release_by_ht(raw_ht_id)
+    input_master_release_by_ht(raw_ht_id)
+    audio_master_release_by_ht(raw_ht_id)
+    $rel_kinds := [32]u8{}
+    $rel_objs := [32]u32{}
+    $rel_cnt := 0
+    unsafe {
+        if true {
+            _g := g_ht_lock.acquire()
+            if g_hts[tidx].active == u8(0) {
+                <<
+            }
+            $s := 0
+            while s < HANDLE_SLOTS {
+                if g_hts[tidx].slots[s].kind != OBJ_NONE {
+                    rel_kinds[rel_cnt] = g_hts[tidx].slots[s].kind
+                    rel_objs[rel_cnt] = g_hts[tidx].slots[s].obj_id
+                    rel_cnt += 1
+                    g_hts[tidx].slots[s].kind = OBJ_NONE
+                    g_hts[tidx].slots[s].obj_id = u32(0)
+                }
+                s += 1
+            }
+            g_hts[tidx].active = u8(0)
+            g_hts[tidx].open_count = u16(0)
+            if g_ht_active_count > u32(0) {
+                g_ht_active_count -= u32(1)
+            }
+        }
+    }
+    $i := 0
+    while i < rel_cnt {
+        cap_release_object(rel_kinds[i], rel_objs[i])
+        i += 1
+    }
+}

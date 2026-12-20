@@ -1,0 +1,2309 @@
+@xuos/proc
+$freestanding
+$x64
+
+#core/arch
+#core/pci
+#core/sync
+#xuos/drivers
+#xuos/xkernel
+#xuos/hal/pmm
+#xuos/fs
+#xuos/xucore
+#xuos/hal/x64
+
+const MAX_DRV_DMA_BUFS = 32
+const LNX_FUTEX_WAIT = u64(0)
+const LNX_FUTEX_WAKE = u64(1)
+const LNX_FUTEX_WAIT_BITSET = u64(9)
+const LNX_FUTEX_WAKE_BITSET = u64(10)
+const LNX_FUTEX_CMD_MASK = u64(127)
+const LNX_FUTEX_PRIVATE_FLAG = u64(128)
+
+fn drv_zero_phys_pages(pa u64, pages int) {
+    words := pages * 512
+    unsafe {
+        p := pa as *raw u64
+        $wi := 0
+        while wi < words {
+            *(((p as usize) + usize(wi * 8)) as *raw u64) = u64(0)
+            wi += 1
+        }
+    }
+}
+
+fn drv_copy_to_user_pml4(pml4 u64, user_dst u64, src *raw u8, len usize) bool {
+    if len == usize(0) {
+        << true
+    }
+    if (src as usize) == usize(0) || !user_range_ok(user_dst, u64(len), u64(4096)) {
+        << false
+    }
+    unsafe {
+        if (arch.read_cr3() & u64(x64.VMM_ADDR_MASK)) == pml4 {
+            << user_copy_to_user(user_dst, src, len)
+        }
+    }
+    $done := usize(0)
+    while done < len {
+        va := user_dst + u64(done)
+        pte := x64.vmm_get_pte(pml4, va)
+        if (pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) != u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) ||
+           (pte & (x64.VMM_PAGE_RO_LOCKED | x64.VMM_PAGE_MMIO_BORROWED)) != u64(0) {
+            << false
+        }
+        pa := (pte & u64(x64.VMM_ADDR_MASK)) + (va & u64(0xFFF))
+        if pa == u64(0) {
+            << false
+        }
+        $chunk := usize(4096) - usize(va & u64(0xFFF))
+        if chunk > (len - done) {
+            chunk = len - done
+        }
+        unsafe {
+            $k := usize(0)
+            while k < chunk {
+                *((pa + u64(k)) as *raw u8) = *(((src as usize) + done + k) as *raw u8)
+                k += usize(1)
+            }
+        }
+        done += chunk
+    }
+    << true
+}
+
+fn drv_copy_from_user_pml4(pml4 u64, dst *raw u8, user_src u64, len usize) bool {
+    if len == usize(0) {
+        << true
+    }
+    if (dst as usize) == usize(0) || !user_range_ok(user_src, u64(len), u64(4096)) {
+        << false
+    }
+    unsafe {
+        if (arch.read_cr3() & u64(x64.VMM_ADDR_MASK)) == pml4 {
+            << user_copy_from_user(dst, user_src, len)
+        }
+    }
+    $done := usize(0)
+    while done < len {
+        va := user_src + u64(done)
+        pte := x64.vmm_get_pte(pml4, va)
+        if (pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) != u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) {
+            << false
+        }
+        pa := (pte & u64(x64.VMM_ADDR_MASK)) + (va & u64(0xFFF))
+        if pa == u64(0) {
+            << false
+        }
+        $chunk := usize(4096) - usize(va & u64(0xFFF))
+        if chunk > (len - done) {
+            chunk = len - done
+        }
+        unsafe {
+            $k := usize(0)
+            while k < chunk {
+                *(((dst as usize) + done + k) as *raw u8) = *((pa + u64(k)) as *raw u8)
+                k += usize(1)
+            }
+        }
+        done += chunk
+    }
+    << true
+}
+
+@repr("C")
+struct DrvDmaBuf {
+    active u8
+    perms u8
+    domain_id u8
+    pad0 u8
+    host_id u16
+    pages u16
+    pml4 u64
+    user_va u64
+    iova u64
+    phys_pa u64
+    byte_len u64
+}
+
+static $g_drv_dma_bufs [32]DrvDmaBuf
+static $g_drv_dma_iova_cursor [8]u64
+static $g_drv_dma_lock sync.IrqSpinlock
+
+fn drv_resolve_handle(drv_h u64, req_rights u8, out_hid *raw u16) int {
+    if drv_h == u64(0) || drv_h > u64(0x7FFFFFFF) || (out_hid as usize) == usize(0) {
+        << xkernel.KERR_BAD_HANDLE
+    }
+    $oid := u32(0)
+    $rc := xkernel.KERR_OK
+    unsafe {
+        rc = xkernel.syscall_resolve_drvhost_retain(int(drv_h), req_rights, ($&oid) as *raw u32)
+    }
+    if rc != xkernel.KERR_OK {
+        << rc
+    }
+    if oid == u32(0) || oid > u32(0xFFFF) {
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, oid)
+        << xkernel.KERR_BAD_HANDLE
+    }
+    unsafe {
+        *out_hid = u16(oid)
+    }
+    << xkernel.KERR_OK
+}
+
+fn drv_release_dma_pin_pages(pa u64, pages int, drops int) {
+    if pa == u64(0) || pages <= 0 || drops <= 0 {
+        <<
+    }
+    $d := 0
+    while d < drops {
+        $p := 0
+        while p < pages {
+            pmm.pmm_free_frame(pa + u64(p * 4096))
+            p += 1
+        }
+        d += 1
+    }
+}
+
+fn drv_free_dma_slot_idx(idx int, unmap_user bool) {
+    if idx < 0 || idx >= MAX_DRV_DMA_BUFS {
+        <<
+    }
+    $dom := u8(0)
+    $iova := u64(0)
+    $hid := u16(0)
+    $blen := u64(0)
+    $pml4 := u64(0)
+    $uva := u64(0)
+    $phys_pa := u64(0)
+    $pages := 0
+    $was_active := false
+    unsafe {
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            if g_drv_dma_bufs[idx].active != u8(0) {
+                was_active = true
+                dom = g_drv_dma_bufs[idx].domain_id
+                iova = g_drv_dma_bufs[idx].iova
+                hid = g_drv_dma_bufs[idx].host_id
+                blen = g_drv_dma_bufs[idx].byte_len
+                pml4 = g_drv_dma_bufs[idx].pml4
+                uva = g_drv_dma_bufs[idx].user_va
+                phys_pa = g_drv_dma_bufs[idx].phys_pa
+                pages = int(g_drv_dma_bufs[idx].pages)
+
+                g_drv_dma_bufs[idx].active = u8(0)
+                g_drv_dma_bufs[idx].host_id = u16(0)
+                g_drv_dma_bufs[idx].pml4 = u64(0)
+                g_drv_dma_bufs[idx].user_va = u64(0)
+                g_drv_dma_bufs[idx].iova = u64(0)
+                g_drv_dma_bufs[idx].phys_pa = u64(0)
+                g_drv_dma_bufs[idx].byte_len = u64(0)
+                g_drv_dma_bufs[idx].pages = u16(0)
+            }
+        }
+        if !was_active {
+            <<
+        }
+        if dom != u8(0) && iova != u64(0) {
+            _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+        }
+        if hid != u16(0) && blen > u64(0) {
+            drivers.global_drvhost_dma_release(hid, blen)
+        }
+        if unmap_user && pml4 != u64(0) && uva != u64(0) && blen > u64(0) {
+            x64.vmm_unmap_and_free_range_force(pml4, uva, blen)
+        }
+        drv_release_dma_pin_pages(phys_pa, pages, 1)
+    }
+}
+
+fn drvhost_quiesce_pci_bus_master(host_id u16) {
+    if host_id == u16(0) {
+        <<
+    }
+    $ent := drivers.empty_host_entry()
+    if !drivers.global_drvhost_get_by_id(host_id, $&ent) {
+        <<
+    }
+    if (ent.grant.rights & drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) == u32(0) {
+        <<
+    }
+    $dn := drivers.empty_device_node()
+    if !drivers.global_devmgr_get_device_by_id(ent.dev_id, $&dn) {
+        <<
+    }
+    if (dn.bus != drivers.BUS_PCI_PCIE && dn.bus != drivers.BUS_VIRTIO) || dn.bus_addr == u32(0) {
+        <<
+    }
+    bus := u8((dn.bus_addr >> u32(16)) & u32(0xFF))
+    dev := u8((dn.bus_addr >> u32(8)) & u32(0x1F))
+    func := u8(dn.bus_addr & u32(7))
+    cmd := pci.pci_read16(bus, dev, func, u8(0x04))
+    if (cmd & u16(0x0004)) != u16(0) {
+        pci.pci_write16(bus, dev, func, u8(0x04), cmd & u16(0xFFFB))
+        arch.mb()
+    }
+}
+
+pub fn drvhost_cleanup_pml4_dma(pml4 u64) {
+    if pml4 == u64(0) {
+        <<
+    }
+    $i := 0
+    while i < MAX_DRV_DMA_BUFS {
+        $match_hid := u16(0)
+        $matched := false
+        unsafe {
+            _g := g_drv_dma_lock.acquire()
+            if g_drv_dma_bufs[i].active != u8(0) && g_drv_dma_bufs[i].pml4 == pml4 {
+                match_hid = g_drv_dma_bufs[i].host_id
+                matched = true
+            }
+        }
+        if matched {
+            drvhost_quiesce_pci_bus_master(match_hid)
+            drv_free_dma_slot_idx(i, false)
+        }
+        i += 1
+    }
+}
+
+pub fn drvhost_revoke_and_cleanup(host_id u16) bool {
+    if host_id == u16(0) {
+        << false
+    }
+    drvhost_quiesce_pci_bus_master(host_id)
+    $i := 0
+    while i < MAX_DRV_DMA_BUFS {
+        $matched := false
+        $has_pml4 := false
+        unsafe {
+            _g := g_drv_dma_lock.acquire()
+            if g_drv_dma_bufs[i].active != u8(0) && g_drv_dma_bufs[i].host_id == host_id {
+                matched = true
+                has_pml4 = g_drv_dma_bufs[i].pml4 != u64(0)
+            }
+        }
+        if matched {
+            drv_free_dma_slot_idx(i, has_pml4)
+        }
+        i += 1
+    }
+    _ := xkernel.policy_revoke_subject(host_id)
+    << drivers.global_drvhost_revoke(host_id)
+}
+
+fn kerr_u64(err int) u64 {
+    << u64(i64(err))
+}
+
+fn kerr_from_sys_err(raw_rc u64) u64 {
+    if raw_rc < 0xFFFFFFFFFFFFF000u64 {
+        << raw_rc
+    }
+    if raw_rc == 0xFFFFFFFFFFFFFFF2u64 {
+        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    if raw_rc == 0xFFFFFFFFFFFFFFF4u64 {
+        << kerr_u64(xkernel.KERR_NO_MEM)
+    }
+    << kerr_u64(xkernel.KERR_INVALID_ARG)
+}
+
+fn drv_sys_map_mmio_impl(hid u16, phys_addr u64, len u64) u64 {
+    if !drivers.global_drvhost_validate_mmio(hid, phys_addr, len) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        va_base := sys_mmap_anon(len)
+        if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER | x64.VMM_PAGE_PCD | x64.VMM_PAGE_PWT) | x64.VMM_PAGE_MMIO_BORROWED | x64.vmm_nx_bit()
+        pages := int(len / u64(4096))
+        $i := 0
+        while i < pages {
+            off := u64(i * 4096)
+            if !x64.vmm_map_page(pml4, va_base + off, phys_addr + off, pte_flags) {
+                if i > 0 {
+                    x64.vmm_unmap_and_free_range_force(pml4, va_base, u64(i * 4096))
+                }
+                _ := sys_munmap_anon(va_base, len)
+                << kerr_u64(xkernel.KERR_NO_MEM)
+            }
+            i += 1
+        }
+        << va_base
+    }
+}
+
+pub fn drv_sys_map_mmio(drv_h u64, phys_addr u64, len u64, flags u64) u64 {
+    _ := flags
+    if len == u64(0) || len > u64(0x1000000) || (phys_addr & u64(0xFFF)) != u64(0) || (len & u64(0xFFF)) != u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_MAP, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_map_mmio_impl(hid, phys_addr, len)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_unmap_mmio_impl(hid u16, va u64, len u64) u64 {
+    $ent := drivers.empty_host_entry()
+    if !drivers.global_drvhost_get_by_id(hid, $&ent) || ent.revoked || ent.state != drivers.HOST_RUNNING {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        pages := int(len / u64(4096))
+        req_pte := u64(x64.VMM_PAGE_PRESENT) | x64.VMM_PAGE_MMIO_BORROWED
+        $pi := 0
+        while pi < pages {
+            pte := x64.vmm_get_pte(pml4, va + u64(pi * 4096))
+            if (pte & req_pte) != req_pte {
+                << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            pi += 1
+        }
+        x64.vmm_unmap_and_free_range_force(pml4, va, len)
+        _ := sys_munmap_anon(va, len)
+        << u64(0)
+    }
+}
+
+pub fn drv_sys_unmap_mmio(drv_h u64, va u64, len u64) u64 {
+    if len == u64(0) || len > u64(0x1000000) || (va & u64(0xFFF)) != u64(0) || (len & u64(0xFFF)) != u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    if !user_range_ok(va, len, u64(4096)) {
+        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_MAP, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_unmap_mmio_impl(hid, va, len)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_alloc_dma_impl(hid u16, len u64, out_iova_uptr u64, perms u8, bus_direct bool) u64 {
+    if !drivers.global_drvhost_validate_dma(hid, len) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    if bus_direct && !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    dom := drivers.global_drvhost_iommu_domain(hid)
+    if dom == u8(0) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
+    pages := int(aligned / u64(4096))
+    if pages <= 0 || pages > 256 {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $ap_base := u64(0)
+    $ap_end := u64(0)
+    unsafe {
+        if !drivers.global_drvhost_iommu_aperture(dom, ($&ap_base) as *raw u64, ($&ap_end) as *raw u64) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+    }
+    ap_span := ap_end - ap_base
+    if ap_span < aligned {
+        << kerr_u64(xkernel.KERR_NO_SPACE)
+    }
+    if !drivers.global_drvhost_dma_reserve(hid, aligned) {
+        << kerr_u64(xkernel.KERR_NO_SPACE)
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            drivers.global_drvhost_dma_release(hid, aligned)
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        $slot := -1
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            $si := 0
+            while si < MAX_DRV_DMA_BUFS {
+                if g_drv_dma_bufs[si].active == u8(0) {
+                    g_drv_dma_bufs[si].active = u8(1)
+                    g_drv_dma_bufs[si].host_id = hid
+                    g_drv_dma_bufs[si].pml4 = pml4
+                    slot = si
+                    <-
+                }
+                si += 1
+            }
+        }
+        if slot < 0 {
+            drivers.global_drvhost_dma_release(hid, aligned)
+            << kerr_u64(xkernel.KERR_NO_SPACE)
+        }
+        dma_pa := pmm.pmm_alloc_contiguous(pages)
+        if dma_pa == u64(0) {
+            if true {
+                _g := g_drv_dma_lock.acquire()
+                g_drv_dma_bufs[slot].active = u8(0)
+                g_drv_dma_bufs[slot].host_id = u16(0)
+                g_drv_dma_bufs[slot].pml4 = u64(0)
+            }
+            drivers.global_drvhost_dma_release(hid, aligned)
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        drv_zero_phys_pages(dma_pa, pages)
+        // Pin an extra PMM ref per DMA page so user unmap/process exit cannot recycle active DMA memory
+        $pi := 0
+        while pi < pages {
+            if pmm.pmm_ref_inc(dma_pa + u64(pi * 4096)) == u16(0) {
+                $ri := 0
+                while ri < pi {
+                    pmm.pmm_free_frame(dma_pa + u64(ri * 4096))
+                    ri += 1
+                }
+                drv_release_dma_pin_pages(dma_pa, pages, 1)
+                if true {
+                    _g := g_drv_dma_lock.acquire()
+                    g_drv_dma_bufs[slot].active = u8(0)
+                    g_drv_dma_bufs[slot].host_id = u16(0)
+                    g_drv_dma_bufs[slot].pml4 = u64(0)
+                }
+                drivers.global_drvhost_dma_release(hid, aligned)
+                << kerr_u64(xkernel.KERR_NO_MEM)
+            }
+            pi += 1
+        }
+
+        dom_idx := int(dom) - 1
+        $iova := u64(0)
+        $mapped_iommu := false
+        if bus_direct {
+            if dma_pa < ap_base || dma_pa + aligned <= dma_pa || dma_pa + aligned > ap_end {
+                drv_release_dma_pin_pages(dma_pa, pages, 2)
+                if true {
+                    _g := g_drv_dma_lock.acquire()
+                    g_drv_dma_bufs[slot].active = u8(0)
+                    g_drv_dma_bufs[slot].host_id = u16(0)
+                    g_drv_dma_bufs[slot].pml4 = u64(0)
+                }
+                drivers.global_drvhost_dma_release(hid, aligned)
+                << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            iova = dma_pa
+            mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
+        } else {
+            _gi := g_drv_dma_lock.acquire()
+            $cur := g_drv_dma_iova_cursor[dom_idx]
+            if cur + aligned > ap_span {
+                cur = u64(0)
+            }
+            iova = ap_base + cur
+            mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
+            if !mapped_iommu && cur != u64(0) {
+                cur = u64(0)
+                iova = ap_base
+                mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
+            }
+            if mapped_iommu {
+                g_drv_dma_iova_cursor[dom_idx] = cur + aligned + u64(4096)
+            }
+        }
+        if !mapped_iommu {
+            drv_release_dma_pin_pages(dma_pa, pages, 2)
+            if true {
+                _g := g_drv_dma_lock.acquire()
+                g_drv_dma_bufs[slot].active = u8(0)
+                g_drv_dma_bufs[slot].host_id = u16(0)
+                g_drv_dma_bufs[slot].pml4 = u64(0)
+            }
+            drivers.global_drvhost_dma_release(hid, aligned)
+            << kerr_u64(xkernel.KERR_NO_SPACE)
+        }
+
+        va_base := sys_mmap_anon(aligned)
+        if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {
+            _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+            drv_release_dma_pin_pages(dma_pa, pages, 2)
+            if true {
+                _g := g_drv_dma_lock.acquire()
+                g_drv_dma_bufs[slot].active = u8(0)
+                g_drv_dma_bufs[slot].host_id = u16(0)
+                g_drv_dma_bufs[slot].pml4 = u64(0)
+            }
+            drivers.global_drvhost_dma_release(hid, aligned)
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.VMM_PAGE_DMA_PINNED | x64.vmm_nx_bit()
+        $i := 0
+        while i < pages {
+            off := u64(i * 4096)
+            if !x64.vmm_map_page(pml4, va_base + off, dma_pa + off, pte_flags) {
+                if i > 0 {
+                    x64.vmm_unmap_and_free_range_force(pml4, va_base, u64(i * 4096))
+                }
+                _ := sys_munmap_anon(va_base, aligned)
+                $rj := i
+                while rj < pages {
+                    pmm.pmm_free_frame(dma_pa + u64(rj * 4096))
+                    rj += 1
+                }
+                drv_release_dma_pin_pages(dma_pa, pages, 1)
+                _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+                if true {
+                    _g := g_drv_dma_lock.acquire()
+                    g_drv_dma_bufs[slot].active = u8(0)
+                    g_drv_dma_bufs[slot].host_id = u16(0)
+                    g_drv_dma_bufs[slot].pml4 = u64(0)
+                }
+                drivers.global_drvhost_dma_release(hid, aligned)
+                << kerr_u64(xkernel.KERR_NO_MEM)
+            }
+            i += 1
+        }
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            g_drv_dma_bufs[slot] = DrvDmaBuf{
+                active: u8(1),
+                perms: perms,
+                domain_id: dom,
+                pad0: u8(0),
+                host_id: hid,
+                pages: u16(pages),
+                pml4: pml4,
+                user_va: va_base,
+                iova: iova,
+                phys_pa: dma_pa,
+                byte_len: aligned
+            }
+        }
+        if out_iova_uptr != u64(0) {
+            if !drv_copy_to_user_pml4(pml4, out_iova_uptr, ($&iova) as *raw u8, usize(8)) {
+                drv_free_dma_slot_idx(slot, true)
+                << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+            }
+        }
+        << va_base
+    }
+}
+
+pub fn drv_sys_alloc_dma(drv_h u64, len u64, out_iova_uptr u64, flags u64) u64 {
+    if len == u64(0) || len > u64(1048576) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    if (flags & 0xFFFFFFFFFFFFFFECu64) != u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    perm_bits := flags & u64(0x03)
+    bus_direct := (flags & xkernel.DRV_DMA_FLAG_BUS_DIRECT) != u64(0)
+    $perms := drivers.IOMMU_PERM_RW
+    if perm_bits == xkernel.DRV_DMA_FLAG_RW {
+        perms = drivers.IOMMU_PERM_RW
+    } else if perm_bits == xkernel.DRV_DMA_FLAG_RO {
+        perms = drivers.IOMMU_PERM_READ
+    } else if perm_bits == xkernel.DRV_DMA_FLAG_WO {
+        perms = drivers.IOMMU_PERM_WRITE
+    } else {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_MAP | xkernel.RIGHT_WRITE, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_alloc_dma_impl(hid, len, out_iova_uptr, perms, bus_direct)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_free_dma_impl(hid u16, va u64, aligned u64) u64 {
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        $match_slot := -1
+        if true {
+            _g := g_drv_dma_lock.acquire()
+            $i := 0
+            while i < MAX_DRV_DMA_BUFS {
+                if g_drv_dma_bufs[i].active != u8(0) &&
+                   g_drv_dma_bufs[i].host_id == hid &&
+                   g_drv_dma_bufs[i].pml4 == pml4 &&
+                   g_drv_dma_bufs[i].user_va == va &&
+                   g_drv_dma_bufs[i].byte_len == aligned {
+                    match_slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if match_slot >= 0 {
+            drv_free_dma_slot_idx(match_slot, true)
+            << u64(0)
+        }
+    }
+    << kerr_u64(xkernel.KERR_INVALID_ARG)
+}
+
+pub fn drv_sys_free_dma(drv_h u64, va u64, len u64) u64 {
+    if va < USER_MMAP_BASE || len == u64(0) || len > u64(1048576) || (va & u64(0xFFF)) != u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_MAP | xkernel.RIGHT_WRITE, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
+    res := drv_sys_free_dma_impl(hid, va, aligned)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_dma_sync_impl(hid u16, iova u64, user_buf_va u64, byte_len u64, direction u64, req_perms u8) u64 {
+    dom := drivers.global_drvhost_iommu_domain(hid)
+    if dom == u8(0) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    $pa := u64(0)
+    $flt := drivers.IOMMU_FAULT_NONE
+    if !drivers.global_drvhost_iommu_translate(dom, iova, byte_len, req_perms, $&pa, $&flt) {
+        if flt == drivers.IOMMU_FAULT_PERM_DENIED {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        if direction == xkernel.DRV_DMA_SYNC_TO_DEVICE {
+            if !drv_copy_from_user_pml4(pml4, pa as *raw u8, user_buf_va, usize(byte_len)) {
+                << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+            }
+            arch.x64_mfence()
+        } else {
+            arch.x64_mfence()
+            if !drv_copy_to_user_pml4(pml4, user_buf_va, pa as *raw u8, usize(byte_len)) {
+                << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+            }
+        }
+    }
+    << u64(0)
+}
+
+pub fn drv_sys_dma_sync(drv_h u64, iova u64, user_buf_va u64, byte_len u64, direction u64) u64 {
+    if byte_len == u64(0) || byte_len > u64(1048576) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    if direction != xkernel.DRV_DMA_SYNC_TO_DEVICE && direction != xkernel.DRV_DMA_SYNC_FROM_DEVICE {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    if !user_range_ok(user_buf_va, byte_len, u64(4096)) {
+        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    $req_rights := xkernel.RIGHT_WRITE
+    $req_perms := drivers.IOMMU_PERM_READ
+    if direction == xkernel.DRV_DMA_SYNC_FROM_DEVICE {
+        req_rights = xkernel.RIGHT_READ
+        req_perms = drivers.IOMMU_PERM_WRITE
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, req_rights, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_dma_sync_impl(hid, iova, user_buf_va, byte_len, direction, req_perms)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_pci_cfg_impl(hid u16, bdf u64, reg_off u64, is_write u64, val u64) u64 {
+    if !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_PCI_CFG) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    if !drivers.global_drvhost_validate_pci_bdf(hid, u32(bdf & u64(0xFFFFFFFF))) {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    bus := u8((bdf >> u64(16)) & u64(0xFF))
+    dev := u8((bdf >> u64(8)) & u64(0x1F))
+    func := u8(bdf & u64(7))
+    off := u8(reg_off & u64(0xFC))
+    if is_write != u64(0) {
+        // Strict PCI config write allowlist: Command (0x04) or capability registers (>= 0x40) only
+        if off != u8(0x04) && off < u8(0x40) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        if off == u8(0x04) && (val & u64(0x0004)) != u64(0) &&
+           !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        hdr_reg := u64(pci.pci_read32(bus, dev, func, u8(0x0C)))
+        hdr_type := (hdr_reg >> u64(16)) & u64(0x7F)
+        if hdr_type == u64(1) && off >= u8(0x18) && off <= u8(0x3C) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        pci.pci_write32(bus, dev, func, off, u32(val & u64(0xFFFFFFFF)))
+        << u64(0)
+    }
+    << u64(pci.pci_read32(bus, dev, func, off))
+}
+
+pub fn drv_sys_pci_cfg(drv_h u64, bdf u64, reg_off u64, is_write u64, val u64) u64 {
+    if reg_off >= u64(256) || (reg_off & u64(3)) != u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $req_rights := xkernel.RIGHT_READ
+    if is_write != u64(0) {
+        req_rights = xkernel.RIGHT_READ | xkernel.RIGHT_WRITE
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, req_rights, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_pci_cfg_impl(hid, bdf, reg_off, is_write, val)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+pub fn drv_sys_irq_ack(drv_h u64, irq_vec u64) u64 {
+    if irq_vec == u64(0) || irq_vec > u64(0xFFFF) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_WAIT, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    $res := u64(0)
+    if !drivers.global_drvhost_validate_irq(hid, u16(irq_vec)) {
+        res = kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    } else {
+        res = u64(xkernel.waitset_irq_seq(u32(irq_vec)))
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+pub fn drv_sys_irq_bind(drv_h u64, ws_h u64, irq_vec u64, key u64) u64 {
+    if irq_vec == u64(0) || irq_vec > u64(0xFFFF) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    $ws_id := u32(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_WAIT, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+        if !drivers.global_drvhost_validate_irq(hid, u16(irq_vec)) {
+            xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        wrc := xkernel.syscall_resolve_waitset_write_retain(int(ws_h), ($&ws_id) as *raw u32)
+        if wrc != xkernel.KERR_OK {
+            xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+            << kerr_u64(wrc)
+        }
+    }
+    ws := xkernel.waitset_ref(ws_id)
+    bind_rc := ws.bind_irq(u32(irq_vec), key)
+    xkernel.cap_release_object(xkernel.OBJ_WAITSET, ws_id)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << kerr_u64(bind_rc)
+}
+
+pub fn drv_sys_heartbeat(drv_h u64) u64 {
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_WRITE, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    $res := u64(0)
+    if !drivers.global_drvhost_heartbeat(hid, x64.trap_ticks()) {
+        res = kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_info_impl(hid u16, out_uptr u64) u64 {
+    $ent := drivers.empty_host_entry()
+    if !drivers.global_drvhost_get_by_id(hid, $&ent) || ent.revoked {
+        << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+    }
+    $dn := drivers.empty_device_node()
+    $bdf := u32(0)
+    if drivers.global_devmgr_get_device_by_id(ent.dev_id, $&dn) {
+        bdf = dn.bus_addr
+    }
+    $info := xkernel.XuDrvHostInfo{
+        mmio_base: ent.grant.mmio_base,
+        mmio_size: ent.grant.mmio_size,
+        rights: ent.grant.rights,
+        pci_bdf: bdf,
+        host_id: ent.host_id,
+        dev_id: ent.dev_id,
+        irq_vec: ent.grant.irq_vec,
+        state: ent.state,
+        isolation: ent.isolation
+    }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        if !drv_copy_to_user_pml4(pml4, out_uptr, ($&info) as *raw u8, usize(sizeof(xkernel.XuDrvHostInfo))) {
+            << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+        }
+    }
+    << u64(0)
+}
+
+pub fn drv_sys_info(drv_h u64, out_uptr u64) u64 {
+    if out_uptr == u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_READ, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_info_impl(hid, out_uptr)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn drv_sys_proxy_reg_impl(hid u16, dev_class u64, chan_h u64, name_uptr u64, name_len u64) u64 {
+    $ep_id := u32(0)
+    $nbuf := [24]u8{}
+    unsafe {
+        crc := xkernel.syscall_resolve_channel(int(chan_h), xkernel.RIGHT_READ | xkernel.RIGHT_WRITE, ($&ep_id) as *raw u32)
+        if crc != xkernel.KERR_OK {
+            << kerr_u64(crc)
+        }
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << kerr_u64(xkernel.KERR_NO_MEM)
+        }
+        if !drv_copy_from_user_pml4(pml4, ($&nbuf[0]) as *raw u8, name_uptr, usize(name_len)) {
+            << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+        }
+        pidx := drivers.global_drvhost_proxy_register_raw(hid, u8(dev_class), u32(chan_h), ($&nbuf[0]) as *raw u8, int(name_len))
+        if pidx < 0 {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+        << u64(pidx)
+    }
+}
+
+pub fn drv_sys_proxy_reg(drv_h u64, dev_class u64, chan_h u64, name_uptr u64, name_len u64) u64 {
+    if dev_class > u64(16) || name_len == u64(0) || name_len > u64(24) || name_uptr == u64(0) {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := drv_resolve_handle(drv_h, xkernel.RIGHT_WRITE, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := drv_sys_proxy_reg_impl(hid, dev_class, chan_h, name_uptr, name_len)
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+static $g_drv_cap_st_drv_reg bool = false
+
+fn drv_cap_st_probe(dev *raw drivers.DeviceNode) int {
+    unsafe { << int((*dev).id) }
+}
+
+fn drv_cap_st_irq(dev *raw drivers.DeviceNode, vec u16) bool {
+    _ := dev
+    _ := vec
+    << true
+}
+
+fn drvhost_run_ring3_c_host(hid u16, expected_vid_did u64, expected_bar_pa u64) bool {
+    if hid == u16(0) {
+        << false
+    }
+    pstr := "/bin/drvhost_c.elf"
+    $pbuf := [32]u8{}
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $user_pml4 := u64(0)
+    unsafe {
+        for pi in 0:pstr.len {
+            pbuf[pi] = u8(pstr[pi] & 255)
+        }
+        pbuf[pstr.len] = u8(0)
+        pp := ($&pbuf[0]) as *raw u8
+        user_pml4 = prepare_user_binary(pp, pstr.len, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+        if user_pml4 == u64(0) {
+            << false
+        }
+        ctx := proc_ctx_push(user_pml4, xkernel.PERSONALITY_XUCORE, pp, pstr.len, false)
+        if (ctx as usize) == usize(0) {
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << false
+        }
+        aid_s := "drvhost.c.ring3"
+        $aid_buf := [24]u8{}
+        for ai in 0:aid_s.len {
+            aid_buf[ai] = u8(aid_s[ai] & 255)
+        }
+        xkernel.syscall_session_attach(u32(0), u32(0))
+        xkernel.syscall_session_set_app_id(($&aid_buf[0]) as *raw u8, aid_s.len)
+        drv_h := xkernel.syscall_insert_session_drvhost(u32(hid), xkernel.RIGHT_ALL)
+        if drv_h <= 0 {
+            proc_ctx_pop(ctx, -1, false)
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << false
+        }
+        x64.harden_reset_pkru()
+        cl := cpu_local()
+        init_cl_for_abi(cl, user_pml4, u64(4), user_rsp)
+        (*cl).init_rdi = u64(drv_h)
+        (*cl).init_rsi = expected_vid_did
+        (*cl).init_rdx = expected_bar_pa
+        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+        rc := user_enter_ring3_raw(entry, user_rsp, cl as u64, user_pml4)
+        fvec := (*cl).fault_vec
+        drvhost_cleanup_pml4_dma(user_pml4)
+        proc_ctx_pop(ctx, i64(rc), false)
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << rc == u64(0) && fvec == u64(0)
+    }
+}
+
+pub fn drvhost_cap_self_test() bool {
+    free_before := pmm.pmm_free_frames()
+    $mmio_uc_ok := false
+    $oob_deny_ok := false
+    $dma_contig_ok := false
+    $pci_cfg_ok := false
+    $irq_ws_ok := false
+    $proxy_quar_ok := false
+
+    // Locate an active PCI MMIO DeviceNode for capability-scoped BAR & PCI cfg verification
+    $target_dn := drivers.empty_device_node()
+    $found := false
+    dcnt := drivers.global_devmgr_device_count()
+    $di := 0
+    while di < dcnt {
+        $cand := drivers.empty_device_node()
+        if drivers.global_devmgr_get_device(di, $&cand) {
+            if cand.state == drivers.DEV_STATE_ACTIVE && !cand.is_io_port &&
+               (cand.bus == drivers.BUS_PCI_PCIE || cand.bus == drivers.BUS_VIRTIO) &&
+               cand.res_base != u64(0) && (cand.res_base & u64(0xFFF)) == u64(0) &&
+               cand.res_size >= u64(4096) {
+                target_dn = cand
+                found = true
+                <-
+            }
+        }
+        di += 1
+    }
+
+    $cap_handle_ok := false
+    $iommu_iso_ok := false
+    $bounce_dma_ok := false
+    $ring3_c_ok := false
+
+    $saved_ht := u32(0)
+    $saved_caps := u32(0)
+    $saved_app := [48]u8{}
+    $saved_app_len := 0
+    saved_boot := xkernel.syscall_session_get_boot_h()
+
+    unsafe {
+        xkernel.syscall_session_get_app_id(($&saved_app[0]) as *raw u8, ($&saved_app_len) as *raw int)
+        xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
+
+        cl := cpu_local()
+        ps := user_proc_state()
+        saved_pml4 := (*cl).active_user_pml4
+        saved_cursor := (*cl).mmap_cursor
+        saved_free_cnt := (*ps).mmap_free_count
+        temp_pml4 := x64.vmm_create_user_pml4()
+        if temp_pml4 != u64(0) && found {
+            (*cl).active_user_pml4 = temp_pml4
+            (*cl).mmap_cursor = USER_MMAP_BASE
+            (*ps).mmap_free_count = 0
+
+            $test_vec := target_dn.irq_line
+            if test_vec == u16(0) { test_vec = u16(0x52) }
+            h_name := "host-cap-st"
+            rights := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_DMA_MAP |
+                      drivers.DRV_CAP_RIGHT_IRQ_WAIT | drivers.DRV_CAP_RIGHT_PCI_CFG |
+                      drivers.DRV_CAP_RIGHT_IPC_SERVE
+            hid := drivers.global_drvhost_register(
+                target_dn.id, &h_name, drivers.DRV_ISOLATION_USER_HOST,
+                u32(77), u32(0x701), rights,
+                target_dn.res_base, u64(4096),
+                target_dn.irq_domain, test_vec, u16(0)
+            )
+            h_b_name := "host-cap-b"
+            hid_b := drivers.global_drvhost_register(
+                target_dn.id, &h_b_name, drivers.DRV_ISOLATION_USER_HOST,
+                u32(79), u32(0x703), rights,
+                target_dn.res_base, u64(4096),
+                target_dn.irq_domain, test_vec, u16(0)
+            )
+
+            host_h := xkernel.syscall_insert_session_drvhost(u32(hid), xkernel.RIGHT_ALL)
+            if hid != u16(0) && host_h > 0 {
+                // 0. Capability handle enforcement: raw host_id rejected, attenuated dup checked, refcount tracked
+                raw_info := drv_sys_info(u64(hid), USER_MMAP_BASE)
+                dup_ro := xkernel.syscall_dispatch(xkernel.XU_SYS_HANDLE_DUP, u64(host_h), u64(xkernel.RIGHT_READ), u64(0), u64(0), u64(0))
+                if raw_info == kerr_u64(xkernel.KERR_BAD_HANDLE) && dup_ro > u64(0) && dup_ro < 0xFFFFFFFF00000000u64 &&
+                   drivers.global_drvhost_refcount(hid) == u32(2) {
+                    ro_hb := drv_sys_heartbeat(dup_ro)
+                    ro_mmio := drv_sys_map_mmio(dup_ro, target_dn.res_base, u64(4096), u64(0))
+                    _ := xkernel.syscall_close_handle(int(dup_ro))
+                    if ro_hb == kerr_u64(xkernel.KERR_ACCESS_DENIED) &&
+                       ro_mmio == kerr_u64(xkernel.KERR_ACCESS_DENIED) &&
+                       drivers.global_drvhost_refcount(hid) == u32(1) {
+                        cap_handle_ok = true
+                    }
+                } else if dup_ro > u64(0) && dup_ro < 0xFFFFFFFF00000000u64 {
+                    _ := xkernel.syscall_close_handle(int(dup_ro))
+                }
+
+                // 1. Fail-closed OOB MMIO denial
+                oob := drv_sys_map_mmio(u64(host_h), target_dn.res_base + u64(4096), u64(4096), u64(0))
+                oob2 := drv_sys_map_mmio(u64(host_h), target_dn.res_base, u64(8192), u64(0))
+                if oob == kerr_u64(xkernel.KERR_ACCESS_DENIED) && oob2 == kerr_u64(xkernel.KERR_ACCESS_DENIED) {
+                    oob_deny_ok = true
+                }
+
+                // 2. Valid UC + Borrowed MMIO BAR mapping + safe unmap
+                mva := drv_sys_map_mmio(u64(host_h), target_dn.res_base, u64(4096), u64(0))
+                if mva >= USER_MMAP_BASE && mva < USER_MMAP_LIMIT {
+                    pte := x64.vmm_get_pte(temp_pml4, mva)
+                    req := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER | x64.VMM_PAGE_PCD | x64.VMM_PAGE_PWT) | x64.VMM_PAGE_MMIO_BORROWED
+                    if (pte & req) == req && x64.vmm_translate(temp_pml4, mva) == target_dn.res_base {
+                        if drv_sys_unmap_mmio(u64(host_h), mva, u64(4096)) == u64(0) &&
+                           x64.vmm_translate(temp_pml4, mva) == u64(0) {
+                            mmio_uc_ok = true
+                        }
+                    }
+                }
+
+                // 3. Contiguous 2-page DMA allocation + info struct writeback + IOVA isolation + bounce sync
+                dom_a := drivers.global_drvhost_iommu_domain(hid)
+                dom_b := drivers.global_drvhost_iommu_domain(hid_b)
+                dva := drv_sys_alloc_dma(u64(host_h), u64(8192), u64(0), xkernel.DRV_DMA_FLAG_RW)
+                if dva >= USER_MMAP_BASE && dva < USER_MMAP_LIMIT && dom_a != u8(0) && dom_b != u8(0) && dom_a != dom_b {
+                    pa0 := x64.vmm_translate(temp_pml4, dva)
+                    pa1 := x64.vmm_translate(temp_pml4, dva + u64(4096))
+                    if pa0 != u64(0) && pa1 == pa0 + u64(4096) {
+                        info_rc := drv_sys_info(u64(host_h), dva + u64(128))
+                        iova_va := dva + u64(256)
+                        pa_out_rc := drv_sys_alloc_dma(u64(host_h), u64(4096), iova_va, xkernel.DRV_DMA_FLAG_RO)
+                        if info_rc == u64(0) && pa_out_rc >= USER_MMAP_BASE {
+                            ip := (pa0 + u64(128)) as *raw xkernel.XuDrvHostInfo
+                            got_iova := *((pa0 + u64(256)) as *raw u64)
+                            $tr_pa := u64(0)
+                            $tr_flt := drivers.IOMMU_FAULT_NONE
+                            tr_ok := drivers.global_drvhost_iommu_translate(dom_a, got_iova, u64(4096), drivers.IOMMU_PERM_READ, $&tr_pa, $&tr_flt)
+                            if (*ip).host_id == hid && (*ip).pci_bdf == target_dn.bus_addr &&
+                               got_iova != x64.vmm_translate(temp_pml4, pa_out_rc) &&
+                               tr_ok && tr_pa == x64.vmm_translate(temp_pml4, pa_out_rc) {
+                                dma_contig_ok = true
+                            }
+
+                            // Cross-domain denial, RO device-write fault denial & unauthorized BUS_DIRECT denial
+                            $cross_pa := u64(0)
+                            $cross_flt := drivers.IOMMU_FAULT_NONE
+                            cross_denied := !drivers.global_drvhost_iommu_translate(dom_b, got_iova, u64(4096), drivers.IOMMU_PERM_READ, $&cross_pa, $&cross_flt) &&
+                                            cross_flt == drivers.IOMMU_FAULT_UNMAPPED_IOVA
+                            ro_write_denied := drv_sys_dma_sync(u64(host_h), got_iova, dva + u64(512), u64(64), xkernel.DRV_DMA_SYNC_FROM_DEVICE) == kerr_u64(xkernel.KERR_ACCESS_DENIED)
+                            bus_direct_denied := drv_sys_alloc_dma(u64(host_h), u64(4096), u64(0), xkernel.DRV_DMA_FLAG_RW | xkernel.DRV_DMA_FLAG_BUS_DIRECT) == kerr_u64(xkernel.KERR_ACCESS_DENIED)
+                            if cross_denied && ro_write_denied && bus_direct_denied &&
+                               drivers.global_drvhost_iommu_mapping_count(dom_a) == 2 {
+                                _ := drv_sys_free_dma(u64(host_h), pa_out_rc, u64(4096))
+                                if drivers.global_drvhost_iommu_mapping_count(dom_a) == 1 {
+                                    iommu_iso_ok = true
+                                }
+                            }
+
+                            // Bounce-buffer sync roundtrip + OOB denial via first allocation's IOVA
+                            $rw_iova := u64(0)
+                            $bgi := 0
+                            while bgi < MAX_DRV_DMA_BUFS {
+                                if g_drv_dma_bufs[bgi].active != u8(0) && g_drv_dma_bufs[bgi].user_va == dva {
+                                    rw_iova = g_drv_dma_bufs[bgi].iova
+                                    <-
+                                }
+                                bgi += 1
+                            }
+                            if rw_iova != u64(0) {
+                                src_p := (pa0 + u64(512)) as *raw u8
+                                dst_p := (pa0 + u64(1024)) as *raw u8
+                                for bi in 0:64 {
+                                    *(((src_p as usize) + usize(bi)) as *raw u8) = u8((bi * 7 + 0x5A) & 0xFF)
+                                    *(((dst_p as usize) + usize(bi)) as *raw u8) = u8(0)
+                                }
+                                // Zero device backing area at offset 0 before TO_DEVICE copy
+                                for zi in 0:64 {
+                                    *((pa0 + u64(zi)) as *raw u8) = u8(0)
+                                }
+                                to_rc := drv_sys_dma_sync(u64(host_h), rw_iova, dva + u64(512), u64(64), xkernel.DRV_DMA_SYNC_TO_DEVICE)
+                                oob_sync := drv_sys_dma_sync(u64(host_h), rw_iova + u64(8192), dva + u64(512), u64(64), xkernel.DRV_DMA_SYNC_TO_DEVICE)
+                                from_rc := drv_sys_dma_sync(u64(host_h), rw_iova, dva + u64(1024), u64(64), xkernel.DRV_DMA_SYNC_FROM_DEVICE)
+                                $eq_ok := to_rc == u64(0) && oob_sync == kerr_u64(xkernel.KERR_BAD_ADDRESS) && from_rc == u64(0)
+                                if eq_ok {
+                                    for bi in 0:64 {
+                                        if *(((dst_p as usize) + usize(bi)) as *raw u8) != u8((bi * 7 + 0x5A) & 0xFF) {
+                                            eq_ok = false
+                                        }
+                                    }
+                                }
+                                bounce_dma_ok = eq_ok
+                            }
+                        }
+                    }
+                }
+
+                // 4. Scoped PCI config read, wrong-BDF denial, and protected BAR write denial
+                wrong_bdf := target_dn.bus_addr ^ u32(0x100)
+                deny_bdf := drv_sys_pci_cfg(u64(host_h), u64(wrong_bdf), u64(0), u64(0), u64(0))
+                deny_barw := drv_sys_pci_cfg(u64(host_h), u64(target_dn.bus_addr), u64(0x10), u64(1), u64(0))
+                cfg0 := drv_sys_pci_cfg(u64(host_h), u64(target_dn.bus_addr), u64(0), u64(0), u64(0))
+                if deny_bdf == kerr_u64(xkernel.KERR_ACCESS_DENIED) && deny_barw == kerr_u64(xkernel.KERR_ACCESS_DENIED) &&
+                   (cfg0 & u64(0xFFFF)) == u64(target_dn.vendor_id) &&
+                   ((cfg0 >> u64(16)) & u64(0xFFFF)) == u64(target_dn.device_id) {
+                    pci_cfg_ok = true
+                }
+
+                _ := drv_sys_heartbeat(u64(host_h))
+                _ := xkernel.syscall_close_handle(host_h)
+                drvhost_cleanup_pml4_dma(temp_pml4)
+                _ := drivers.global_drvhost_unregister(hid)
+            }
+            if hid_b != u16(0) {
+                _ := drivers.global_drvhost_unregister(hid_b)
+            }
+
+            // 5 & 6. Dedicated synthetic DeviceNode for WaitSet IRQ + Crash Quarantine Proxy Revocation
+            // (never faults or unregisters ClassOps on live boot devices)
+            $root_id := u16(1)
+            $dn_root := drivers.empty_device_node()
+            if drivers.global_devmgr_get_device(0, $&dn_root) && dn_root.id != u16(0) {
+                root_id = dn_root.id
+            }
+            n_synth := "drvhost-st-dev"
+            if !g_drv_cap_st_drv_reg {
+                $dm := drivers.empty_driver_module()
+                dm.bus = drivers.BUS_PLATFORM_MMIO
+                dm.dev_class = drivers.DRV_CLASS_POWER_SENSOR
+                dm.match_kind = drivers.MATCH_PLATFORM_NAME
+                dm.priority = u8(25)
+                dm.probe_fn = (drv_cap_st_probe) as *raw u8
+                drivers.devmgr_set_driver_name($&dm, &n_synth)
+                if drivers.global_devmgr_register_driver(&dm) >= 0 {
+                    g_drv_cap_st_drv_reg = true
+                }
+            }
+            $sd := drivers.empty_device_node()
+            sd.bus = drivers.BUS_PLATFORM_MMIO
+            sd.dev_class = drivers.DRV_CLASS_POWER_SENSOR
+            sd.irq_domain = drivers.IRQ_DOMAIN_PIC_APIC
+            sd.irq_line = u16(0x53)
+            drivers.devmgr_set_node_name($&sd, &n_synth)
+            synth_id := drivers.global_devmgr_add_device(root_id, &sd)
+            if synth_id != u16(0) {
+                probed := drivers.global_devmgr_probe_device(synth_id)
+                irq_reg := drivers.global_devmgr_register_irq_handler(
+                    synth_id, drivers.IRQ_DOMAIN_PIC_APIC, u16(0x53), u8(0), (drv_cap_st_irq) as *raw u8
+                )
+                sh_name := "host-synth-st"
+                sh_rights := drivers.DRV_CAP_RIGHT_IRQ_WAIT | drivers.DRV_CAP_RIGHT_IPC_SERVE | drivers.DRV_CAP_RIGHT_MMIO_RW
+                shid := drivers.global_drvhost_register(
+                    synth_id, &sh_name, drivers.DRV_ISOLATION_USER_HOST,
+                    u32(78), u32(0x702), sh_rights,
+                    u64(0), u64(0),
+                    drivers.IRQ_DOMAIN_PIC_APIC, u16(0x53), u16(0)
+                )
+                sh_h := xkernel.syscall_insert_session_drvhost(u32(shid), xkernel.RIGHT_ALL)
+                if probed && irq_reg && shid != u16(0) && sh_h > 0 {
+                    if true {
+                        ws := xkernel.waitset_create()
+                        if ws.is_valid() && ws.bind_irq(u32(0x53), u64(0xCAFE53)) == 0 {
+                            disp := drivers.global_devmgr_dispatch_hw_irq(drivers.IRQ_DOMAIN_PIC_APIC, u16(0x53))
+                            $ev := xkernel.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+                            got_evs := ws.poll(($&ev) as *raw xkernel.WaitEvent, 1)
+                            ack_seq := drv_sys_irq_ack(u64(sh_h), u64(0x53))
+                            if disp > 0 && got_evs == 1 && ev.key == u64(0xCAFE53) &&
+                               (ev.signals & xkernel.SIG_IRQ) != u32(0) && ack_seq > u64(0) &&
+                               ack_seq < 0xFFFFFFFF00000000u64 {
+                                irq_ws_ok = true
+                            }
+                        }
+                    }
+
+                    p_name := "proxy-synth-net"
+                    pidx := drivers.global_drvhost_proxy_register(shid, drivers.DRV_CLASS_NET, u32(0x702), &p_name)
+                    crashed := drivers.global_drvhost_report_crash(shid, drivers.HOST_FAULT_CRASH)
+                    $prx := drivers.UserClassProxy{
+                        chan_h: u32(0), host_id: u16(0), dev_id: u16(0), dev_class: u8(0),
+                        instance_id: u8(0), active: false, quarantined: false, name_len: u8(0),
+                        pad0: u8(0), pad1: u16(0), name: [24]u8{}
+                    }
+                    got_p := drivers.global_drvhost_proxy_get(pidx, $&prx)
+                    post_ack := drv_sys_irq_ack(u64(sh_h), u64(0x53))
+                    if pidx >= 0 && crashed && got_p && !prx.active && prx.quarantined &&
+                       post_ack == kerr_u64(xkernel.KERR_ACCESS_DENIED) &&
+                       drivers.global_drvhost_iommu_domain(shid) == u8(0) {
+                        proxy_quar_ok = true
+                    }
+                    _ := xkernel.syscall_close_handle(sh_h)
+                    _ := drivers.global_drvhost_unregister(shid)
+                } else if shid != u16(0) {
+                    _ := drivers.global_drvhost_unregister(shid)
+                }
+                _ := drivers.global_devmgr_remove_device(synth_id)
+            }
+
+            drvhost_cleanup_pml4_dma(temp_pml4)
+            (*cl).active_user_pml4 = saved_pml4
+            (*cl).mmap_cursor = saved_cursor
+            (*ps).mmap_free_count = saved_free_cnt
+            x64.vmm_destroy_user_pml4(temp_pml4)
+        }
+        xkernel.syscall_session_cleanup()
+
+        if found {
+            $ctest_vec := target_dn.irq_line
+            if ctest_vec == u16(0) { ctest_vec = u16(0x52) }
+            ch_name := "host-c-ring3"
+            c_rights := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_DMA_MAP |
+                        drivers.DRV_CAP_RIGHT_IRQ_WAIT | drivers.DRV_CAP_RIGHT_PCI_CFG |
+                        drivers.DRV_CAP_RIGHT_IPC_SERVE
+            chid := drivers.global_drvhost_register(
+                target_dn.id, &ch_name, drivers.DRV_ISOLATION_USER_HOST,
+                u32(80), u32(0x704), c_rights,
+                target_dn.res_base, u64(4096),
+                target_dn.irq_domain, ctest_vec, u16(0)
+            )
+            if chid != u16(0) {
+                exp_vid_did := u64(target_dn.vendor_id) | (u64(target_dn.device_id) << u64(16))
+                ring3_c_ok = drvhost_run_ring3_c_host(chid, exp_vid_did, target_dn.res_base)
+                _ := drivers.global_drvhost_unregister(chid)
+            }
+        }
+
+        xkernel.syscall_session_attach(saved_ht, saved_caps)
+        xkernel.syscall_session_set_boot_h(saved_boot)
+        xkernel.syscall_session_set_app_id(($&saved_app[0]) as *raw u8, saved_app_len)
+    }
+
+    leak := int(free_before) - int(pmm.pmm_free_frames())
+    x64.serial_puts("[DRVHOST] mmio_uc=")
+    if mmio_uc_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" oob_deny=")
+    if oob_deny_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" dma_contig=")
+    if dma_contig_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" pci_cfg=")
+    if pci_cfg_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" irq_ws=")
+    if irq_ws_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" proxy_quarantine=")
+    if proxy_quar_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" cap_handle=")
+    if cap_handle_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" iommu_iso=")
+    if iommu_iso_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" bounce_dma=")
+    if bounce_dma_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" ring3_c_host=")
+    if ring3_c_ok { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" leak=")
+    x64.serial_put_dec(leak)
+    x64.serial_puts("\n")
+
+    all_ok := mmio_uc_ok && oob_deny_ok && dma_contig_ok && pci_cfg_ok && irq_ws_ok && proxy_quar_ok && cap_handle_ok && iommu_iso_ok && bounce_dma_ok && ring3_c_ok && leak == 0
+    if all_ok {
+        x64.serial_puts("[DRVHOST] rc=0 PASS\n")
+    } else {
+        x64.serial_puts("[DRVHOST] rc=1 FAIL\n")
+    }
+    << all_ok
+}
+
+fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64, arg_u64 u64) u64 {
+    plen := int(path_len)
+    if path_va == u64(0) || plen <= 0 || plen >= 128 {
+        << kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $raw_p := [128]u8{}
+    $norm_p := [128]u8{}
+    $nlen := 0
+    unsafe {
+        if !user_copy_from_user(($&raw_p[0]) as *raw u8, path_va, usize(plen)) {
+            << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+        }
+        raw_p[plen] = u8(0)
+        nlen = xkernel.vfs_canonicalize_path(0 as *raw u8, 0, ($&raw_p[0]) as *raw u8, plen, ($&norm_p[0]) as *raw u8, 128)
+        if nlen <= 0 {
+            << kerr_u64(xkernel.KERR_INVALID_ARG)
+        }
+        if !xkernel.vfs_check_path_access(($&norm_p[0]) as *raw u8, nlen, false) {
+            << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+        }
+    }
+
+    req_caps := u32(flags_and_caps & u64(0xFFFFFFFF))
+    sflags := u32(flags_and_caps >> u64(32))
+    $child_caps := req_caps
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    $epath := [112]u8{}
+    $elen := 0
+    $exec_p := 0 as *raw u8
+    $exec_len := 0
+
+    is_xapp := nlen >= 5 &&
+               norm_p[nlen - 5] == u8(46) &&
+               norm_p[nlen - 4] == u8(120) &&
+               norm_p[nlen - 3] == u8(97) &&
+               norm_p[nlen - 2] == u8(112) &&
+               norm_p[nlen - 1] == u8(112)
+
+    if is_xapp {
+        $man_caps := u32(0)
+        unsafe {
+            if !xucore.xucore_parse_xapp_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&man_caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+                << kerr_u64(xkernel.KERR_NOT_FOUND)
+            }
+            if !xkernel.vfs_check_path_access(($&epath[0]) as *raw u8, elen, false) {
+                << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            is_trusted_svc := xucore.xapp_bundle_is_trusted(($&norm_p[0]) as *raw u8, nlen) &&
+                              xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SVC_ADMIN)
+            if !xkernel.syscall_session_is_sandboxed() || is_trusted_svc {
+                if req_caps != u32(0) {
+                    child_caps = man_caps & req_caps
+                } else {
+                    child_caps = man_caps
+                }
+            } else {
+                child_caps = man_caps & xkernel.syscall_session_cap_mask()
+                if req_caps != u32(0) {
+                    child_caps = child_caps & req_caps
+                }
+            }
+            exec_p = ($&epath[0]) as *raw u8
+            exec_len = elen
+        }
+    } else {
+        unsafe {
+            if xkernel.syscall_session_is_sandboxed() {
+                child_caps = req_caps & xkernel.syscall_session_cap_mask()
+                xkernel.syscall_session_get_app_id(($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int)
+            } else if (sflags & xkernel.PROC_SPAWN_SANDBOX) != u32(0) {
+                sb_id := "xuos.sandbox.child"
+                for si in 0:sb_id.len {
+                    app_id[si] = u8(sb_id[si] & 255)
+                }
+                app_id[sb_id.len] = u8(0)
+                app_id_len = sb_id.len
+            }
+            exec_p = ($&norm_p[0]) as *raw u8
+            exec_len = nlen
+        }
+    }
+
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        << kerr_u64(xkernel.KERR_NO_SPACE)
+    }
+
+    $child_boot_h := u32(0)
+    if boot_chan_h != u64(0) {
+        $ep_id := u32(0)
+        $ep_rights := u8(0)
+        unsafe {
+            trc := xkernel.syscall_take_session_channel(int(boot_chan_h), ($&ep_id) as *raw u32, ($&ep_rights) as *raw u8)
+            if trc != xkernel.KERR_OK {
+                << kerr_u64(trc)
+            }
+        }
+        bh := child_ht.insert(xkernel.OBJ_CHANNEL, ep_id, ep_rights)
+        if bh < 0 {
+            xkernel.cap_release_object(xkernel.OBJ_CHANNEL, ep_id)
+            << kerr_u64(bh)
+        }
+        child_boot_h = u32(bh)
+    }
+
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $child_pml4 := u64(0)
+    unsafe {
+        child_pml4 = prepare_user_binary(exec_p, exec_len, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if child_pml4 == u64(0) {
+        << kerr_u64(xkernel.KERR_NOT_FOUND)
+    }
+
+    $pers := u8(0)
+    unsafe {
+        pers = proc_infer_personality(abi, exec_p, exec_len)
+    }
+    $affinity := xkernel.CORE_ANY
+    if (sflags & xkernel.PROC_SPAWN_PIN_AP) != u32(0) && x64.smp_ap_is_online() {
+        affinity = u8(1)
+    }
+
+    $init_rdi := arg_u64
+    if abi == u64(4) {
+        init_rdi = USER_XEX_STARTINFO_VA
+    }
+
+    child_ht_id := child_ht.into_raw()
+    $child_pid := u32(0)
+    $tid := -1
+    unsafe {
+        tid = sched_spawn_user_async(
+            exec_p, exec_len, child_pml4, entry, user_rsp,
+            init_rdi, u64(child_boot_h), u64(0), abi, pers,
+            proc_current_pid(), child_ht_id, child_caps, child_boot_h,
+            ($&app_id[0]) as *raw u8, app_id_len, affinity, xkernel.PRIO_NORMAL, true,
+            ($&child_pid) as *raw u32
+        )
+    }
+    if tid < 0 {
+        x64.vmm_destroy_user_pml4(child_pml4)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << kerr_u64(xkernel.KERR_NO_MEM)
+    }
+
+    proc_h := xkernel.syscall_insert_session_proc(child_pid, xkernel.RIGHT_ALL, true)
+    if proc_h < 0 {
+        _ := xkernel.proc_request_kill(child_pid, i64(-9))
+        xkernel.cap_release_object(xkernel.OBJ_PROC, child_pid)
+        << kerr_u64(proc_h)
+    }
+    if boot_chan_h != u64(0) {
+        _ := xkernel.syscall_close_session_handle(int(boot_chan_h))
+    }
+    << u64(proc_h)
+}
+
+fn proc_sys_wait_impl(target_pid u32, out_exit_va u64, timeout_ticks u64) u64 {
+    $info := xkernel.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    $wait_ticks := timeout_ticks
+    if wait_ticks > u64(600000) {
+        wait_ticks = u64(600000)
+    }
+    deadline := x64.trap_ticks() + wait_ticks
+    cur_xtid := sched_current_xtid()
+    self_pid := proc_current_pid()
+    wtag := xkernel.proc_wait_tag(target_pid)
+
+    while true {
+        unsafe {
+            qrc := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+            if qrc != xkernel.KERR_OK {
+                << kerr_u64(qrc)
+            }
+            if info.state == xkernel.PROC_EXITED {
+                _ := sched_reap_user_by_pid(target_pid, u64(50), true, 0 as *raw u64, 0 as *raw u64, 0 as *raw u64)
+                if out_exit_va != u64(0) {
+                    $ec := u64(info.exit_code)
+                    if !user_copy_to_user(out_exit_va, ($&ec) as *raw u8, usize(8)) {
+                        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                    }
+                }
+                << u64(0)
+            }
+            if timeout_ticks == u64(0) {
+                << kerr_u64(xkernel.KERR_WOULD_BLOCK)
+            }
+            if x64.trap_ticks() >= deadline {
+                << kerr_u64(xkernel.KERR_TIMED_OUT)
+            }
+            if xkernel.proc_is_kill_pending(self_pid) {
+                << kerr_u64(xkernel.KERR_WOULD_BLOCK)
+            }
+            if cur_xtid != u32(0) && xkernel.xtask_block_wait(cur_xtid, wtag, deadline) == xkernel.KERR_OK {
+                qrc2 := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+                if qrc2 == xkernel.KERR_OK && info.state == xkernel.PROC_EXITED {
+                    _ := xkernel.xtask_unblock(cur_xtid)
+                } else {
+                    while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && x64.trap_ticks() < deadline {
+                        arch.sti()
+                        arch.halt()
+                        arch.cli()
+                        if xkernel.proc_is_kill_pending(self_pid) {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                        qrc3 := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+                        if qrc3 == xkernel.KERR_OK && info.state == xkernel.PROC_EXITED {
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            <-
+                        }
+                    }
+                }
+                _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+            } else {
+                _ := sys_sleep_tick()
+            }
+        }
+    }
+    << kerr_u64(xkernel.KERR_TIMED_OUT)
+}
+
+fn proc_sys_wait(proc_h u64, out_exit_va u64, timeout_ticks u64) u64 {
+    if out_exit_va != u64(0) && !user_range_ok(out_exit_va, u64(8), u64(8)) {
+        << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    $target_pid := u32(0)
+    unsafe {
+        rc := xkernel.syscall_resolve_proc_retain(int(proc_h), xkernel.RIGHT_WAIT, ($&target_pid) as *raw u32)
+        if rc != xkernel.KERR_OK {
+            << kerr_u64(rc)
+        }
+    }
+    res := proc_sys_wait_impl(target_pid, out_exit_va, timeout_ticks)
+    xkernel.cap_release_object(xkernel.OBJ_PROC, target_pid)
+    << res
+}
+
+fn proc_sys_waitset_wait_impl(ws_id u32, out_va u64, cap_ev int, timeout_ticks u64) u64 {
+    ws := xkernel.waitset_ref(ws_id)
+    $evs := [16]xkernel.WaitEvent{}
+    unsafe {
+        _ := xkernel.xuring_poll_sqpoll_once()
+        $got := ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+        if got < 0 {
+            << kerr_u64(got)
+        }
+        if got == 0 && timeout_ticks > u64(0) {
+            if xkernel.proc_is_kill_pending(proc_current_pid()) {
+                << kerr_u64(xkernel.KERR_CANCELED)
+            }
+            $wait_ticks := timeout_ticks
+            if wait_ticks > u64(600000) {
+                wait_ticks = u64(600000)
+            }
+            deadline := x64.trap_ticks() + wait_ticks
+            cur_xtid := sched_current_xtid()
+            wtag := xkernel.waitset_wait_tag(ws_id)
+            while got == 0 && x64.trap_ticks() < deadline {
+                if xkernel.proc_is_kill_pending(proc_current_pid()) {
+                    << kerr_u64(xkernel.KERR_CANCELED)
+                }
+                seq_before := ws.notify_count()
+                _ := xkernel.xuring_poll_sqpoll_once()
+                got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+                if got != 0 {
+                    <-
+                }
+                if ws.notify_count() != seq_before {
+                    ->
+                }
+                if cur_xtid != u32(0) && xkernel.xtask_block_wait(cur_xtid, wtag, deadline) == xkernel.KERR_OK {
+                    if ws.notify_count() != seq_before {
+                        _ := xkernel.xtask_unblock(cur_xtid)
+                    } else {
+                        while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && x64.trap_ticks() < deadline {
+                            arch.sti()
+                            arch.halt()
+                            arch.cli()
+                            _ := xkernel.xuring_poll_sqpoll_once()
+                            if ws.notify_count() != seq_before || xkernel.proc_is_kill_pending(proc_current_pid()) {
+                                _ := xkernel.xtask_unblock(cur_xtid)
+                                <-
+                            }
+                        }
+                    }
+                    _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+                } else {
+                    _ := sys_sleep_tick()
+                }
+                if xkernel.proc_is_kill_pending(proc_current_pid()) {
+                    << kerr_u64(xkernel.KERR_CANCELED)
+                }
+                _ := xkernel.xuring_poll_sqpoll_once()
+                got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+            }
+        }
+        if got > 0 {
+            if !user_copy_to_user(out_va, ($&evs[0]) as *raw u8, usize(got * 16)) {
+                << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+            }
+        }
+        << u64(got)
+    }
+}
+
+fn sys_futex_impl(uaddr u64, futex_op u64, val u64, timeout u64, uaddr2 u64, val3 u64) u64 {
+    _ := uaddr2
+    if (uaddr & u64(3)) != u64(0) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    if !user_range_ok(uaddr, u64(4), u64(4)) {
+        << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+    }
+    $key_hi := u64(0)
+    if (futex_op & LNX_FUTEX_PRIVATE_FLAG) != u64(0) {
+        unsafe {
+            cl := cpu_local()
+            key_hi = (*cl).active_user_pml4
+        }
+    }
+    key_lo := uaddr
+    cmd := futex_op & LNX_FUTEX_CMD_MASK
+
+    if cmd == LNX_FUTEX_WAKE || cmd == LNX_FUTEX_WAKE_BITSET {
+        $bitset := xkernel.FUTEX_BITSET_MATCH_ANY
+        if cmd == LNX_FUTEX_WAKE_BITSET {
+            if u32(val3) == u32(0) {
+                << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+            }
+            bitset = u32(val3)
+        }
+        $max_w := int(i32(val))
+        if max_w < 0 {
+            max_w = 0
+        }
+        if max_w > xkernel.FUTEX_MAX_WAITERS {
+            max_w = xkernel.FUTEX_MAX_WAITERS
+        }
+        << u64(xkernel.futex_wake(key_hi, key_lo, max_w, bitset))
+    }
+
+    if cmd == LNX_FUTEX_WAIT || cmd == LNX_FUTEX_WAIT_BITSET {
+        $bitset := xkernel.FUTEX_BITSET_MATCH_ANY
+        if cmd == LNX_FUTEX_WAIT_BITSET {
+            if u32(val3) == u32(0) {
+                << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+            }
+            bitset = u32(val3)
+        }
+        $cur_val := u32(0)
+        unsafe {
+            if !user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) {
+                << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+            }
+        }
+        if cur_val != u32(val) {
+            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+        }
+        ep := xkernel.futex_bucket_epoch(key_hi, key_lo)
+        slot := xkernel.futex_prepare_wait(key_hi, key_lo, cur_val, u32(val), bitset, u32(0), ep)
+        if slot == xkernel.FUTEX_WAIT_AGAIN {
+            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+        }
+        if slot == xkernel.FUTEX_WAIT_ABORTED {
+            << u64(0)
+        }
+        if slot >= 0 {
+            _ := xkernel.futex_cancel_wait(slot)
+            if timeout != u64(0) {
+                _ := sys_sleep_tick()
+                << 0xFFFFFFFFFFFFFF92u64 // -ETIMEDOUT
+            }
+        }
+        << u64(0)
+    }
+
+    << u64(0)
+}
+
+@export("xu_syscall_dispatch")
+pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+    unsafe {
+        cl := cpu_local()
+        (*cl).syscall_count += u64(1)
+        user_note_cpu_syscall()
+        pers := proc_effective_personality((*cl).guest_abi)
+
+        // XuCore Native Personality: ONLY XuCore Native Syscall Class (0x03000000+), returning KERR_*
+        // (POSIX-FD fallback VFS wrappers 0x03000050..0x0300005F / 0x03000082 preserve Linux -errno for host_xuos_fs compat).
+        if pers == xkernel.PERSONALITY_XUCORE {
+            if (nr & xkernel.XU_SYS_MASK) != xkernel.XU_SYS_CLASS {
+                << kerr_u64(xkernel.KERR_NOT_SUPPORTED)
+            }
+            if nr == xkernel.XU_SYS_EXIT {
+                (*cl).user_exit_code = a0
+                << a0
+            }
+            if nr == xkernel.XU_SYS_WAITSET_WAIT {
+                if a2 == u64(0) {
+                    << u64(0)
+                }
+                $cap_ev := int(a2)
+                if cap_ev < 0 {
+                    << kerr_u64(xkernel.KERR_INVALID_ARG)
+                }
+                if cap_ev > 16 {
+                    cap_ev = 16
+                }
+                if !user_range_ok(a1, u64(cap_ev * 16), u64(256)) {
+                    << kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                }
+                $ws_id := u32(0)
+                rc := xkernel.syscall_resolve_waitset_retain(int(a0), ($&ws_id) as *raw u32)
+                if rc != xkernel.KERR_OK {
+                    << kerr_u64(rc)
+                }
+                res := proc_sys_waitset_wait_impl(ws_id, a1, cap_ev, a3)
+                xkernel.cap_release_object(xkernel.OBJ_WAITSET, ws_id)
+                << res
+            }
+            if nr == xkernel.XU_SYS_SLEEP_NS {
+                cur_xtid := sched_current_xtid()
+                if cur_xtid != u32(0) {
+                    deadline := x64.trap_ticks() + u64(1)
+                    if xkernel.xtask_block_wait(cur_xtid, u32(0), deadline) == xkernel.KERR_OK {
+                        while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && x64.trap_ticks() < deadline {
+                            arch.sti()
+                            arch.halt()
+                            arch.cli()
+                            if xkernel.proc_is_kill_pending(proc_current_pid()) {
+                                _ := xkernel.xtask_unblock(cur_xtid)
+                                <-
+                            }
+                        }
+                        _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+                        << u64(0)
+                    }
+                }
+                << sys_sleep_tick()
+            }
+            if nr == xkernel.XU_SYS_VFS_OPEN {
+                << sys_openat_dfd(i64(a0), a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_READ {
+                << sys_read_fd(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_WRITE {
+                << sys_write_fd(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_CLOSE {
+                << sys_close_fd(a0)
+            }
+            if nr == xkernel.XU_SYS_VFS_FSTAT {
+                << sys_fstat_fd(a0, a1)
+            }
+            if nr == xkernel.XU_SYS_VFS_STATAT {
+                << sys_newfstatat_dfd(i64(a0), a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_VFS_SEEK {
+                << sys_lseek_fd(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_PREAD {
+                << sys_pread64(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_VFS_PWRITE {
+                << sys_pwrite64(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_VFS_READ_ALL {
+                g_vfs_fast_reads += u64(1)
+                << sys_vfs_read_all(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_VFS_WRITE_ALL {
+                g_vfs_fast_writes += u64(1)
+                << sys_vfs_write_all(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_GETDENTS {
+                << sys_getdents64_fd(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_MKDIRAT {
+                << sys_mkdirat_dfd(i64(a0), a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_UNLINKAT {
+                << sys_unlinkat_dfd(i64(a0), a1, a2)
+            }
+            if nr == xkernel.XU_SYS_VFS_RENAMEAT {
+                << sys_renameat_dfd(i64(a0), a1, i64(a2), a3)
+            }
+            if nr == xkernel.XU_SYS_VFS_GETCWD {
+                << sys_getcwd_buf(a0, a1)
+            }
+            if nr == xkernel.XU_SYS_VFS_CHDIR {
+                << sys_chdir_path(a0)
+            }
+            $native_handled := false
+            native_rc := xucore.xucore_dispatch_native_sys(nr, a0, a1, a2, a3, a4, ($&native_handled) as *raw bool)
+            if native_handled {
+                << native_rc
+            }
+            // Capability handles (OBJ_DRVHOST) enforce least-privilege per-host isolation.
+            if nr == xkernel.XU_SYS_DRV_MAP_MMIO {
+                << drv_sys_map_mmio(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_DRV_ALLOC_DMA {
+                << drv_sys_alloc_dma(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_DRV_PCI_CFG {
+                << drv_sys_pci_cfg(a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_DRV_IRQ_ACK {
+                << drv_sys_irq_ack(a0, a1)
+            }
+            if nr == xkernel.XU_SYS_DRV_HEARTBEAT {
+                << drv_sys_heartbeat(a0)
+            }
+            if nr == xkernel.XU_SYS_DRV_INFO {
+                << drv_sys_info(a0, a1)
+            }
+            if nr == xkernel.XU_SYS_DRV_FREE_DMA {
+                << drv_sys_free_dma(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_DRV_DMA_SYNC {
+                << drv_sys_dma_sync(a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_DRV_UNMAP_MMIO {
+                << drv_sys_unmap_mmio(a0, a1, a2)
+            }
+            if nr == xkernel.XU_SYS_DRV_PROXY_REG {
+                << drv_sys_proxy_reg(a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_DRV_IRQ_BIND {
+                << drv_sys_irq_bind(a0, a1, a2, a3)
+            }
+            if nr == xkernel.XU_SYS_VNODE_OPEN || nr == xkernel.XU_SYS_VNODE_UNLINK {
+                xucore.xucore_vnode_ensure_init()
+                << xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_PROC_SPAWN {
+                << proc_sys_spawn(a0, a1, a2, a3, a4)
+            }
+            if nr == xkernel.XU_SYS_PROC_WAIT {
+                << proc_sys_wait(a0, a1, a2)
+            }
+            << xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
+        }
+
+        // Windows Personality: Win64 IAT Functional Bridge (0x04000000+) & WDM/NDIS DriverHost (0x05000000+)
+        if pers == xkernel.PERSONALITY_WINDOWS {
+            if (nr & WIN_SYS_MASK) == WIN_SYS_CLASS {
+                << bridge_win_syscall(nr, a0, a1, a2, a3, a4)
+            }
+            if (nr & WINDRV_SYS_MASK) == WINDRV_SYS_CLASS {
+                << bridge_windrv_syscall(nr, a0, a1, a2, a3, a4)
+            }
+            << u64(xkernel.kerr_to_ntstatus(xkernel.KERR_NOT_SUPPORTED))
+        }
+
+        // macOS Personality: XNU Mach Traps (0x01000000+) & Darwin BSD Syscalls (0x02000000+)
+        if pers == xkernel.PERSONALITY_MACOS {
+            if (nr & MACH_TRAP_MASK) == MACH_TRAP_CLASS {
+                << bridge_mach_trap(nr, a0, a1, a2, a3, a4)
+            }
+            if nr >= MAC_BASE {
+                dnr := nr - MAC_BASE
+                if dnr == u64(MAC_EXIT) {
+                    bridge_sandbox_reset()
+                    (*cl).user_exit_code = a0
+                    << a0
+                }
+                if dnr == u64(MAC_CSOPS) {
+                    << bridge_csops(a0, u32(a1), a2, a3)
+                }
+                if dnr == u64(MAC_SYSCALL) {
+                    << bridge_sandbox_mac_sys(a0, a1, a2, a3)
+                }
+                if dnr == u64(MAC_PIPE) {
+                    << sys_pipe2(a0, a1)
+                }
+                if dnr == u64(MAC_READ) {
+                    << sys_read_fd(a0, a1, a2)
+                }
+                if dnr == u64(MAC_WRITE) {
+                    << sys_write_fd(a0, a1, a2)
+                }
+                if dnr == u64(MAC_OPEN) {
+                    $lflags := a1 & u64(3)
+                    if (a1 & u64(0x0008)) != u64(0) { lflags = lflags | LNX_O_APPEND }
+                    if (a1 & u64(0x0200)) != u64(0) { lflags = lflags | LNX_O_CREAT }
+                    if (a1 & u64(0x0400)) != u64(0) { lflags = lflags | LNX_O_TRUNC }
+                    if (a1 & u64(0x100000)) != u64(0) { lflags = lflags | LNX_O_DIRECTORY }
+                    << sys_openat_path(a0, lflags)
+                }
+                if dnr == u64(MAC_CLOSE) {
+                    << sys_close_fd(a0)
+                }
+                if dnr == u64(MAC_UNLINK) {
+                    << sys_unlinkat_dfd(i64(-100), a0, u64(0))
+                }
+                if dnr == u64(MAC_CHDIR) {
+                    << sys_chdir_path(a0)
+                }
+                if dnr == u64(MAC_RENAME) {
+                    << sys_renameat_dfd(i64(-100), a0, i64(-100), a1)
+                }
+                if dnr == u64(MAC_MKDIR) {
+                    << sys_mkdirat_dfd(i64(-100), a0, a1)
+                }
+                if dnr == u64(MAC_RMDIR) {
+                    << sys_unlinkat_dfd(i64(-100), a0, u64(0x200))
+                }
+                if dnr == u64(MAC_LSEEK) {
+                    << sys_lseek_fd(a0, a1, a2)
+                }
+                if dnr == u64(MAC_PREAD) {
+                    << sys_pread64(a0, a1, a2, a3)
+                }
+                if dnr == u64(MAC_PWRITE) {
+                    << sys_pwrite64(a0, a1, a2, a3)
+                }
+                if dnr == u64(MAC_MMAP) {
+                    << sys_mmap_anon(a1)
+                }
+                if dnr == u64(MAC_MUNMAP) {
+                    << sys_munmap_anon(a0, a1)
+                }
+                if dnr == u64(MAC_MPROTECT) {
+                    << sys_mprotect(a0, a1, a2)
+                }
+                if dnr == u64(MAC_FCNTL) || dnr == u64(MAC_SETSOCKOPT) || dnr == u64(MAC_GETSOCKOPT) || dnr == u64(MAC_SHUTDOWN) {
+                    << u64(0)
+                }
+                if dnr == u64(MAC_GETPID) || dnr == u64(MAC_THREAD_SELFID) {
+                    pid := proc_current_pid()
+                    if pid == u32(0) {
+                        << u64(1)
+                    }
+                    << u64(pid)
+                }
+                if dnr == u64(MAC_SYSCTL) {
+                    << sys_darwin_sysctl(a0, a1, a2, a3)
+                }
+                if dnr == u64(MAC_KQUEUE) {
+                    << sys_kqueue_create()
+                }
+                if dnr == u64(MAC_KEVENT64) {
+                    << sys_kevent64(a0, a1, a2, a3, a4)
+                }
+                if dnr == u64(MAC_SELECT) {
+                    // host_sleep_os(t=a4) passes timeval pointer in a4 (r8)
+                    << sys_sleep_tick()
+                }
+                if dnr == u64(MAC_GETTIMEOFDAY) {
+                    << sys_gettimeofday(a0)
+                }
+                if dnr == u64(MAC_POLL) {
+                    << sys_sleep_tick()
+                }
+                if dnr == u64(MAC_GETENTROPY) {
+                    _ := sys_getrandom(a0, a1)
+                    << u64(0)
+                }
+            }
+            << 0xFFFFFFFFFFFFFFB2u64 // -ENOSYS (-78 on Darwin)
+        }
+
+        // Legacy native SYS_GETINFO & SYS_FS_READ (scoped to native bare ELF, guest_abi == 0)
+        if nr == u64(SYS_GETINFO) && (*cl).guest_abi == u64(0) {
+            << u64(0x3300) + x64.trap_ticks()
+        }
+        if nr == u64(SYS_FS_READ) && (*cl).guest_abi == u64(0) && a0 >= u64(1024) {
+            if !user_range_ok(a0, a1, u64(64)) || !user_range_ok(a2, a3, u64(512)) {
+                (*cl).rejected_ptrs += u64(1)
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            $pbuf := [64]u8{}
+            $dbuf := [512]u8{}
+            pp := ($&pbuf[0]) as *raw u8
+            dp := ($&dbuf[0]) as *raw u8
+            if !user_copy_from_user(pp, a0, usize(a1)) {
+                (*cl).rejected_ptrs += u64(1)
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            if !user_vfs_check_ro(pp, int(a1)) {
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            n := fs.fs_read(pp, int(a1), dp, int(a3))
+            if n < 0 {
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            if n > 0 && !user_copy_to_user(a2, dp, usize(n)) {
+                (*cl).rejected_ptrs += u64(1)
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            << u64(n)
+        }
+
+        // Linux x86_64 syscalls
+        if nr == u64(LNX_EXIT_GROUP) || nr == u64(SYS_EXIT) {
+            (*cl).user_exit_code = a0
+            << a0
+        }
+        if nr == u64(LNX_READ) {
+            << sys_read_fd(a0, a1, a2)
+        }
+        if nr == u64(LNX_WRITE) {
+            << sys_write_fd(a0, a1, a2)
+        }
+        if nr == u64(LNX_OPEN) {
+            << sys_openat_dfd(i64(-100), a0, a1)
+        }
+        if nr == u64(LNX_OPENAT) {
+            << sys_openat_dfd(i64(a0), a1, a2)
+        }
+        if nr == u64(LNX_CLOSE) {
+            << sys_close_fd(a0)
+        }
+        if nr == u64(LNX_STAT) || nr == u64(LNX_LSTAT) {
+            << sys_newfstatat_dfd(i64(-100), a0, a1, u64(0))
+        }
+        if nr == u64(LNX_FSTAT) {
+            << sys_fstat_fd(a0, a1)
+        }
+        if nr == u64(LNX_NEWFSTATAT) {
+            << sys_newfstatat_dfd(i64(a0), a1, a2, a3)
+        }
+        if nr == u64(LNX_STATX) {
+            << sys_statx_dfd(i64(a0), a1, a2, a4)
+        }
+        if nr == u64(LNX_GETDENTS64) {
+            << sys_getdents64_fd(a0, a1, a2)
+        }
+        if nr == u64(LNX_LSEEK) {
+            << sys_lseek_fd(a0, a1, a2)
+        }
+        if nr == u64(LNX_PREAD64) {
+            << sys_pread64(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_PWRITE64) {
+            << sys_pwrite64(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_READV) {
+            << sys_readv_fd(a0, a1, a2)
+        }
+        if nr == u64(LNX_WRITEV) {
+            << sys_writev_fd(a0, a1, a2)
+        }
+        if nr == u64(LNX_PIPE) {
+            << sys_pipe2(a0, u64(0))
+        }
+        if nr == u64(LNX_PIPE2) {
+            << sys_pipe2(a0, a1)
+        }
+        if nr == u64(LNX_DUP) {
+            << sys_dup(a0)
+        }
+        if nr == u64(LNX_DUP2) || nr == u64(LNX_DUP3) {
+            << sys_dup2(a0, a1)
+        }
+        if nr == u64(LNX_UNAME) {
+            << sys_uname(a0)
+        }
+        if nr == u64(LNX_GETCWD) {
+            << sys_getcwd_buf(a0, a1)
+        }
+        if nr == u64(LNX_CHDIR) {
+            << sys_chdir_path(a0)
+        }
+        if nr == u64(LNX_READLINK) {
+            << sys_readlinkat_dfd(i64(-100), a0, a1, a2)
+        }
+        if nr == u64(LNX_READLINKAT) {
+            << sys_readlinkat_dfd(i64(a0), a1, a2, a3)
+        }
+        if nr == u64(LNX_MKDIR) {
+            << sys_mkdirat_dfd(i64(-100), a0, a1)
+        }
+        if nr == u64(LNX_MKDIRAT) {
+            << sys_mkdirat_dfd(i64(a0), a1, a2)
+        }
+        if nr == u64(LNX_RMDIR) {
+            << sys_unlinkat_dfd(i64(-100), a0, u64(0x200))
+        }
+        if nr == u64(LNX_UNLINKAT) {
+            << sys_unlinkat_dfd(i64(a0), a1, a2)
+        }
+        if nr == u64(LNX_RENAME) {
+            << sys_renameat_dfd(i64(-100), a0, i64(-100), a1)
+        }
+        if nr == u64(LNX_RENAMEAT) || nr == u64(LNX_RENAMEAT2) {
+            << sys_renameat_dfd(i64(a0), a1, i64(a2), a3)
+        }
+        if nr == u64(LNX_ACCESS) {
+            << sys_faccessat_dfd(i64(-100), a0)
+        }
+        if nr == u64(LNX_FACCESSAT) {
+            << sys_faccessat_dfd(i64(a0), a1)
+        }
+        if nr == u64(LNX_FTRUNCATE) {
+            << sys_ftruncate_fd(a0, a1)
+        }
+        if nr == u64(LNX_MMAP) {
+            << sys_mmap_anon(a1)
+        }
+        if nr == u64(LNX_MUNMAP) {
+            << sys_munmap_anon(a0, a1)
+        }
+        if nr == u64(LNX_MPROTECT) {
+            << sys_mprotect(a0, a1, a2)
+        }
+        if nr == u64(LNX_BRK) {
+            << u64(0)
+        }
+        if nr == u64(LNX_IOCTL) {
+            << 0xFFFFFFFFFFFFFFE7u64 // -ENOTTY (-25)
+        }
+        if nr == u64(LNX_CLONE) {
+            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN (-11): stay cleanly on M0
+        }
+        if nr == u64(LNX_PRLIMIT64) {
+            << sys_prlimit64_impl(a1, a2, a3)
+        }
+        if nr == u64(LNX_RT_SIGACTION) {
+            _ := a3
+            << sys_rt_sigaction(a0, a1, a2)
+        }
+        if nr == u64(LNX_RT_SIGPROCMASK) {
+            << sys_rt_sigprocmask(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_RT_SIGRETURN) {
+            << sys_rt_sigreturn()
+        }
+        if nr == u64(LNX_KILL) {
+            << sys_deliver_signal(a1)
+        }
+        if nr == u64(LNX_TGKILL) {
+            << sys_deliver_signal(a2)
+        }
+        if nr == u64(LNX_FSYNC) || nr == u64(75) || nr == u64(162) {
+            _ := xkernel.vfs_sync_all()
+            << u64(0)
+        }
+        if nr == u64(LNX_FCNTL) || nr == u64(LNX_FLOCK) ||
+           nr == u64(LNX_SETSOCKOPT) || nr == u64(LNX_GETSOCKOPT) || nr == u64(LNX_SHUTDOWN) ||
+           nr == u64(LNX_CHMOD) || nr == u64(LNX_FCHMOD) || nr == u64(LNX_FCHMODAT) ||
+           nr == u64(LNX_MADVISE) || nr == u64(LNX_SCHED_YIELD) ||
+           nr == u64(LNX_PPOLL) {
+            << u64(0)
+        }
+        if nr == u64(LNX_FUTEX) {
+            << sys_futex_impl(a0, a1, a2, a3, a4, u64(xkernel.FUTEX_BITSET_MATCH_ANY))
+        }
+        if nr == u64(LNX_UMASK) {
+            << u64(18)
+        }
+        if nr == u64(LNX_GETUID) || nr == u64(LNX_GETGID) || nr == u64(LNX_GETEUID) || nr == u64(LNX_GETEGID) {
+            << u64(0)
+        }
+        if nr == u64(LNX_GETPID) || nr == u64(LNX_GETTID) || nr == u64(LNX_SET_TID_ADDRESS) {
+            pid := proc_current_pid()
+            if pid == u32(0) {
+                << u64(1)
+            }
+            << u64(pid)
+        }
+        if nr == u64(LNX_GETPPID) {
+            << u64(proc_current_ppid())
+        }
+        if nr == u64(LNX_ARCH_PRCTL) {
+            if a0 == u64(LNX_ARCH_SET_FS) {
+                if a1 != u64(0) && !user_range_ok(a1, u64(8), u64(8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+                }
+                arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), a1)
+                << u64(0)
+            }
+            if a0 == u64(LNX_ARCH_GET_FS) {
+                if !user_range_ok(a1, u64(8), u64(8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                $fs_val := arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+                if !user_copy_to_user(a1, ($&fs_val) as *raw u8, usize(8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                << u64(0)
+            }
+            << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+        }
+        if nr == u64(LNX_SCHED_GETAFFINITY) {
+            if a1 < u64(8) || !user_range_ok(a2, u64(8), u64(1024)) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            ncpu := x64.smp_online_cpu_count()
+            $mask_val := u64(1)
+            if ncpu >= u32(64) {
+                mask_val = 0xFFFFFFFFFFFFFFFFu64
+            } else if ncpu > u32(0) {
+                mask_val = (u64(1) << u64(ncpu)) - u64(1)
+            }
+            if !user_copy_to_user(a2, ($&mask_val) as *raw u8, usize(8)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            << u64(8)
+        }
+        if nr == u64(LNX_NANOSLEEP) {
+            << sys_sleep_tick()
+        }
+        if nr == u64(LNX_CLOCK_GETTIME) {
+            << sys_clock_gettime(a1)
+        }
+        if nr == u64(LNX_GETRANDOM) {
+            << sys_getrandom(a0, a1)
+        }
+    }
+    << 0xFFFFFFFFFFFFFFDAu64 // -ENOSYS (-38)
+}
+

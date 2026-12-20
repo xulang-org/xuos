@@ -1,0 +1,457 @@
+@main
+
+#strings
+#xuos/sys
+#xuos/audio
+
+const MAX_AUD_CLIENTS = 8
+const MAX_AUD_STREAMS = 4
+const MIX_BUF_MAX_BYTES = 1024
+const MIX_BUF_MAX_SAMPLES = 512
+
+struct AudClientConn {
+    active bool
+    ep_h int
+    ws_key u64
+}
+
+struct AudStreamSlot {
+    active bool
+    ro_enforced bool
+    client_slot int
+    stream_id u32
+    vmo_h int
+    vmo_va u64
+    vmo_pages int
+    byte_len int
+    gain_pct u8
+}
+
+fn empty_aud_conn() AudClientConn {
+    << AudClientConn{active: false, ep_h: 0, ws_key: u64(0)}
+}
+
+fn empty_aud_stream() AudStreamSlot {
+    << AudStreamSlot{
+        active: false,
+        ro_enforced: false,
+        client_slot: -1,
+        stream_id: u32(0),
+        vmo_h: 0,
+        vmo_va: u64(0),
+        vmo_pages: 0,
+        byte_len: 0,
+        gain_pct: u8(100)
+    }
+}
+
+fn release_stream_slot(s $&AudStreamSlot) {
+    if s.vmo_va != u64(0) && s.vmo_pages > 0 {
+        _ := audio.audio_vmar_free(s.vmo_va, u64(s.vmo_pages * 4096))
+    }
+    if s.vmo_h > 0 {
+        _ := audio.audio_handle_close(s.vmo_h)
+    }
+    s.active = false
+    s.ro_enforced = false
+    s.client_slot = -1
+    s.stream_id = u32(0)
+    s.vmo_h = 0
+    s.vmo_va = u64(0)
+    s.vmo_pages = 0
+    s.byte_len = 0
+    s.gain_pct = u8(100)
+}
+
+fn close_aud_client(ws_h int, conns $&[MAX_AUD_CLIENTS]AudClientConn, streams $&[MAX_AUD_STREAMS]AudStreamSlot, ci int) {
+    if !conns[ci].active {
+        <<
+    }
+    ep := conns[ci].ep_h
+    if ep > 0 {
+        _ := audio.audio_waitset_bind(ws_h, ep, u32(0), u64(0))
+        _ := audio.audio_handle_close(ep)
+    }
+    conns[ci] = empty_aud_conn()
+    for si in 0:MAX_AUD_STREAMS {
+        if streams[si].active && streams[si].client_slot == ci {
+            release_stream_slot($&streams[si])
+        }
+    }
+}
+
+fn parse_profile_str() string {
+    raw := sys.sys_native_telemetry(0)
+    key := "profile="
+    $i := 0
+    while i + key.len <= raw.len {
+        if raw[i:i + key.len] == key {
+            $j := i + key.len
+            while j < raw.len && raw[j:j + 1] != ";" && raw[j:j + 1] != " " {
+                j += 1
+            }
+            if j > i + key.len {
+                << raw[i + key.len:j]
+            }
+        }
+        i += 1
+    }
+    << "desktop"
+}
+
+fn empty_audio_info() sys.XuAudioInfo {
+    << sys.XuAudioInfo{
+        owner_pid: u32(0), owner_ht_id: u32(0), backend: u32(0), sample_rate: u32(0),
+        channels: u8(0), bits_per_sample: u8(0), volume_pct: u8(0), paused: u8(0),
+        pcm_writes: u32(0), pcm_bytes: u64(0), denied_count: u64(0), pcm_hash: u64(0)
+    }
+}
+
+fn run_audiod_smoke() int {
+    mixer_ok := audio.audio_mixer_self_test()
+
+    $msg := audio.aud_msg_new(audio.AUD_OP_PING, u32(1))
+    $pkt := [128]u8{}
+    $dec := audio.aud_msg_new(u16(0), u32(0))
+    $crc_tamper_ok := false
+    unsafe {
+        p := (($&pkt[0]) as *raw u8) as u64
+        _ := audio.aud_msg_encode($&msg, p)
+        d1 := audio.aud_msg_decode(p, audio.AUD_MSG_BYTES, $&dec)
+        pkt[40] = pkt[40] ^ u8(1)
+        d2 := audio.aud_msg_decode(p, audio.AUD_MSG_BYTES, $&dec)
+        crc_tamper_ok = d1 && !d2
+    }
+
+    acq_ok := audio.audio_master_acquire() == 0
+    $info0 := empty_audio_info()
+    q0_ok := audio.audio_master_query($&info0) == 0 && info0.owner_ht_id != u32(0)
+    vol_ok := audio.audio_master_hw_ctl(1, 80) >= 0
+
+    $pcm := [64]u8{}
+    $hw_pcm_ok := false
+    unsafe {
+        pp := (($&pcm[0]) as *raw u8) as u64
+        $i := 0
+        while i < 32 {
+            audio.write_i16_le(pp, i * 2, i32(12000))
+            i += 1
+        }
+        wrc := audio.audio_master_write_pcm(pp, 64)
+        $info1 := empty_audio_info()
+        q1_ok := audio.audio_master_query($&info1) == 0
+        hw_pcm_ok = wrc >= 64 && q1_ok &&
+                    info1.volume_pct == u8(80) &&
+                    info1.pcm_writes >= u32(1) &&
+                    info1.pcm_bytes >= u64(64) &&
+                    info1.pcm_hash != u64(0)
+    }
+
+    rel_ok := audio.audio_master_release() == 0
+    $info2 := empty_audio_info()
+    q2_ok := audio.audio_master_query($&info2) == 0 && info2.owner_pid == u32(0) && info2.owner_ht_id == u32(0)
+
+    prof := parse_profile_str()
+    bend := audio.audio_backend_name(info0.backend)
+    master_ok := acq_ok && q0_ok && vol_ok
+    release_ok := rel_ok && q2_ok
+
+    $mx_s := "FAIL"
+    if mixer_ok { mx_s = "OK" }
+    $ct_s := "FAIL"
+    if crc_tamper_ok { ct_s = "OK" }
+    $ms_s := "FAIL"
+    if master_ok { ms_s = "OK" }
+    $hw_s := "FAIL"
+    if hw_pcm_ok { hw_s = "OK" }
+    $rl_s := "FAIL"
+    if release_ok { rl_s = "OK" }
+
+    println("[AUDIOD] ABI=xuos profile=" + prof +
+            " backend=" + bend +
+            " mixer=" + mx_s +
+            " crc_tamper=" + ct_s +
+            " master=" + ms_s +
+            " hw_pcm=" + hw_s +
+            " release=" + rl_s)
+
+    if !mixer_ok || !crc_tamper_ok || !master_ok || !hw_pcm_ok || !release_ok {
+        << 4
+    }
+    << 0
+}
+
+fn run_audiod_serve() int {
+    if audio.audio_master_acquire() != 0 {
+        << 10
+    }
+    _ := audio.audio_master_hw_ctl(1, 100)
+    $master_vol := u8(100)
+
+    svc_name := audio.AUDIO_SVC_NAME
+    acc_h := audio.audio_svc_register(&svc_name, sys.XAPP_SURF_ALL, u32(0))
+    if acc_h <= 0 {
+        _ := audio.audio_master_release()
+        << 11
+    }
+    ws_h := audio.audio_waitset_create()
+    if ws_h <= 0 {
+        _ := audio.audio_svc_unregister(&svc_name)
+        _ := audio.audio_handle_close(acc_h)
+        _ := audio.audio_master_release()
+        << 12
+    }
+    _ := audio.audio_waitset_bind(ws_h, acc_h, sys.SIG_READABLE, u64(1))
+    own_pid := audio.audio_svc_query_pid(&svc_name)
+
+    $conns := [8]AudClientConn{}
+    for i in 0:MAX_AUD_CLIENTS { conns[i] = empty_aud_conn() }
+    $streams := [4]AudStreamSlot{}
+    for j in 0:MAX_AUD_STREAMS { streams[j] = empty_aud_stream() }
+
+    $next_sid := u32(1)
+    $ro_enforced_cnt := u32(0)
+    $mix_count := u32(0)
+    $last_hash := u64(0)
+    $acc_buf := [512]i32{}
+    $mix_out := [1024]u8{}
+
+    $running := true
+    while running {
+        $bt := u64(0)
+        bcmd := audio.audio_bootstrap_recv($&bt)
+        if bcmd == "STOP" {
+            running = false
+            <-
+        }
+
+        $ev_key := u64(0)
+        wrc := audio.audio_waitset_wait(ws_h, $&ev_key, u64(2))
+        if wrc == sys.KERR_CANCELED {
+            while true {}
+        }
+        if wrc > 0 {
+            $acc_guard := 0
+            while acc_guard < MAX_AUD_CLIENTS {
+                $ctag := 0
+                $cli_h := 0
+                $cid := ""
+                if audio.audio_chan_recv_try_str(acc_h, $&ctag, $&cli_h, $&cid) != 0 || cli_h <= 0 {
+                    <-
+                }
+                $cslot := -1
+                for ci in 0:MAX_AUD_CLIENTS {
+                    if !conns[ci].active {
+                        cslot = ci
+                        <-
+                    }
+                }
+                if cslot < 0 {
+                    _ := audio.audio_handle_close(cli_h)
+                } else {
+                    k := u64(10 + cslot)
+                    if audio.audio_waitset_bind(ws_h, cli_h, sys.SIG_READABLE | sys.SIG_PEER_CLOSED, k) == 0 {
+                        conns[cslot] = AudClientConn{active: true, ep_h: cli_h, ws_key: k}
+                    } else {
+                        _ := audio.audio_handle_close(cli_h)
+                    }
+                }
+                acc_guard += 1
+            }
+
+            for ci in 0:MAX_AUD_CLIENTS {
+                if !conns[ci].active { -> }
+                $msg_guard := 0
+                while msg_guard < 16 {
+                    $mtag := 0
+                    $cap_h := 0
+                    $req := audio.aud_msg_new(u16(0), u32(0))
+                    rrc := audio.audio_chan_try_recv_msg(conns[ci].ep_h, $&mtag, $&cap_h, $&req)
+                    if rrc == 0 {
+                        <-
+                    }
+                    if rrc < 0 {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        close_aud_client(ws_h, $&conns, $&streams, ci)
+                        <-
+                    }
+
+                    $rep := audio.aud_msg_new(req.op, req.seq)
+                    if req.op == audio.AUD_OP_PING {
+                        rep.status = audio.AUD_OK
+                        rep.arg0 = u64(own_pid)
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_OPEN_STREAM {
+                        pages := int(req.vmo_pages)
+                        blen := int(req.byte_len)
+                        $slot := -1
+                        for si in 0:MAX_AUD_STREAMS {
+                            if !streams[si].active {
+                                slot = si
+                                <-
+                            }
+                        }
+                        $opened := false
+                        if cap_h > 0 && slot >= 0 && pages >= 1 && pages <= 16 && blen >= 4 && blen <= 4096 && (blen & 3) == 0 && u64(blen) <= u64(pages) * u64(4096) {
+                            va_rw := audio.audio_vmo_map(cap_h, pages, true)
+                            ro_ok := va_rw == u64(0)
+                            if va_rw != u64(0) {
+                                _ := audio.audio_vmar_free(va_rw, u64(pages * 4096))
+                            }
+                            $va_ro := u64(0)
+                            if ro_ok {
+                                va_ro = audio.audio_vmo_map(cap_h, pages, false)
+                            }
+                            if ro_ok && va_ro != u64(0) {
+                                sid := next_sid
+                                next_sid += u32(1)
+                                $gp := req.gain_pct
+                                if gp > u8(100) { gp = u8(100) }
+                                streams[slot] = AudStreamSlot{
+                                    active: true,
+                                    ro_enforced: true,
+                                    client_slot: ci,
+                                    stream_id: sid,
+                                    vmo_h: cap_h,
+                                    vmo_va: va_ro,
+                                    vmo_pages: pages,
+                                    byte_len: blen,
+                                    gain_pct: gp
+                                }
+                                cap_h = 0
+                                ro_enforced_cnt += u32(1)
+                                rep.status = audio.AUD_OK
+                                rep.stream_id = sid
+                                rep.arg0 = u64(ro_enforced_cnt)
+                                opened = true
+                            }
+                        }
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        if !opened {
+                            if slot < 0 {
+                                rep.status = audio.AUD_ERR_NO_SLOTS
+                            } else {
+                                rep.status = audio.AUD_ERR_BAD_VMO
+                            }
+                        }
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_SUBMIT_MIX {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        $mbytes := int(req.byte_len)
+                        if mbytes == 0 { mbytes = 256 }
+                        mbytes = (mbytes / 4) * 4
+                        if mbytes < 4 { mbytes = 4 }
+                        if mbytes > MIX_BUF_MAX_BYTES { mbytes = MIX_BUF_MAX_BYTES }
+                        samples := mbytes / 2
+                        $used := 0
+                        unsafe {
+                            ap := (($&acc_buf[0]) as *raw i32) as u64
+                            op := (($&mix_out[0]) as *raw u8) as u64
+                            audio.mix_pcm16_clear(ap, samples)
+                            for si in 0:MAX_AUD_STREAMS {
+                                if streams[si].active && streams[si].vmo_va != u64(0) &&
+                                   streams[si].byte_len >= mbytes &&
+                                   u64(mbytes) <= u64(streams[si].vmo_pages) * u64(4096) {
+                                    audio.mix_pcm16_accumulate(ap, streams[si].vmo_va, samples, streams[si].gain_pct)
+                                    used += 1
+                                }
+                            }
+                            if used > 0 {
+                                audio.mix_pcm16_finalize(ap, op, samples, master_vol)
+                                wrc2 := audio.audio_master_write_pcm(op, mbytes)
+                                if wrc2 >= mbytes {
+                                    last_hash = audio.pcm16_fnv1a64(op, mbytes)
+                                    mix_count += u32(1)
+                                    rep.status = audio.AUD_OK
+                                    rep.arg0 = last_hash
+                                    rep.arg1 = u64(used)
+                                    rep.arg2 = u64(ro_enforced_cnt)
+                                    rep.arg3 = u64(mix_count)
+                                } else {
+                                    rep.status = audio.AUD_ERR_PERM
+                                }
+                            } else {
+                                rep.status = audio.AUD_ERR_NOT_FOUND
+                            }
+                        }
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_SET_VOL {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        $nv := req.gain_pct
+                        if nv > u8(100) { nv = u8(100) }
+                        master_vol = nv
+                        _ := audio.audio_master_hw_ctl(1, int(master_vol))
+                        rep.status = audio.AUD_OK
+                        rep.gain_pct = master_vol
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_CLOSE_STREAM {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        $found := false
+                        for si in 0:MAX_AUD_STREAMS {
+                            if streams[si].active && streams[si].client_slot == ci && streams[si].stream_id == req.stream_id {
+                                release_stream_slot($&streams[si])
+                                found = true
+                                <-
+                            }
+                        }
+                        if found {
+                            rep.status = audio.AUD_OK
+                        } else {
+                            rep.status = audio.AUD_ERR_NOT_FOUND
+                        }
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_STATS {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        $act := u64(0)
+                        for si in 0:MAX_AUD_STREAMS {
+                            if streams[si].active { act += u64(1) }
+                        }
+                        rep.status = audio.AUD_OK
+                        rep.gain_pct = master_vol
+                        rep.arg0 = act
+                        rep.arg1 = u64(mix_count)
+                        rep.arg2 = last_hash
+                        rep.arg3 = u64(ro_enforced_cnt)
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_SHUTDOWN {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        rep.status = audio.AUD_OK
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                        running = false
+                        <-
+                    } else {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        rep.status = audio.AUD_ERR_UNSUPPORTED
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    }
+                    msg_guard += 1
+                }
+            }
+        }
+    }
+
+    for ci in 0:MAX_AUD_CLIENTS {
+        close_aud_client(ws_h, $&conns, $&streams, ci)
+    }
+    for si in 0:MAX_AUD_STREAMS {
+        if streams[si].active {
+            release_stream_slot($&streams[si])
+        }
+    }
+    _ := audio.audio_waitset_bind(ws_h, acc_h, u32(0), u64(0))
+    _ := audio.audio_handle_close(ws_h)
+    _ := audio.audio_svc_unregister(&svc_name)
+    _ := audio.audio_handle_close(acc_h)
+    _ := audio.audio_master_release()
+    << 0
+}
+
+fn main() int {
+    $bt := u64(0)
+    bcmd := audio.audio_bootstrap_recv($&bt)
+    if bcmd == "SERVE" {
+        << run_audiod_serve()
+    }
+    << run_audiod_smoke()
+}

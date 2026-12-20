@@ -1,0 +1,278 @@
+@xuos/surfaces
+$freestanding
+
+// Freestanding Zero-Copy Multimodal Perception Ring (`#xuos/surfaces`).
+//
+// Maps the canonical `XUPERCP1` 64-byte-aligned triple-buffered Seqlock
+// perception framebuffer directly over a shared `Vmo` physical/virtual page
+// range (`*raw u8`), allowing XuOS display compositors, audio masters, UI trees,
+// and HID/IMU drivers to stream multimodal state into AI / world-model agents
+// with zero heap allocation, zero PNG encoding, and zero JSON serialization.
+
+#core/mem
+
+pub const SURF_PERCP_VERSION = u32(1)
+pub const SURF_PERCP_SLOTS = u32(3)
+pub const SURF_PERCP_HDR_BYTES = 64
+pub const SURF_PERCP_DESC_BYTES = 64
+pub const SURF_PERCP_DATA_BASE = 256
+pub const SURF_PERCP_SRC_XUOS = u32(1)
+
+@repr("C")
+pub struct SurfacePerceptionDomNode {
+    pub node_id u32
+    pub parent_idx i32
+    pub role_kind u16
+    pub flags u16
+    pub text_hash u32
+    pub bbox_x i32
+    pub bbox_y i32
+    pub bbox_w i32
+    pub bbox_h i32
+}
+
+static_assert(sizeof(SurfacePerceptionDomNode) == 32, "SurfacePerceptionDomNode 32B ABI mismatch")
+
+@repr("C")
+pub struct SurfacePerceptionSensor {
+    pub kind u32
+    pub device_id u32
+    pub ts_offset_us u64
+    pub v0_f32_bits u32
+    pub v1_f32_bits u32
+    pub v2_f32_bits u32
+    pub v3_f32_bits u32
+}
+
+static_assert(sizeof(SurfacePerceptionSensor) == 32, "SurfacePerceptionSensor 32B ABI mismatch")
+
+fn sp_align64(n int) int {
+    rem := n & 63
+    if rem == 0 { << n }
+    << n + (64 - rem)
+}
+
+fn sp_put_u32_le(base *raw u8, off int, v u32) {
+    unsafe {
+        *(((base as usize) + usize(off + 0)) as *raw u8) = u8(v & u32(255))
+        *(((base as usize) + usize(off + 1)) as *raw u8) = u8((v >> u32(8)) & u32(255))
+        *(((base as usize) + usize(off + 2)) as *raw u8) = u8((v >> u32(16)) & u32(255))
+        *(((base as usize) + usize(off + 3)) as *raw u8) = u8((v >> u32(24)) & u32(255))
+    }
+}
+
+fn sp_put_u64_le(base *raw u8, off int, v u64) {
+    sp_put_u32_le(base, off, u32(v & u64(0xffffffff)))
+    sp_put_u32_le(base, off + 4, u32((v >> u64(32)) & u64(0xffffffff)))
+}
+
+pub fn sp_rd_u32_le(base *raw u8, off int) u32 {
+    unsafe {
+        b0 := u32(*(((base as usize) + usize(off + 0)) as *raw u8))
+        b1 := u32(*(((base as usize) + usize(off + 1)) as *raw u8))
+        b2 := u32(*(((base as usize) + usize(off + 2)) as *raw u8))
+        b3 := u32(*(((base as usize) + usize(off + 3)) as *raw u8))
+        << b0 | (b1 << u32(8)) | (b2 << u32(16)) | (b3 << u32(24))
+    }
+}
+
+pub fn sp_rd_u64_le(base *raw u8, off int) u64 {
+    lo := u64(sp_rd_u32_le(base, off))
+    hi := u64(sp_rd_u32_le(base, off + 4))
+    << (hi << u64(32)) | lo
+}
+
+fn sp_slot_checksum(base *raw u8, desc_off int) u64 {
+    $h0 := u64(0x243f6a88)
+    $h1 := u64(0x85a308d3)
+    unsafe {
+        $i := 8
+        while i < 56 {
+            b := u64(*(((base as usize) + usize(desc_off + i)) as *raw u8)) & u64(255)
+            h0 = ((h0 ^ b) * u64(16777619)) & u64(0xffffffff)
+            h1 = ((h1 ^ (b + u64(i))) * u64(16777633)) & u64(0xffffffff)
+            i += 1
+        }
+    }
+    << ((h0 & u64(0x7fffffff)) << u64(32)) | (h1 & u64(0xffffffff))
+}
+
+pub fn surface_perception_required_bytes(
+    max_pixel_bytes int,
+    max_dom_nodes int,
+    max_audio_samples int,
+    max_sensor_samples int
+) int {
+    off_dom := sp_align64(max_pixel_bytes)
+    off_aud := sp_align64(off_dom + max_dom_nodes * 32)
+    off_sen := sp_align64(off_aud + max_audio_samples * 4)
+    stride := sp_align64(off_sen + max_sensor_samples * 32)
+    << SURF_PERCP_DATA_BASE + 3 * stride
+}
+
+pub fn surface_perception_init_vmo(
+    vmo_base *raw u8,
+    vmo_bytes int,
+    max_pixel_bytes int,
+    max_dom_nodes int,
+    max_audio_samples int,
+    max_sensor_samples int
+) bool {
+    if (vmo_base as usize) == usize(0) || max_pixel_bytes < 64 || max_dom_nodes < 1 {
+        << false
+    }
+    need := surface_perception_required_bytes(max_pixel_bytes, max_dom_nodes, max_audio_samples, max_sensor_samples)
+    if vmo_bytes < need {
+        << false
+    }
+    off_dom := sp_align64(max_pixel_bytes)
+    off_aud := sp_align64(off_dom + max_dom_nodes * 32)
+    off_sen := sp_align64(off_aud + max_audio_samples * 4)
+    stride := sp_align64(off_sen + max_sensor_samples * 32)
+
+    unsafe {
+        mem.memset(vmo_base, u8(0), need)
+        // "XUPERCP1" = 88, 85, 80, 69, 82, 67, 80, 49
+        *(((vmo_base as usize) + usize(0)) as *raw u8) = u8(88)
+        *(((vmo_base as usize) + usize(1)) as *raw u8) = u8(85)
+        *(((vmo_base as usize) + usize(2)) as *raw u8) = u8(80)
+        *(((vmo_base as usize) + usize(3)) as *raw u8) = u8(69)
+        *(((vmo_base as usize) + usize(4)) as *raw u8) = u8(82)
+        *(((vmo_base as usize) + usize(5)) as *raw u8) = u8(67)
+        *(((vmo_base as usize) + usize(6)) as *raw u8) = u8(80)
+        *(((vmo_base as usize) + usize(7)) as *raw u8) = u8(49)
+    }
+    sp_put_u32_le(vmo_base, 8, SURF_PERCP_VERSION)
+    sp_put_u32_le(vmo_base, 12, SURF_PERCP_SLOTS)
+    sp_put_u32_le(vmo_base, 16, u32(0))
+    sp_put_u32_le(vmo_base, 20, u32(stride))
+    sp_put_u64_le(vmo_base, 24, u64(0))
+    sp_put_u32_le(vmo_base, 32, u32(max_pixel_bytes))
+    sp_put_u32_le(vmo_base, 36, u32(max_dom_nodes))
+    sp_put_u32_le(vmo_base, 40, u32(max_audio_samples))
+    sp_put_u32_le(vmo_base, 44, u32(max_sensor_samples))
+    sp_put_u32_le(vmo_base, 48, u32(SURF_PERCP_DATA_BASE))
+    << true
+}
+
+pub fn surface_perception_publish_frame(
+    vmo_base *raw u8,
+    timestamp_ns u64,
+    width u32,
+    height u32,
+    pixel_fmt u32,
+    stride u32,
+    pixels *raw u8,
+    dom_nodes *raw SurfacePerceptionDomNode,
+    dom_count int,
+    audio_f32_bits *raw u32,
+    audio_count int,
+    audio_rate u32,
+    sensors *raw SurfacePerceptionSensor,
+    sensor_count int
+) u64 {
+    if (vmo_base as usize) == usize(0) { << u64(0) }
+    cur_pub := sp_rd_u32_le(vmo_base, 16)
+    $slot := int(cur_pub) + 1
+    if slot >= 3 || slot < 0 { slot = 0 }
+    slot_stride := int(sp_rd_u32_le(vmo_base, 20))
+    mp := int(sp_rd_u32_le(vmo_base, 32))
+    md := int(sp_rd_u32_le(vmo_base, 36))
+    ma := int(sp_rd_u32_le(vmo_base, 40))
+    ms := int(sp_rd_u32_le(vmo_base, 44))
+
+    px_bytes := int(height * stride)
+    if px_bytes > mp || dom_count > md || audio_count > ma || sensor_count > ms {
+        << u64(0)
+    }
+
+    desc_off := SURF_PERCP_HDR_BYTES + slot * SURF_PERCP_DESC_BYTES
+    prev_seq := sp_rd_u64_le(vmo_base, desc_off)
+    odd_seq := (prev_seq - (prev_seq & u64(1))) + u64(1)
+    sp_put_u64_le(vmo_base, desc_off + 0, odd_seq)
+
+    sbase := SURF_PERCP_DATA_BASE + slot * slot_stride
+    off_dom := sp_align64(mp)
+    off_aud := sp_align64(off_dom + md * 32)
+    off_sen := sp_align64(off_aud + ma * 4)
+
+    unsafe {
+        if px_bytes > 0 && (pixels as usize) != usize(0) {
+            mem.memcpy(((vmo_base as usize) + usize(sbase)) as *raw u8, pixels, px_bytes)
+        }
+        if dom_count > 0 && (dom_nodes as usize) != usize(0) {
+            mem.memcpy(((vmo_base as usize) + usize(sbase + off_dom)) as *raw u8, dom_nodes as *raw u8, dom_count * 32)
+        }
+        if audio_count > 0 && (audio_f32_bits as usize) != usize(0) {
+            mem.memcpy(((vmo_base as usize) + usize(sbase + off_aud)) as *raw u8, audio_f32_bits as *raw u8, audio_count * 4)
+        }
+        if sensor_count > 0 && (sensors as usize) != usize(0) {
+            mem.memcpy(((vmo_base as usize) + usize(sbase + off_sen)) as *raw u8, sensors as *raw u8, sensor_count * 32)
+        }
+    }
+
+    sp_put_u64_le(vmo_base, desc_off + 8, timestamp_ns)
+    sp_put_u32_le(vmo_base, desc_off + 16, width)
+    sp_put_u32_le(vmo_base, desc_off + 20, height)
+    sp_put_u32_le(vmo_base, desc_off + 24, pixel_fmt)
+    sp_put_u32_le(vmo_base, desc_off + 28, stride)
+    sp_put_u32_le(vmo_base, desc_off + 32, u32(dom_count))
+    sp_put_u32_le(vmo_base, desc_off + 36, u32(audio_count))
+    sp_put_u32_le(vmo_base, desc_off + 40, audio_rate)
+    sp_put_u32_le(vmo_base, desc_off + 44, u32(sensor_count))
+    sp_put_u32_le(vmo_base, desc_off + 48, SURF_PERCP_SRC_XUOS)
+    sp_put_u32_le(vmo_base, desc_off + 52, u32(2))
+
+    csum := sp_slot_checksum(vmo_base, desc_off)
+    sp_put_u64_le(vmo_base, desc_off + 56, csum)
+    sp_put_u64_le(vmo_base, desc_off + 0, odd_seq + u64(1))
+
+    epoch := sp_rd_u64_le(vmo_base, 24) + u64(1)
+    sp_put_u64_le(vmo_base, 24, epoch)
+    sp_put_u32_le(vmo_base, 16, u32(slot))
+    << epoch
+}
+
+pub fn surface_perception_self_test() bool {
+    $arena := [2048]u8{}
+    unsafe {
+        bp := ($&arena[0]) as *raw u8
+        if !surface_perception_init_vmo(bp, 2048, 64, 4, 8, 2) {
+            << false
+        }
+        $px := [64]u8{}
+        px[0] = u8(255)
+        px[1] = u8(128)
+        px[2] = u8(64)
+        px[3] = u8(255)
+        $nodes := [2]SurfacePerceptionDomNode{
+            SurfacePerceptionDomNode{
+                node_id: u32(1), parent_idx: i32(-1), role_kind: u16(1), flags: u16(3),
+                text_hash: u32(0x1234), bbox_x: i32(0), bbox_y: i32(0), bbox_w: i32(4), bbox_h: i32(4)
+            },
+            SurfacePerceptionDomNode{
+                node_id: u32(2), parent_idx: i32(0), role_kind: u16(2), flags: u16(7),
+                text_hash: u32(0x5678), bbox_x: i32(1), bbox_y: i32(1), bbox_w: i32(2), bbox_h: i32(2)
+            }
+        }
+        $aud := [4]u32{u32(0x3f000000), u32(0xbf000000), u32(0), u32(0x3e800000)}
+        $sen := [1]SurfacePerceptionSensor{
+            SurfacePerceptionSensor{
+                kind: u32(2), device_id: u32(0), ts_offset_us: u64(500),
+                v0_f32_bits: u32(0x42000000), v1_f32_bits: u32(0x42800000), v2_f32_bits: u32(0), v3_f32_bits: u32(0)
+            }
+        }
+        ep := surface_perception_publish_frame(
+            bp, u64(99000), u32(4), u32(4), u32(1), u32(16),
+            ($&px[0]) as *raw u8,
+            ($&nodes[0]) as *raw SurfacePerceptionDomNode, 2,
+            ($&aud[0]) as *raw u32, 4, u32(48000),
+            ($&sen[0]) as *raw SurfacePerceptionSensor, 1
+        )
+        if ep != u64(1) { << false }
+        pub_slot := int(sp_rd_u32_le(bp, 16))
+        if pub_slot != 1 { << false }
+        seq := sp_rd_u64_le(bp, SURF_PERCP_HDR_BYTES + pub_slot * SURF_PERCP_DESC_BYTES)
+        << seq == u64(2)
+    }
+}

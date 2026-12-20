@@ -1,0 +1,2276 @@
+@xuos/bridge/windows
+$freestanding
+$x64
+
+// XUOS Bottom-Up Windows NT Object Manager, DosDevices, Volume Router & Registry:
+// Layers directly atop `#xuos/drivers` (`ClassOps` blk[0..7], char[0..3]) and
+// `#xuos/xkernel` (`VfsVolumeDesc` & `VfsMountTable`), exposing authentic NT
+// `\Device\*` objects, `\??\A:`..`Z:` DosDevices symlinks, per-drive CWDs,
+// ASCII case-folding VFS resolution, UTF-16LE <-> UTF-8 codecs, raw physical
+// disk handles (`\\.\PhysicalDriveN`), and core `HKLM` Registry keys.
+
+#core/fmt
+#core/mem
+#xuos/drivers
+#xuos/xkernel
+#xuos/hal/pmm
+#xuos/fs
+kproc #xuos/proc
+v9p #xuos/drivers/fs
+#xuos/hal/x64
+
+pub const NT_ENV_PHYS_BASE = 0x010A0000u64
+pub const NT_RAW_BUF_BASE  = 0x010A8000u64
+
+pub const NT_MAX_DEVICES   = 16
+pub const NT_MAX_DOSDEVS   = 36
+pub const NT_MAX_HANDLES   = 16
+pub const NT_MAX_REG_VALS  = 24
+pub const NT_HANDLE_BASE   = 0x40000010u64
+
+pub const NT_DEV_DISK_RAW  = u8(1)
+pub const NT_DEV_VOLUME    = u8(2)
+pub const NT_DEV_NULL      = u8(3)
+pub const NT_DEV_CONSOLE   = u8(4)
+pub const NT_DEV_SERIAL    = u8(5)
+pub const NT_DEV_WINDRV    = u8(6)
+
+pub const NT_DRIVE_UNKNOWN     = u8(0)
+pub const NT_DRIVE_NO_ROOT_DIR = u8(1)
+pub const NT_DRIVE_REMOVABLE   = u8(2)
+pub const NT_DRIVE_FIXED       = u8(3)
+pub const NT_DRIVE_REMOTE      = u8(4)
+pub const NT_DRIVE_CDROM       = u8(5)
+pub const NT_DRIVE_RAMDISK     = u8(6)
+
+pub const NT_TGT_INVALID   = u8(0)
+pub const NT_TGT_VFS       = u8(1)
+pub const NT_TGT_RAW_DISK  = u8(2)
+pub const NT_TGT_NULL      = u8(3)
+pub const NT_TGT_CONSOLE   = u8(4)
+pub const NT_TGT_SERIAL    = u8(5)
+pub const NT_TGT_WINDRV    = u8(6)
+
+pub const NT_HKIND_RAW_DISK = u8(1)
+pub const NT_HKIND_NULL     = u8(2)
+pub const NT_HKIND_SERIAL   = u8(3)
+pub const NT_HKIND_WINDRV   = u8(4)
+
+pub const NT_REG_SZ    = u32(1)
+pub const NT_REG_DWORD = u32(4)
+
+pub const WIN_IOCTL_DISK_GET_DRIVE_GEOMETRY = u32(0x00070000)
+pub const WIN_IOCTL_DISK_GET_LENGTH_INFO    = u32(0x0007405C)
+pub const WIN_VOL_PREFIX_LEN                = 12
+
+@repr("C")
+pub struct NtDeviceObj {
+    pub flags u32
+    pub blk_idx i16
+    pub vol_idx i16
+    pub drv_host_id u16
+    pub kind u8
+    pub used u8
+    pub name_len u8
+    pub target_len u8
+    pub pad0 u16
+    pub name [48]u8
+    pub target [64]u8
+}
+
+@repr("C")
+pub struct NtDosLink {
+    pub vol_serial u32
+    pub dev_idx i16
+    pub used u8
+    pub drive_type u8
+    pub readonly u8
+    pub is_drive u8
+    pub dos_len u8
+    pub target_len u8
+    pub posix_len u8
+    pub fs_len u8
+    pub label_len u8
+    pub pad0 u8
+    pub dos_name [24]u8
+    pub nt_target [48]u8
+    pub posix_root [64]u8
+    pub fs_name [16]u8
+    pub vol_label [24]u8
+}
+
+@repr("C")
+pub struct NtHandle {
+    pub byte_off u64
+    pub total_bytes u64
+    pub flags u32
+    pub blk_idx i16
+    pub dev_idx i16
+    pub used u8
+    pub kind u8
+    pub readonly u8
+    pub pad0 u8
+    pub pad1 u32
+}
+
+@repr("C")
+pub struct NtRegVal {
+    pub val_type u32
+    pub used u8
+    pub key_len u8
+    pub name_len u8
+    pub data_len u8
+    pub key [64]u8
+    pub val_name [32]u8
+    pub data [64]u8
+}
+
+@repr("C")
+pub struct NtEnvState {
+    pub inited u8
+    pub cur_drive u8
+    pub pad0 u16
+    pub dev_count u32
+    pub dos_count u32
+    pub reg_count u32
+    pub last_err u32
+    pub pad1 u32
+    pub devices [16]NtDeviceObj
+    pub links [36]NtDosLink
+    pub handles [16]NtHandle
+    pub reg [24]NtRegVal
+    pub drive_cwd_len [26]u8
+    pub pad2 [6]u8
+    pub drive_cwd [2496]u8
+}
+
+pub struct NtResolvedTarget {
+    pub posix_len int
+    pub blk_idx i16
+    pub dev_idx i16
+    pub kind u8
+    pub readonly bool
+    pub is_root_dir bool
+    pub pad0 u8
+    pub posix_path [256]u8
+}
+
+static_assert(sizeof(NtEnvState) <= 24576, "NtEnvState must fit inside [0x010A0000..0x010A6000)")
+
+fn nt_env_ptr() *raw NtEnvState {
+    << usize(NT_ENV_PHYS_BASE) as *raw NtEnvState
+}
+
+fn nt_dev_at(idx int) *raw NtDeviceObj {
+    << (usize(NT_ENV_PHYS_BASE) + usize(offsetof(NtEnvState, devices)) + usize(idx * sizeof(NtDeviceObj))) as *raw NtDeviceObj
+}
+fn nt_dev_name_ptr(idx int) *raw u8 {
+    << ((nt_dev_at(idx) as usize) + usize(offsetof(NtDeviceObj, name))) as *raw u8
+}
+fn nt_dev_target_ptr(idx int) *raw u8 {
+    << ((nt_dev_at(idx) as usize) + usize(offsetof(NtDeviceObj, target))) as *raw u8
+}
+
+fn nt_link_at(idx int) *raw NtDosLink {
+    << (usize(NT_ENV_PHYS_BASE) + usize(offsetof(NtEnvState, links)) + usize(idx * sizeof(NtDosLink))) as *raw NtDosLink
+}
+fn nt_link_dos_ptr(idx int) *raw u8 {
+    << ((nt_link_at(idx) as usize) + usize(offsetof(NtDosLink, dos_name))) as *raw u8
+}
+fn nt_link_target_ptr(idx int) *raw u8 {
+    << ((nt_link_at(idx) as usize) + usize(offsetof(NtDosLink, nt_target))) as *raw u8
+}
+fn nt_link_posix_ptr(idx int) *raw u8 {
+    << ((nt_link_at(idx) as usize) + usize(offsetof(NtDosLink, posix_root))) as *raw u8
+}
+fn nt_link_fs_ptr(idx int) *raw u8 {
+    << ((nt_link_at(idx) as usize) + usize(offsetof(NtDosLink, fs_name))) as *raw u8
+}
+fn nt_link_label_ptr(idx int) *raw u8 {
+    << ((nt_link_at(idx) as usize) + usize(offsetof(NtDosLink, vol_label))) as *raw u8
+}
+
+fn nt_handle_at(idx int) *raw NtHandle {
+    << (usize(NT_ENV_PHYS_BASE) + usize(offsetof(NtEnvState, handles)) + usize(idx * sizeof(NtHandle))) as *raw NtHandle
+}
+
+fn nt_reg_at(idx int) *raw NtRegVal {
+    << (usize(NT_ENV_PHYS_BASE) + usize(offsetof(NtEnvState, reg)) + usize(idx * sizeof(NtRegVal))) as *raw NtRegVal
+}
+fn nt_reg_key_ptr(idx int) *raw u8 {
+    << ((nt_reg_at(idx) as usize) + usize(offsetof(NtRegVal, key))) as *raw u8
+}
+fn nt_reg_name_ptr(idx int) *raw u8 {
+    << ((nt_reg_at(idx) as usize) + usize(offsetof(NtRegVal, val_name))) as *raw u8
+}
+fn nt_reg_data_ptr(idx int) *raw u8 {
+    << ((nt_reg_at(idx) as usize) + usize(offsetof(NtRegVal, data))) as *raw u8
+}
+
+fn nt_cwd_len_ptr(drv int) *raw u8 {
+    << (usize(NT_ENV_PHYS_BASE) + usize(offsetof(NtEnvState, drive_cwd_len)) + usize(drv)) as *raw u8
+}
+
+fn nt_cwd_buf_ptr(drv int) *raw u8 {
+    << (usize(NT_ENV_PHYS_BASE) + usize(offsetof(NtEnvState, drive_cwd)) + usize(drv * 96)) as *raw u8
+}
+
+fn nt_raw_io_buf() *raw u8 {
+    << usize(NT_RAW_BUF_BASE) as *raw u8
+}
+
+fn nt_ascii_lower(b u8) u8 {
+    if b >= u8(65) && b <= u8(90) {
+        << u8(int(b) + 32)
+    }
+    << b
+}
+
+fn nt_ascii_upper(b u8) u8 {
+    if b >= u8(97) && b <= u8(122) {
+        << u8(int(b) - 32)
+    }
+    << b
+}
+
+fn nt_ci_eq(a *raw u8, alen int, b *raw u8, blen int) bool {
+    if alen != blen || alen < 0 || (a as usize) == usize(0) || (b as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < alen {
+            ca := nt_ascii_lower(*(((a as usize) + usize(i)) as *raw u8))
+            cb := nt_ascii_lower(*(((b as usize) + usize(i)) as *raw u8))
+            if ca != cb {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn nt_ci_eq_lit(a *raw u8, alen int, lit &string) bool {
+    if alen != lit.len || (a as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        $i := 0
+        while i < alen {
+            ca := nt_ascii_lower(*(((a as usize) + usize(i)) as *raw u8))
+            cb := nt_ascii_lower(u8(lit[i] & 255))
+            if ca != cb {
+                << false
+            }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn nt_copy_lit(dst *raw u8, cap int, s &string) int {
+    if (dst as usize) == usize(0) || cap <= 1 {
+        << 0
+    }
+    $n := s.len
+    if n >= cap { n = cap - 1 }
+    unsafe {
+        $i := 0
+        while i < n {
+            *(((dst as usize) + usize(i)) as *raw u8) = u8(s[i] & 255)
+            i += 1
+        }
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+    }
+    << n
+}
+
+fn nt_copy_bytes(dst *raw u8, cap int, src *raw u8, len int) int {
+    if (dst as usize) == usize(0) || cap <= 1 || (src as usize) == usize(0) || len <= 0 {
+        if (dst as usize) != usize(0) && cap > 0 {
+            unsafe { *dst = u8(0) }
+        }
+        << 0
+    }
+    $n := len
+    if n >= cap { n = cap - 1 }
+    unsafe {
+        mem.memcpy(dst, src, n)
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+    }
+    << n
+}
+
+pub fn nt_utf16le_to_utf8(src_u16 *raw u16, dst_u8 *raw u8, cap int) int {
+    if (src_u16 as usize) == usize(0) || (dst_u8 as usize) == usize(0) || cap <= 1 {
+        << 0
+    }
+    $si := 0
+    $di := 0
+    unsafe {
+        while si < 512 && di < cap - 1 {
+            w := *(((src_u16 as usize) + usize(si * 2)) as *raw u16)
+            if w == u16(0) { <- }
+            cp := u32(w)
+            if cp < u32(0x80) {
+                *(((dst_u8 as usize) + usize(di)) as *raw u8) = u8(cp)
+                di += 1
+            } else if cp < u32(0x800) {
+                if di + 2 >= cap { <- }
+                *(((dst_u8 as usize) + usize(di + 0)) as *raw u8) = u8(u32(0xC0) | (cp >> u32(6)))
+                *(((dst_u8 as usize) + usize(di + 1)) as *raw u8) = u8(u32(0x80) | (cp & u32(0x3F)))
+                di += 2
+            } else {
+                if di + 3 >= cap { <- }
+                *(((dst_u8 as usize) + usize(di + 0)) as *raw u8) = u8(u32(0xE0) | (cp >> u32(12)))
+                *(((dst_u8 as usize) + usize(di + 1)) as *raw u8) = u8(u32(0x80) | ((cp >> u32(6)) & u32(0x3F)))
+                *(((dst_u8 as usize) + usize(di + 2)) as *raw u8) = u8(u32(0x80) | (cp & u32(0x3F)))
+                di += 3
+            }
+            si += 1
+        }
+        *(((dst_u8 as usize) + usize(di)) as *raw u8) = u8(0)
+    }
+    << di
+}
+
+pub fn nt_utf8_to_utf16le(src_u8 *raw u8, len int, dst_u16 *raw u16, u16_cap int) int {
+    if (src_u8 as usize) == usize(0) || (dst_u16 as usize) == usize(0) || u16_cap <= 1 {
+        << 0
+    }
+    $si := 0
+    $di := 0
+    unsafe {
+        while si < len && di < u16_cap - 1 {
+            b0 := *(((src_u8 as usize) + usize(si)) as *raw u8)
+            if b0 == u8(0) { <- }
+            $w := u16(b0)
+            if b0 < u8(0x80) {
+                si += 1
+            } else if (int(b0) & 0xE0) == 0xC0 && si + 1 < len {
+                b1 := *(((src_u8 as usize) + usize(si + 1)) as *raw u8)
+                w = u16(((int(b0) & 0x1F) << 6) | (int(b1) & 0x3F))
+                si += 2
+            } else if (int(b0) & 0xF0) == 0xE0 && si + 2 < len {
+                b1 := *(((src_u8 as usize) + usize(si + 1)) as *raw u8)
+                b2 := *(((src_u8 as usize) + usize(si + 2)) as *raw u8)
+                w = u16(((int(b0) & 0x0F) << 12) | ((int(b1) & 0x3F) << 6) | (int(b2) & 0x3F))
+                si += 3
+            } else {
+                w = u16(63)
+                si += 1
+            }
+            *(((dst_u16 as usize) + usize(di * 2)) as *raw u16) = w
+            di += 1
+        }
+        *(((dst_u16 as usize) + usize(di * 2)) as *raw u16) = u16(0)
+    }
+    << di
+}
+
+fn nt_find_dev_idx(name *raw u8, name_len int) int {
+    unsafe {
+        $i := 0
+        while i < NT_MAX_DEVICES {
+            d := nt_dev_at(i)
+            if (*d).used != u8(0) && nt_ci_eq(nt_dev_name_ptr(i), int((*d).name_len), name, name_len) {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn nt_find_dos_idx(dos_name *raw u8, dos_len int) int {
+    unsafe {
+        $i := 0
+        while i < NT_MAX_DOSDEVS {
+            l := nt_link_at(i)
+            if (*l).used != u8(0) && nt_ci_eq(nt_link_dos_ptr(i), int((*l).dos_len), dos_name, dos_len) {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn nt_find_drive_idx(letter u8) int {
+    up := nt_ascii_upper(letter)
+    if up < u8(65) || up > u8(90) {
+        << -1
+    }
+    $nm := [3]u8{up, u8(58), u8(0)}
+    unsafe {
+        << nt_find_dos_idx(($&nm[0]) as *raw u8, 2)
+    }
+}
+
+pub fn nt_create_device_obj_raw(name *raw u8, name_len int, kind u8, blk_idx i16, vol_idx i16, drv_host_id u16, flags u32, posix_tgt *raw u8, posix_len int) int {
+    if (name as usize) == usize(0) || name_len <= 0 || name_len >= 48 {
+        << -1
+    }
+    unsafe {
+        st := nt_env_ptr()
+        $idx := nt_find_dev_idx(name, name_len)
+        if idx < 0 {
+            $i := 0
+            while i < NT_MAX_DEVICES {
+                if (*nt_dev_at(i)).used == u8(0) {
+                    idx = i
+                    <-
+                }
+                i += 1
+            }
+            if idx < 0 { << -1 }
+            (*st).dev_count += u32(1)
+        }
+        d := nt_dev_at(idx)
+        mem.memset(d as *raw u8, u8(0), sizeof(NtDeviceObj))
+        (*d).used = u8(1)
+        (*d).kind = kind
+        (*d).blk_idx = blk_idx
+        (*d).vol_idx = vol_idx
+        (*d).drv_host_id = drv_host_id
+        (*d).flags = flags
+        (*d).name_len = u8(nt_copy_bytes(nt_dev_name_ptr(idx), 48, name, name_len))
+        if (posix_tgt as usize) != usize(0) && posix_len > 0 {
+            (*d).target_len = u8(nt_copy_bytes(nt_dev_target_ptr(idx), 64, posix_tgt, posix_len))
+        }
+        << idx
+    }
+}
+
+pub fn nt_create_device_obj(nt_name &string, kind u8, blk_idx i16, drv_host_id u16, posix_root &string) int {
+    $nb := [48]u8{}
+    $pb := [64]u8{}
+    unsafe {
+        nl := nt_copy_lit(($&nb[0]) as *raw u8, 48, nt_name)
+        pl := nt_copy_lit(($&pb[0]) as *raw u8, 64, posix_root)
+        << nt_create_device_obj_raw(($&nb[0]) as *raw u8, nl, kind, blk_idx, i16(-1), drv_host_id, u32(0), ($&pb[0]) as *raw u8, pl)
+    }
+}
+
+pub fn nt_delete_device_obj_raw(name *raw u8, name_len int) bool {
+    idx := nt_find_dev_idx(name, name_len)
+    if idx < 0 {
+        << false
+    }
+    unsafe {
+        st := nt_env_ptr()
+        d := nt_dev_at(idx)
+        mem.memset(d as *raw u8, u8(0), sizeof(NtDeviceObj))
+        if (*st).dev_count > u32(0) { (*st).dev_count -= u32(1) }
+    }
+    << true
+}
+
+fn nt_set_dosdev_raw(dos *raw u8, dos_len int, nt_tgt *raw u8, nt_len int, posix_root *raw u8, posix_len int, drive_type u8, readonly u8, fs_lit &string, label_lit &string, serial u32) bool {
+    if (dos as usize) == usize(0) || dos_len <= 0 || dos_len >= 24 {
+        << false
+    }
+    unsafe {
+        st := nt_env_ptr()
+        $idx := nt_find_dos_idx(dos, dos_len)
+        if idx < 0 {
+            $i := 0
+            while i < NT_MAX_DOSDEVS {
+                if (*nt_link_at(i)).used == u8(0) {
+                    idx = i
+                    <-
+                }
+                i += 1
+            }
+            if idx < 0 { << false }
+            (*st).dos_count += u32(1)
+        }
+        l := nt_link_at(idx)
+        mem.memset(l as *raw u8, u8(0), sizeof(NtDosLink))
+        (*l).used = u8(1)
+        (*l).drive_type = drive_type
+        (*l).readonly = readonly
+        (*l).vol_serial = serial
+        if dos_len == 2 && *(((dos as usize) + usize(1)) as *raw u8) == u8(58) {
+            c0 := nt_ascii_upper(*dos)
+            if c0 >= u8(65) && c0 <= u8(90) {
+                (*l).is_drive = u8(1)
+            }
+        }
+        (*l).dos_len = u8(nt_copy_bytes(nt_link_dos_ptr(idx), 24, dos, dos_len))
+        if (*l).is_drive != u8(0) {
+            dp0 := nt_link_dos_ptr(idx)
+            *dp0 = nt_ascii_upper(*dp0)
+        }
+        (*l).target_len = u8(nt_copy_bytes(nt_link_target_ptr(idx), 48, nt_tgt, nt_len))
+        if (posix_root as usize) != usize(0) && posix_len > 0 {
+            (*l).posix_len = u8(nt_copy_bytes(nt_link_posix_ptr(idx), 64, posix_root, posix_len))
+        }
+        (*l).dev_idx = i16(nt_find_dev_idx(nt_tgt, nt_len))
+        (*l).fs_len = u8(nt_copy_lit(nt_link_fs_ptr(idx), 16, fs_lit))
+        (*l).label_len = u8(nt_copy_lit(nt_link_label_ptr(idx), 24, label_lit))
+        << true
+    }
+}
+
+fn nt_set_dosdev_lit(dos_lit &string, nt_lit &string, posix_lit &string, drive_type u8, readonly u8, fs_lit &string, label_lit &string, serial u32) bool {
+    $db := [24]u8{}
+    $tb := [48]u8{}
+    $pb := [64]u8{}
+    unsafe {
+        dl := nt_copy_lit(($&db[0]) as *raw u8, 24, dos_lit)
+        tl := nt_copy_lit(($&tb[0]) as *raw u8, 48, nt_lit)
+        pl := nt_copy_lit(($&pb[0]) as *raw u8, 64, posix_lit)
+        << nt_set_dosdev_raw(($&db[0]) as *raw u8, dl, ($&tb[0]) as *raw u8, tl, ($&pb[0]) as *raw u8, pl, drive_type, readonly, fs_lit, label_lit, serial)
+    }
+}
+
+pub fn nt_reg_set_str_raw(key *raw u8, key_len int, name *raw u8, name_len int, data *raw u8, data_len int, vtype u32) bool {
+    if (key as usize) == usize(0) || key_len <= 0 || (name as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        st := nt_env_ptr()
+        $slot := -1
+        $i := 0
+        while i < NT_MAX_REG_VALS {
+            rv := nt_reg_at(i)
+            if (*rv).used != u8(0) {
+                if nt_ci_eq(nt_reg_key_ptr(i), int((*rv).key_len), key, key_len) &&
+                   nt_ci_eq(nt_reg_name_ptr(i), int((*rv).name_len), name, name_len) {
+                    slot = i
+                    <-
+                }
+            } else if slot < 0 {
+                slot = i
+            }
+            i += 1
+        }
+        if slot < 0 { << false }
+        rv := nt_reg_at(slot)
+        if (*rv).used == u8(0) { (*st).reg_count += u32(1) }
+        mem.memset(rv as *raw u8, u8(0), sizeof(NtRegVal))
+        (*rv).used = u8(1)
+        (*rv).val_type = vtype
+        (*rv).key_len = u8(nt_copy_bytes(nt_reg_key_ptr(slot), 64, key, key_len))
+        (*rv).name_len = u8(nt_copy_bytes(nt_reg_name_ptr(slot), 32, name, name_len))
+        (*rv).data_len = u8(nt_copy_bytes(nt_reg_data_ptr(slot), 64, data, data_len))
+        << true
+    }
+}
+
+pub fn nt_reg_set_str(key &string, val_name &string, val &string) bool {
+    $kb := [64]u8{}
+    $nb := [32]u8{}
+    $db := [64]u8{}
+    unsafe {
+        kl := nt_copy_lit(($&kb[0]) as *raw u8, 64, key)
+        nl := nt_copy_lit(($&nb[0]) as *raw u8, 32, val_name)
+        dl := nt_copy_lit(($&db[0]) as *raw u8, 64, val)
+        << nt_reg_set_str_raw(($&kb[0]) as *raw u8, kl, ($&nb[0]) as *raw u8, nl, ($&db[0]) as *raw u8, dl, NT_REG_SZ)
+    }
+}
+
+pub fn nt_reg_query_str(key &string, val_name &string, out_buf *raw u8, cap int) int {
+    nt_env_ensure_init()
+    $kb := [64]u8{}
+    $nb := [32]u8{}
+    unsafe {
+        kl := nt_copy_lit(($&kb[0]) as *raw u8, 64, key)
+        nl := nt_copy_lit(($&nb[0]) as *raw u8, 32, val_name)
+        $i := 0
+        while i < NT_MAX_REG_VALS {
+            rv := nt_reg_at(i)
+            if (*rv).used != u8(0) &&
+               nt_ci_eq(nt_reg_key_ptr(i), int((*rv).key_len), ($&kb[0]) as *raw u8, kl) &&
+               nt_ci_eq(nt_reg_name_ptr(i), int((*rv).name_len), ($&nb[0]) as *raw u8, nl) {
+                n := nt_copy_bytes(out_buf, cap, nt_reg_data_ptr(i), int((*rv).data_len))
+                << n
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn nt_format_harddisk_paths(disk_idx int, out_nt *raw u8, out_nt_len *raw int, out_dos *raw u8, out_dos_len *raw int) {
+    unsafe {
+        $fb1 := fmt.fmt_buf_new(out_nt, usize(48))
+        fb1.write_str("\\Device\\Harddisk")
+        fb1.write_u64(u64(disk_idx))
+        fb1.write_str("\\DR")
+        fb1.write_u64(u64(disk_idx))
+        *(((out_nt as usize) + fb1.len) as *raw u8) = u8(0)
+        *out_nt_len = int(fb1.len)
+
+        $fb2 := fmt.fmt_buf_new(out_dos, usize(24))
+        fb2.write_str("PhysicalDrive")
+        fb2.write_u64(u64(disk_idx))
+        *(((out_dos as usize) + fb2.len) as *raw u8) = u8(0)
+        *out_dos_len = int(fb2.len)
+    }
+}
+
+fn nt_format_win_vol_path(letter u8, out *raw u8) int {
+    l_ch := nt_ascii_lower(letter)
+    s_pfx := "/windows/x64/"
+    $i := 0
+    while i < 13 {
+        unsafe { *(((out as usize) + usize(i)) as *raw u8) = u8(s_pfx[i] & 255) }
+        i += 1
+    }
+    unsafe {
+        *(((out as usize) + usize(13)) as *raw u8) = l_ch
+        *(((out as usize) + usize(14)) as *raw u8) = u8(0)
+    }
+    << 14
+}
+
+fn nt_mount_lit(pfx &string, backend u8, flags u32, tgt &string) {
+    $pb := [32]u8{}
+    $tb := [32]u8{}
+    pl := nt_copy_lit(($&pb[0]) as *raw u8, 32, pfx)
+    tl := nt_copy_lit(($&tb[0]) as *raw u8, 32, tgt)
+    _ := xkernel.vfs_mount_register(($&pb[0]) as *raw u8, pl, backend, flags, ($&tb[0]) as *raw u8, tl)
+}
+
+fn nt_ensure_win_c_dirs() {
+    d0 := "/windows/x64/c"
+    d1 := "/windows/x64/c/Windows"
+    d2 := "/windows/x64/c/Windows/System32"
+    d3 := "/windows/x64/c/Users"
+    d4 := "/windows/x64/c/Users/xuos"
+    d5 := "/windows/x64/c/Temp"
+    $buf := [64]u8{}
+    unsafe {
+        bp := ($&buf[0]) as *raw u8
+        n0 := nt_copy_lit(bp, 64, &d0)
+        _ := kproc.vfs_mkdir_kpath(bp, n0)
+        n1 := nt_copy_lit(bp, 64, &d1)
+        _ := kproc.vfs_mkdir_kpath(bp, n1)
+        n2 := nt_copy_lit(bp, 64, &d2)
+        _ := kproc.vfs_mkdir_kpath(bp, n2)
+        n3 := nt_copy_lit(bp, 64, &d3)
+        _ := kproc.vfs_mkdir_kpath(bp, n3)
+        n4 := nt_copy_lit(bp, 64, &d4)
+        _ := kproc.vfs_mkdir_kpath(bp, n4)
+        n5 := nt_copy_lit(bp, 64, &d5)
+        _ := kproc.vfs_mkdir_kpath(bp, n5)
+    }
+}
+
+pub fn nt_env_sync_from_xudf() {
+    unsafe {
+        st := nt_env_ptr()
+        if (*st).inited == u8(0) {
+            mem.memset(st as *raw u8, u8(0), sizeof(NtEnvState))
+            (*st).cur_drive = u8(2) // 'C'
+            $di := 0
+            while di < 26 {
+                cp := nt_cwd_buf_ptr(di)
+                *cp = u8(92) // '\'
+                *(((cp as usize) + usize(1)) as *raw u8) = u8(0)
+                *nt_cwd_len_ptr(di) = u8(1)
+                di += 1
+            }
+            (*st).inited = u8(1)
+        }
+    }
+    xkernel.vfs_volume_reset()
+
+    // 1. Register core virtual/char NT device objects
+    s_null := "\\Device\\Null"
+    s_con  := "\\Device\\ConDrv"
+    s_ser  := "\\Device\\Serial0"
+    s_vol1 := "\\Device\\HarddiskVolume1"
+    s_vol2 := "\\Device\\HarddiskVolume2"
+    s_vol3 := "\\Device\\HarddiskVolume3"
+    s_9p   := "\\Device\\Xu9PShare"
+    s_root := "\\Device\\XuRootFs"
+    s_e    := ""
+    s_dnull := "/dev/null"
+    s_winc  := "/windows/x64/c"
+    s_nvme  := "/windows/x64/d"
+    s_sata  := "/windows/x64/e"
+    s_hs    := "/windows/x64/h"
+    s_winz  := "/windows/x64/z"
+    s_slash := "/"
+
+    _ := nt_create_device_obj(&s_null, NT_DEV_NULL, i16(-1), u16(0), &s_dnull)
+    _ := nt_create_device_obj(&s_con, NT_DEV_CONSOLE, i16(-1), u16(0), &s_e)
+    _ := nt_create_device_obj(&s_ser, NT_DEV_SERIAL, i16(0), u16(0), &s_e)
+
+    // 2. Discover live block devices bottom-up from XuDF ClassOps
+    $has_nvme := false
+    $has_ahci := false
+    $blk := drivers.empty_blk_entry()
+    $bi := 0
+    while bi < drivers.MAX_CLASS_BLK {
+        if drivers.global_class_get_blk(bi, $&blk) && blk.active {
+            $nt_p := [48]u8{}
+            $dos_p := [24]u8{}
+            $nt_l := 0
+            $dos_l := 0
+            unsafe {
+                nt_format_harddisk_paths(bi, ($&nt_p[0]) as *raw u8, ($&nt_l) as *raw int, ($&dos_p[0]) as *raw u8, ($&dos_l) as *raw int)
+            }
+            if (blk.flags & drivers.BLK_FLAG_VIRTIO) != u16(0) {
+                v0 := xkernel.vfs_volume_register(i16(bi), xkernel.VFS_BACKEND_XUFS3, xkernel.VFS_MNT_RO, blk.total_sectors, blk.sector_bytes, u32(0x58550000), &s_slash, &s_root)
+                unsafe { _ := nt_create_device_obj_raw(($&nt_p[0]) as *raw u8, nt_l, NT_DEV_DISK_RAW, i16(bi), i16(v0), u16(0), u32(blk.flags), 0 as *raw u8, 0) }
+            } else if (blk.flags & drivers.BLK_FLAG_NVME) != u16(0) {
+                has_nvme = true
+                kproc.vfs_ensure_blkfs_mounted(xkernel.VFS_BACKEND_FAT32)
+                s_l_nvme := "NVMe-Data"
+                v1 := xkernel.vfs_volume_register(i16(bi), xkernel.VFS_BACKEND_FAT32, xkernel.VFS_MNT_RW, blk.total_sectors, blk.sector_bytes, u32(0x58550002), &s_nvme, &s_l_nvme)
+                unsafe { _ := nt_create_device_obj_raw(($&nt_p[0]) as *raw u8, nt_l, NT_DEV_DISK_RAW, i16(bi), i16(v1), u16(0), u32(blk.flags), 0 as *raw u8, 0) }
+                _ := nt_create_device_obj(&s_vol2, NT_DEV_VOLUME, i16(bi), u16(0), &s_nvme)
+            } else if (blk.flags & drivers.BLK_FLAG_AHCI) != u16(0) {
+                has_ahci = true
+                kproc.vfs_ensure_blkfs_mounted(xkernel.VFS_BACKEND_EXT2)
+                s_l_sata := "SATA-Data"
+                v2 := xkernel.vfs_volume_register(i16(bi), xkernel.VFS_BACKEND_EXT2, xkernel.VFS_MNT_RW, blk.total_sectors, blk.sector_bytes, u32(0x58550003), &s_sata, &s_l_sata)
+                unsafe { _ := nt_create_device_obj_raw(($&nt_p[0]) as *raw u8, nt_l, NT_DEV_DISK_RAW, i16(bi), i16(v2), u16(0), u32(blk.flags), 0 as *raw u8, 0) }
+                _ := nt_create_device_obj(&s_vol3, NT_DEV_VOLUME, i16(bi), u16(0), &s_sata)
+            } else {
+                unsafe { _ := nt_create_device_obj_raw(($&nt_p[0]) as *raw u8, nt_l, NT_DEV_DISK_RAW, i16(bi), i16(-1), u16(0), u32(blk.flags), 0 as *raw u8, 0) }
+            }
+            s_fs_raw := "RAW"
+            s_lb_pd := "PhysicalDisk"
+            unsafe {
+                _ := nt_set_dosdev_raw(($&dos_p[0]) as *raw u8, dos_l, ($&nt_p[0]) as *raw u8, nt_l, 0 as *raw u8, 0, NT_DRIVE_FIXED, u8(0), &s_fs_raw, &s_lb_pd, u32(0x50440000 + bi))
+            }
+        }
+        bi += 1
+    }
+
+    // 3. Register C:, D:, E:, H:, Z: volumes and DosDevices symlinks
+    s_lb_sys := "XuOS-Sys"
+    s_lb_hs  := "HostShare"
+    s_lb_rt  := "XuOS-Root"
+    s_fs_ntfs := "NTFS"
+    s_fs_fat  := "FAT32"
+    s_fs_ext  := "EXT2"
+    s_fs_9p   := "9P2000L"
+    s_fs_xufs := "XuFS"
+    s_fs_nul  := "NullFS"
+    s_fs_con  := "ConFS"
+    s_fs_ser  := "SerFS"
+    s_lb_nv   := "NVMe-Data"
+    s_lb_st   := "SATA-Data"
+    s_d_c := "C:"
+    s_d_d := "D:"
+    s_d_e := "E:"
+    s_d_h := "H:"
+    s_d_z := "Z:"
+    s_d_nul := "NUL"
+    s_d_con := "CON"
+    s_d_com := "COM1"
+    s_lb_nul := "Null"
+    s_lb_con := "Console"
+
+    _ := xkernel.vfs_volume_register(i16(-1), xkernel.VFS_BACKEND_XUFS3, xkernel.VFS_MNT_RW | xkernel.VFS_MNT_TMP_SCOPE, u64(4096), u32(512), u32(0x58550001), &s_winc, &s_lb_sys)
+    nt_mount_lit(&s_winc, xkernel.VFS_BACKEND_XUFS3, xkernel.VFS_MNT_RW | xkernel.VFS_MNT_TMP_SCOPE, &s_e)
+    _ := nt_create_device_obj(&s_vol1, NT_DEV_VOLUME, i16(-1), u16(0), &s_winc)
+    _ := nt_create_device_obj(&s_root, NT_DEV_VOLUME, i16(0), u16(0), &s_winz)
+
+    _ := nt_set_dosdev_lit(&s_d_c, &s_vol1, &s_winc, NT_DRIVE_FIXED, u8(0), &s_fs_ntfs, &s_lb_sys, u32(0x58550001))
+    if has_nvme || xkernel.vfs_is_fat32_mounted() {
+        nt_mount_lit(&s_nvme, xkernel.VFS_BACKEND_FAT32, xkernel.VFS_MNT_RW, &s_e)
+        _ := nt_set_dosdev_lit(&s_d_d, &s_vol2, &s_nvme, NT_DRIVE_FIXED, u8(0), &s_fs_fat, &s_lb_nv, u32(0x58550002))
+    }
+    if has_ahci || xkernel.vfs_is_ext2_mounted() {
+        nt_mount_lit(&s_sata, xkernel.VFS_BACKEND_EXT2, xkernel.VFS_MNT_RW, &s_e)
+        _ := nt_set_dosdev_lit(&s_d_e, &s_vol3, &s_sata, NT_DRIVE_FIXED, u8(0), &s_fs_ext, &s_lb_st, u32(0x58550003))
+    }
+    if v9p.v9p_is_ready() {
+        _ := xkernel.vfs_volume_register(i16(-1), xkernel.VFS_BACKEND_V9P, xkernel.VFS_MNT_RW, u64(65536), u32(512), u32(0x58550008), &s_hs, &s_lb_hs)
+        nt_mount_lit(&s_hs, xkernel.VFS_BACKEND_V9P, xkernel.VFS_MNT_RW, &s_e)
+        _ := nt_create_device_obj(&s_9p, NT_DEV_VOLUME, i16(-1), u16(0), &s_hs)
+        _ := nt_set_dosdev_lit(&s_d_h, &s_9p, &s_hs, NT_DRIVE_REMOTE, u8(0), &s_fs_9p, &s_lb_hs, u32(0x58550008))
+    }
+    nt_mount_lit(&s_winz, xkernel.VFS_BACKEND_BIND, xkernel.VFS_MNT_RO, &s_slash)
+    _ := nt_set_dosdev_lit(&s_d_z, &s_root, &s_winz, NT_DRIVE_FIXED, u8(1), &s_fs_xufs, &s_lb_rt, u32(0x5855001A))
+
+    // Standard Win32 char device DosDevices
+    _ := nt_set_dosdev_lit(&s_d_nul, &s_null, &s_e, NT_DRIVE_UNKNOWN, u8(0), &s_fs_nul, &s_lb_nul, u32(0))
+    _ := nt_set_dosdev_lit(&s_d_con, &s_con, &s_e, NT_DRIVE_UNKNOWN, u8(0), &s_fs_con, &s_lb_con, u32(0))
+    _ := nt_set_dosdev_lit(&s_d_com, &s_ser, &s_e, NT_DRIVE_UNKNOWN, u8(0), &s_fs_ser, &s_d_com, u32(0))
+
+    // 4. Create writable C:\ directory skeleton on XuFS /tmp/win_c (never touching RO '/')
+    nt_ensure_win_c_dirs()
+
+    // 5. Seed minimal Windows Registry keys
+    k_mnt := "HKLM\\SYSTEM\\MountedDevices"
+    k_cv  := "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+    k_svc := "HKLM\\SYSTEM\\CurrentControlSet\\Services\\XuDF"
+    rk_c := "\\DosDevices\\C:"
+    rk_d := "\\DosDevices\\D:"
+    rk_e := "\\DosDevices\\E:"
+    rk_z := "\\DosDevices\\Z:"
+    rn_pn := "ProductName"
+    rv_pn := "XuOS NT Compat"
+    rn_cb := "CurrentBuild"
+    rv_cb := "26100"
+    rn_sr := "SystemRoot"
+    rv_sr := "C:\\Windows"
+    rn_ip := "ImagePath"
+    rv_ip := "\\SystemRoot\\System32\\drivers\\xudf.sys"
+    rn_dn := "DisplayName"
+    rv_dn := "XuDF Unified Driver Bus"
+    _ := nt_reg_set_str(&k_mnt, &rk_c, &s_vol1)
+    if has_nvme || xkernel.vfs_is_fat32_mounted() {
+        _ := nt_reg_set_str(&k_mnt, &rk_d, &s_vol2)
+    }
+    if has_ahci || xkernel.vfs_is_ext2_mounted() {
+        _ := nt_reg_set_str(&k_mnt, &rk_e, &s_vol3)
+    }
+    _ := nt_reg_set_str(&k_mnt, &rk_z, &s_root)
+    _ := nt_reg_set_str(&k_cv, &rn_pn, &rv_pn)
+    _ := nt_reg_set_str(&k_cv, &rn_cb, &rv_cb)
+    _ := nt_reg_set_str(&k_cv, &rn_sr, &rv_sr)
+    _ := nt_reg_set_str(&k_svc, &rn_ip, &rv_ip)
+    _ := nt_reg_set_str(&k_svc, &rn_dn, &rv_dn)
+}
+
+pub fn nt_env_ensure_init() {
+    unsafe {
+        if (*nt_env_ptr()).inited == u8(0) {
+            nt_env_sync_from_xudf()
+        }
+    }
+}
+
+pub fn nt_env_set_last_error(err u32) {
+    nt_env_ensure_init()
+    unsafe {
+        (*nt_env_ptr()).last_err = err
+    }
+}
+
+pub fn nt_env_get_last_error() u32 {
+    nt_env_ensure_init()
+    unsafe {
+        << (*nt_env_ptr()).last_err
+    }
+}
+
+// Normalizes Windows relative components inside `rel[0..rel_len)` clamped to root
+// (prevents `..` traversal past drive root), outputting `/comp1/comp2` or `""` when empty.
+fn nt_normalize_rel(rel *raw u8, rel_len int, out *raw u8, cap int) int {
+    $starts := [16]int{}
+    $lens   := [16]int{}
+    $depth  := 0
+    $i := 0
+    unsafe {
+        while i < rel_len {
+            // Skip slashes/backslashes
+            while i < rel_len {
+                c := *(((rel as usize) + usize(i)) as *raw u8)
+                if c != u8(47) && c != u8(92) { <- }
+                i += 1
+            }
+            if i >= rel_len { <- }
+            seg_start := i
+            while i < rel_len {
+                c := *(((rel as usize) + usize(i)) as *raw u8)
+                if c == u8(47) || c == u8(92) { <- }
+                i += 1
+            }
+            seg_len := i - seg_start
+            if seg_len == 1 && *(((rel as usize) + usize(seg_start)) as *raw u8) == u8(46) {
+                ->
+            }
+            if seg_len == 2 &&
+               *(((rel as usize) + usize(seg_start)) as *raw u8) == u8(46) &&
+               *(((rel as usize) + usize(seg_start + 1)) as *raw u8) == u8(46) {
+                if depth > 0 { depth -= 1 }
+                ->
+            }
+            if depth < 16 {
+                starts[depth] = seg_start
+                lens[depth] = seg_len
+                depth += 1
+            }
+        }
+        $pos := 0
+        $d := 0
+        while d < depth {
+            if pos + 1 + lens[d] >= cap { <- }
+            *(((out as usize) + usize(pos)) as *raw u8) = u8(47)
+            pos += 1
+            mem.memcpy(((out as usize) + usize(pos)) as *raw u8, ((rel as usize) + usize(starts[d])) as *raw u8, lens[d])
+            pos += lens[d]
+            d += 1
+        }
+        *(((out as usize) + usize(pos)) as *raw u8) = u8(0)
+        << pos
+    }
+}
+
+fn nt_join_posix(root *raw u8, root_len int, norm_rel *raw u8, rel_len int, out *raw u8, cap int) int {
+    unsafe {
+        if root_len == 1 && *root == u8(47) {
+            if rel_len == 0 {
+                *out = u8(47)
+                *(((out as usize) + usize(1)) as *raw u8) = u8(0)
+                << 1
+            }
+            << nt_copy_bytes(out, cap, norm_rel, rel_len)
+        }
+        if root_len + rel_len >= cap {
+            << 0
+        }
+        mem.memcpy(out, root, root_len)
+        if rel_len > 0 {
+            mem.memcpy(((out as usize) + usize(root_len)) as *raw u8, norm_rel, rel_len)
+        }
+        tot := root_len + rel_len
+        *(((out as usize) + usize(tot)) as *raw u8) = u8(0)
+        << tot
+    }
+}
+
+// Walks each path component past `prefix_skip` and performs ASCII case-insensitive
+// directory lookup if the literal casing does not exist on disk (e.g. `E:\HELLO.TXT`
+// -> `/Volumes/SATA/hello.txt`, `Z:\ETC\MOTD` -> `/etc/motd`).
+fn nt_casefold_posix_in_place(buf *raw u8, in_len int, cap int, prefix_skip int) int {
+    $sz := u64(0)
+    $md := u32(0)
+    $ino := u64(0)
+    unsafe {
+        if in_len <= 1 || kproc.vfs_stat_any(buf, in_len, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) {
+            << in_len
+        }
+        $cur := [256]u8{}
+        $exact := [128]u8{}
+        cp := ($&cur[0]) as *raw u8
+        ep := ($&exact[0]) as *raw u8
+        $cur_len := 0
+        if prefix_skip > 0 && prefix_skip < in_len {
+            mem.memcpy(cp, buf, prefix_skip)
+            cur_len = prefix_skip
+        } else {
+            cur[0] = u8(47)
+            cur_len = 1
+        }
+        cur[cur_len] = u8(0)
+        $pos := prefix_skip
+        if pos < 1 { pos = 1 }
+        while pos < in_len {
+            while pos < in_len && *(((buf as usize) + usize(pos)) as *raw u8) == u8(47) {
+                pos += 1
+            }
+            if pos >= in_len { <- }
+            seg_start := pos
+            while pos < in_len && *(((buf as usize) + usize(pos)) as *raw u8) != u8(47) {
+                pos += 1
+            }
+            seg_len := pos - seg_start
+            seg_ptr := ((buf as usize) + usize(seg_start)) as *raw u8
+
+            // First try exact component appended to cur
+            $try_pos := cur_len
+            if !(cur_len == 1 && cur[0] == u8(47)) {
+                cur[try_pos] = u8(47)
+                try_pos += 1
+            }
+            if try_pos + seg_len >= 255 { << in_len }
+            mem.memcpy(((cp as usize) + usize(try_pos)) as *raw u8, seg_ptr, seg_len)
+            try_len := try_pos + seg_len
+            cur[try_len] = u8(0)
+            if kproc.vfs_stat_any(cp, try_len, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) {
+                cur_len = try_len
+            } else {
+                // Case-fold scan against cur[0..cur_len)
+                cur[cur_len] = u8(0)
+                if !kproc.vfs_find_casefold_entry(cp, cur_len, seg_ptr, seg_len, ep, 128) {
+                    << in_len
+                }
+                if try_pos + seg_len >= 255 { << in_len }
+                if try_pos > cur_len {
+                    cur[cur_len] = u8(47)
+                }
+                mem.memcpy(((cp as usize) + usize(try_pos)) as *raw u8, ep, seg_len)
+                cur_len = try_pos + seg_len
+                cur[cur_len] = u8(0)
+            }
+        }
+        if cur_len < cap {
+            mem.memcpy(buf, cp, cur_len)
+            *(((buf as usize) + usize(cur_len)) as *raw u8) = u8(0)
+            << cur_len
+        }
+    }
+    << in_len
+}
+
+fn nt_empty_resolved() NtResolvedTarget {
+    << NtResolvedTarget{
+        posix_len: 0,
+        blk_idx: i16(-1),
+        dev_idx: i16(-1),
+        kind: NT_TGT_INVALID,
+        readonly: false,
+        is_root_dir: false,
+        pad0: u8(0),
+        posix_path: [256]u8{}
+    }
+}
+
+fn nt_reset_resolved(out $&NtResolvedTarget) {
+    out.posix_len = 0
+    out.blk_idx = i16(-1)
+    out.dev_idx = i16(-1)
+    out.kind = NT_TGT_INVALID
+    out.readonly = false
+    out.is_root_dir = false
+    out.pad0 = u8(0)
+    out.posix_path[0] = u8(0)
+}
+
+fn nt_resolve_device_target(dev_idx int, rel *raw u8, rel_len int, is_write bool, out $&NtResolvedTarget) bool {
+    if dev_idx < 0 || dev_idx >= NT_MAX_DEVICES {
+        << false
+    }
+    unsafe {
+        d := nt_dev_at(dev_idx)
+        if (*d).used == u8(0) { << false }
+        out.dev_idx = i16(dev_idx)
+        out.blk_idx = (*d).blk_idx
+        if (*d).kind == NT_DEV_DISK_RAW {
+            out.kind = NT_TGT_RAW_DISK
+            << true
+        }
+        if (*d).kind == NT_DEV_NULL {
+            out.kind = NT_TGT_NULL
+            << true
+        }
+        if (*d).kind == NT_DEV_CONSOLE {
+            out.kind = NT_TGT_CONSOLE
+            << true
+        }
+        if (*d).kind == NT_DEV_SERIAL {
+            out.kind = NT_TGT_SERIAL
+            << true
+        }
+        if (*d).kind == NT_DEV_WINDRV {
+            out.kind = NT_TGT_WINDRV
+            << true
+        }
+        if (*d).kind == NT_DEV_VOLUME && (*d).target_len > u8(0) {
+            $nrel := [256]u8{}
+            nlen := nt_normalize_rel(rel, rel_len, ($&nrel[0]) as *raw u8, 256)
+            dtgt := nt_dev_target_ptr(dev_idx)
+            plen := nt_join_posix(dtgt, int((*d).target_len), ($&nrel[0]) as *raw u8, nlen, ($&out.posix_path[0]) as *raw u8, 256)
+            if plen <= 0 { << false }
+            out.kind = NT_TGT_VFS
+            out.is_root_dir = nlen == 0
+            if (*d).target_len == u8(1) && *dtgt == u8(47) {
+                out.readonly = true
+            }
+            if !is_write {
+                out.posix_len = nt_casefold_posix_in_place(($&out.posix_path[0]) as *raw u8, plen, 256, int((*d).target_len))
+            } else {
+                out.posix_len = plen
+            }
+            << true
+        }
+    }
+    << false
+}
+
+fn nt_resolve_dos_slot(dos_idx int, rel *raw u8, rel_len int, is_write bool, out $&NtResolvedTarget) bool {
+    if dos_idx < 0 || dos_idx >= NT_MAX_DOSDEVS {
+        << false
+    }
+    unsafe {
+        l := nt_link_at(dos_idx)
+        if (*l).used == u8(0) { << false }
+        out.readonly = (*l).readonly != u8(0)
+        // If no POSIX root (e.g. PhysicalDrive0, CON, COM1, or WinDrv symbolic link), resolve device obj
+        if (*l).posix_len == u8(0) {
+            << nt_resolve_device_target(int((*l).dev_idx), rel, rel_len, is_write, out)
+        }
+        $nrel := [256]u8{}
+        nlen := nt_normalize_rel(rel, rel_len, ($&nrel[0]) as *raw u8, 256)
+        $handled_special := false
+        // C:\Windows\System32\etc -> /etc (RO fallback; C:\Temp stays inside /windows/x64/c/Temp)
+        if (*l).is_drive != u8(0) && (*l).dos_name[0] == u8(67) && nlen >= 21 {
+            np := ($&nrel[0]) as *raw u8
+            s_etc := "/Windows/System32/etc"
+            if nt_ci_eq_lit(np, 21, &s_etc) && (nlen == 21 || nrel[21] == u8(47)) {
+                $ebuf := [256]u8{}
+                e_root := "/etc"
+                el := nt_copy_lit(($&ebuf[0]) as *raw u8, 256, &e_root)
+                plen := nt_join_posix(($&ebuf[0]) as *raw u8, el, ((np as usize) + usize(21)) as *raw u8, nlen - 21, ($&out.posix_path[0]) as *raw u8, 256)
+                out.posix_len = plen
+                out.readonly = true
+                if !is_write {
+                    out.posix_len = nt_casefold_posix_in_place(($&out.posix_path[0]) as *raw u8, plen, 256, 4)
+                }
+                handled_special = true
+            }
+        }
+        if !handled_special {
+            lpx := nt_link_posix_ptr(dos_idx)
+            plen := nt_join_posix(lpx, int((*l).posix_len), ($&nrel[0]) as *raw u8, nlen, ($&out.posix_path[0]) as *raw u8, 256)
+            if plen <= 0 { << false }
+            out.posix_len = plen
+            if !is_write {
+                out.posix_len = nt_casefold_posix_in_place(($&out.posix_path[0]) as *raw u8, plen, 256, int((*l).posix_len))
+            }
+        }
+        out.kind = NT_TGT_VFS
+        out.is_root_dir = nlen == 0
+        if (*l).dev_idx >= i16(0) {
+            out.dev_idx = (*l).dev_idx
+            d_i := int((*l).dev_idx)
+            d := nt_dev_at(d_i)
+            out.blk_idx = (*d).blk_idx
+        }
+        << true
+    }
+}
+
+pub fn nt_resolve_path(win_path *raw u8, win_len int, is_write bool, out $&NtResolvedTarget) bool {
+    nt_env_ensure_init()
+    nt_reset_resolved(out)
+    if (win_path as usize) == usize(0) || win_len <= 0 || win_len >= 255 {
+        << false
+    }
+    unsafe {
+        $p := win_path
+        $plen := win_len
+
+        // Form 1: Legacy POSIX passthrough (`/etc/motd`, `/tmp/...`) for existing apps
+        $is_unc_fwd := plen >= 4 && *p == u8(47) && *(((p as usize) + usize(1)) as *raw u8) == u8(47) &&
+                       ((*(((p as usize) + usize(2)) as *raw u8) == u8(46)) || (*(((p as usize) + usize(2)) as *raw u8) == u8(63))) &&
+                       *(((p as usize) + usize(3)) as *raw u8) == u8(47)
+        if *p == u8(47) && !is_unc_fwd {
+            out.kind = NT_TGT_VFS
+            out.posix_len = nt_copy_bytes(($&out.posix_path[0]) as *raw u8, 256, p, plen)
+            out.is_root_dir = plen == 1
+            << out.posix_len > 0
+        }
+
+        // Form 2: `\\?\` long-path / `\\.\` device-namespace prefixes
+        if plen >= 4 &&
+           ((*p == u8(92) && *(((p as usize) + usize(1)) as *raw u8) == u8(92)) ||
+            (*p == u8(47) && *(((p as usize) + usize(1)) as *raw u8) == u8(47))) {
+            c2 := *(((p as usize) + usize(2)) as *raw u8)
+            c3 := *(((p as usize) + usize(3)) as *raw u8)
+            if c2 == u8(63) && (c3 == u8(92) || c3 == u8(47)) {
+                p = ((p as usize) + usize(4)) as *raw u8
+                plen -= 4
+                s_gr := "GLOBALROOT"
+                if plen >= 11 && nt_ci_eq_lit(p, 10, &s_gr) {
+                    p = ((p as usize) + usize(10)) as *raw u8
+                    plen -= 10
+                }
+            } else if c2 == u8(46) && (c3 == u8(92) || c3 == u8(47)) {
+                dev_p := ((p as usize) + usize(4)) as *raw u8
+                $dlen := plen - 4
+                // Match DosDevice name up to separator
+                $sep := 0
+                while sep < dlen {
+                    ch := *(((dev_p as usize) + usize(sep)) as *raw u8)
+                    if ch == u8(92) || ch == u8(47) { <- }
+                    sep += 1
+                }
+                didx := nt_find_dos_idx(dev_p, sep)
+                if didx < 0 { << false }
+                $rel_p := ((dev_p as usize) + usize(sep)) as *raw u8
+                $rel_l := dlen - sep
+                << nt_resolve_dos_slot(didx, rel_p, rel_l, is_write, out)
+            }
+        }
+
+        // Form 3: Native NT paths `\??\...` and `\Device\...`
+        s_ntqq1 := "\\??\\"
+        s_ntqq2 := "/??/"
+        s_ntdv1 := "\\Device\\"
+        s_ntdv2 := "/Device/"
+        if plen >= 4 && (*p == u8(92) || *p == u8(47)) {
+            if nt_ci_eq_lit(p, 4, &s_ntqq1) || nt_ci_eq_lit(p, 4, &s_ntqq2) {
+                sub := ((p as usize) + usize(4)) as *raw u8
+                slen := plen - 4
+                $sep := 0
+                while sep < slen {
+                    ch := *(((sub as usize) + usize(sep)) as *raw u8)
+                    if ch == u8(92) || ch == u8(47) { <- }
+                    sep += 1
+                }
+                didx := nt_find_dos_idx(sub, sep)
+                if didx < 0 { << false }
+                << nt_resolve_dos_slot(didx, ((sub as usize) + usize(sep)) as *raw u8, slen - sep, is_write, out)
+            }
+            if plen >= 8 && (nt_ci_eq_lit(p, 8, &s_ntdv1) || nt_ci_eq_lit(p, 8, &s_ntdv2)) {
+                // Convert forward slashes to backslashes for comparison
+                $ntbuf := [256]u8{}
+                $k := 0
+                while k < plen && k < 255 {
+                    ch := *(((p as usize) + usize(k)) as *raw u8)
+                    if ch == u8(47) { ntbuf[k] = u8(92) } else { ntbuf[k] = ch }
+                    k += 1
+                }
+                ntbuf[k] = u8(0)
+                st := nt_env_ptr()
+                $best_i := -1
+                $best_len := 0
+                $di := 0
+                while di < NT_MAX_DEVICES {
+                    d := nt_dev_at(di)
+                    if (*d).used != u8(0) {
+                        dl := int((*d).name_len)
+                        if plen >= dl && nt_ci_eq(($&ntbuf[0]) as *raw u8, dl, nt_dev_name_ptr(di), dl) {
+                            if plen == dl || ntbuf[dl] == u8(92) {
+                                if dl > best_len {
+                                    best_len = dl
+                                    best_i = di
+                                }
+                            }
+                        }
+                    }
+                    di += 1
+                }
+                if best_i < 0 { << false }
+                << nt_resolve_device_target(best_i, ((p as usize) + usize(best_len)) as *raw u8, plen - best_len, is_write, out)
+            }
+        }
+
+        // Bare reserved DosDevice names: `NUL`, `CON`, `COM1`
+        s_bnul := "NUL"
+        s_bcon := "CON"
+        s_bcom := "COM1"
+        if nt_ci_eq_lit(p, plen, &s_bnul) || nt_ci_eq_lit(p, plen, &s_bcon) || nt_ci_eq_lit(p, plen, &s_bcom) {
+            didx := nt_find_dos_idx(p, plen)
+            if didx >= 0 {
+                << nt_resolve_dos_slot(didx, 0 as *raw u8, 0, is_write, out)
+            }
+        }
+
+        // Form 4 & 5: Drive-prefixed `X:\...` or `X:rel`
+        if plen >= 2 && *(((p as usize) + usize(1)) as *raw u8) == u8(58) {
+            didx := nt_find_drive_idx(*p)
+            if didx < 0 { << false }
+            drv_num := int(nt_ascii_upper(*p)) - 65
+            after := ((p as usize) + usize(2)) as *raw u8
+            after_len := plen - 2
+            if after_len > 0 && (*after == u8(92) || *after == u8(47)) {
+                << nt_resolve_dos_slot(didx, after, after_len, is_write, out)
+            }
+            // Drive-relative `X:rel`: prepend per-drive CWD
+            $comb := [256]u8{}
+            cwd_len := int(*nt_cwd_len_ptr(drv_num))
+            if cwd_len + 1 + after_len >= 256 { << false }
+            cp_c := nt_cwd_buf_ptr(drv_num)
+            cb0 := ($&comb[0]) as *raw u8
+            mem.memcpy(cb0, cp_c, cwd_len)
+            comb[cwd_len] = u8(92)
+            if after_len > 0 {
+                mem.memcpy(((cb0 as usize) + usize(cwd_len + 1)) as *raw u8, after, after_len)
+            }
+            << nt_resolve_dos_slot(didx, cb0, cwd_len + 1 + after_len, is_write, out)
+        }
+
+        // Form 6: Drive-root-relative `\foo` or plain relative `foo.txt`
+        st := nt_env_ptr()
+        cur_d := int((*st).cur_drive)
+        if cur_d < 0 || cur_d >= 26 { << false }
+        didx := nt_find_drive_idx(u8(65 + cur_d))
+        if didx < 0 { << false }
+        if *p == u8(92) {
+            << nt_resolve_dos_slot(didx, p, plen, is_write, out)
+        }
+        $comb2 := [256]u8{}
+        cwd_l2 := int(*nt_cwd_len_ptr(cur_d))
+        if cwd_l2 + 1 + plen >= 256 { << false }
+        cb2 := ($&comb2[0]) as *raw u8
+        mem.memcpy(cb2, nt_cwd_buf_ptr(cur_d), cwd_l2)
+        comb2[cwd_l2] = u8(92)
+        mem.memcpy(((cb2 as usize) + usize(cwd_l2 + 1)) as *raw u8, p, plen)
+        << nt_resolve_dos_slot(didx, cb2, cwd_l2 + 1 + plen, is_write, out)
+    }
+}
+
+fn nt_alloc_handle(kind u8, blk_idx i16, dev_idx i16, total_bytes u64, readonly u8, flags u32) u64 {
+    unsafe {
+        $i := 0
+        while i < NT_MAX_HANDLES {
+            h := nt_handle_at(i)
+            if (*h).used == u8(0) {
+                mem.memset(h as *raw u8, u8(0), sizeof(NtHandle))
+                (*h).used = u8(1)
+                (*h).kind = kind
+                (*h).blk_idx = blk_idx
+                (*h).dev_idx = dev_idx
+                (*h).total_bytes = total_bytes
+                (*h).readonly = readonly
+                (*h).flags = flags
+                << NT_HANDLE_BASE + u64(i)
+            }
+            i += 1
+        }
+    }
+    << 0xFFFFFFFFFFFFFFFFu64
+}
+
+pub fn nt_is_nt_handle(h u64) bool {
+    << h >= NT_HANDLE_BASE && h < NT_HANDLE_BASE + u64(NT_MAX_HANDLES)
+}
+
+pub fn nt_env_open_path(win_path *raw u8, win_len int, access u32, disp u32) u64 {
+    nt_env_ensure_init()
+    want_write := (access & u32(0x40000000)) != u32(0) || disp == u32(2) || disp == u32(5)
+    $tgt := nt_empty_resolved()
+    if !nt_resolve_path(win_path, win_len, want_write, $&tgt) {
+        nt_env_set_last_error(u32(2)) // ERROR_FILE_NOT_FOUND
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    if want_write && tgt.readonly {
+        nt_env_set_last_error(u32(5)) // ERROR_ACCESS_DENIED
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    if tgt.kind == NT_TGT_NULL {
+        nt_env_set_last_error(u32(0))
+        << nt_alloc_handle(NT_HKIND_NULL, i16(-1), tgt.dev_idx, u64(0), u8(0), access)
+    }
+    if tgt.kind == NT_TGT_CONSOLE {
+        nt_env_set_last_error(u32(0))
+        << u64(1)
+    }
+    if tgt.kind == NT_TGT_SERIAL {
+        nt_env_set_last_error(u32(0))
+        << nt_alloc_handle(NT_HKIND_SERIAL, tgt.blk_idx, tgt.dev_idx, u64(0), u8(0), access)
+    }
+    if tgt.kind == NT_TGT_RAW_DISK {
+        $blk := drivers.empty_blk_entry()
+        if !drivers.global_class_get_blk(int(tgt.blk_idx), $&blk) {
+            nt_env_set_last_error(u32(21))
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        tot := blk.total_sectors * u64(blk.sector_bytes)
+        $ro := u8(0)
+        if (blk.flags & drivers.BLK_FLAG_RO) != u16(0) { ro = u8(1) }
+        if want_write && ro != u8(0) {
+            nt_env_set_last_error(u32(5))
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        nt_env_set_last_error(u32(0))
+        << nt_alloc_handle(NT_HKIND_RAW_DISK, tgt.blk_idx, tgt.dev_idx, tot, ro, access)
+    }
+    if tgt.kind == NT_TGT_VFS {
+        $oflags := u64(0)
+        if (access & u32(0x40000000)) != u32(0) {
+            oflags = oflags | u64(2) // O_RDWR
+        }
+        if disp == u32(2) { // CREATE_ALWAYS
+            oflags = oflags | kproc.LNX_O_CREAT | kproc.LNX_O_TRUNC
+        } else if disp == u32(1) || disp == u32(4) { // CREATE_NEW / OPEN_ALWAYS
+            oflags = oflags | kproc.LNX_O_CREAT
+        } else if disp == u32(5) { // TRUNCATE_EXISTING
+            oflags = oflags | kproc.LNX_O_TRUNC
+        }
+        unsafe {
+            fd := kproc.sys_openat_kpath(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, oflags)
+            if fd >= 0xFFFFFFFFFFFFF000u64 {
+                if fd == 0xFFFFFFFFFFFFFFE2u64 || fd == 0xFFFFFFFFFFFFFFF3u64 {
+                    nt_env_set_last_error(u32(5))
+                } else {
+                    nt_env_set_last_error(u32(2))
+                }
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            nt_env_set_last_error(u32(0))
+            << fd
+        }
+    }
+    nt_env_set_last_error(u32(2))
+    << 0xFFFFFFFFFFFFFFFFu64
+}
+
+pub fn nt_handle_close(h u64) bool {
+    if !nt_is_nt_handle(h) { << false }
+    idx := int(h - NT_HANDLE_BASE)
+    unsafe {
+        nh := nt_handle_at(idx)
+        if (*nh).used == u8(0) { << false }
+        mem.memset(nh as *raw u8, u8(0), sizeof(NtHandle))
+    }
+    << true
+}
+
+pub fn nt_handle_read_kbuf(h u64, dst *raw u8, nbytes int, out_read *raw int) bool {
+    if !nt_is_nt_handle(h) || (dst as usize) == usize(0) || nbytes < 0 {
+        << false
+    }
+    idx := int(h - NT_HANDLE_BASE)
+    unsafe {
+        nh := nt_handle_at(idx)
+        if (*nh).used == u8(0) { << false }
+        if (*nh).kind == NT_HKIND_NULL {
+            if (out_read as usize) != usize(0) { *out_read = 0 }
+            << true
+        }
+        if (*nh).kind == NT_HKIND_SERIAL {
+            $got := 0
+            while got < nbytes {
+                ch := x64.serial_try_getc()
+                if ch < 0 { <- }
+                *(((dst as usize) + usize(got)) as *raw u8) = u8(ch & 255)
+                got += 1
+            }
+            if (out_read as usize) != usize(0) { *out_read = got }
+            << true
+        }
+        if (*nh).kind == NT_HKIND_RAW_DISK {
+            if nbytes > 1048576 {
+                nt_env_set_last_error(u32(87))
+                << false
+            }
+            off := (*nh).byte_off
+            if off >= (*nh).total_bytes || nbytes == 0 {
+                if (out_read as usize) != usize(0) { *out_read = 0 }
+                << true
+            }
+            $rem := u64(nbytes)
+            avail := (*nh).total_bytes - off
+            if rem > avail { rem = avail }
+            $done := 0
+            bounce := nt_raw_io_buf()
+            while done < int(rem) {
+                cur := off + u64(done)
+                lba := cur / u64(512)
+                in_sec := int(cur & u64(511))
+                $take := 512 - in_sec
+                if take > int(rem) - done { take = int(rem) - done }
+                if drivers.global_class_blk_read(int((*nh).blk_idx), lba, 1, bounce) < 0 {
+                    nt_env_set_last_error(u32(23)) // ERROR_CRC
+                    << false
+                }
+                mem.memcpy(((dst as usize) + usize(done)) as *raw u8, ((bounce as usize) + usize(in_sec)) as *raw u8, take)
+                done += take
+            }
+            (*nh).byte_off += u64(done)
+            if (out_read as usize) != usize(0) { *out_read = done }
+            nt_env_set_last_error(u32(0))
+            << true
+        }
+    }
+    << false
+}
+
+pub fn nt_handle_write_kbuf(h u64, src *raw u8, nbytes int, out_written *raw int) bool {
+    if !nt_is_nt_handle(h) || nbytes < 0 { << false }
+    idx := int(h - NT_HANDLE_BASE)
+    unsafe {
+        nh := nt_handle_at(idx)
+        if (*nh).used == u8(0) { << false }
+        if (*nh).kind == NT_HKIND_NULL {
+            if (out_written as usize) != usize(0) { *out_written = nbytes }
+            << true
+        }
+        if (*nh).kind == NT_HKIND_SERIAL {
+            w := drivers.global_class_char_write(0, src, nbytes)
+            if (out_written as usize) != usize(0) { *out_written = w }
+            << w >= 0
+        }
+        if (*nh).kind == NT_HKIND_RAW_DISK {
+            if (*nh).readonly != u8(0) || ((*nh).flags & u32(0x40000000)) == u32(0) {
+                nt_env_set_last_error(u32(5))
+                << false
+            }
+            if (src as usize) == usize(0) || nbytes <= 0 || nbytes > 1048576 ||
+               (nbytes & 511) != 0 || ((*nh).byte_off & u64(511)) != u64(0) {
+                nt_env_set_last_error(u32(87)) // sector-aligned raw writes only
+                << false
+            }
+            if (*nh).byte_off >= (*nh).total_bytes || u64(nbytes) > ((*nh).total_bytes - (*nh).byte_off) {
+                nt_env_set_last_error(u32(87))
+                << false
+            }
+            lba := (*nh).byte_off / u64(512)
+            cnt := nbytes / 512
+            if drivers.global_class_blk_write(int((*nh).blk_idx), lba, cnt, src) < 0 {
+                nt_env_set_last_error(u32(29))
+                << false
+            }
+            (*nh).byte_off += u64(nbytes)
+            if (out_written as usize) != usize(0) { *out_written = nbytes }
+            nt_env_set_last_error(u32(0))
+            << true
+        }
+    }
+    << false
+}
+
+pub fn nt_handle_seek(h u64, dist i64, method u32, out_pos *raw u64) bool {
+    if !nt_is_nt_handle(h) { << false }
+    idx := int(h - NT_HANDLE_BASE)
+    unsafe {
+        nh := nt_handle_at(idx)
+        if (*nh).used == u8(0) { << false }
+        $base := i64(0)
+        if method == u32(1) { base = i64((*nh).byte_off) }
+        else if method == u32(2) { base = i64((*nh).total_bytes) }
+        npos := base + dist
+        if npos < i64(0) { << false }
+        (*nh).byte_off = u64(npos)
+        if (out_pos as usize) != usize(0) { *out_pos = u64(npos) }
+        << true
+    }
+}
+
+pub fn nt_handle_filesize(h u64, out_size *raw u64) bool {
+    if !nt_is_nt_handle(h) { << false }
+    idx := int(h - NT_HANDLE_BASE)
+    unsafe {
+        nh := nt_handle_at(idx)
+        if (*nh).used == u8(0) { << false }
+        if (out_size as usize) != usize(0) { *out_size = (*nh).total_bytes }
+        << true
+    }
+}
+
+pub fn nt_device_io_control(h u64, ioctl u32, out_buf *raw u8, out_cap int, out_ret *raw int) bool {
+    if !nt_is_nt_handle(h) || (out_buf as usize) == usize(0) {
+        nt_env_set_last_error(u32(6))
+        << false
+    }
+    idx := int(h - NT_HANDLE_BASE)
+    unsafe {
+        nh := nt_handle_at(idx)
+        if (*nh).used == u8(0) || (*nh).kind != NT_HKIND_RAW_DISK {
+            nt_env_set_last_error(u32(1))
+            << false
+        }
+        $blk := drivers.empty_blk_entry()
+        if !drivers.global_class_get_blk(int((*nh).blk_idx), $&blk) {
+            nt_env_set_last_error(u32(21))
+            << false
+        }
+        if ioctl == WIN_IOCTL_DISK_GET_DRIVE_GEOMETRY {
+            if out_cap < 24 {
+                nt_env_set_last_error(u32(122))
+                << false
+            }
+            mem.memset(out_buf, u8(0), 24)
+            cyls := blk.total_sectors / u64(64)
+            *(out_buf as *raw u64) = cyls
+            *(((out_buf as usize) + usize(8)) as *raw u32) = u32(12)  // FixedMedia
+            *(((out_buf as usize) + usize(12)) as *raw u32) = u32(1)  // TracksPerCylinder
+            *(((out_buf as usize) + usize(16)) as *raw u32) = u32(64) // SectorsPerTrack
+            *(((out_buf as usize) + usize(20)) as *raw u32) = blk.sector_bytes
+            if (out_ret as usize) != usize(0) { *out_ret = 24 }
+            << true
+        }
+        if ioctl == WIN_IOCTL_DISK_GET_LENGTH_INFO {
+            if out_cap < 8 {
+                nt_env_set_last_error(u32(122))
+                << false
+            }
+            *(out_buf as *raw u64) = blk.total_sectors * u64(blk.sector_bytes)
+            if (out_ret as usize) != usize(0) { *out_ret = 8 }
+            << true
+        }
+    }
+    nt_env_set_last_error(u32(50))
+    << false
+}
+
+pub fn nt_get_logical_drives_mask() u32 {
+    nt_env_ensure_init()
+    $mask := u32(0)
+    unsafe {
+        $i := 0
+        while i < NT_MAX_DOSDEVS {
+            l := nt_link_at(i)
+            if (*l).used != u8(0) && (*l).is_drive != u8(0) {
+                ch := nt_ascii_upper((*l).dos_name[0])
+                if ch >= u8(65) && ch <= u8(90) {
+                    mask = mask | (u32(1) << u32(int(ch) - 65))
+                }
+            }
+            i += 1
+        }
+    }
+    << mask
+}
+
+pub fn nt_get_logical_drive_strings_a(dst *raw u8, cap int) int {
+    mask := nt_get_logical_drives_mask()
+    $pos := 0
+    unsafe {
+        $d := 0
+        while d < 26 {
+            if (mask & (u32(1) << u32(d))) != u32(0) {
+                if pos + 4 >= cap { <- }
+                *(((dst as usize) + usize(pos + 0)) as *raw u8) = u8(65 + d)
+                *(((dst as usize) + usize(pos + 1)) as *raw u8) = u8(58)
+                *(((dst as usize) + usize(pos + 2)) as *raw u8) = u8(92)
+                *(((dst as usize) + usize(pos + 3)) as *raw u8) = u8(0)
+                pos += 4
+            }
+            d += 1
+        }
+        if pos < cap {
+            *(((dst as usize) + usize(pos)) as *raw u8) = u8(0)
+        }
+    }
+    << pos
+}
+
+pub fn nt_get_drive_type_a(root *raw u8, root_len int) u32 {
+    nt_env_ensure_init()
+    unsafe {
+        st := nt_env_ptr()
+        $d := int((*st).cur_drive)
+        if root_len >= 2 && (root as usize) != usize(0) && *(((root as usize) + usize(1)) as *raw u8) == u8(58) {
+            up := nt_ascii_upper(*root)
+            if up < u8(65) || up > u8(90) { << u32(NT_DRIVE_NO_ROOT_DIR) }
+            d = int(up) - 65
+        }
+        didx := nt_find_drive_idx(u8(65 + d))
+        if didx < 0 { << u32(NT_DRIVE_NO_ROOT_DIR) }
+        << u32((*nt_link_at(didx)).drive_type)
+    }
+}
+
+pub fn nt_get_volume_info_a(root *raw u8, root_len int, out_label *raw u8, lcap int, out_serial *raw u32, out_fs *raw u8, fcap int) bool {
+    nt_env_ensure_init()
+    unsafe {
+        st := nt_env_ptr()
+        $d := int((*st).cur_drive)
+        if root_len >= 2 && (root as usize) != usize(0) && *(((root as usize) + usize(1)) as *raw u8) == u8(58) {
+            up := nt_ascii_upper(*root)
+            if up < u8(65) || up > u8(90) { << false }
+            d = int(up) - 65
+        }
+        didx := nt_find_drive_idx(u8(65 + d))
+        if didx < 0 { << false }
+        l := nt_link_at(didx)
+        if (out_label as usize) != usize(0) && lcap > 0 {
+            _ := nt_copy_bytes(out_label, lcap, nt_link_label_ptr(didx), int((*l).label_len))
+        }
+        if (out_serial as usize) != usize(0) {
+            *out_serial = (*l).vol_serial
+        }
+        if (out_fs as usize) != usize(0) && fcap > 0 {
+            _ := nt_copy_bytes(out_fs, fcap, nt_link_fs_ptr(didx), int((*l).fs_len))
+        }
+        << true
+    }
+}
+
+pub fn nt_query_dos_device_a(dos_name *raw u8, dos_len int, out_buf *raw u8, cap int) int {
+    nt_env_ensure_init()
+    didx := nt_find_dos_idx(dos_name, dos_len)
+    if didx < 0 || (out_buf as usize) == usize(0) || cap < 4 {
+        << 0
+    }
+    unsafe {
+        l := nt_link_at(didx)
+        n := nt_copy_bytes(out_buf, cap - 1, nt_link_target_ptr(didx), int((*l).target_len))
+        if n + 1 < cap {
+            *(((out_buf as usize) + usize(n + 1)) as *raw u8) = u8(0)
+        }
+        << n + 2
+    }
+}
+
+pub fn nt_define_dos_device_a(dos_name *raw u8, dos_len int, tgt *raw u8, tgt_len int, remove bool) bool {
+    nt_env_ensure_init()
+    if (dos_name as usize) == usize(0) || dos_len <= 0 || dos_len >= 24 {
+        << false
+    }
+    if remove {
+        idx := nt_find_dos_idx(dos_name, dos_len)
+        if idx < 0 { << false }
+        unsafe {
+            if dos_len == 2 && *(((dos_name as usize) + usize(1)) as *raw u8) == u8(58) {
+                $mp := [32]u8{}
+                ml := nt_format_win_vol_path(*dos_name, ($&mp[0]) as *raw u8)
+                _ := xkernel.vfs_mount_unregister(($&mp[0]) as *raw u8, ml)
+            }
+            st := nt_env_ptr()
+            mem.memset(nt_link_at(idx) as *raw u8, u8(0), sizeof(NtDosLink))
+            if (*st).dos_count > u32(0) { (*st).dos_count -= u32(1) }
+        }
+        << true
+    }
+    if (tgt as usize) == usize(0) || tgt_len <= 0 || tgt_len >= 64 {
+        << false
+    }
+    unsafe {
+        if *tgt == u8(47) {
+            // Direct POSIX directory mount (e.g. `DefineDosDeviceA("M:", "/tmp") -> /windows/x64/m`)
+            $nt_nm := [48]u8{}
+            $fb := fmt.fmt_buf_new(($&nt_nm[0]) as *raw u8, usize(48))
+            fb.write_str("\\Device\\XuMap_")
+            $k := 0
+            while k < dos_len && k < 16 {
+                ch := *(((dos_name as usize) + usize(k)) as *raw u8)
+                if ch != u8(58) { fb.write_byte(ch) }
+                k += 1
+            }
+            nt_nm[int(fb.len)] = u8(0)
+            $px_p := tgt
+            $px_l := tgt_len
+            $mnt_p := [32]u8{}
+            if dos_len == 2 && *(((dos_name as usize) + usize(1)) as *raw u8) == u8(58) {
+                ml := nt_format_win_vol_path(*dos_name, ($&mnt_p[0]) as *raw u8)
+                if xkernel.vfs_mount_register(($&mnt_p[0]) as *raw u8, ml, xkernel.VFS_BACKEND_BIND, xkernel.VFS_MNT_RW, tgt, tgt_len) {
+                    px_p = ($&mnt_p[0]) as *raw u8
+                    px_l = ml
+                }
+            }
+            _ := nt_create_device_obj_raw(($&nt_nm[0]) as *raw u8, int(fb.len), NT_DEV_VOLUME, i16(-1), i16(-1), u16(0), u32(0), px_p, px_l)
+            s_xumap := "XuMap"
+            s_mdir  := "MountedDir"
+            << nt_set_dosdev_raw(dos_name, dos_len, ($&nt_nm[0]) as *raw u8, int(fb.len), px_p, px_l, NT_DRIVE_FIXED, u8(0), &s_xumap, &s_mdir, u32(0x584D0001))
+        }
+        // NT Device target (e.g. `\Device\XuWinDemo0`)
+        didx := nt_find_dev_idx(tgt, tgt_len)
+        $px := 0 as *raw u8
+        $pxl := 0
+        if didx >= 0 {
+            dev := nt_dev_at(didx)
+            px = nt_dev_target_ptr(didx)
+            pxl = int((*dev).target_len)
+        }
+        s_ntd := "NTDev"
+        s_dsl := "DosLink"
+        << nt_set_dosdev_raw(dos_name, dos_len, tgt, tgt_len, px, pxl, NT_DRIVE_FIXED, u8(0), &s_ntd, &s_dsl, u32(0x4E540001))
+    }
+}
+
+pub fn nt_get_cur_dir_a(out_buf *raw u8, cap int) int {
+    nt_env_ensure_init()
+    if (out_buf as usize) == usize(0) || cap < 4 { << 0 }
+    unsafe {
+        st := nt_env_ptr()
+        $d := int((*st).cur_drive)
+        if d < 0 || d >= 26 { d = 2 }
+        clen := int(*nt_cwd_len_ptr(d))
+        cp := nt_cwd_buf_ptr(d)
+        $fb := fmt.fmt_buf_new(out_buf, usize(cap))
+        fb.write_byte(u8(65 + d))
+        fb.write_byte(u8(58))
+        $i := 0
+        while i < clen && int(fb.len) < cap - 1 {
+            fb.write_byte(*(((cp as usize) + usize(i)) as *raw u8))
+            i += 1
+        }
+        *(((out_buf as usize) + fb.len) as *raw u8) = u8(0)
+        << int(fb.len)
+    }
+}
+
+pub fn nt_set_cur_dir_a(path *raw u8, path_len int) bool {
+    nt_env_ensure_init()
+    $tgt := nt_empty_resolved()
+    if !nt_resolve_path(path, path_len, false, $&tgt) || tgt.kind != NT_TGT_VFS {
+        nt_env_set_last_error(u32(3))
+        << false
+    }
+    $sz := u64(0)
+    $md := u32(0)
+    $ino := u64(0)
+    unsafe {
+        if !kproc.vfs_stat_any(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) ||
+           (md & u32(0xF000)) != u32(0x4000) {
+            nt_env_set_last_error(u32(3))
+            << false
+        }
+        st := nt_env_ptr()
+        // Determine drive index (default current drive unless `X:...` specified)
+        $d := int((*st).cur_drive)
+        if path_len >= 2 && *(((path as usize) + usize(1)) as *raw u8) == u8(58) {
+            up := nt_ascii_upper(*path)
+            if up >= u8(65) && up <= u8(90) { d = int(up) - 65 }
+        }
+        didx := nt_find_drive_idx(u8(65 + d))
+        if didx < 0 { << false }
+        lnk := nt_link_at(didx)
+        rlen := int((*lnk).posix_len)
+        (*st).cur_drive = u8(d)
+        $rel_off := rlen
+        if rlen == 1 && (*lnk).posix_root[0] == u8(47) {
+            rel_off = 0
+        }
+        cp := nt_cwd_buf_ptr(d)
+        if tgt.posix_len <= rel_off || (tgt.posix_len == 1 && tgt.posix_path[0] == u8(47)) {
+            *cp = u8(92)
+            *(((cp as usize) + usize(1)) as *raw u8) = u8(0)
+            *nt_cwd_len_ptr(d) = u8(1)
+        } else {
+            $pos := 0
+            $si := rel_off
+            while si < tgt.posix_len && pos < 94 {
+                ch := tgt.posix_path[si]
+                if ch == u8(47) {
+                    *(((cp as usize) + usize(pos)) as *raw u8) = u8(92)
+                } else {
+                    *(((cp as usize) + usize(pos)) as *raw u8) = ch
+                }
+                pos += 1
+                si += 1
+            }
+            *(((cp as usize) + usize(pos)) as *raw u8) = u8(0)
+            *nt_cwd_len_ptr(d) = u8(pos)
+        }
+    }
+    nt_env_set_last_error(u32(0))
+    << true
+}
+
+pub fn nt_get_file_attributes_a(path *raw u8, path_len int) u32 {
+    nt_env_ensure_init()
+    $tgt := nt_empty_resolved()
+    if !nt_resolve_path(path, path_len, false, $&tgt) {
+        nt_env_set_last_error(u32(2))
+        << u32(0xFFFFFFFF)
+    }
+    if tgt.kind == NT_TGT_RAW_DISK || tgt.kind == NT_TGT_NULL || tgt.kind == NT_TGT_CONSOLE || tgt.kind == NT_TGT_SERIAL || tgt.kind == NT_TGT_WINDRV {
+        nt_env_set_last_error(u32(0))
+        << u32(0x80) // FILE_ATTRIBUTE_NORMAL
+    }
+    if tgt.kind != NT_TGT_VFS {
+        << u32(0xFFFFFFFF)
+    }
+    $sz := u64(0)
+    $md := u32(0)
+    $ino := u64(0)
+    unsafe {
+        if !kproc.vfs_stat_any(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, ($&sz) as *raw u64, ($&md) as *raw u32, ($&ino) as *raw u64) {
+            nt_env_set_last_error(u32(2))
+            << u32(0xFFFFFFFF)
+        }
+        $attr := u32(0x80)
+        if (md & u32(0xF000)) == u32(0x4000) {
+            attr = u32(0x10) // FILE_ATTRIBUTE_DIRECTORY
+        }
+        if tgt.readonly {
+            attr = attr | u32(0x01) // FILE_ATTRIBUTE_READONLY
+        }
+        nt_env_set_last_error(u32(0))
+        << attr
+    }
+}
+
+pub fn nt_create_dir_a(path *raw u8, path_len int) bool {
+    nt_env_ensure_init()
+    $tgt := nt_empty_resolved()
+    if !nt_resolve_path(path, path_len, true, $&tgt) || tgt.kind != NT_TGT_VFS || tgt.readonly {
+        nt_env_set_last_error(u32(5))
+        << false
+    }
+    unsafe {
+        if kproc.vfs_mkdir_kpath(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len) {
+            nt_env_set_last_error(u32(0))
+            << true
+        }
+    }
+    nt_env_set_last_error(u32(5))
+    << false
+}
+
+pub fn nt_delete_file_a(path *raw u8, path_len int) bool {
+    nt_env_ensure_init()
+    $tgt := nt_empty_resolved()
+    if !nt_resolve_path(path, path_len, true, $&tgt) || tgt.kind != NT_TGT_VFS || tgt.readonly {
+        nt_env_set_last_error(u32(5))
+        << false
+    }
+    unsafe {
+        if kproc.vfs_unlink_kpath(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, false) {
+            nt_env_set_last_error(u32(0))
+            << true
+        }
+    }
+    nt_env_set_last_error(u32(2))
+    << false
+}
+
+pub fn nt_remove_dir_a(path *raw u8, path_len int) bool {
+    nt_env_ensure_init()
+    $tgt := nt_empty_resolved()
+    if !nt_resolve_path(path, path_len, true, $&tgt) || tgt.kind != NT_TGT_VFS || tgt.readonly {
+        nt_env_set_last_error(u32(5))
+        << false
+    }
+    unsafe {
+        if kproc.vfs_unlink_kpath(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, true) {
+            nt_env_set_last_error(u32(0))
+            << true
+        }
+    }
+    nt_env_set_last_error(u32(2))
+    << false
+}
+
+pub fn nt_dump_dosdevs() {
+    nt_env_sync_from_xudf()
+    unsafe {
+        st := nt_env_ptr()
+        x64.serial_puts("[NT-OBJMGR] Devices (")
+        x64.serial_put_dec(int((*st).dev_count))
+        x64.serial_puts(") & DosDevices (")
+        x64.serial_put_dec(int((*st).dos_count))
+        x64.serial_puts("):\n")
+        $i := 0
+        while i < NT_MAX_DOSDEVS {
+            l := nt_link_at(i)
+            if (*l).used != u8(0) {
+                x64.serial_puts("  \\??\\")
+                x64.serial_put_buf(nt_link_dos_ptr(i), int((*l).dos_len))
+                x64.serial_puts(" -> ")
+                x64.serial_put_buf(nt_link_target_ptr(i), int((*l).target_len))
+                if (*l).posix_len > u8(0) {
+                    x64.serial_puts(" => ")
+                    x64.serial_put_buf(nt_link_posix_ptr(i), int((*l).posix_len))
+                }
+                x64.serial_puts(" [")
+                x64.serial_put_buf(nt_link_fs_ptr(i), int((*l).fs_len))
+                if (*l).readonly != u8(0) {
+                    x64.serial_puts(",RO")
+                } else {
+                    x64.serial_puts(",RW")
+                }
+                x64.serial_puts("]\n")
+            }
+            i += 1
+        }
+        x64.serial_puts("[NT-ENV] CurDir=")
+        $cwd := [128]u8{}
+        cwlen := nt_get_cur_dir_a(($&cwd[0]) as *raw u8, 128)
+        x64.serial_put_buf(($&cwd[0]) as *raw u8, cwlen)
+        x64.serial_puts(" Volumes=")
+        x64.serial_put_dec(xkernel.vfs_volume_count())
+        x64.serial_puts("\n")
+    }
+}
+
+fn nt_str_has(buf *raw u8, len int, lit &string) bool {
+    if len < lit.len { << false }
+    unsafe {
+        $i := 0
+        while i + lit.len <= len {
+            $ok := true
+            $k := 0
+            while k < lit.len {
+                if int(*(((buf as usize) + usize(i + k)) as *raw u8)) != (lit[k] & 255) {
+                    ok = false
+                    <-
+                }
+                k += 1
+            }
+            if ok { << true }
+            i += 1
+        }
+    }
+    << false
+}
+
+pub fn win_env_self_test() bool {
+    nt_env_sync_from_xudf()
+    free_before := pmm.pmm_free_frames()
+    $ok := true
+    $buf := [512]u8{}
+    $rb := [64]u8{}
+
+    unsafe {
+        // 1. Verify bottom-up drive letters C:, D:, E:, Z: (and H: if 9P active)
+        mask := nt_get_logical_drives_mask()
+        if (mask & u32(1 << 2)) == u32(0) || (mask & u32(1 << 3)) == u32(0) ||
+           (mask & u32(1 << 4)) == u32(0) || (mask & u32(1 << 25)) == u32(0) {
+            x64.serial_puts("[WIN-ENV] FAIL: missing drive bit in mask\n")
+            ok = false
+        }
+
+        // 2. Write & read back C:\win_hello.txt <-> /windows/x64/c/win_hello.txt and check traversal clamping
+        $p_wc := [32]u8{}
+        l_wc := "C:\\win_hello.txt"
+        n_wc := nt_copy_lit(($&p_wc[0]) as *raw u8, 32, &l_wc)
+        h_w := nt_env_open_path(($&p_wc[0]) as *raw u8, n_wc, u32(0xC0000000), u32(2))
+        if h_w == 0xFFFFFFFFFFFFFFFFu64 || nt_is_nt_handle(h_w) {
+            x64.serial_puts("[WIN-ENV] FAIL: create C:\\win_hello.txt\n")
+            ok = false
+        } else {
+            msg := "XUOS-WIN-C-OK!"
+            _ := kproc.sys_close_fd(h_w)
+            $t_px := [64]u8{}
+            l_wcp := "/windows/x64/c/win_hello.txt"
+            tl := nt_copy_lit(($&t_px[0]) as *raw u8, 64, &l_wcp)
+            $mlen := nt_copy_lit(($&rb[0]) as *raw u8, 64, &msg)
+            if !fs.fs_write(($&t_px[0]) as *raw u8, tl, ($&rb[0]) as *raw u8, mlen) {
+                x64.serial_puts("[WIN-ENV] FAIL: fs_write C:\\win_hello.txt\n")
+                ok = false
+            }
+            $chk := [64]u8{}
+            mem.memset(($&chk[0]) as *raw u8, u8(0), 64)
+            got := kproc.vfs_read_any_at(($&t_px[0]) as *raw u8, tl, u64(0), ($&chk[0]) as *raw u8, 64)
+            if got != msg.len || !nt_str_has(($&chk[0]) as *raw u8, got, &msg) {
+                x64.serial_puts("[WIN-ENV] FAIL: readback C:\\win_hello.txt\n")
+                ok = false
+            }
+            _ := nt_delete_file_a(($&p_wc[0]) as *raw u8, n_wc)
+        }
+
+        $tgt := nt_empty_resolved()
+        l_ctmp := "C:\\Temp\\demo.bin"
+        l_ptmp := "/windows/x64/c/Temp/demo.bin"
+        nl_temp := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_ctmp)
+        if !nt_resolve_path(($&rb[0]) as *raw u8, nl_temp, false, $&tgt) ||
+           !nt_str_has(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, &l_ptmp) {
+            x64.serial_puts("[WIN-ENV] FAIL: C:\\Temp -> /windows/x64/c/Temp mapping\n")
+            ok = false
+        }
+        // Traversal clamping: C:\..\..\etc\motd MUST stay inside /windows/x64/c/etc/motd
+        l_trv := "C:\\..\\..\\etc\\motd"
+        l_ptrv := "/windows/x64/c/etc/motd"
+        nl_trav := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_trv)
+        if !nt_resolve_path(($&rb[0]) as *raw u8, nl_trav, false, $&tgt) ||
+           !nt_str_has(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, &l_ptrv) {
+            x64.serial_puts("[WIN-ENV] FAIL: C:\\..\\.. traversal clamp\n")
+            ok = false
+        }
+
+        // 3. Read D:\HELLO.TXT (FAT32 via /windows/x64/d)
+        l_d := "D:\\HELLO.TXT"
+        l_dok := "XU-OS-NVME-FAT32-OK"
+        nl_d := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_d)
+        h_d := nt_env_open_path(($&rb[0]) as *raw u8, nl_d, u32(0x80000000), u32(3))
+        if h_d == 0xFFFFFFFFFFFFFFFFu64 {
+            x64.serial_puts("[WIN-ENV] FAIL: open D:\\HELLO.TXT\n")
+            ok = false
+        } else {
+            hd_i := int(h_d)
+            ps_env := kproc.user_proc_state()
+            d_slot := int((*ps_env).ufd_table[hd_i].slot)
+            n_d := kproc.vfs_read_any_at((&kproc.user_xfiles[d_slot].path[0]) as *raw u8, int(kproc.user_xfiles[d_slot].path_len), u64(0), ($&buf[0]) as *raw u8, 64)
+            _ := kproc.sys_close_fd(h_d)
+            if n_d <= 0 || !nt_str_has(($&buf[0]) as *raw u8, n_d, &l_dok) {
+                x64.serial_puts("[WIN-ENV] FAIL: read D:\\HELLO.TXT\n")
+                ok = false
+            }
+        }
+
+        // 4. Case-folded read E:\HELLO.TXT -> /windows/x64/e/hello.txt (real AHCI ext2)
+        l_e := "E:\\HELLO.TXT"
+        l_eok := "XU-OS-AHCI-EXT2-DMA-OK!"
+        nl_e := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_e)
+        h_e := nt_env_open_path(($&rb[0]) as *raw u8, nl_e, u32(0x80000000), u32(3))
+        if h_e == 0xFFFFFFFFFFFFFFFFu64 {
+            x64.serial_puts("[WIN-ENV] FAIL: open E:\\HELLO.TXT\n")
+            ok = false
+        } else {
+            he_i := int(h_e)
+            ps_env2 := kproc.user_proc_state()
+            e_slot := int((*ps_env2).ufd_table[he_i].slot)
+            n_e := kproc.vfs_read_any_at((&kproc.user_xfiles[e_slot].path[0]) as *raw u8, int(kproc.user_xfiles[e_slot].path_len), u64(0), ($&buf[0]) as *raw u8, 64)
+            _ := kproc.sys_close_fd(h_e)
+            if n_e <= 0 || !nt_str_has(($&buf[0]) as *raw u8, n_e, &l_eok) {
+                x64.serial_puts("[WIN-ENV] FAIL: read E:\\HELLO.TXT\n")
+                ok = false
+            }
+        }
+
+        // 5. Z:\ETC\MOTD -> /windows/x64/z/etc/motd (RO bind) + RO write rejection
+        l_z := "Z:\\ETC\\MOTD"
+        nl_z := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_z)
+        if nt_env_open_path(($&rb[0]) as *raw u8, nl_z, u32(0x40000000), u32(2)) != 0xFFFFFFFFFFFFFFFFu64 ||
+           nt_env_get_last_error() != u32(5) {
+            x64.serial_puts("[WIN-ENV] FAIL: Z: RO write rejection\n")
+            ok = false
+        }
+        $p_zw := [32]u8{}
+        l_zw := "/windows/x64/z/etc/motd"
+        nl_zw := nt_copy_lit(($&p_zw[0]) as *raw u8, 32, &l_zw)
+        if kproc.sys_openat_kpath(($&p_zw[0]) as *raw u8, nl_zw, u64(1)) != 0xFFFFFFFFFFFFFFF3u64 {
+            x64.serial_puts("[WIN-ENV] FAIL: /windows/x64/z RO bind write reject\n")
+            ok = false
+        }
+        h_z := nt_env_open_path(($&rb[0]) as *raw u8, nl_z, u32(0x80000000), u32(3))
+        if h_z == 0xFFFFFFFFFFFFFFFFu64 {
+            x64.serial_puts("[WIN-ENV] FAIL: open Z:\\ETC\\MOTD\n")
+            ok = false
+        } else {
+            _ := kproc.sys_close_fd(h_z)
+        }
+
+        // 6. H:\hello_host.txt (9P) if hostshare active
+        if v9p.v9p_is_ready() {
+            l_h := "H:\\hello_host.txt"
+            nl_h := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_h)
+            h_h := nt_env_open_path(($&rb[0]) as *raw u8, nl_h, u32(0x80000000), u32(3))
+            if h_h == 0xFFFFFFFFFFFFFFFFu64 {
+                x64.serial_puts("[WIN-ENV] FAIL: open H:\\hello_host.txt\n")
+                ok = false
+            } else {
+                _ := kproc.sys_close_fd(h_h)
+            }
+        }
+
+        // 7. \\.\PhysicalDrive0 raw ClassOps sector-0 read + IOCTL_DISK_GET_DRIVE_GEOMETRY
+        l_p0 := "\\\\.\\PhysicalDrive0"
+        nl_p0 := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_p0)
+        h_p0 := nt_env_open_path(($&rb[0]) as *raw u8, nl_p0, u32(0x80000000), u32(3))
+        if !nt_is_nt_handle(h_p0) {
+            x64.serial_puts("[WIN-ENV] FAIL: open \\\\.\\PhysicalDrive0\n")
+            ok = false
+        } else {
+            $got_p0 := 0
+            $geom := [24]u8{}
+            $ret_g := 0
+            if !nt_handle_read_kbuf(h_p0, ($&buf[0]) as *raw u8, 512, ($&got_p0) as *raw int) || got_p0 != 512 {
+                x64.serial_puts("[WIN-ENV] FAIL: PhysicalDrive0 read 512B\n")
+                ok = false
+            }
+            if !nt_device_io_control(h_p0, WIN_IOCTL_DISK_GET_DRIVE_GEOMETRY, ($&geom[0]) as *raw u8, 24, ($&ret_g) as *raw int) || ret_g != 24 {
+                x64.serial_puts("[WIN-ENV] FAIL: IOCTL_DISK_GET_DRIVE_GEOMETRY\n")
+                ok = false
+            }
+            _ := nt_handle_close(h_p0)
+        }
+
+        // 8. \\.\NUL + per-drive CWD + DefineDosDeviceA("M:", "/tmp")
+        l_nul := "\\\\.\\NUL"
+        nl_nul := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_nul)
+        h_nul := nt_env_open_path(($&rb[0]) as *raw u8, nl_nul, u32(0xC0000000), u32(3))
+        if !nt_is_nt_handle(h_nul) {
+            x64.serial_puts("[WIN-ENV] FAIL: open \\\\.\\NUL\n")
+            ok = false
+        } else {
+            $wn := 0
+            _ := nt_handle_write_kbuf(h_nul, ($&rb[0]) as *raw u8, 4, ($&wn) as *raw int)
+            _ := nt_handle_close(h_nul)
+        }
+        l_dcwd := "D:\\"
+        nl_dcwd := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_dcwd)
+        if !nt_set_cur_dir_a(($&rb[0]) as *raw u8, nl_dcwd) {
+            x64.serial_puts("[WIN-ENV] FAIL: SetCurrentDirectory D:\\\n")
+            ok = false
+        }
+        l_rel := "HELLO.TXT"
+        nl_rel := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_rel)
+        h_rel := nt_env_open_path(($&rb[0]) as *raw u8, nl_rel, u32(0x80000000), u32(3))
+        if h_rel == 0xFFFFFFFFFFFFFFFFu64 {
+            x64.serial_puts("[WIN-ENV] FAIL: per-drive CWD relative HELLO.TXT\n")
+            ok = false
+        } else {
+            _ := kproc.sys_close_fd(h_rel)
+        }
+        l_ccwd := "C:\\"
+        nl_ccwd := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_ccwd)
+        _ := nt_set_cur_dir_a(($&rb[0]) as *raw u8, nl_ccwd)
+
+        $m_d := [8]u8{}
+        $m_p := [16]u8{}
+        l_md := "M:"
+        l_mp := "/tmp"
+        mdlen := nt_copy_lit(($&m_d[0]) as *raw u8, 8, &l_md)
+        mplen := nt_copy_lit(($&m_p[0]) as *raw u8, 16, &l_mp)
+        if !nt_define_dos_device_a(($&m_d[0]) as *raw u8, mdlen, ($&m_p[0]) as *raw u8, mplen, false) {
+            x64.serial_puts("[WIN-ENV] FAIL: DefineDosDeviceA mount M:\n")
+            ok = false
+        }
+        if (nt_get_logical_drives_mask() & u32(1 << 12)) == u32(0) {
+            x64.serial_puts("[WIN-ENV] FAIL: GetLogicalDrives missing M:\n")
+            ok = false
+        }
+        l_mp_win := "M:\\persist.txt"
+        l_mp_px := "/windows/x64/m/persist.txt"
+        nl_mw := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_mp_win)
+        if !nt_resolve_path(($&rb[0]) as *raw u8, nl_mw, false, $&tgt) ||
+           !nt_str_has(($&tgt.posix_path[0]) as *raw u8, tgt.posix_len, &l_mp_px) {
+            x64.serial_puts("[WIN-ENV] FAIL: M:\\persist.txt -> /windows/x64/m\n")
+            ok = false
+        }
+        vlen := xkernel.vfs_list_volumes_root(($&buf[0]) as *raw u8, 512)
+        s_vw64 := "win_x64"
+        if vlen > 0 && nt_str_has(($&buf[0]) as *raw u8, vlen, &s_vw64) {
+            x64.serial_puts("[WIN-ENV] FAIL: /Volumes should not list win_x64\n")
+            ok = false
+        }
+        golen := xkernel.vfs_list_guest_os_root(($&buf[0]) as *raw u8, 512)
+        s_x64 := "x64\n"
+        if golen <= 0 || !nt_str_has(($&buf[0]) as *raw u8, golen, &s_x64) {
+            x64.serial_puts("[WIN-ENV] FAIL: /windows missing x64\n")
+            ok = false
+        }
+        w64len := xkernel.vfs_list_windows_arch_root(($&buf[0]) as *raw u8, 512)
+        s_wc := "c\n"
+        s_wd := "d\n"
+        s_we := "e\n"
+        s_wz := "z\n"
+        s_wm := "m\n"
+        if w64len <= 0 ||
+           !nt_str_has(($&buf[0]) as *raw u8, w64len, &s_wc) ||
+           !nt_str_has(($&buf[0]) as *raw u8, w64len, &s_wd) ||
+           !nt_str_has(($&buf[0]) as *raw u8, w64len, &s_we) ||
+           !nt_str_has(($&buf[0]) as *raw u8, w64len, &s_wz) ||
+           !nt_str_has(($&buf[0]) as *raw u8, w64len, &s_wm) {
+            x64.serial_puts("[WIN-ENV] FAIL: /windows/x64 listing missing c/d/e/z/m\n")
+            ok = false
+        }
+        l_mw_tmp := "M:\\win_m.txt"
+        nl_mwt := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_mw_tmp)
+        h_m := nt_env_open_path(($&rb[0]) as *raw u8, nl_mwt, u32(0xC0000000), u32(2))
+        if h_m == 0xFFFFFFFFFFFFFFFFu64 {
+            x64.serial_puts("[WIN-ENV] FAIL: create M:\\win_m.txt via bind\n")
+            ok = false
+        } else {
+            _ := kproc.sys_close_fd(h_m)
+            l_tmp_m := "/tmp/win_m.txt"
+            nl_tm := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_tmp_m)
+            fd_tm := kproc.sys_openat_kpath(($&rb[0]) as *raw u8, nl_tm, u64(0))
+            if fd_tm >= 0xFFFFFFFFFFFFF000u64 {
+                x64.serial_puts("[WIN-ENV] FAIL: readback /tmp/win_m.txt\n")
+                ok = false
+            } else {
+                _ := kproc.sys_close_fd(fd_tm)
+            }
+            l_bind_m := "/windows/x64/m/win_m.txt"
+            nl_bm := nt_copy_lit(($&rb[0]) as *raw u8, 64, &l_bind_m)
+            if kproc.sys_unlinkat_kpath(($&rb[0]) as *raw u8, nl_bm, u64(0)) != u64(0) {
+                x64.serial_puts("[WIN-ENV] FAIL: unlink /windows/x64/m/win_m.txt\n")
+                ok = false
+            }
+        }
+        if !nt_define_dos_device_a(($&m_d[0]) as *raw u8, mdlen, 0 as *raw u8, 0, true) {
+            x64.serial_puts("[WIN-ENV] FAIL: DefineDosDeviceA unmount M:\n")
+            ok = false
+        }
+
+        // 9. UTF-16LE codec + Registry query
+        $wstr := [16]u16{}
+        $u8dec := [32]u8{}
+        s_u := "Z:\\etc\\motd"
+        _ := nt_copy_lit(($&rb[0]) as *raw u8, 64, &s_u)
+        wl := nt_utf8_to_utf16le(($&rb[0]) as *raw u8, s_u.len, ($&wstr[0]) as *raw u16, 16)
+        ul := nt_utf16le_to_utf8(($&wstr[0]) as *raw u16, ($&u8dec[0]) as *raw u8, 32)
+        if wl != s_u.len || ul != s_u.len {
+            x64.serial_puts("[WIN-ENV] FAIL: UTF-16LE roundtrip\n")
+            ok = false
+        }
+        rk_q := "HKLM\\SYSTEM\\MountedDevices"
+        rn_q := "\\DosDevices\\C:"
+        rs_q := "HarddiskVolume1"
+        rl := nt_reg_query_str(&rk_q, &rn_q, ($&buf[0]) as *raw u8, 512)
+        if rl <= 0 || !nt_str_has(($&buf[0]) as *raw u8, rl, &rs_q) {
+            x64.serial_puts("[WIN-ENV] FAIL: Registry MountedDevices query\n")
+            ok = false
+        }
+    }
+
+    if pmm.pmm_free_frames() != free_before {
+        x64.serial_puts("[WIN-ENV] FAIL: PMM frame leak\n")
+        ok = false
+    }
+    if ok {
+        x64.serial_puts("[WIN-ENV] drives=C/D/E/H/Z physdisk=OK fat32=OK ext2_casefold=OK utf16=OK reg=OK\n")
+    }
+    << ok
+}

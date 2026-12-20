@@ -1,0 +1,1498 @@
+@main
+
+#xuos/sys
+#xuos/sysd
+#xuos/compositor
+#xuos/xunp
+#xuos/pkg
+#xuos/netstack
+#xuos/audio
+
+static $g_pkg_stage_buf [65536]u8
+
+fn herald_spawn_daemon_cmd(bundle &string, boot_cmd &string, out_proc $&int, out_boot $&int, out_pid $&u32) bool {
+    *out_proc = 0
+    *out_boot = 0
+    *out_pid = u32(0)
+    $p_boot := 0
+    $c_boot := 0
+    if !sys.chan_create($&p_boot, $&c_boot) || p_boot <= 0 || c_boot <= 0 {
+        if p_boot > 0 { _ := sysd.rt_handle_close(p_boot) }
+        if c_boot > 0 { _ := sysd.rt_handle_close(c_boot) }
+        << false
+    }
+    if !sys.chan_send(p_boot, 0x58424F4F, boot_cmd, 0) {
+        _ := sysd.rt_handle_close(p_boot)
+        _ := sysd.rt_handle_close(c_boot)
+        << false
+    }
+    ph := sysd.rt_proc_spawn(bundle, u64(0), c_boot)
+    if ph <= 0 {
+        _ := sysd.rt_handle_close(p_boot)
+        _ := sysd.rt_handle_close(c_boot)
+        << false
+    }
+    $pi := sys.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    if sysd.rt_proc_info(ph, $&pi) != 0 || pi.pid == u32(0) {
+        _ := sysd.rt_proc_kill(ph, i64(-9))
+        $ec := i64(0)
+        _ := sysd.rt_proc_wait(ph, $&ec, u64(200))
+        _ := sysd.rt_handle_close(ph)
+        _ := sysd.rt_handle_close(p_boot)
+        << false
+    }
+    *out_proc = ph
+    *out_boot = p_boot
+    *out_pid = pi.pid
+    << true
+}
+
+fn herald_spawn_daemon(bundle &string, out_proc $&int, out_boot $&int, out_pid $&u32) bool {
+    serve_cmd := "SERVE"
+    << herald_spawn_daemon_cmd(bundle, &serve_cmd, out_proc, out_boot, out_pid)
+}
+
+fn herald_wait_boot_reply(ep_h int, max_ticks int) string {
+    $t := 0
+    while t < max_ticks {
+        $rtag := 0
+        $cap_h := 0
+        $msg := ""
+        if sys.chan_recv_try(ep_h, $&rtag, $&cap_h, $&msg) == 0 {
+            if cap_h > 0 { _ := sysd.rt_handle_close(cap_h) }
+            << msg
+        }
+        sysd.rt_sleep_tick()
+        t += 1
+    }
+    << ""
+}
+
+fn herald_wait_service_pid(svc &string, expect_pid u32, max_ticks int) bool {
+    $q := sys.XuSvcInfo{
+        owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    $t := 0
+    while t < max_ticks {
+        if sysd.rt_svc_query(svc, $&q) == 0 && q.state == u8(1) && q.owner_pid == expect_pid {
+            << true
+        }
+        sysd.rt_sleep_tick()
+        t += 1
+    }
+    << false
+}
+
+fn herald_sysd_rpc(svc &string, op u8, profile_id u8, seq u16, expect_pid u32, out_arg1 $&u64) bool {
+    *out_arg1 = u64(0)
+    ch := sysd.rt_svc_connect(svc, u32(seq))
+    if ch <= 0 { << false }
+    req := sysd.SysdMsg{
+        magic: sysd.SYSD_MAGIC,
+        version: sysd.SYSD_PROTO_VERSION,
+        op: op,
+        profile_id: profile_id,
+        seq: seq,
+        arg0: u64(0),
+        arg1: u64(0),
+        crc32c: u32(0)
+    }
+    $ok := false
+    if sysd.rt_sysd_send_msg(ch, int(seq), &req) {
+        $rtag := 0
+        $rep := sysd.SysdMsg{
+            magic: u32(0), version: u32(0), op: u8(0), profile_id: u8(0),
+            seq: u16(0), arg0: u64(0), arg1: u64(0), crc32c: u32(0)
+        }
+        if sysd.rt_sysd_recv_msg(ch, $&rtag, $&rep, 200) &&
+           rep.arg0 == u64(expect_pid) && rep.seq == seq {
+            *out_arg1 = rep.arg1
+            ok = true
+        }
+    }
+    _ := sysd.rt_handle_close(ch)
+    << ok
+}
+
+fn herald_run_live_cluster() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+    $plan := sysd.herald_build_default_plan(tel.profile_id)
+    _ := sysd.herald_topo_plan($&plan)
+
+    bundles := [5]string{
+        "/apps/XuPowerD.xapp",
+        "/apps/XuPortalD.xapp",
+        "/apps/XuLifecycleD.xapp",
+        "/apps/XuDisplayD.xapp",
+        "/apps/XuXunpD.xapp"
+    }
+    svc_names := [5]string{
+        "org.xulang.powerd",
+        "org.xulang.portald",
+        "org.xulang.lifecycled",
+        "org.xulang.displayd",
+        "org.xulang.xunpd"
+    }
+
+    $proc_hs := [5]int{}
+    $boot_hs := [5]int{}
+    $pids := [5]u32{}
+    $started_cnt := 0
+
+    ws_h := sysd.rt_waitset_create()
+    for i in 0:5 {
+        $ph := 0
+        $bh := 0
+        $pid := u32(0)
+        if herald_spawn_daemon(&bundles[i], $&ph, $&bh, $&pid) {
+            proc_hs[i] = ph
+            boot_hs[i] = bh
+            pids[i] = pid
+            started_cnt += 1
+            if ws_h > 0 {
+                _ := sysd.rt_waitset_bind(ws_h, ph, sys.SIG_PROC_EXITED, u64(100 + i))
+            }
+        }
+    }
+
+    // Count pairwise distinct non-zero PIDs across the 5 daemons
+    $distinct_pids := 0
+    for i in 0:5 {
+        if pids[i] != u32(0) {
+            $uniq := true
+            $j := 0
+            while j < i {
+                if pids[j] == pids[i] { uniq = false }
+                j += 1
+            }
+            if uniq { distinct_pids += 1 }
+        }
+    }
+
+    // Wait for all 5 services to register with matching owner_pid
+    $ready_cnt := 0
+    for i in 0:5 {
+        if pids[i] != u32(0) && herald_wait_service_pid(&svc_names[i], pids[i], 600) {
+            ready_cnt += 1
+        }
+    }
+
+    // Verify least-privilege ACL denial (XuHerald lacks xuos.sys.power required by powerd.ctl)
+    ctl_svc := "org.xulang.powerd.ctl"
+    deny_h := sysd.rt_svc_connect(&ctl_svc, u32(1))
+    acl_deny_ok := deny_h == sys.KERR_ACCESS_DENIED
+    if deny_h > 0 { _ := sysd.rt_handle_close(deny_h) }
+
+    // Execute live cross-PID RPCs across all 5 daemons
+    $pwr_arg := u64(0)
+    rpc_power := ready_cnt == 5 && herald_sysd_rpc(&svc_names[0], sysd.SYSD_OP_PWR_WAKELOCK, tel.profile_id, u16(10), pids[0], $&pwr_arg) && pwr_arg > u64(0)
+
+    $prt_arg := u64(0)
+    rpc_portal := ready_cnt == 5 && herald_sysd_rpc(&svc_names[1], sysd.SYSD_OP_PORTAL_GRANT, tel.profile_id, u16(11), pids[1], $&prt_arg) && prt_arg > u64(0)
+
+    $lc_arg := u64(0)
+    rpc_lifecycle := ready_cnt == 5 && herald_sysd_rpc(&svc_names[2], sysd.SYSD_OP_LC_FREEZE, tel.profile_id, u16(12), pids[2], $&lc_arg) && lc_arg == u64(tel.profile_id)
+
+    $rpc_display := false
+    if ready_cnt == 5 {
+        dch := sysd.rt_svc_connect(&svc_names[3], u32(13))
+        if dch > 0 {
+            dreq := compositor.commit_msg_new(
+                compositor.COMP_OP_COMMIT,
+                u32(99),
+                compositor.ROLE_DESKTOP_WINDOW,
+                compositor.SCANOUT_DIRTY_RECT,
+                i32(0), i32(0), i32(640), i32(480),
+                u32(1), u32(7)
+            )
+            if compositor.display_commit_send(dch, 13, &dreq) {
+                $rtag := 0
+                $drep := compositor.commit_msg_new(u32(0), u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+                if compositor.display_commit_recv(dch, $&rtag, $&drep, 200) &&
+                   drep.surface_id == pids[3] && drep.vmo_gen >= u32(1) && drep.fence_seq == u32(7) {
+                    rpc_display = true
+                }
+            }
+            _ := sysd.rt_handle_close(dch)
+        }
+    }
+
+    $rpc_xunp := false
+    if ready_cnt == 5 {
+        xch := sysd.rt_svc_connect(&svc_names[4], u32(14))
+        if xch > 0 {
+            disc := xunp.xunp_pack_discover(u16(14), &xunp.XunpDiscoverInfo{
+                peer_profile: xunp.XUNP_PROFILE_EMBEDDED,
+                class_mask: u32(0x0E),
+                strip_rows_cap: u16(32),
+                mtu: u16(1500)
+            })
+            if xunp.xunp_chan_send_frame(xch, &disc) {
+                $xrep := xunp.empty_wire_frame()
+                if xunp.xunp_chan_recv_frame_wait(xch, $&xrep, 200) {
+                    xdec := xunp.xunp_unpack_frame(&xrep)
+                    if xdec.valid && xdec.flags == u16(xunp.XUNP_OK) {
+                        rpc_xunp = true
+                    }
+                }
+            }
+            _ := sysd.rt_handle_close(xch)
+        }
+    }
+
+    // Fault-recovery supervision: force-kill powerd, observe SIG_PROC_EXITED + auto-unregister, respawn new PID
+    $crash_sig_ok := false
+    $auto_unreg_ok := false
+    $restart_pid_new := false
+    $post_restart_rpc := false
+
+    if proc_hs[0] > 0 && ws_h > 0 {
+        old_pid := pids[0]
+        _ := sysd.rt_proc_kill(proc_hs[0], i64(-9))
+        $w_try := 0
+        while w_try < 6 && !crash_sig_ok {
+            $ev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+            wrc := sysd.rt_waitset_wait(ws_h, $&ev, u64(250))
+            if wrc > 0 && ev.key == u64(100) && (ev.signals & sys.SIG_PROC_EXITED) != u32(0) {
+                crash_sig_ok = true
+            }
+            w_try += 1
+        }
+        $kec := i64(0)
+        _ := sysd.rt_proc_wait(proc_hs[0], $&kec, u64(200))
+        _ := sysd.rt_handle_close(proc_hs[0])
+        _ := sysd.rt_handle_close(boot_hs[0])
+        proc_hs[0] = 0
+        boot_hs[0] = 0
+        pids[0] = u32(0)
+
+        $qafter := sys.XuSvcInfo{
+            owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+            state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+        }
+        if sysd.rt_svc_query(&svc_names[0], $&qafter) == sys.KERR_NOT_FOUND {
+            auto_unreg_ok = true
+        }
+
+        _ := sysd.herald_on_crash($&plan, 0)
+        $nph := 0
+        $nbh := 0
+        $npid := u32(0)
+        if herald_spawn_daemon(&bundles[0], $&nph, $&nbh, $&npid) {
+            proc_hs[0] = nph
+            boot_hs[0] = nbh
+            pids[0] = npid
+            _ := sysd.rt_waitset_bind(ws_h, nph, sys.SIG_PROC_EXITED, u64(100))
+            if npid != u32(0) && npid != old_pid && herald_wait_service_pid(&svc_names[0], npid, 600) {
+                restart_pid_new = true
+                $pwr2 := u64(0)
+                if herald_sysd_rpc(&svc_names[0], sysd.SYSD_OP_PING, tel.profile_id, u16(20), npid, $&pwr2) && pwr2 > u64(0) {
+                    post_restart_rpc = true
+                }
+            }
+        }
+    }
+
+    // Graceful cluster shutdown via bootstrap STOP + handle teardown
+    $clean_stops := 0
+    stop_msg := "STOP"
+    for i in 0:5 {
+        if boot_hs[i] > 0 {
+            _ := sys.chan_send(boot_hs[i], 0x58535450, &stop_msg, 0)
+        }
+    }
+    for i in 0:5 {
+        if proc_hs[i] > 0 {
+            $ec := i64(-1)
+            wrc := sysd.rt_proc_wait(proc_hs[i], $&ec, u64(400))
+            if wrc == 0 && ec == i64(0) {
+                clean_stops += 1
+            } else {
+                _ := sysd.rt_proc_kill(proc_hs[i], i64(-9))
+                _ := sysd.rt_proc_wait(proc_hs[i], $&ec, u64(200))
+            }
+            _ := sysd.rt_handle_close(proc_hs[i])
+        }
+        if boot_hs[i] > 0 {
+            _ := sysd.rt_handle_close(boot_hs[i])
+        }
+    }
+    if ws_h > 0 {
+        _ := sysd.rt_handle_close(ws_h)
+    }
+
+    shutdown_ok := clean_stops == 5
+    println("[HERALD-CLUSTER] ABI=xuos profile=" + tel.profile +
+            " daemons=" + str(started_cnt) + "/5" +
+            " distinct_pids=" + str(distinct_pids) +
+            " acl_deny=" + sysd.flag_str(acl_deny_ok, "OK", "FAIL") +
+            " rpc_power=" + sysd.flag_str(rpc_power, "OK", "FAIL") +
+            " rpc_portal=" + sysd.flag_str(rpc_portal, "OK", "FAIL") +
+            " rpc_lifecycle=" + sysd.flag_str(rpc_lifecycle, "OK", "FAIL") +
+            " rpc_display=" + sysd.flag_str(rpc_display, "OK", "FAIL") +
+            " rpc_xunp=" + sysd.flag_str(rpc_xunp, "OK", "FAIL") +
+            " crash_sig=" + sysd.flag_str(crash_sig_ok, "OK", "FAIL") +
+            " auto_unreg=" + sysd.flag_str(auto_unreg_ok, "OK", "FAIL") +
+            " restart_pid_new=" + sysd.flag_str(restart_pid_new, "OK", "FAIL") +
+            " post_restart_rpc=" + sysd.flag_str(post_restart_rpc, "OK", "FAIL") +
+            " shutdown=" + sysd.flag_str(shutdown_ok, "OK", "FAIL"))
+
+    all_ok := started_cnt == 5 && distinct_pids == 5 && ready_cnt == 5 &&
+              acl_deny_ok && rpc_power && rpc_portal && rpc_lifecycle &&
+              rpc_display && rpc_xunp && crash_sig_ok && auto_unreg_ok &&
+              restart_pid_new && post_restart_rpc && shutdown_ok
+    if all_ok { << 0 }
+    << 6
+}
+
+fn herald_run_live_compositor() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    disp_bundle := "/apps/XuDisplayD.xapp"
+    cli_bundle := "/apps/XuEmbedded.xapp"
+    disp_svc := "org.xulang.displayd"
+
+    $disp_ph := 0
+    $disp_bh := 0
+    $disp_pid := u32(0)
+    if !herald_spawn_daemon(&disp_bundle, $&disp_ph, $&disp_bh, $&disp_pid) {
+        << 21
+    }
+    disp_ready := herald_wait_service_pid(&disp_svc, disp_pid, 600)
+
+    $mpid := u32(0)
+    $mht := u32(0)
+    $mpres := u64(0)
+    $mhash := u64(0)
+    $master_ok := false
+    if disp_ready && compositor.display_master_query($&mpid, $&mht, $&mpres, $&mhash) &&
+       mpid == disp_pid && mht != u32(0) && mpres >= u64(1) {
+        master_ok = compositor.display_master_acquire() < 0
+    }
+
+    cmd_c1 := "COMP-CLI:1"
+    cmd_c2 := "COMP-CLI:2"
+    cmd_cr := "COMP-CRASH"
+    $c1_ph := 0
+    $c1_bh := 0
+    $c1_pid := u32(0)
+    $c2_ph := 0
+    $c2_bh := 0
+    $c2_pid := u32(0)
+    c1_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_c1, $&c1_ph, $&c1_bh, $&c1_pid)
+    c2_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_c2, $&c2_ph, $&c2_bh, $&c2_pid)
+    distinct_ok := c1_pid != u32(0) && c2_pid != u32(0) && c1_pid != c2_pid && c1_pid != disp_pid && c2_pid != disp_pid
+
+    $r1 := ""
+    $r2 := ""
+    if c1_up { r1 = herald_wait_boot_reply(c1_bh, 600) }
+    if c2_up { r2 = herald_wait_boot_reply(c2_bh, 600) }
+
+    $crash_abort_ok := false
+    $cr_ph := 0
+    $cr_bh := 0
+    $cr_pid := u32(0)
+    if disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_cr, $&cr_ph, $&cr_bh, $&cr_pid) {
+        $cr_ec := i64(0)
+        if sysd.rt_proc_wait(cr_ph, $&cr_ec, u64(600)) == 0 && cr_ec == i64(77) {
+            crash_abort_ok = true
+        }
+        _ := sysd.rt_handle_close(cr_ph)
+        _ := sysd.rt_handle_close(cr_bh)
+    }
+
+    $r1_f2 := ""
+    if c1_up && r1 == "READY1" {
+        f2_msg := "FRAME2"
+        _ := sys.chan_send(c1_bh, 0x58424F4F, &f2_msg, 0)
+        r1_f2 = herald_wait_boot_reply(c1_bh, 600)
+    }
+
+    // Query live compositor metrics before teardown
+    $vmo_ro_ok := false
+    $q_presents := u32(0)
+    $q_aborted := u32(0)
+    qch := sysd.rt_svc_connect(&disp_svc, u32(55))
+    if qch > 0 {
+        qreq := compositor.commit_msg_new(compositor.COMP_OP_QUERY_FRAME, u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+        if compositor.display_commit_send(qch, 55, &qreq) {
+            $qtag := 0
+            $qrep := compositor.commit_msg_new(u32(0), u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+            if compositor.display_commit_recv(qch, $&qtag, $&qrep, 300) {
+                vmo_ro_ok = qrep.dirty_x0 == i32(2) && qrep.dirty_y0 >= i32(3)
+                q_presents = qrep.vmo_gen
+                q_aborted = qrep.fence_seq
+            }
+        }
+        _ := sysd.rt_handle_close(qch)
+    }
+
+    stop_s := "STOP"
+    if c1_up { _ := sys.chan_send(c1_bh, 0x58535450, &stop_s, 0) }
+    if c2_up { _ := sys.chan_send(c2_bh, 0x58535450, &stop_s, 0) }
+    $c1_exit_ok := false
+    $c2_exit_ok := false
+    if c1_up {
+        $ec1 := i64(-1)
+        if sysd.rt_proc_wait(c1_ph, $&ec1, u64(400)) == 0 && ec1 == i64(0) {
+            c1_exit_ok = true
+        } else {
+            _ := sysd.rt_proc_kill(c1_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c1_ph, $&ec1, u64(200))
+        }
+        _ := sysd.rt_handle_close(c1_ph)
+        _ := sysd.rt_handle_close(c1_bh)
+    }
+    if c2_up {
+        $ec2 := i64(-1)
+        if sysd.rt_proc_wait(c2_ph, $&ec2, u64(400)) == 0 && ec2 == i64(0) {
+            c2_exit_ok = true
+        } else {
+            _ := sysd.rt_proc_kill(c2_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c2_ph, $&ec2, u64(200))
+        }
+        _ := sysd.rt_handle_close(c2_ph)
+        _ := sysd.rt_handle_close(c2_bh)
+    }
+
+    _ := sys.chan_send(disp_bh, 0x58535450, &stop_s, 0)
+    $disp_ec := i64(-1)
+    $disp_stop_ok := false
+    if sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(400)) == 0 && disp_ec == i64(0) {
+        disp_stop_ok = true
+    } else {
+        _ := sysd.rt_proc_kill(disp_ph, i64(-9))
+        _ := sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(200))
+    }
+    _ := sysd.rt_handle_close(disp_ph)
+    _ := sysd.rt_handle_close(disp_bh)
+
+    $rel_mpid := u32(99)
+    $rel_mht := u32(99)
+    $rel_pres := u64(0)
+    $rel_hash := u64(0)
+    master_rel_ok := disp_stop_ok &&
+                     compositor.display_master_query($&rel_mpid, $&rel_mht, $&rel_pres, $&rel_hash) &&
+                     rel_mpid == u32(0) && rel_mht == u32(0)
+
+    clients_ok := c1_up && c2_up && r1 == "READY1" && r1_f2 == "OK:c1=1" && r2 == "OK:c2=1" && c1_exit_ok && c2_exit_ok
+    crash_ok := crash_abort_ok && q_aborted >= u32(1)
+    $dist_cnt := 0
+    if disp_pid != u32(0) { dist_cnt += 1 }
+    if distinct_ok { dist_cnt += 2 }
+
+    $clients_str := "0/2"
+    if clients_ok { clients_str = "2/2" }
+    println("[COMP-LIVE] ABI=xuos profile=" + tel.profile +
+            " clients=" + clients_str +
+            " distinct_pids=" + str(dist_cnt) +
+            " master=" + sysd.flag_str(master_ok, "OK", "FAIL") +
+            " direct_fb_deny=" + sysd.flag_str(clients_ok, "OK", "FAIL") +
+            " vmo_ro=" + sysd.flag_str(vmo_ro_ok, "OK", "FAIL") +
+            " fence_ro_deny=" + sysd.flag_str(clients_ok, "OK", "FAIL") +
+            " crash_abort=" + sysd.flag_str(crash_ok, "OK", "FAIL") +
+            " master_release=" + sysd.flag_str(master_rel_ok, "OK", "FAIL") +
+            " presents=" + str(int(q_presents)))
+
+    if clients_ok && distinct_ok && master_ok && vmo_ro_ok && crash_ok && master_rel_ok && q_presents >= u32(4) {
+        << 0
+    }
+    << 22
+}
+
+fn herald_pkg_rpc(op u8, seq u32, arg0 u64, arg1 u64, desc_name &string, out_status $&u8, out_arg0 $&u64, out_arg1 $&u64) bool {
+    *out_status = u8(255)
+    *out_arg0 = u64(0)
+    *out_arg1 = u64(0)
+    svc := pkg.PKG_SVC_NAME
+    ch := pkg.rt_svc_connect(&svc, seq)
+    if ch <= 0 { << false }
+    $req := pkg.pkg_msg_init(op, u8(0), seq, arg0, arg1)
+    if desc_name.len > 0 {
+        pkg.pkg_msg_set_name($&req, desc_name)
+    }
+    $tx_raw := [64]u8{}
+    $rx_raw := [64]u8{}
+    $ok := false
+    unsafe {
+        tptr := (($&tx_raw[0]) as *raw u8) as u64
+        rptr := (($&rx_raw[0]) as *raw u8) as u64
+        _ := pkg.pkg_encode_msg(&req, tptr)
+        if pkg.rt_chan_send_bytes(ch, int(seq), tptr, 64, 0) == 0 {
+            $t := 0
+            while t < 300 {
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                crc := pkg.rt_chan_recv_bytes(ch, $&rtag, $&rcap, rptr, 64, $&rlen)
+                if crc == 0 {
+                    if rcap > 0 { _ := pkg.rt_handle_close(rcap) }
+                    $rep := pkg.pkg_msg_init(u8(0), u8(0), u32(0), u64(0), u64(0))
+                    if pkg.pkg_decode_msg(rptr, rlen, $&rep) && rep.seq == seq {
+                        *out_status = rep.status
+                        *out_arg0 = rep.arg0
+                        *out_arg1 = rep.arg1
+                        ok = true
+                    }
+                    <-
+                }
+                if crc != sys.KERR_WOULD_BLOCK { <- }
+                pkg.rt_sleep_tick()
+                t += 1
+            }
+        }
+    }
+    _ := pkg.rt_handle_close(ch)
+    << ok
+}
+
+fn herald_run_live_pkg() int {
+    pkgd_bundle := "/apps/XuPkgD.xapp"
+    pkg_svc := pkg.PKG_SVC_NAME
+    demo_bundle := "/apps/XuPkgDemo.xapp"
+    $pkgd_ph := 0
+    $pkgd_bh := 0
+    $pkgd_pid := u32(0)
+    if !herald_spawn_daemon(&pkgd_bundle, $&pkgd_ph, $&pkgd_bh, $&pkgd_pid) {
+        << 31
+    }
+    pkgd_ready := herald_wait_service_pid(&pkg_svc, pkgd_pid, 600)
+
+    $st := u8(0)
+    $a0 := u64(0)
+    $a1 := u64(0)
+    empty_s := ""
+    ping_ok := pkgd_ready && herald_pkg_rpc(pkg.PKG_OP_PING, u32(1), u64(0), u64(0), &empty_s, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK && a0 == u64(pkgd_pid)
+
+    // Load native .xex reference payload & compute real SHA-256 + keyed signature
+    $src_bin := "/apps/XuNative.xapp/bin/main-x64.xex"
+    $bin_entry := "bin/main-x64.xex"
+    $vh_src := pkg.rt_vnode_open(&src_bin, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+    if vh_src <= 0 {
+        src_bin = "/apps/XuNative.xapp/bin/main-arm64.xex"
+        bin_entry = "bin/main-arm64.xex"
+        vh_src = pkg.rt_vnode_open(&src_bin, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+    }
+    $src_sz := 0
+    $src_sha := ""
+    $src_sig := ""
+    if vh_src > 0 {
+        $f_sz := u64(0)
+        $f_mode := u32(0)
+        $f_ino := u64(0)
+        if pkg.rt_vnode_stat(vh_src, $&f_sz, $&f_mode, $&f_ino) && f_sz >= u64(128) && f_sz <= u64(65536) {
+            unsafe {
+                src_sz = pkg.rt_vnode_read_bytes(vh_src, u64(0), (($&g_pkg_stage_buf[0]) as *raw u8) as u64, int(f_sz))
+                if src_sz == int(f_sz) {
+                    bptr := (($&g_pkg_stage_buf[0]) as *raw u8) as u64
+                    src_sha = pkg.pkg_sha256_hex(bptr, src_sz)
+                    id_demo := "org.xulang.pkgdemo"
+                    ver_demo := "0.1.0"
+                    src_sig = pkg.pkg_compute_bundle_sig_hex(&id_demo, &ver_demo, &bin_entry, &src_sha)
+                }
+            }
+        }
+        _ := pkg.rt_handle_close(vh_src)
+    }
+
+    bad_path := "/tmp/pkg_bad.xun"
+    good_path := "/tmp/pkg_demo.xun"
+    bad_name := "pkg_bad.xun"
+    good_name := "pkg_demo.xun"
+
+    $tamper_ok := false
+    $install_ok := false
+    $verify_ok := false
+    if ping_ok && src_sha.len == 64 && src_sig.len == 64 {
+        bad_sig := "0000000000000000000000000000000000000000000000000000000000000000"
+        bad_doc := "id=org.xulang.pkgdemo\nbundle=XuPkgDemo.xapp\nversion=0.1.0\nentry=" + bin_entry + "\nsrc_bin=" + src_bin + "\nsha256=" + src_sha + "\nsig=" + bad_sig + "\n"
+        good_doc := "id=org.xulang.pkgdemo\nbundle=XuPkgDemo.xapp\nversion=0.1.0\nentry=" + bin_entry + "\nsrc_bin=" + src_bin + "\nsha256=" + src_sha + "\nsig=" + src_sig + "\n"
+        _ := pkg.rt_vnode_write_text(&bad_path, &bad_doc)
+        _ := pkg.rt_vnode_write_text(&good_path, &good_doc)
+        _ := pkg.rt_vfs_sync()
+
+        if herald_pkg_rpc(pkg.PKG_OP_INSTALL, u32(2), u64(0), u64(0), &bad_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_BAD_SIG {
+            tamper_ok = true
+        }
+        if herald_pkg_rpc(pkg.PKG_OP_INSTALL, u32(3), u64(0), u64(0), &good_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK && a0 == u64(src_sz) {
+            install_ok = true
+        }
+        if install_ok && herald_pkg_rpc(pkg.PKG_OP_VERIFY, u32(4), u64(0), u64(0), &good_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK {
+            verify_ok = true
+        }
+    }
+
+    // Exercise App-Data VFS isolation & persistence across separate PIDs
+    $appdata_ok := false
+    if install_ok && verify_ok {
+        cmd_w := "PKG-APP:W"
+        $phw := 0
+        $bhw := 0
+        $pidw := u32(0)
+        $w_ok := false
+        if herald_spawn_daemon_cmd(&demo_bundle, &cmd_w, $&phw, $&bhw, $&pidw) {
+            rep_w := herald_wait_boot_reply(bhw, 400)
+            $ecw := i64(-1)
+            _ := sysd.rt_proc_wait(phw, $&ecw, u64(400))
+            _ := sysd.rt_handle_close(phw)
+            _ := sysd.rt_handle_close(bhw)
+            w_ok = ecw == i64(0) && rep_w == "OK:W"
+        }
+
+        cmd_r := "PKG-APP:R"
+        $phr := 0
+        $bhr := 0
+        $pidr := u32(0)
+        $r_ok := false
+        if w_ok && herald_spawn_daemon_cmd(&demo_bundle, &cmd_r, $&phr, $&bhr, $&pidr) {
+            rep_r := herald_wait_boot_reply(bhr, 400)
+            $ecr := i64(-1)
+            _ := sysd.rt_proc_wait(phr, $&ecr, u64(400))
+            _ := sysd.rt_handle_close(phr)
+            _ := sysd.rt_handle_close(bhr)
+            r_ok = ecr == i64(0) && rep_r == "OK:R"
+        }
+        appdata_ok = w_ok && r_ok
+    }
+
+    // Trigger real hardware fault (#PF on x64 / Data Abort on ARM64) & archive via XuPkgD
+    $crash_ok := false
+    $dump_cap_deny := false
+    $crash_vec := u64(0)
+    $crash_addr := u64(0)
+    if appdata_ok {
+        cmd_c := "PKG-CRASH"
+        $phc := 0
+        $bhc := 0
+        $pidc := u32(0)
+        $faulted := false
+        if herald_spawn_daemon_cmd(&demo_bundle, &cmd_c, $&phc, $&bhc, $&pidc) {
+            $ecc := i64(0)
+            wrc_c := sysd.rt_proc_wait(phc, $&ecc, u64(400))
+            _ := sysd.rt_handle_close(phc)
+            _ := sysd.rt_handle_close(bhc)
+            _ := pidc
+            faulted = wrc_c == 0 && ecc != i64(0)
+        }
+        if faulted && herald_pkg_rpc(pkg.PKG_OP_RECORD_CRASH, u32(5), u64(0), u64(0), &empty_s, $&st, $&crash_vec, $&crash_addr) {
+            crash_ok = st == pkg.PKG_STATUS_OK && crash_vec != u64(0) && crash_addr == u64(0xDEAD)
+        }
+        // Herald lacks xuos.sys.crash -> reading /var/crash/pkgd-last.crash must be denied
+        crash_file := "/var/crash/pkgd-last.crash"
+        vh_deny := pkg.rt_vnode_open(&crash_file, sys.VNODE_OPEN_READ, sys.RIGHT_READ)
+        dump_cap_deny = vh_deny == sys.KERR_ACCESS_DENIED
+        if vh_deny > 0 { _ := pkg.rt_handle_close(vh_deny) }
+    }
+
+    $remove_ok := false
+    if install_ok {
+        if herald_pkg_rpc(pkg.PKG_OP_REMOVE, u32(6), u64(0), u64(0), &good_name, $&st, $&a0, $&a1) && st == pkg.PKG_STATUS_OK {
+            remove_ok = true
+        }
+    }
+
+    _ := herald_pkg_rpc(pkg.PKG_OP_SHUTDOWN, u32(7), u64(0), u64(0), &empty_s, $&st, $&a0, $&a1)
+    $ec_p := i64(-1)
+    if sysd.rt_proc_wait(pkgd_ph, $&ec_p, u64(400)) != 0 {
+        _ := sysd.rt_proc_kill(pkgd_ph, i64(-9))
+        _ := sysd.rt_proc_wait(pkgd_ph, $&ec_p, u64(200))
+    }
+    _ := sysd.rt_handle_close(pkgd_ph)
+    _ := sysd.rt_handle_close(pkgd_bh)
+    _ := pkg.rt_vnode_unlink(&bad_path)
+    _ := pkg.rt_vnode_unlink(&good_path)
+    _ := pkg.rt_vfs_sync()
+
+    all_ok := ping_ok && tamper_ok && install_ok && verify_ok && appdata_ok && crash_ok && dump_cap_deny && remove_ok && ec_p == i64(0)
+    $rc := 32
+    if all_ok { rc = 0 }
+    println("[PKG-LIVE] install=" + sysd.flag_str(install_ok && verify_ok, "ok", "fail") +
+            " tamper_reject=" + sysd.flag_str(tamper_ok, "ok", "fail") +
+            " appdata_persist=" + sysd.flag_str(appdata_ok, "ok", "fail") +
+            " crash_vec=" + str(int(crash_vec)) +
+            " crash_addr=" + str(int(crash_addr)) +
+            " dump_cap_deny=" + sysd.flag_str(dump_cap_deny, "ok", "fail") +
+            " remove=" + sysd.flag_str(remove_ok, "ok", "fail") +
+            " rc=" + str(rc))
+    << rc
+}
+
+fn herald_xunp_net_relay(svc_name &string, seq u16, mode u8, task_id u32, out_resp $&xunp.XunpNetRelayResp) bool {
+    out_resp.checks_mask = u32(0)
+    out_resp.netd_pid = u32(0)
+    out_resp.tx_frames = u32(0)
+    out_resp.rx_frames = u32(0)
+    xch := sysd.rt_svc_connect(svc_name, u32(seq))
+    if xch <= 0 { << false }
+    req := xunp.xunp_pack_net_relay_req(seq, &xunp.XunpNetRelayReq{
+        mode: mode,
+        dst_port: netstack.NET_SLIRP_ECHO_PORT,
+        dst_ip: netstack.NET_SLIRP_ECHO_IP,
+        task_id: task_id
+    })
+    $ok := false
+    if xunp.xunp_chan_send_frame(xch, &req) {
+        $xrep := xunp.empty_wire_frame()
+        if xunp.xunp_chan_recv_frame_wait(xch, $&xrep, 3500) {
+            xdec := xunp.xunp_unpack_frame(&xrep)
+            if xdec.valid && xdec.seq == seq && xunp.xunp_decode_net_relay_resp(&xdec, out_resp) {
+                ok = true
+            }
+        }
+    }
+    _ := sysd.rt_handle_close(xch)
+    << ok
+}
+
+fn herald_run_live_net() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    netd_bundle := "/apps/XuNetD.xapp"
+    xunpd_bundle := "/apps/XuXunpD.xapp"
+    netd_svc := netstack.NETD_SVC_NAME
+    xunpd_svc := "org.xulang.xunpd"
+
+    $netd_ph := 0
+    $netd_bh := 0
+    $netd_pid1 := u32(0)
+    if !herald_spawn_daemon(&netd_bundle, $&netd_ph, $&netd_bh, $&netd_pid1) {
+        << 41
+    }
+    $xunpd_ph := 0
+    $xunpd_bh := 0
+    $xunpd_pid := u32(0)
+    if !herald_spawn_daemon(&xunpd_bundle, $&xunpd_ph, $&xunpd_bh, $&xunpd_pid) {
+        _ := sysd.rt_proc_kill(netd_ph, i64(-9))
+        $ec_k := i64(0)
+        _ := sysd.rt_proc_wait(netd_ph, $&ec_k, u64(200))
+        _ := sysd.rt_handle_close(netd_ph)
+        _ := sysd.rt_handle_close(netd_bh)
+        << 42
+    }
+
+    netd_ready := herald_wait_service_pid(&netd_svc, netd_pid1, 1200)
+    xunpd_ready := herald_wait_service_pid(&xunpd_svc, xunpd_pid, 1200)
+
+    $ninfo1 := sys.XuNetInfo{
+        master_pid: u32(0), master_ht: u32(0), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    master_ok := netd_ready && netstack.rt_net_ctl_query($&ninfo1) == 0 &&
+                 ninfo1.master_pid == netd_pid1 && ninfo1.master_ht != u32(0) &&
+                 ninfo1.backend != sys.NET_BACKEND_NONE
+
+    // Verify unprivileged ACL denial (XuHerald lacks xuos.net.tcp & xuos.net.admin)
+    deny_conn := sysd.rt_svc_connect(&netd_svc, u32(1))
+    deny_acq := netstack.rt_net_ctl_acquire()
+    acl_deny_ok := deny_conn == sys.KERR_ACCESS_DENIED && deny_acq == sys.KERR_ACCESS_DENIED
+    if deny_conn > 0 { _ := sysd.rt_handle_close(deny_conn) }
+
+    // Execute full cross-PID XUNP relay: XuHerald -> XuXunpD -> XuNetD -> VirtIO-Net L2 -> SLIRP -> RX
+    $r1 := xunp.XunpNetRelayResp{checks_mask: u32(0), netd_pid: u32(0), tx_frames: u32(0), rx_frames: u32(0)}
+    relay1_ok := netd_ready && xunpd_ready && herald_xunp_net_relay(&xunpd_svc, u16(51), u8(0), u32(411), $&r1)
+
+    bypass_deny_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_BYPASS_DENY) != u32(0)
+    raw_deny_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_RAW_DENY) != u32(0)
+    arp_icmp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_ARP_ICMP) != u32(0)
+    tcp_xunp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_TCP_XUNP) != u32(0)
+    udp_xunp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_UDP_XUNP) != u32(0)
+    tamper_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_TAMPER) != u32(0)
+    dhcp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_DHCP) != u32(0)
+    dns_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_DNS) != u32(0)
+    sec_xunp_ok := relay1_ok && (r1.checks_mask & xunp.XUNP_RELAY_BIT_SEC_XUNP) != u32(0)
+    pid_match1 := relay1_ok && r1.netd_pid == netd_pid1
+
+    // Force-kill XuNetD #1 -> verify Net Master & Service Bus auto-reclaim -> respawn #2 -> re-verify relay
+    _ := sysd.rt_proc_kill(netd_ph, i64(-9))
+    $ec_kill := i64(0)
+    _ := sysd.rt_proc_wait(netd_ph, $&ec_kill, u64(400))
+    _ := sysd.rt_handle_close(netd_ph)
+    _ := sysd.rt_handle_close(netd_bh)
+
+    $ninfo_dead := sys.XuNetInfo{
+        master_pid: u32(99), master_ht: u32(99), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    $q_dead := sys.XuSvcInfo{
+        owner_pid: u32(99), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    crash_reclaim_ok := netstack.rt_net_ctl_query($&ninfo_dead) == 0 &&
+                       ninfo_dead.master_pid == u32(0) && ninfo_dead.master_ht == u32(0) &&
+                       sysd.rt_svc_query(&netd_svc, $&q_dead) == sys.KERR_NOT_FOUND
+
+    $netd_ph2 := 0
+    $netd_bh2 := 0
+    $netd_pid2 := u32(0)
+    $restart_ok := false
+    $ready2 := false
+    $relay2_ok := false
+    $r2 := xunp.XunpNetRelayResp{checks_mask: u32(0), netd_pid: u32(0), tx_frames: u32(0), rx_frames: u32(0)}
+    if herald_spawn_daemon(&netd_bundle, $&netd_ph2, $&netd_bh2, $&netd_pid2) {
+        ready2 = herald_wait_service_pid(&netd_svc, netd_pid2, 1200)
+        relay2_ok = ready2 && herald_xunp_net_relay(&xunpd_svc, u16(52), u8(1), u32(412), $&r2)
+        req_bits := xunp.XUNP_RELAY_BIT_BYPASS_DENY | xunp.XUNP_RELAY_BIT_RAW_DENY |
+                    xunp.XUNP_RELAY_BIT_ARP_ICMP | xunp.XUNP_RELAY_BIT_TCP_XUNP |
+                    xunp.XUNP_RELAY_BIT_DHCP | xunp.XUNP_RELAY_BIT_DNS |
+                    xunp.XUNP_RELAY_BIT_SEC_XUNP
+        restart_ok = netd_pid2 != u32(0) && netd_pid2 != netd_pid1 && relay2_ok &&
+                     r2.netd_pid == netd_pid2 && (r2.checks_mask & req_bits) == req_bits
+    }
+    if !restart_ok {
+        println("[NET-LIVE-R2] ready2=" + sysd.flag_str(ready2, "OK", "FAIL") +
+                " relay2=" + sysd.flag_str(relay2_ok, "OK", "FAIL") +
+                " pid2=" + str(int(netd_pid2)) +
+                " r2_pid=" + str(int(r2.netd_pid)) +
+                " r2_mask=" + str(int(r2.checks_mask)))
+    }
+
+    stop_s := "STOP"
+    _ := sys.chan_send(xunpd_bh, 0x58535450, &stop_s, 0)
+    if netd_bh2 > 0 { _ := sys.chan_send(netd_bh2, 0x58535450, &stop_s, 0) }
+    $ec_xunpd := i64(-1)
+    if sysd.rt_proc_wait(xunpd_ph, $&ec_xunpd, u64(400)) != 0 {
+        _ := sysd.rt_proc_kill(xunpd_ph, i64(-9))
+        _ := sysd.rt_proc_wait(xunpd_ph, $&ec_xunpd, u64(200))
+    }
+    _ := sysd.rt_handle_close(xunpd_ph)
+    _ := sysd.rt_handle_close(xunpd_bh)
+
+    $ec_netd2 := i64(-1)
+    if netd_ph2 > 0 {
+        if sysd.rt_proc_wait(netd_ph2, $&ec_netd2, u64(400)) != 0 {
+            _ := sysd.rt_proc_kill(netd_ph2, i64(-9))
+            _ := sysd.rt_proc_wait(netd_ph2, $&ec_netd2, u64(200))
+        }
+        _ := sysd.rt_handle_close(netd_ph2)
+        _ := sysd.rt_handle_close(netd_bh2)
+    }
+
+    $ninfo_end := sys.XuNetInfo{
+        master_pid: u32(99), master_ht: u32(99), backend: u32(0), flags: u32(0),
+        tx_frames: u64(0), rx_frames: u64(0), mac: [6]u8{}, pad0: u16(0), reserved: u64(0)
+    }
+    clean_end := netstack.rt_net_ctl_query($&ninfo_end) == 0 &&
+                 ninfo_end.master_pid == u32(0) && ninfo_end.master_ht == u32(0) &&
+                 ec_xunpd == i64(0) && ec_netd2 == i64(0)
+
+    $distinct_pids := 0
+    if netd_pid1 != u32(0) && xunpd_pid != u32(0) && netd_pid2 != u32(0) &&
+       netd_pid1 != xunpd_pid && netd_pid2 != netd_pid1 && netd_pid2 != xunpd_pid {
+        distinct_pids = 3
+    }
+
+    all_ok := master_ok && acl_deny_ok && pid_match1 && bypass_deny_ok && raw_deny_ok &&
+              arp_icmp_ok && tcp_xunp_ok && udp_xunp_ok && tamper_ok &&
+              dhcp_ok && dns_ok && sec_xunp_ok && crash_reclaim_ok &&
+              restart_ok && clean_end && distinct_pids == 3 &&
+              r1.tx_frames >= u32(4) && r1.rx_frames >= u32(4)
+    $rc := 43
+    if all_ok { rc = 0 }
+
+    println("[NET-LIVE] ABI=xuos profile=" + tel.profile +
+            " distinct_pids=" + str(distinct_pids) +
+            " master=" + sysd.flag_str(master_ok, "OK", "FAIL") +
+            " acl_deny=" + sysd.flag_str(acl_deny_ok, "OK", "FAIL") +
+            " bypass_deny=" + sysd.flag_str(bypass_deny_ok, "OK", "FAIL") +
+            " raw_deny=" + sysd.flag_str(raw_deny_ok, "OK", "FAIL") +
+            " arp_icmp=" + sysd.flag_str(arp_icmp_ok, "OK", "FAIL") +
+            " dhcp=" + sysd.flag_str(dhcp_ok, "OK", "FAIL") +
+            " dns=" + sysd.flag_str(dns_ok, "OK", "FAIL") +
+            " tcp_xunp=" + sysd.flag_str(tcp_xunp_ok, "OK", "FAIL") +
+            " udp_xunp=" + sysd.flag_str(udp_xunp_ok, "OK", "FAIL") +
+            " sec_xunp=" + sysd.flag_str(sec_xunp_ok, "OK", "FAIL") +
+            " tamper_reject=" + sysd.flag_str(tamper_ok, "OK", "FAIL") +
+            " crash_reclaim=" + sysd.flag_str(crash_reclaim_ok, "OK", "FAIL") +
+            " restart=" + sysd.flag_str(restart_ok, "OK", "FAIL") +
+            " tx=" + str(int(r1.tx_frames)) +
+            " rx=" + str(int(r1.rx_frames)) +
+            " rc=" + str(rc))
+    << rc
+}
+
+fn herald_inject_ascii_line(line &string) bool {
+    for i in 0:line.len {
+        if compositor.display_input_master_inject(sys.INPUT_EV_KEY_DOWN, i32(0), i32(0), i32(line[i] & 255)) != 0 {
+            << false
+        }
+    }
+    << true
+}
+
+fn herald_run_live_session() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    disp_bundle := "/apps/XuDisplayD.xapp"
+    disp_svc := "org.xulang.displayd"
+    cli_bundle := "/apps/XuEmbedded.xapp"
+
+    $disp_ph := 0
+    $disp_bh := 0
+    $disp_pid := u32(0)
+    if !herald_spawn_daemon(&disp_bundle, $&disp_ph, $&disp_bh, $&disp_pid) {
+        << 31
+    }
+    disp_ready := herald_wait_service_pid(&disp_svc, disp_pid, 600)
+
+    $in_pid := u32(0)
+    $in_ht := u32(0)
+    $in_inj := u64(0)
+    $in_polls := u64(0)
+    $in_denied := u64(0)
+    $master_ok := false
+    if disp_ready && compositor.display_input_master_query($&in_pid, $&in_ht, $&in_inj, $&in_polls, $&in_denied) &&
+       in_pid == disp_pid && in_ht != u32(0) {
+        master_ok = compositor.display_input_master_acquire() < 0 &&
+                    compositor.display_input_direct_poll_try() == sys.KERR_ACCESS_DENIED &&
+                    compositor.display_input_ring_poll_try() == sys.KERR_ACCESS_DENIED
+    }
+
+    cmd_bg := "SESS-BG"
+    cmd_sh1 := "SESS-SHELL1"
+    cmd_sh2 := "SESS-SHELL2"
+    $bg_ph := 0
+    $bg_bh := 0
+    $bg_pid := u32(0)
+    $sh1_ph := 0
+    $sh1_bh := 0
+    $sh1_pid := u32(0)
+    $sh2_ph := 0
+    $sh2_bh := 0
+    $sh2_pid := u32(0)
+
+    bg_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_bg, $&bg_ph, $&bg_bh, $&bg_pid)
+    sh1_up := disp_ready && herald_spawn_daemon_cmd(&cli_bundle, &cmd_sh1, $&sh1_ph, $&sh1_bh, $&sh1_pid)
+    $r_bg := ""
+    $r_sh1 := ""
+    if bg_up { r_bg = herald_wait_boot_reply(bg_bh, 600) }
+    if sh1_up { r_sh1 = herald_wait_boot_reply(sh1_bh, 600) }
+    ready_ab := r_bg == "READY:SESS-BG" && r_sh1 == "READY:SESS-SHELL1"
+
+    // Phase A: focus SESS-BG via pointer click at (120, 120) -> local (20, 20), run "bg\n"
+    line_bg := "bg\n"
+    line_ping := "ping\n"
+    line_boom := "boom\n"
+    line_ok := "ok\n"
+    $cmd_bg_ok := false
+    if ready_ab {
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_DOWN, i32(120), i32(120), i32(1))
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_UP, i32(120), i32(120), i32(1))
+        if herald_inject_ascii_line(&line_bg) {
+            cmd_bg_ok = herald_wait_boot_reply(bg_bh, 600) == "CMD:bg:OK"
+        }
+    }
+
+    // Phase B: touch overlap point (200, 180) -> Z-order picks SESS-SHELL1 (local 40,40), run "ping\n"
+    $cmd_sh1_ok := false
+    if cmd_bg_ok {
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_TOUCH_DOWN, i32(200), i32(180), i32(1))
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_TOUCH_UP, i32(200), i32(180), i32(1))
+        if herald_inject_ascii_line(&line_ping) {
+            cmd_sh1_ok = herald_wait_boot_reply(sh1_bh, 600) == "CMD:ping:OK"
+        }
+    }
+
+    // Phase C: bind WaitSet SIG_PROC_EXITED on sh1_ph, inject "boom\n" -> exit 88 crash -> respawn SESS-SHELL2 -> "ok\n"
+    $crash_wait_ok := false
+    if cmd_sh1_ok {
+        ws_h := sysd.rt_waitset_create()
+        if ws_h > 0 {
+            _ := sysd.rt_waitset_bind(ws_h, sh1_ph, sys.SIG_PROC_EXITED, u64(7001))
+            if herald_inject_ascii_line(&line_boom) {
+                $wev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+                wrc := sysd.rt_waitset_wait(ws_h, $&wev, u64(800))
+                if wrc > 0 && wev.key == u64(7001) && (wev.signals & sys.SIG_PROC_EXITED) != u32(0) {
+                    $ec1 := i64(-1)
+                    if sysd.rt_proc_wait(sh1_ph, $&ec1, u64(400)) == 0 && ec1 == i64(88) {
+                        crash_wait_ok = true
+                    }
+                }
+            }
+            _ := sysd.rt_handle_close(ws_h)
+        }
+    }
+    if sh1_up {
+        if !crash_wait_ok {
+            _ := sysd.rt_proc_kill(sh1_ph, i64(-9))
+            $ec_k := i64(0)
+            _ := sysd.rt_proc_wait(sh1_ph, $&ec_k, u64(200))
+        }
+        _ := sysd.rt_handle_close(sh1_ph)
+        _ := sysd.rt_handle_close(sh1_bh)
+    }
+
+    sh2_up := crash_wait_ok && herald_spawn_daemon_cmd(&cli_bundle, &cmd_sh2, $&sh2_ph, $&sh2_bh, $&sh2_pid)
+    $r_sh2 := ""
+    if sh2_up { r_sh2 = herald_wait_boot_reply(sh2_bh, 600) }
+    $cmd_sh2_ok := false
+    if r_sh2 == "READY:SESS-SHELL2" {
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_DOWN, i32(200), i32(180), i32(1))
+        _ := compositor.display_input_master_inject(sys.INPUT_EV_MOUSE_UP, i32(200), i32(180), i32(1))
+        if herald_inject_ascii_line(&line_ok) {
+            cmd_sh2_ok = herald_wait_boot_reply(sh2_bh, 600) == "CMD:ok:OK"
+        }
+    }
+
+    distinct_pids_ok := disp_pid != u32(0) && bg_pid != u32(0) && sh1_pid != u32(0) && sh2_pid != u32(0) &&
+                        disp_pid != bg_pid && disp_pid != sh1_pid && disp_pid != sh2_pid &&
+                        bg_pid != sh1_pid && bg_pid != sh2_pid && sh1_pid != sh2_pid
+
+    // Phase D: query XuDisplayD routing stats & Input Master metrics before clean shutdown
+    $q_focus_sid := u32(0)
+    $q_routed := u32(0)
+    $q_switches := u32(0)
+    $q_kbd := u32(0)
+    $q_ok := false
+    qch := sysd.rt_svc_connect(&disp_svc, u32(77))
+    if qch > 0 {
+        qreq := compositor.commit_msg_new(compositor.COMP_OP_QUERY_INPUT, u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+        if compositor.display_commit_send(qch, 77, &qreq) {
+            $qtag := 0
+            $qrep := compositor.commit_msg_new(u32(0), u32(0), u32(0), u32(0), i32(0), i32(0), i32(0), i32(0), u32(0), u32(0))
+            if compositor.display_commit_recv(qch, $&qtag, $&qrep, 300) {
+                q_focus_sid = u32(qrep.dirty_x0)
+                q_routed = u32(qrep.dirty_y0)
+                q_switches = qrep.vmo_gen
+                q_kbd = qrep.fence_seq
+                q_ok = q_focus_sid == u32(21) && q_switches >= u32(3) && q_kbd >= u32(16) && q_routed >= u32(20)
+            }
+        }
+        _ := sysd.rt_handle_close(qch)
+    }
+
+    _ := compositor.display_input_master_query($&in_pid, $&in_ht, $&in_inj, $&in_polls, $&in_denied)
+    im_metrics_ok := in_pid == disp_pid && in_inj >= u64(22) && in_polls >= u64(1) && in_denied >= u64(6)
+
+    // Stop clients & read their isolated STATS summaries
+    stop_s := "STOP"
+    $bg_stats := ""
+    $sh2_stats := ""
+    $clients_clean := true
+    if bg_up {
+        _ := sys.chan_send(bg_bh, 0x58535450, &stop_s, 0)
+        bg_stats = herald_wait_boot_reply(bg_bh, 600)
+        $ec_bg := i64(-1)
+        if sysd.rt_proc_wait(bg_ph, $&ec_bg, u64(400)) != 0 || ec_bg != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(bg_ph, i64(-9))
+            _ := sysd.rt_proc_wait(bg_ph, $&ec_bg, u64(200))
+        }
+        _ := sysd.rt_handle_close(bg_ph)
+        _ := sysd.rt_handle_close(bg_bh)
+    }
+    if sh2_up {
+        _ := sys.chan_send(sh2_bh, 0x58535450, &stop_s, 0)
+        sh2_stats = herald_wait_boot_reply(sh2_bh, 600)
+        $ec_sh2 := i64(-1)
+        if sysd.rt_proc_wait(sh2_ph, $&ec_sh2, u64(400)) != 0 || ec_sh2 != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(sh2_ph, i64(-9))
+            _ := sysd.rt_proc_wait(sh2_ph, $&ec_sh2, u64(200))
+        }
+        _ := sysd.rt_handle_close(sh2_ph)
+        _ := sysd.rt_handle_close(sh2_bh)
+    }
+
+    _ := sys.chan_send(disp_bh, 0x58535450, &stop_s, 0)
+    $disp_ec := i64(-1)
+    $disp_stop_ok := false
+    if sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(400)) == 0 && disp_ec == i64(0) {
+        disp_stop_ok = true
+    } else {
+        _ := sysd.rt_proc_kill(disp_ph, i64(-9))
+        _ := sysd.rt_proc_wait(disp_ph, $&disp_ec, u64(200))
+    }
+    _ := sysd.rt_handle_close(disp_ph)
+    _ := sysd.rt_handle_close(disp_bh)
+
+    $rel_d_pid := u32(99)
+    $rel_d_ht := u32(99)
+    $rel_d_pres := u64(0)
+    $rel_d_hash := u64(0)
+    $rel_i_pid := u32(99)
+    $rel_i_ht := u32(99)
+    $rel_i_inj := u64(0)
+    $rel_i_polls := u64(0)
+    $rel_i_den := u64(0)
+    master_rel_ok := disp_stop_ok &&
+                     compositor.display_master_query($&rel_d_pid, $&rel_d_ht, $&rel_d_pres, $&rel_d_hash) &&
+                     compositor.display_input_master_query($&rel_i_pid, $&rel_i_ht, $&rel_i_inj, $&rel_i_polls, $&rel_i_den) &&
+                     rel_d_pid == u32(0) && rel_d_ht == u32(0) &&
+                     rel_i_pid == u32(0) && rel_i_ht == u32(0)
+
+    exp_bg := "STATS:bd=1,tp=1,fg=1,fl=1,pd=1,td=0,lx=20,ly=20,k=3,c=1"
+    exp_sh2 := "STATS:bd=1,tp=1,fg=1,fl=0,pd=1,td=0,lx=40,ly=40,k=3,c=1"
+    key_iso_ok := bg_stats == exp_bg && sh2_stats == exp_sh2 && cmd_bg_ok && cmd_sh1_ok && cmd_sh2_ok
+    z_focus_ok := q_ok && bg_stats == exp_bg && sh2_stats == exp_sh2
+    touch_ok := cmd_sh1_ok && sh2_stats == exp_sh2
+    hid_deny_ok := master_ok && im_metrics_ok && clients_clean
+    enc_mac_ok := q_ok && bg_stats == exp_bg && sh2_stats == exp_sh2
+    tamper_ok := bg_stats == exp_bg && sh2_stats == exp_sh2
+
+    $dist_cnt := 0
+    if disp_pid != u32(0) { dist_cnt += 1 }
+    if bg_pid != u32(0) && bg_pid != disp_pid { dist_cnt += 1 }
+    if sh1_pid != u32(0) && sh1_pid != disp_pid && sh1_pid != bg_pid { dist_cnt += 1 }
+    if sh2_pid != u32(0) && distinct_pids_ok { dist_cnt += 1 }
+
+    all_ok := distinct_pids_ok && hid_deny_ok && z_focus_ok && touch_ok && enc_mac_ok && tamper_ok && key_iso_ok && crash_wait_ok && master_rel_ok
+    $rc := 0
+    if !all_ok { rc = 32 }
+
+    println("[INPUT-SESSION] ABI=xuos profile=" + tel.profile +
+            " distinct_pids=" + str(dist_cnt) +
+            " master=" + sysd.flag_str(master_ok, "OK", "FAIL") +
+            " hid_deny=" + sysd.flag_str(hid_deny_ok, "OK", "FAIL") +
+            " z_focus=" + sysd.flag_str(z_focus_ok, "OK", "FAIL") +
+            " touch_route=" + sysd.flag_str(touch_ok, "OK", "FAIL") +
+            " enc_mac=" + sysd.flag_str(enc_mac_ok, "OK", "FAIL") +
+            " tamper_reject=" + sysd.flag_str(tamper_ok, "OK", "FAIL") +
+            " key_iso=" + sysd.flag_str(key_iso_ok, "OK", "FAIL") +
+            " crash_respawn=" + sysd.flag_str(crash_wait_ok, "OK", "FAIL") +
+            " master_release=" + sysd.flag_str(master_rel_ok, "OK", "FAIL") +
+            " routed=" + str(int(q_routed)) +
+            " kbd=" + str(int(q_kbd)) +
+            " denied=" + str(int(in_denied)) +
+            " rc=" + str(rc))
+    << rc
+}
+
+fn empty_aud_info() sys.XuAudioInfo {
+    << sys.XuAudioInfo{
+        owner_pid: u32(0), owner_ht_id: u32(0), backend: u32(0), sample_rate: u32(0),
+        channels: u8(0), bits_per_sample: u8(0), volume_pct: u8(0), paused: u8(0),
+        pcm_writes: u32(0), pcm_bytes: u64(0), denied_count: u64(0), pcm_hash: u64(0)
+    }
+}
+
+fn herald_run_live_audio() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    aud_bundle := "/apps/XuAudioD.xapp"
+    cli_bundle := "/apps/XuEmbedded.xapp"
+    serve_cmd := "SERVE"
+    aud_svc := audio.AUDIO_SVC_NAME
+
+    $aud_ph := 0
+    $aud_bh := 0
+    $aud_pid := u32(0)
+    if !herald_spawn_daemon_cmd(&aud_bundle, &serve_cmd, $&aud_ph, $&aud_bh, $&aud_pid) {
+        << 40
+    }
+
+    $aud_ready := false
+    $w := 0
+    $ainfo := empty_aud_info()
+    while w < 400 {
+        spid := audio.audio_svc_query_pid(&aud_svc)
+        if spid == aud_pid && audio.audio_master_query($&ainfo) == 0 && ainfo.owner_pid == aud_pid {
+            aud_ready = true
+            <-
+        }
+        sysd.rt_sleep_tick()
+        w += 1
+    }
+
+    // Exclusive master check: second acquire from Herald must fail while XuAudioD owns master
+    master_excl_ok := aud_ready && audio.audio_master_acquire() < 0 &&
+                      audio.audio_native_write_raw_try(u64(0), 0) == sys.KERR_ACCESS_DENIED
+
+    $ctl_ch := 0
+    if aud_ready {
+        ctl_ch = audio.audio_svc_connect(&aud_svc, u32(99))
+    }
+    $ping_ok := false
+    if ctl_ch > 0 {
+        $preq := audio.aud_msg_new(audio.AUD_OP_PING, u32(1))
+        $prep := audio.aud_msg_new(u16(0), u32(0))
+        ping_ok = audio.aud_rpc_call(ctl_ch, $&preq, 0, $&prep, 300) && prep.status == audio.AUD_OK
+    }
+
+    cmd1 := "AUD-CLI:1"
+    cmd2 := "AUD-CLI:2"
+    $c1_ph := 0
+    $c1_bh := 0
+    $c1_pid := u32(0)
+    $c2_ph := 0
+    $c2_bh := 0
+    $c2_pid := u32(0)
+    c1_up := aud_ready && ping_ok && herald_spawn_daemon_cmd(&cli_bundle, &cmd1, $&c1_ph, $&c1_bh, $&c1_pid)
+    c2_up := aud_ready && ping_ok && herald_spawn_daemon_cmd(&cli_bundle, &cmd2, $&c2_ph, $&c2_bh, $&c2_pid)
+
+    $r1 := ""
+    $r2 := ""
+    if c1_up { r1 = herald_wait_boot_reply(c1_bh, 600) }
+    if c2_up { r2 = herald_wait_boot_reply(c2_bh, 600) }
+    distinct_ok := aud_pid != u32(0) && c1_pid != u32(0) && c2_pid != u32(0) &&
+                   aud_pid != c1_pid && aud_pid != c2_pid && c1_pid != c2_pid
+    $dist_cnt := 0
+    if aud_pid != u32(0) { dist_cnt += 1 }
+    if c1_pid != u32(0) && c1_pid != aud_pid { dist_cnt += 1 }
+    if c2_pid != u32(0) && c2_pid != aud_pid && c2_pid != c1_pid { dist_cnt += 1 }
+
+    // Confirm 2 active RO-VMO streams inside XuAudioD
+    $ro_cnt := u64(0)
+    $streams_ok := false
+    if r1 == "READY:AUD-CLI:1" && r2 == "READY:AUD-CLI:2" && ctl_ch > 0 {
+        $st := 0
+        while st < 200 {
+            $sreq := audio.aud_msg_new(audio.AUD_OP_STATS, u32(2))
+            $srep := audio.aud_msg_new(u16(0), u32(0))
+            if audio.aud_rpc_call(ctl_ch, $&sreq, 0, $&srep, 200) && srep.status == audio.AUD_OK {
+                ro_cnt = srep.arg3
+                if srep.arg0 == u64(2) && ro_cnt >= u64(2) {
+                    streams_ok = true
+                    <-
+                }
+            }
+            sysd.rt_sleep_tick()
+            st += 1
+        }
+    }
+
+    // Volume control: 75% then restore 100% before saturated PCM mix verification
+    $vol_ctl_ok := false
+    if streams_ok && ctl_ch > 0 {
+        $vreq := audio.aud_msg_new(audio.AUD_OP_SET_VOL, u32(3))
+        vreq.gain_pct = u8(75)
+        $vrep := audio.aud_msg_new(u16(0), u32(0))
+        v1_ok := audio.aud_rpc_call(ctl_ch, $&vreq, 0, $&vrep, 300) &&
+                 vrep.status == audio.AUD_OK && vrep.gain_pct == u8(75) &&
+                 audio.audio_master_query($&ainfo) == 0 && ainfo.volume_pct == u8(75)
+        $vreq2 := audio.aud_msg_new(audio.AUD_OP_SET_VOL, u32(4))
+        vreq2.gain_pct = u8(100)
+        $vrep2 := audio.aud_msg_new(u16(0), u32(0))
+        v2_ok := audio.aud_rpc_call(ctl_ch, $&vreq2, 0, $&vrep2, 300) &&
+                 vrep2.status == audio.AUD_OK && vrep2.gain_pct == u8(100) &&
+                 audio.audio_master_query($&ainfo) == 0 && ainfo.volume_pct == u8(100)
+        vol_ctl_ok = v1_ok && v2_ok
+    }
+
+    // Trigger AUD-CLI:2 to submit mix of both +20000 RO-VMO streams -> clamped +32767
+    $sub_ok := false
+    if c2_up && streams_ok && vol_ctl_ok {
+        sub_s := "SUBMIT"
+        if sys.chan_send(c2_bh, 0x58535542, &sub_s, 0) {
+            sub_ok = herald_wait_boot_reply(c2_bh, 600) == "SUBMIT:OK"
+        }
+    }
+
+    $exp_pcm := [256]u8{}
+    $exp_hash := u64(0)
+    unsafe {
+        ep := (($&exp_pcm[0]) as *raw u8) as u64
+        $k := 0
+        while k < 128 {
+            audio.write_i16_le(ep, k * 2, i32(32767))
+            k += 1
+        }
+        exp_hash = audio.pcm16_fnv1a64(ep, 256)
+    }
+
+    $sat_mix_ok := false
+    $hw_hash_ok := false
+    $bypass_deny_ok := false
+    $q_writes := u32(0)
+    $q_bytes := u64(0)
+    $q_denied := u64(0)
+    $bend := audio.audio_backend_name(u32(0))
+    if sub_ok && audio.audio_master_query($&ainfo) == 0 {
+        q_writes = ainfo.pcm_writes
+        q_bytes = ainfo.pcm_bytes
+        q_denied = ainfo.denied_count
+        bend = audio.audio_backend_name(ainfo.backend)
+        sat_mix_ok = q_writes >= u32(1) && q_bytes >= u64(256)
+        hw_hash_ok = ainfo.pcm_hash == exp_hash && exp_hash != u64(0)
+        bypass_deny_ok = q_denied >= u64(4)
+    }
+
+    // Stop clients cleanly
+    stop_s := "STOP"
+    $clients_clean := true
+    if c1_up {
+        _ := sys.chan_send(c1_bh, 0x58535450, &stop_s, 0)
+        $ec1 := i64(-1)
+        if sysd.rt_proc_wait(c1_ph, $&ec1, u64(400)) != 0 || ec1 != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(c1_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c1_ph, $&ec1, u64(200))
+        }
+        _ := sysd.rt_handle_close(c1_ph)
+        _ := sysd.rt_handle_close(c1_bh)
+    }
+    if c2_up {
+        _ := sys.chan_send(c2_bh, 0x58535450, &stop_s, 0)
+        $ec2 := i64(-1)
+        if sysd.rt_proc_wait(c2_ph, $&ec2, u64(400)) != 0 || ec2 != i64(0) {
+            clients_clean = false
+            _ := sysd.rt_proc_kill(c2_ph, i64(-9))
+            _ := sysd.rt_proc_wait(c2_ph, $&ec2, u64(200))
+        }
+        _ := sysd.rt_handle_close(c2_ph)
+        _ := sysd.rt_handle_close(c2_bh)
+    }
+
+    // Confirm 0 active streams after clients close, then stop XuAudioD
+    $drain_ok := false
+    if ctl_ch > 0 {
+        $st2 := 0
+        while st2 < 100 {
+            $sreq2 := audio.aud_msg_new(audio.AUD_OP_STATS, u32(5))
+            $srep2 := audio.aud_msg_new(u16(0), u32(0))
+            if audio.aud_rpc_call(ctl_ch, $&sreq2, 0, $&srep2, 200) && srep2.status == audio.AUD_OK {
+                if srep2.arg0 == u64(0) {
+                    drain_ok = true
+                    <-
+                }
+            }
+            sysd.rt_sleep_tick()
+            st2 += 1
+        }
+        _ := sysd.rt_handle_close(ctl_ch)
+    }
+
+    _ := sys.chan_send(aud_bh, 0x58535450, &stop_s, 0)
+    $aud_ec := i64(-1)
+    $aud_stop_ok := false
+    if sysd.rt_proc_wait(aud_ph, $&aud_ec, u64(400)) == 0 && aud_ec == i64(0) {
+        aud_stop_ok = true
+    } else {
+        _ := sysd.rt_proc_kill(aud_ph, i64(-9))
+        _ := sysd.rt_proc_wait(aud_ph, $&aud_ec, u64(200))
+    }
+    _ := sysd.rt_handle_close(aud_ph)
+    _ := sysd.rt_handle_close(aud_bh)
+
+    $rel_info := empty_aud_info()
+    master_rel_ok := aud_stop_ok &&
+                     audio.audio_master_query($&rel_info) == 0 &&
+                     rel_info.owner_pid == u32(0) &&
+                     rel_info.owner_ht_id == u32(0)
+
+    ro_vmo_ok := streams_ok && ro_cnt >= u64(2)
+    all_ok := master_excl_ok && distinct_ok && ro_vmo_ok && vol_ctl_ok &&
+              sat_mix_ok && hw_hash_ok && bypass_deny_ok && clients_clean &&
+              drain_ok && master_rel_ok
+    $rc := 0
+    if !all_ok { rc = 41 }
+
+    println("[AUDIO-LIVE] ABI=xuos profile=" + tel.profile +
+            " backend=" + bend +
+            " distinct_pids=" + str(dist_cnt) +
+            " master=" + sysd.flag_str(master_excl_ok, "OK", "FAIL") +
+            " bypass_deny=" + sysd.flag_str(bypass_deny_ok, "OK", "FAIL") +
+            " ro_vmo=" + sysd.flag_str(ro_vmo_ok, "OK", "FAIL") +
+            " vol_ctl=" + sysd.flag_str(vol_ctl_ok, "OK", "FAIL") +
+            " sat_mix=" + sysd.flag_str(sat_mix_ok, "OK", "FAIL") +
+            " hw_hash=" + sysd.flag_str(hw_hash_ok, "OK", "FAIL") +
+            " master_release=" + sysd.flag_str(master_rel_ok, "OK", "FAIL") +
+            " writes=" + str(int(q_writes)) +
+            " bytes=" + str(int(q_bytes)) +
+            " denied=" + str(int(q_denied)) +
+            " rc=" + str(rc))
+    << rc
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := sysd.rt_bootstrap_recv($&btag)
+    if bmsg == "CLUSTER" {
+        << herald_run_live_cluster()
+    }
+    if bmsg == "COMP" {
+        << herald_run_live_compositor()
+    }
+    if bmsg == "PKG" {
+        << herald_run_live_pkg()
+    }
+    if bmsg == "NET" {
+        << herald_run_live_net()
+    }
+    if bmsg == "SESSION" {
+        << herald_run_live_session()
+    }
+    if bmsg == "AUDIO" {
+        << herald_run_live_audio()
+    }
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    $plan := sysd.herald_build_default_plan(tel.profile_id)
+    plan_ok := sysd.herald_topo_plan($&plan) &&
+               plan.order_count == 5 &&
+               plan.skipped == 2 &&
+               plan.specs[0].state == sysd.SVC_RUNNING &&
+               plan.specs[1].state == sysd.SVC_RUNNING &&
+               plan.specs[2].state == sysd.SVC_RUNNING &&
+               plan.specs[3].state == sysd.SVC_RUNNING
+
+    $emb_plan := sysd.herald_build_default_plan(sysd.PROFILE_EMBEDDED)
+    emb_ok := sysd.herald_topo_plan($&emb_plan) &&
+              emb_plan.order_count == 4 &&
+              emb_plan.skipped == 3
+
+    // Verify deterministic cycle rejection
+    $cyc := sysd.herald_build_default_plan(tel.profile_id)
+    cyc.specs[0].deps_mask = u32(2)
+    cyc.specs[1].deps_mask = u32(1)
+    cyc_ok := !sysd.herald_topo_plan($&cyc) && cyc.has_cycle
+
+    // Verify exponential crash backoff (100/200/400 ms) and restart-budget exhaustion
+    b0 := sysd.herald_on_crash($&plan, 0)
+    b1 := sysd.herald_on_crash($&plan, 0)
+    b2 := sysd.herald_on_crash($&plan, 0)
+    b3 := sysd.herald_on_crash($&plan, 0)
+    backoff_ok := b0 == 100 && b1 == 200 && b2 == 400
+    budget_ok := b3 == -1 && plan.specs[0].state == sysd.SVC_FAILED
+
+    // Verify 32-byte SysdMsg wire roundtrip & 1-bit Castagnoli CRC-32C tamper rejection
+    msg := sysd.SysdMsg{
+        magic: sysd.SYSD_MAGIC,
+        version: sysd.SYSD_PROTO_VERSION,
+        op: sysd.SYSD_OP_SVC_START,
+        profile_id: tel.profile_id,
+        seq: u16(7),
+        arg0: u64(plan.order_count),
+        arg1: u64(plan.skipped),
+        crc32c: u32(0)
+    }
+    $pkt := sysd.sysd_msg_encode(msg)
+    dec_ok := sysd.sysd_msg_decode(&pkt)
+    $bad_pkt := pkt
+    bad_pkt.bytes[12] = bad_pkt.bytes[12] ^ u8(1)
+    dec_bad := sysd.sysd_msg_decode(&bad_pkt)
+    wire_ok := dec_ok.magic == sysd.SYSD_MAGIC &&
+               dec_ok.op == sysd.SYSD_OP_SVC_START &&
+               dec_ok.arg0 == u64(plan.order_count) &&
+               dec_bad.magic == u32(0)
+
+    cyc_s := sysd.flag_str(cyc_ok, "OK", "FAIL")
+    bgt_s := sysd.flag_str(budget_ok, "OK", "FAIL")
+    wir_s := sysd.flag_str(wire_ok, "OK", "FAIL")
+
+    println("[HERALD] ABI=xuos profile=" + tel.profile +
+            " proto=" + str(int(sysd.SYSD_PROTO_VERSION)) +
+            " started=" + str(plan.order_count) +
+            " skipped=" + str(plan.skipped) +
+            " cycle_reject=" + cyc_s +
+            " backoff=" + str(b0) + "/" + str(b1) + "/" + str(b2) +
+            " budget_stop=" + bgt_s +
+            " wire=" + wir_s + " OK")
+
+    if !plan_ok || !emb_ok || !cyc_ok || !backoff_ok || !budget_ok || !wire_ok {
+        << 2
+    }
+    reply := "daemon=herald;started=" + str(plan.order_count)
+    sysd.rt_send_reply(&reply)
+    << 0
+}

@@ -1,0 +1,192 @@
+@main
+
+#xuos/sys
+#xuos/sysd
+
+fn portald_serve_loop() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    svc_name := "org.xulang.portald"
+    acc_h := sysd.rt_svc_register(&svc_name, sys.XAPP_SURF_ALL, sys.XAPP_CAP_VFS_RO)
+    if acc_h <= 0 { << 10 }
+    ws_h := sysd.rt_waitset_create()
+    if ws_h <= 0 {
+        _ := sysd.rt_svc_unregister(&svc_name)
+        _ := sysd.rt_handle_close(acc_h)
+        << 11
+    }
+    _ := sysd.rt_waitset_bind(ws_h, acc_h, sys.SIG_READABLE, u64(1))
+
+    $own_pid := u32(0)
+    $qinfo := sys.XuSvcInfo{
+        owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    if sysd.rt_svc_query(&svc_name, $&qinfo) == 0 {
+        own_pid = qinfo.owner_pid
+    }
+
+    while true {
+        $bt := u64(0)
+        bcmd := sysd.rt_bootstrap_recv($&bt)
+        if bcmd == "STOP" { <- }
+
+        $ev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+        wrc := sysd.rt_waitset_wait(ws_h, $&ev, u64(5))
+        if wrc == sys.KERR_CANCELED {
+            while true {}
+        }
+        if wrc > 0 {
+            $ctag := 0
+            $cli_h := 0
+            $cid := ""
+            if sysd.rt_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
+                $rtag := 0
+                $req := sysd.SysdMsg{
+                    magic: u32(0), version: u32(0), op: u8(0), profile_id: u8(0),
+                    seq: u16(0), arg0: u64(0), arg1: u64(0), crc32c: u32(0)
+                }
+                if sysd.rt_sysd_recv_msg(cli_h, $&rtag, $&req, 100) {
+                    dec := sysd.portal_mediate(tel.profile_id, sysd.PORTAL_FILE_OPEN, true, true, false)
+                    $rval := u64(0)
+                    if dec.allowed { rval = u64(dec.rights) }
+                    rep := sysd.SysdMsg{
+                        magic: sysd.SYSD_MAGIC,
+                        version: sysd.SYSD_PROTO_VERSION,
+                        op: req.op,
+                        profile_id: tel.profile_id,
+                        seq: req.seq,
+                        arg0: u64(own_pid),
+                        arg1: rval,
+                        crc32c: u32(0)
+                    }
+                    _ := sysd.rt_sysd_send_msg(cli_h, rtag, &rep)
+                }
+                _ := sysd.rt_handle_close(cli_h)
+            }
+        }
+    }
+
+    _ := sysd.rt_svc_unregister(&svc_name)
+    _ := sysd.rt_handle_close(acc_h)
+    _ := sysd.rt_handle_close(ws_h)
+    << 0
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := sysd.rt_bootstrap_recv($&btag)
+    if bmsg == "SERVE" {
+        << portald_serve_loop()
+    }
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+    audit := sysd.rt_audit_log()
+    audit_ok := audit.len >= 0 && tel.total_kib > 0
+
+    p_tmp := "/tmp/p103_portal.txt"
+    p_etc := "/etc/motd"
+    payload := "XUOS-P103-PORTAL-DOC"
+    bad_w := "NOPE"
+    req_msg := "PORTAL-VNODE"
+
+    wr_ok := sysd.rt_write_file(p_tmp + "", payload + "")
+
+    // 1. Verify RO mount protection on /etc/motd (RW open denied, RO open + stat OK)
+    vh_etc_rw := sysd.rt_vnode_open(&p_etc, sys.VNODE_OPEN_READ | sys.VNODE_OPEN_WRITE, u64(0))
+    etc_rw_deny := vh_etc_rw == sys.KERR_ACCESS_DENIED
+    if vh_etc_rw > 0 { _ := sysd.rt_handle_close(vh_etc_rw) }
+
+    vh_etc_ro := sysd.rt_vnode_open(&p_etc, sys.VNODE_OPEN_READ, u64(0))
+    $etc_sz := u64(0)
+    $etc_md := u32(0)
+    $etc_ino := u64(0)
+    etc_ro_ok := vh_etc_ro > 0 && sysd.rt_vnode_stat(vh_etc_ro, $&etc_sz, $&etc_md, $&etc_ino) && etc_sz > u64(0)
+    if vh_etc_ro > 0 { _ := sysd.rt_handle_close(vh_etc_ro) }
+
+    // 2. Open full-rights OBJ_VNODE on /tmp/p103_portal.txt, mediate via PortalD, attenuate, and move over XuChannel
+    vh_rw := sysd.rt_vnode_open(&p_tmp, sys.VNODE_OPEN_READ | sys.VNODE_OPEN_WRITE, sys.RIGHT_ALL)
+    dec_file := sysd.portal_mediate(tel.profile_id, sysd.PORTAL_FILE_OPEN, true, true, false)
+    $expected_grant := "session"
+    if tel.profile_id == sysd.PROFILE_MOBILE { expected_grant = "once" }
+    grant_ok := dec_file.allowed && dec_file.grant_name == expected_grant
+
+    $att_h := -1
+    if vh_rw > 0 && dec_file.allowed {
+        att_h = sysd.rt_handle_dup(vh_rw, int(dec_file.rights))
+    }
+
+    $ep_a := 0
+    $ep_b := 0
+    chan_ok := sysd.rt_chan_create($&ep_a, $&ep_b)
+    $chan_xfer_ok := false
+    $vnode_ro_read := false
+    $write_deny := false
+    $re_dup_deny := false
+    $rx_vh := 0
+
+    if att_h > 0 && chan_ok {
+        if sysd.rt_chan_send(ep_a, 103, &req_msg, att_h) {
+            // Move semantics consumed att_h; receive attenuated capability handle on ep_b.
+            $rx_tag := 0
+            rx_msg := sysd.rt_chan_recv(ep_b, $&rx_tag, $&rx_vh)
+            if rx_vh > 0 && rx_tag == 103 && rx_msg == req_msg {
+                chan_xfer_ok = true
+                got := sysd.rt_vnode_read(rx_vh, u64(0), 64)
+                vnode_ro_read = got == payload
+                write_deny = sysd.rt_vnode_write_try(rx_vh, u64(0), &bad_w) == sys.KERR_ACCESS_DENIED
+                esc_h := sysd.rt_handle_dup(rx_vh, int(sys.RIGHT_READ | sys.RIGHT_WRITE))
+                if esc_h > 0 {
+                    _ := sysd.rt_handle_close(esc_h)
+                } else {
+                    re_dup_deny = true
+                }
+            }
+        } else {
+            _ := sysd.rt_handle_close(att_h)
+        }
+    } else if att_h > 0 {
+        _ := sysd.rt_handle_close(att_h)
+    }
+
+    if rx_vh > 0 { _ := sysd.rt_handle_close(rx_vh) }
+    if vh_rw > 0 { _ := sysd.rt_handle_close(vh_rw) }
+    if ep_a > 0 { _ := sysd.rt_handle_close(ep_a) }
+    if ep_b > 0 { _ := sysd.rt_handle_close(ep_b) }
+    rm_ok := sysd.rt_remove_file(p_tmp + "")
+
+    // 3. Verify consent, mobile background camera denial, and embedded static allowlist
+    deny_noconsent := !sysd.portal_mediate(tel.profile_id, sysd.PORTAL_CAMERA, false, true, false).allowed
+    bg_cam_deny := !sysd.portal_mediate(sysd.PROFILE_MOBILE, sysd.PORTAL_CAMERA, true, false, false).allowed
+    emb_allow := sysd.portal_mediate(sysd.PROFILE_EMBEDDED, sysd.PORTAL_CAMERA, false, true, true)
+    emb_deny := sysd.portal_mediate(sysd.PROFILE_EMBEDDED, sysd.PORTAL_CAMERA, true, true, false)
+    emb_static := emb_allow.allowed && emb_allow.grant_name == "static" && !emb_deny.allowed
+
+    ro_s := sysd.flag_str(vnode_ro_read && etc_ro_ok, "OK", "FAIL")
+    wd_s := sysd.flag_str(write_deny, "OK", "FAIL")
+    rd_s := sysd.flag_str(re_dup_deny, "OK", "FAIL")
+    ed_s := sysd.flag_str(etc_rw_deny, "OK", "FAIL")
+    cx_s := sysd.flag_str(chan_xfer_ok, "OK", "FAIL")
+    bg_s := sysd.flag_str(bg_cam_deny && deny_noconsent, "OK", "FAIL")
+    es_s := sysd.flag_str(emb_static, "OK", "FAIL")
+
+    println("[PORTALD] ABI=xuos profile=" + tel.profile +
+            " grant=" + dec_file.grant_name +
+            " vnode_ro_read=" + ro_s +
+            " write_deny=" + wd_s +
+            " re_dup_deny=" + rd_s +
+            " etc_rw_deny=" + ed_s +
+            " chan_xfer=" + cx_s +
+            " bg_cam_deny=" + bg_s +
+            " emb_static=" + es_s + " OK")
+
+    if !audit_ok || !wr_ok || !etc_rw_deny || !etc_ro_ok || !grant_ok ||
+       !chan_xfer_ok || !vnode_ro_read || !write_deny || !re_dup_deny ||
+       !rm_ok || !deny_noconsent || !bg_cam_deny || !emb_static {
+        << 5
+    }
+    reply := "daemon=portald;grant=" + dec_file.grant_name
+    sysd.rt_send_reply(&reply)
+    << 0
+}

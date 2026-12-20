@@ -1,0 +1,555 @@
+@xuos/drivers/display
+$freestanding
+$x64
+
+// Lock-free UEFI/Multiboot Linear Framebuffer 8x8 Text Console for x86_64.
+// Mirrors serial output onto `fb_phys` when `is_multiboot != 0` with zero-VRAM-read
+// cell buffering, smooth upward scrolling, dirty-cell diffing, and ANSI CSI handling.
+// Direct-kernel Bochs VBE (`is_multiboot == 0`) leaves this console inactive.
+
+#core/arch
+#xuos/hal/x64
+
+const X64_FBCON_MAX_COLS = 256
+const X64_FBCON_MAX_ROWS = 128
+const X64_FBCON_CELLS = 32768
+
+static $g_x64_fbcon_active int = 0
+static $g_x64_fbcon_need_clear int = 0
+static $g_x64_fbcon_col int = 0
+static $g_x64_fbcon_row int = 0
+static $g_x64_fbcon_wrap_pending int = 0
+static $g_x64_fbcon_hw_w int = 0
+static $g_x64_fbcon_hw_h int = 0
+static $g_x64_fbcon_scale int = 0
+static $g_x64_fbcon_fb u64 = u64(0)
+static $g_x64_fbcon_esc int = 0
+static $g_x64_fbcon_esc_p0 int = 0
+static $g_x64_fbcon_esc_p1 int = 0
+static $g_x64_fbcon_esc_pidx int = 0
+static $g_x64_fbcon_esc_priv int = 0
+static $g_x64_fbcon_fg_attr u8 = u8(0)
+static $g_x64_fbcon_cells [X64_FBCON_CELLS]u8
+static $g_x64_fbcon_attr [X64_FBCON_CELLS]u8
+
+fn x64_fbcon_swap_rb(bgra u32) u32 {
+    << (bgra & u32(0xFF00FF00)) | ((bgra & u32(0x000000FF)) << u32(16)) | ((bgra >> u32(16)) & u32(0x000000FF))
+}
+
+fn x64_fbcon_fg_color(attr u8) u32 {
+    a := int(attr)
+    if a == 1 { << u32(0xFFF87171) }
+    if a == 2 { << u32(0xFF34D399) }
+    if a == 3 { << u32(0xFFFBBF24) }
+    if a == 4 { << u32(0xFF60A5FA) }
+    if a == 5 { << u32(0xFFC084FC) }
+    if a == 6 { << u32(0xFF38BDF8) }
+    if a == 7 { << u32(0xFF94A3B8) }
+    << u32(0xFFECEFF4)
+}
+
+fn x64_fbcon_geom_dims(hw_w int, hw_h int, scale int, out_cols *raw int, out_rows *raw int) {
+    $cw := 8
+    $ch_px := 10
+    $pad := 32
+    if scale == 2 {
+        cw = 16
+        ch_px = 20
+        pad = 64
+    }
+    $mc := (hw_w - pad) / cw
+    $mr := (hw_h - pad) / ch_px
+    if mc < 20 { mc = hw_w / cw }
+    if mr < 8 { mr = hw_h / ch_px }
+    if mc > X64_FBCON_MAX_COLS { mc = X64_FBCON_MAX_COLS }
+    if mr > X64_FBCON_MAX_ROWS { mr = X64_FBCON_MAX_ROWS }
+    unsafe {
+        *out_cols = mc
+        *out_rows = mr
+    }
+}
+
+fn x64_fbcon_draw_cell(col int, row int, scale int, ch u8, attr u8) {
+    if col < 0 || col >= X64_FBCON_MAX_COLS || row < 0 || row >= X64_FBCON_MAX_ROWS {
+        <<
+    }
+    unsafe {
+        st := fb_state()
+        fb := (*st).fb_phys
+        pitch := (*st).hw_pitch
+        hw_w := (*st).hw_width
+        hw_h := (*st).hw_height
+        swap_rb := (*st).swap_rb != 0
+        if fb == u64(0) || pitch <= 0 { << }
+        x0 := 16 * scale + col * 8 * scale
+        y0 := 16 * scale + row * 10 * scale
+        cell_w := 8 * scale
+        cell_h := 8 * scale
+        if x0 < 0 || y0 < 0 || x0 + cell_w > hw_w || y0 + cell_h > hw_h {
+            <<
+        }
+        $bg_px := u32(0xFF0A090D)
+        $fg_px := x64_fbcon_fg_color(attr)
+        if swap_rb {
+            bg_px = x64_fbcon_swap_rb(bg_px)
+            fg_px = x64_fbcon_swap_rb(fg_px)
+        }
+        c := int(ch)
+        if c <= 32 || c > 126 {
+            bg_pair := (u64(bg_px) << u64(32)) | u64(bg_px)
+            $line_off := u64(y0 * pitch + x0 * 4)
+            $dy := 0
+            while dy < cell_h {
+                row_ptr := fb + line_off
+                if ((row_ptr & u64(7)) == u64(0)) {
+                    $q := 0
+                    while q < cell_w / 2 {
+                        *((row_ptr + u64(q * 8)) as *raw u64) = bg_pair
+                        q += 1
+                    }
+                } else {
+                    $dx := 0
+                    while dx < cell_w {
+                        *((row_ptr + u64(dx * 4)) as *raw u32) = bg_px
+                        dx += 1
+                    }
+                }
+                line_off += u64(pitch)
+                dy += 1
+            }
+            <<
+        }
+        if scale == 1 {
+            $line_off := u64(y0 * pitch + x0 * 4)
+            $gy := 0
+            while gy < 8 {
+                bits := int(font_glyph_row(ch, gy))
+                row_ptr := fb + line_off
+                $gx := 0
+                while gx < 8 {
+                    $px := bg_px
+                    if (bits & (1 << (7 - gx))) != 0 { px = fg_px }
+                    *((row_ptr + u64(gx * 4)) as *raw u32) = px
+                    gx += 1
+                }
+                line_off += u64(pitch)
+                gy += 1
+            }
+            <<
+        }
+        fg_pair := (u64(fg_px) << u64(32)) | u64(fg_px)
+        bg_pair := (u64(bg_px) << u64(32)) | u64(bg_px)
+        $line_off := u64(y0 * pitch + x0 * 4)
+        $gy := 0
+        while gy < 8 {
+            bits := int(font_glyph_row(ch, gy))
+            r0 := fb + line_off
+            r1 := r0 + u64(pitch)
+            if ((r0 & u64(7)) == u64(0)) && ((u64(pitch) & u64(7)) == u64(0)) {
+                $gx := 0
+                while gx < 8 {
+                    $pair := bg_pair
+                    if (bits & (1 << (7 - gx))) != 0 { pair = fg_pair }
+                    off := u64(gx * 8)
+                    *((r0 + off) as *raw u64) = pair
+                    *((r1 + off) as *raw u64) = pair
+                    gx += 1
+                }
+            } else {
+                $gx := 0
+                while gx < 8 {
+                    $px := bg_px
+                    if (bits & (1 << (7 - gx))) != 0 { px = fg_px }
+                    off0 := u64(gx * 8)
+                    *((r0 + off0) as *raw u32) = px
+                    *((r0 + off0 + u64(4)) as *raw u32) = px
+                    *((r1 + off0) as *raw u32) = px
+                    *((r1 + off0 + u64(4)) as *raw u32) = px
+                    gx += 1
+                }
+            }
+            line_off += u64(pitch * 2)
+            gy += 1
+        }
+    }
+}
+
+fn x64_fbcon_clear_fb_pixels() {
+    unsafe {
+        st := fb_state()
+        fb := (*st).fb_phys
+        pitch := (*st).hw_pitch
+        hw_w := (*st).hw_width
+        hw_h := (*st).hw_height
+        if fb == u64(0) || pitch <= 0 || hw_w <= 0 || hw_h <= 0 { << }
+        $bg_px := u32(0xFF0A090D)
+        if (*st).swap_rb != 0 {
+            bg_px = u32(0xFF0D090A)
+        }
+        bg_pair := (u64(bg_px) << u64(32)) | u64(bg_px)
+        q_cnt := hw_w / 2
+        $py := 0
+        while py < hw_h {
+            row_pa := fb + u64(py * pitch)
+            if ((row_pa & u64(7)) == u64(0)) {
+                $q := 0
+                while q < q_cnt {
+                    *((row_pa + u64(q * 8)) as *raw u64) = bg_pair
+                    q += 1
+                }
+                if (hw_w & 1) != 0 {
+                    *((row_pa + u64(q_cnt * 8)) as *raw u32) = bg_px
+                }
+            } else {
+                $px := 0
+                while px < hw_w {
+                    *((row_pa + u64(px * 4)) as *raw u32) = bg_px
+                    px += 1
+                }
+            }
+            py += 1
+        }
+    }
+}
+
+fn x64_fbcon_reset_cells() {
+    unsafe {
+        $i := 0
+        while i < X64_FBCON_CELLS {
+            g_x64_fbcon_cells[i] = u8(32)
+            g_x64_fbcon_attr[i] = u8(0)
+            i += 1
+        }
+    }
+}
+
+fn x64_fbcon_clear_all() {
+    x64_fbcon_clear_fb_pixels()
+    x64_fbcon_reset_cells()
+    unsafe {
+        g_x64_fbcon_col = 0
+        g_x64_fbcon_row = 0
+        g_x64_fbcon_wrap_pending = 0
+        g_x64_fbcon_need_clear = 0
+    }
+}
+
+fn x64_fbcon_repaint_all(scale int, max_cols int, max_rows int) {
+    x64_fbcon_clear_fb_pixels()
+    unsafe {
+        $r := 0
+        while r < max_rows {
+            row_base := r * X64_FBCON_MAX_COLS
+            $c := 0
+            while c < max_cols {
+                ch := g_x64_fbcon_cells[row_base + c]
+                if ch != u8(32) {
+                    x64_fbcon_draw_cell(c, r, scale, ch, g_x64_fbcon_attr[row_base + c])
+                }
+                c += 1
+            }
+            r += 1
+        }
+    }
+}
+
+fn x64_fbcon_clear_line_span(row int, c0 int, c1 int, scale int) {
+    if row < 0 || row >= X64_FBCON_MAX_ROWS { << }
+    $start := c0
+    $end := c1
+    if start < 0 { start = 0 }
+    if end > X64_FBCON_MAX_COLS { end = X64_FBCON_MAX_COLS }
+    unsafe {
+        row_base := row * X64_FBCON_MAX_COLS
+        $c := start
+        while c < end {
+            if g_x64_fbcon_cells[row_base + c] != u8(32) || g_x64_fbcon_attr[row_base + c] != u8(0) {
+                g_x64_fbcon_cells[row_base + c] = u8(32)
+                g_x64_fbcon_attr[row_base + c] = u8(0)
+                x64_fbcon_draw_cell(c, row, scale, u8(32), u8(0))
+            }
+            c += 1
+        }
+    }
+}
+
+fn x64_fbcon_scroll_up(scale int, max_cols int, max_rows int) {
+    if max_rows <= 1 || max_cols <= 0 { << }
+    unsafe {
+        $r := 0
+        while r < max_rows - 1 {
+            dst_base := r * X64_FBCON_MAX_COLS
+            src_base := (r + 1) * X64_FBCON_MAX_COLS
+            $c := 0
+            while c < max_cols {
+                sch := g_x64_fbcon_cells[src_base + c]
+                sattr := g_x64_fbcon_attr[src_base + c]
+                dch := g_x64_fbcon_cells[dst_base + c]
+                dattr := g_x64_fbcon_attr[dst_base + c]
+                if sch != dch || sattr != dattr {
+                    g_x64_fbcon_cells[dst_base + c] = sch
+                    g_x64_fbcon_attr[dst_base + c] = sattr
+                    x64_fbcon_draw_cell(c, r, scale, sch, sattr)
+                }
+                c += 1
+            }
+            r += 1
+        }
+        x64_fbcon_clear_line_span(max_rows - 1, 0, max_cols, scale)
+    }
+}
+
+fn x64_fbcon_newline(scale int, max_cols int, max_rows int) {
+    unsafe {
+        g_x64_fbcon_col = 0
+        g_x64_fbcon_wrap_pending = 0
+        if g_x64_fbcon_row + 1 < max_rows {
+            g_x64_fbcon_row += 1
+            x64_fbcon_clear_line_span(g_x64_fbcon_row, 0, max_cols, scale)
+            <<
+        }
+        g_x64_fbcon_row = max_rows - 1
+        x64_fbcon_scroll_up(scale, max_cols, max_rows)
+    }
+}
+
+fn x64_fbcon_apply_sgr(code int) {
+    unsafe {
+        if code == 0 || code == 39 { g_x64_fbcon_fg_attr = u8(0) }
+        else if code == 31 || code == 91 { g_x64_fbcon_fg_attr = u8(1) }
+        else if code == 32 || code == 92 { g_x64_fbcon_fg_attr = u8(2) }
+        else if code == 33 || code == 93 { g_x64_fbcon_fg_attr = u8(3) }
+        else if code == 34 || code == 94 { g_x64_fbcon_fg_attr = u8(4) }
+        else if code == 35 || code == 95 { g_x64_fbcon_fg_attr = u8(5) }
+        else if code == 36 || code == 96 { g_x64_fbcon_fg_attr = u8(6) }
+        else if code == 37 || code == 97 { g_x64_fbcon_fg_attr = u8(0) }
+        else if code == 90 { g_x64_fbcon_fg_attr = u8(7) }
+    }
+}
+
+fn x64_fbcon_emit_printable(ch u8, scale int, max_cols int, max_rows int) {
+    unsafe {
+        if g_x64_fbcon_wrap_pending != 0 {
+            g_x64_fbcon_wrap_pending = 0
+            x64_fbcon_newline(scale, max_cols, max_rows)
+        }
+        r := g_x64_fbcon_row
+        c := g_x64_fbcon_col
+        if r >= 0 && r < max_rows && c >= 0 && c < max_cols {
+            idx := r * X64_FBCON_MAX_COLS + c
+            attr := g_x64_fbcon_fg_attr
+            g_x64_fbcon_cells[idx] = ch
+            g_x64_fbcon_attr[idx] = attr
+            x64_fbcon_draw_cell(c, r, scale, ch, attr)
+        }
+        if g_x64_fbcon_col + 1 >= max_cols {
+            g_x64_fbcon_wrap_pending = 1
+        } else {
+            g_x64_fbcon_col += 1
+        }
+    }
+}
+
+fn x64_fbcon_handle_csi(fin int, scale int, max_cols int, max_rows int) {
+    unsafe {
+        priv := g_x64_fbcon_esc_priv
+        p0 := g_x64_fbcon_esc_p0
+        p1 := g_x64_fbcon_esc_p1
+        pidx := g_x64_fbcon_esc_pidx
+        if priv != 0 { << }
+        if fin == 74 { // 'J'
+            if p0 == 2 || p0 == 3 {
+                x64_fbcon_clear_all()
+            } else if p0 == 0 {
+                x64_fbcon_clear_line_span(g_x64_fbcon_row, g_x64_fbcon_col, max_cols, scale)
+                $r := g_x64_fbcon_row + 1
+                while r < max_rows {
+                    x64_fbcon_clear_line_span(r, 0, max_cols, scale)
+                    r += 1
+                }
+            }
+        } else if fin == 72 || fin == 102 { // 'H' / 'f'
+            $r := 0
+            $c := 0
+            if p0 > 0 { r = p0 - 1 }
+            if p1 > 0 { c = p1 - 1 }
+            if r < 0 { r = 0 }
+            if r >= max_rows { r = max_rows - 1 }
+            if c < 0 { c = 0 }
+            if c >= max_cols { c = max_cols - 1 }
+            g_x64_fbcon_row = r
+            g_x64_fbcon_col = c
+            g_x64_fbcon_wrap_pending = 0
+        } else if fin == 75 { // 'K'
+            if p0 == 0 {
+                x64_fbcon_clear_line_span(g_x64_fbcon_row, g_x64_fbcon_col, max_cols, scale)
+            } else if p0 == 1 {
+                x64_fbcon_clear_line_span(g_x64_fbcon_row, 0, g_x64_fbcon_col + 1, scale)
+            } else if p0 == 2 {
+                x64_fbcon_clear_line_span(g_x64_fbcon_row, 0, max_cols, scale)
+            }
+        } else if fin == 109 { // 'm'
+            x64_fbcon_apply_sgr(p0)
+            if pidx >= 1 {
+                x64_fbcon_apply_sgr(p1)
+            }
+        }
+    }
+}
+
+fn x64_fbcon_putc(ch u8) {
+    unsafe {
+        if g_x64_fbcon_active == 0 { << }
+        st := fb_state()
+        if (*st).ready == 0 || (*st).fb_phys == u64(0) {
+            <<
+        }
+        $scale := 1
+        if (*st).scale == 2 { scale = 2 }
+        hw_w := (*st).hw_width
+        hw_h := (*st).hw_height
+        fb := (*st).fb_phys
+        $max_cols := 0
+        $max_rows := 0
+        x64_fbcon_geom_dims(hw_w, hw_h, scale, ($&max_cols) as *raw int, ($&max_rows) as *raw int)
+        if max_cols <= 0 || max_rows <= 0 { << }
+
+        if hw_w != g_x64_fbcon_hw_w || hw_h != g_x64_fbcon_hw_h || scale != g_x64_fbcon_scale || fb != g_x64_fbcon_fb {
+            prev_w := g_x64_fbcon_hw_w
+            g_x64_fbcon_hw_w = hw_w
+            g_x64_fbcon_hw_h = hw_h
+            g_x64_fbcon_scale = scale
+            g_x64_fbcon_fb = fb
+            if g_x64_fbcon_need_clear != 0 || prev_w == 0 {
+                x64_fbcon_clear_all()
+            } else {
+                if g_x64_fbcon_row >= max_rows { g_x64_fbcon_row = max_rows - 1 }
+                if g_x64_fbcon_col >= max_cols { g_x64_fbcon_col = max_cols - 1 }
+                g_x64_fbcon_wrap_pending = 0
+                x64_fbcon_repaint_all(scale, max_cols, max_rows)
+            }
+        } else if g_x64_fbcon_need_clear != 0 {
+            x64_fbcon_clear_all()
+        }
+
+        c := int(ch)
+        if g_x64_fbcon_esc == 1 {
+            if c == 91 {
+                g_x64_fbcon_esc = 2
+                g_x64_fbcon_esc_p0 = 0
+                g_x64_fbcon_esc_p1 = 0
+                g_x64_fbcon_esc_pidx = 0
+                g_x64_fbcon_esc_priv = 0
+                <<
+            }
+            g_x64_fbcon_esc = 0
+            <<
+        }
+        if g_x64_fbcon_esc == 2 {
+            if c >= 48 && c <= 57 {
+                d := c - 48
+                if g_x64_fbcon_esc_pidx == 0 {
+                    if g_x64_fbcon_esc_p0 < 999 { g_x64_fbcon_esc_p0 = g_x64_fbcon_esc_p0 * 10 + d }
+                } else if g_x64_fbcon_esc_pidx == 1 {
+                    if g_x64_fbcon_esc_p1 < 999 { g_x64_fbcon_esc_p1 = g_x64_fbcon_esc_p1 * 10 + d }
+                }
+                <<
+            }
+            if c == 59 {
+                g_x64_fbcon_esc_pidx += 1
+                <<
+            }
+            if c == 63 || c == 62 {
+                g_x64_fbcon_esc_priv = 1
+                <<
+            }
+            if c >= 64 && c <= 126 {
+                g_x64_fbcon_esc = 0
+                x64_fbcon_handle_csi(c, scale, max_cols, max_rows)
+                <<
+            }
+            g_x64_fbcon_esc = 0
+            <<
+        }
+
+        if c == 27 {
+            g_x64_fbcon_esc = 1
+            <<
+        }
+        if c == 13 {
+            g_x64_fbcon_col = 0
+            g_x64_fbcon_wrap_pending = 0
+            <<
+        }
+        if c == 10 {
+            x64_fbcon_newline(scale, max_cols, max_rows)
+            <<
+        }
+        if c == 8 {
+            if g_x64_fbcon_wrap_pending != 0 {
+                g_x64_fbcon_wrap_pending = 0
+                x64_fbcon_clear_line_span(g_x64_fbcon_row, g_x64_fbcon_col, g_x64_fbcon_col + 1, scale)
+            } else if g_x64_fbcon_col > 0 {
+                g_x64_fbcon_col -= 1
+                x64_fbcon_clear_line_span(g_x64_fbcon_row, g_x64_fbcon_col, g_x64_fbcon_col + 1, scale)
+            }
+            <<
+        }
+        if c == 9 {
+            $spaces := 4 - (g_x64_fbcon_col % 4)
+            if spaces <= 0 { spaces = 4 }
+            $k := 0
+            while k < spaces {
+                x64_fbcon_emit_printable(u8(32), scale, max_cols, max_rows)
+                k += 1
+            }
+            <<
+        }
+        if c >= 32 && c <= 126 {
+            x64_fbcon_emit_printable(ch, scale, max_cols, max_rows)
+        }
+    }
+}
+
+pub fn fb_console_set_active(on bool) {
+    unsafe {
+        if on {
+            st := fb_state()
+            if (*st).ready == 0 || (*st).fb_phys == u64(0) { << }
+            if g_x64_fbcon_active == 0 {
+                g_x64_fbcon_need_clear = 1
+                g_x64_fbcon_esc = 0
+                g_x64_fbcon_fg_attr = u8(0)
+            }
+            g_x64_fbcon_active = 1
+        } else {
+            g_x64_fbcon_active = 0
+        }
+    }
+}
+
+pub fn fb_console_is_active() bool {
+    unsafe { << g_x64_fbcon_active != 0 }
+}
+
+pub fn fb_console_init() {
+    x64_fbcon_reset_cells()
+    x64_fbcon_clear_fb_pixels()
+    unsafe {
+        st := fb_state()
+        g_x64_fbcon_col = 0
+        g_x64_fbcon_row = 0
+        g_x64_fbcon_wrap_pending = 0
+        g_x64_fbcon_need_clear = 0
+        g_x64_fbcon_esc = 0
+        g_x64_fbcon_fg_attr = u8(0)
+        $sc := 1
+        if (*st).scale == 2 { sc = 2 }
+        g_x64_fbcon_hw_w = (*st).hw_width
+        g_x64_fbcon_hw_h = (*st).hw_height
+        g_x64_fbcon_scale = sc
+        g_x64_fbcon_fb = (*st).fb_phys
+        g_x64_fbcon_active = 1
+    }
+    x64.serial_register_fb_console_putc(x64_fbcon_putc)
+}

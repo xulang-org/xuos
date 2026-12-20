@@ -1,0 +1,226 @@
+@xuos/arch/arm64/hal
+$arm64
+$freestanding
+
+// Dual-core AArch64 PSCI SMP bring-up, atomic contention test (`-smp 2`),
+// and Core 1 background `XuRing` SQPOLL asynchronous submission worker.
+
+#core/arch
+#xuos/xkernel
+
+@repr("C")
+struct A64RelocApDesc {
+    stack_top_va u64
+    entry_fn_va u64
+    arg u64
+    tcr_val u64
+    mair_val u64
+    boot_l0_pa u64
+}
+
+static $g_ap_stack [16384]u8
+static $g_ap_desc arch.SmpBootDesc
+static $g_ap_reloc_desc A64RelocApDesc
+static $g_smp_ready u32 = u32(0)
+static $g_smp_go u32 = u32(0)
+static $g_smp_done u32 = u32(0)
+static $g_smp_sum u64 = u64(0)
+static $g_ap_mpidr u64 = u64(0)
+static $g_ap_online u32 = u32(0)
+static $g_ap_sqpoll_enable u32 = u32(0)
+static $g_smp_skip_test u32 = u32(0)
+static $g_ap_sched_init_hook fn()
+static $g_ap_sched_step_hook fn() bool
+static $g_ap_sched_enable u32 = u32(0)
+static $g_ap_sched_ready u32 = u32(0)
+
+pub fn smp_current_cpu_idx() int {
+    unsafe {
+        mp := arch.arm64_read_mpidr_el1() & u64(0xFF00FFFFFF)
+        sec := arm64_secondary_mpidr() & u64(0xFF00FFFFFF)
+        if sec != u64(0) {
+            if mp == sec { << 1 }
+            << 0
+        }
+        << int(mp & u64(1))
+    }
+}
+
+@naked
+fn a64_ap_reloc_trampoline(desc_pa u64) {
+    _ := desc_pa
+    unsafe {
+        asm!(".u32 0xD5034FDF; .u32 0xF9400001; .u32 0xF9400402; .u32 0xF9400C03; .u32 0xF9401004; .u32 0xF9401405; .u32 0xF9400800; .u32 0xD5384249; .u32 0xD3420D29; .u32 0xF100093F; .u32 0x54000320; .u32 0xD538100A; .u32 0x927FF94A; .u32 0x927DF94A; .u32 0x9273F94A; .u32 0xD518100A; .u32 0xD5033FDF; .u32 0xD508751F; .u32 0xD508871F; .u32 0xD5033F9F; .u32 0xD5033FDF; .u32 0xD518A204; .u32 0xD5182043; .u32 0xD5182005; .u32 0xD518203F; .u32 0xD5033F9F; .u32 0xD5033FDF; .u32 0xD28300AA; .u32 0xF2A61A0A; .u32 0xD518100A; .u32 0xD5033FDF; .u32 0x9100003F; .u32 0xD63F0040; .u32 0xD503207F; .u32 0x17FFFFFF; .u32 0xD2B0000A; .u32 0xD51C110A; .u32 0xD280006A; .u32 0xD51CE10A; .u32 0xD51CE07F; .u32 0xD518A204; .u32 0xD5182043; .u32 0xD5182005; .u32 0xD518203F; .u32 0xD5033F9F; .u32 0xD5033FDF; .u32 0xD508871F; .u32 0xD5033F9F; .u32 0xD5033FDF; .u32 0xD28300AA; .u32 0xF2A61A0A; .u32 0xD518100A; .u32 0xD51C4101; .u32 0xD28078AA; .u32 0xD51C400A; .u32 0xD51C4022; .u32 0xD5033FDF; .u32 0xD69F03E0")
+    }
+}
+
+fn a64_psci_start_secondary(stack_top u64, arg u64) u64 {
+    $t_mpidr := arm64_secondary_mpidr()
+    if t_mpidr == u64(0) { t_mpidr = u64(1) }
+    boot_l0 := arm64_boot_l0_pa()
+    if arm64_ram_phys_base() != KERN_RAM_BASE && boot_l0 != u64(0) {
+        unsafe {
+            g_ap_reloc_desc = A64RelocApDesc{
+                stack_top_va: stack_top,
+                entry_fn_va: arm64_ap_entry as u64,
+                arg: arg,
+                tcr_val: arm64_tcr_val(),
+                mair_val: arm64_mair_val(),
+                boot_l0_pa: boot_l0
+            }
+            desc_va := (($&g_ap_reloc_desc) as *raw u8) as u64
+            arch.arm64_dsb_sy()
+            arch.arm64_dc_cvac(desc_va)
+            arch.arm64_dc_cvac(desc_va + u64(32))
+            arch.arm64_dsb_sy()
+            tramp_pa := arm64_kva_to_pa(a64_ap_reloc_trampoline as u64)
+            desc_pa := arm64_kva_to_pa(desc_va)
+            << arm64_psci_call(u64(arch.PSCI_CPU_ON_64), t_mpidr, tramp_pa, desc_pa)
+        }
+    }
+    unsafe {
+        g_ap_desc = arch.SmpBootDesc{
+            stack_top: stack_top,
+            entry_fn: arm64_ap_entry as u64,
+            arg: arg
+        }
+        arch.arm64_dsb_sy()
+        << arch.psci_cpu_on_desc(t_mpidr, ($&g_ap_desc) as *raw arch.SmpBootDesc)
+    }
+}
+
+fn arm64_ap_entry(arg u64) {
+    _ := arg
+    mmu_enable_current_cpu()
+    unsafe {
+        g_ap_mpidr = arch.arm64_read_mpidr_el1() & u64(0xFF)
+        arch.atomic_store_seqcst_u32(($&g_ap_online) as *raw u32, u32(1))
+        if arch.atomic_load_u32(($&g_smp_skip_test) as *raw u32) == u32(0) {
+            arch.atomic_store_seqcst_u32(($&g_smp_ready) as *raw u32, u32(1))
+            while arch.atomic_load_u32(($&g_smp_go) as *raw u32) == u32(0) {}
+            for _ in 0:1000 {
+                _ := arch.atomic_fetch_add_u64(($&g_smp_sum) as *raw u64, u64(1))
+            }
+            arch.atomic_store_seqcst_u32(($&g_smp_done) as *raw u32, u32(1))
+        }
+
+        // Core 1 background worker: preemptive scheduler step + 0-syscall XuRing SQPOLL
+        while true {
+            $did_work := false
+            if arch.atomic_load_u32(($&g_ap_sched_enable) as *raw u32) != u32(0) {
+                if arch.atomic_load_u32(($&g_ap_sched_ready) as *raw u32) == u32(0) {
+                    init_cb := g_ap_sched_init_hook
+                    init_cb()
+                    arch.atomic_store_seqcst_u32(($&g_ap_sched_ready) as *raw u32, u32(1))
+                }
+                step_cb := g_ap_sched_step_hook
+                if step_cb() {
+                    did_work = true
+                }
+            }
+            if arch.atomic_load_u32(($&g_ap_sqpoll_enable) as *raw u32) != u32(0) {
+                if xkernel.xuring_poll_sqpoll_once() != 0 {
+                    did_work = true
+                }
+            }
+            if !did_work {
+                arch.pause()
+            }
+        }
+    }
+}
+
+pub fn smp_ap_is_online() bool {
+    unsafe {
+        << arch.atomic_load_u32(($&g_ap_online) as *raw u32) != u32(0)
+    }
+}
+
+pub fn arm64_set_ap_sqpoll(enable bool) {
+    unsafe {
+        $v := u32(0)
+        if enable { v = u32(1) }
+        arch.atomic_store_seqcst_u32(($&g_ap_sqpoll_enable) as *raw u32, v)
+    }
+}
+
+pub fn arm64_register_ap_sched(init_fn fn(), step_fn fn() bool) {
+    unsafe {
+        g_ap_sched_init_hook = init_fn
+        g_ap_sched_step_hook = step_fn
+        arch.atomic_store_seqcst_u32(($&g_ap_sched_ready) as *raw u32, u32(0))
+        arch.atomic_store_seqcst_u32(($&g_ap_sched_enable) as *raw u32, u32(1))
+    }
+}
+
+pub fn arm64_ap_sched_ready() bool {
+    unsafe {
+        << arch.atomic_load_u32(($&g_ap_sched_ready) as *raw u32) != u32(0)
+    }
+}
+
+pub fn arm64_start_ap_worker() bool {
+    if smp_ap_is_online() {
+        << true
+    }
+    if arm64_cpu_count() < 2 {
+        << false
+    }
+    unsafe {
+        arch.atomic_store_seqcst_u32(($&g_smp_skip_test) as *raw u32, u32(1))
+        raw_top := ((($&g_ap_stack[0]) as *raw u8) as u64) + u64(16384)
+        aligned_top := raw_top - (raw_top & u64(15))
+        rc := a64_psci_start_secondary(aligned_top, u64(0xA641))
+        if rc != u64(0) {
+            << false
+        }
+        $spins := 0
+        while arch.atomic_load_u32(($&g_ap_online) as *raw u32) == u32(0) && spins < 50000000 {
+            spins += 1
+        }
+        << arch.atomic_load_u32(($&g_ap_online) as *raw u32) != u32(0)
+    }
+}
+
+pub fn run_smp2_test() bool {
+    unsafe {
+        arch.atomic_store_seqcst_u32(($&g_smp_skip_test) as *raw u32, u32(0))
+        g_smp_ready = u32(0)
+        g_smp_go = u32(0)
+        g_smp_done = u32(0)
+        g_smp_sum = u64(0)
+        g_ap_mpidr = u64(0)
+        g_ap_online = u32(0)
+        g_ap_sqpoll_enable = u32(0)
+
+        raw_top := ((($&g_ap_stack[0]) as *raw u8) as u64) + u64(16384)
+        aligned_top := raw_top - (raw_top & u64(15))
+        rc := a64_psci_start_secondary(aligned_top, u64(0xA641))
+        if rc != u64(0) {
+            a64_puts("SMP2 psci_cpu_on rc=")
+            a64_put_hex(rc)
+            a64_puts("\n")
+            << false
+        }
+
+        $spins := 0
+        while arch.atomic_load_u32(($&g_smp_ready) as *raw u32) == u32(0) && spins < 50000000 {
+            spins += 1
+        }
+        if arch.atomic_load_u32(($&g_smp_ready) as *raw u32) == u32(0) {
+            << false
+        }
+        arch.atomic_store_seqcst_u32(($&g_smp_go) as *raw u32, u32(1))
+        for _ in 0:1000 {
+            _ := arch.atomic_fetch_add_u64(($&g_smp_sum) as *raw u64, u64(1))
+        }
+        $dspins := 0
+        while arch.atomic_load_u32(($&g_smp_done) as *raw u32) == u32(0) && dspins < 50000000 {
+            dspins += 1
+        }
+        if arch.atomic_load_u32(($&g_smp_done) as *raw u32) == u32(0) {
+            << false
+        }
+        << g_ap_mpidr == u64(1) && arch.atomic_load_u64(($&g_smp_sum) as *raw u64) == u64(2000)
+    }
+}

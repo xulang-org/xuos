@@ -1,0 +1,544 @@
+@xuos/drivers
+
+$freestanding
+$!cfg(release)
+
+// ===== v0.53.0 Pillar 4A: VirtIO 1.2 I2C Adapter Multi-Segment Controller (VIRTIO_ID_I2C_ADAPTER = 34) =====
+// Freestanding, zero-heap, zero-HAL, architecture-independent OASIS VirtIO 1.2 Section 5.34 I2C Adapter
+// requestq multi-segment repeated-start transaction controller:
+//   - 4 VirtIO-I2C adapter instances x 8 registered 7-bit I2C targets (0x08..0x77, 64-byte register bank each),
+//   - Strict rejection of reserved SMBus / NXP UM10204 addresses (0x00..0x07 and 0x78..0x7F),
+//   - Multi-segment repeated-start requestq batching (up to 8 segments) with VIRTIO_I2C_FLAGS_FAIL_NEXT
+//     atomic abort propagation and fail-closed VIRTIO_I2C_F_ZERO_LENGTH_REQUEST guard,
+//   - Fail-closed hot-detach rejection while requestq descriptors remain in flight.
+
+pub const VIRTIO_ID_I2C_ADAPTER = u16(34)
+pub const VIRTIO_I2C_MAX_INSTANCES = 4
+pub const VIRTIO_I2C_MAX_TARGETS = 8
+pub const VIRTIO_I2C_MAX_BATCH_SEGS = 8
+pub const VIRTIO_I2C_REG_SPACE = 64
+pub const VIRTIO_I2C_SEG_BUF_CAP = 16
+
+pub const VIRTIO_I2C_F_ZERO_LENGTH_REQUEST = u32(1)
+
+pub const VIRTIO_I2C_FLAGS_FAIL_NEXT = u32(1)
+pub const VIRTIO_I2C_FLAGS_M_RD = u32(2)
+
+pub const VIRTIO_I2C_MSG_OK = u8(0)
+pub const VIRTIO_I2C_MSG_ERR = u8(1)
+
+pub struct VirtioI2cTarget {
+    pub active bool
+    pub read_only bool
+    pub addr7 u16
+    pub reg_ptr u8
+    pub pad0 u8
+    pub pad1 u16
+    pub tx_bytes u32
+    pub rx_bytes u32
+    pub regs [64]u8
+}
+
+pub struct VirtioI2cReqSeg {
+    pub raw_addr u16
+    pub data_len u16
+    pub flags u32
+    pub buf [16]u8
+}
+
+pub struct VirtioI2cBatch {
+    pub seg_count u8
+    pub rx_first u8
+    pub pad0 u16
+    pub statuses [8]u8
+    pub segs [8]VirtioI2cReqSeg
+}
+
+pub struct VirtioI2cInstance {
+    pub active bool
+    pub zero_len_feat bool
+    pub target_count u8
+    pub in_flight_reqs u8
+    pub drv_id u16
+    pub virtio_dev_id u16
+    pub vq_depth u16
+    pub pad0 u16
+    pub req_batches u32
+    pub req_segs_ok u32
+    pub guard_rejects u32
+    pub fail_next_aborts u32
+    pub detach_rejects u32
+    pub targets [8]VirtioI2cTarget
+}
+
+pub struct VirtioI2cTable {
+    pub instances [4]VirtioI2cInstance
+    pub active_count int
+}
+
+static $g_vi2c_inited bool = false
+
+fn vi2c_valid_vq_depth(d u16) bool {
+    iv := int(d)
+    << iv >= 4 && iv <= 256 && (iv & (iv - 1)) == 0
+}
+
+pub fn virtio_i2c_valid_addr7(addr7 u16) bool {
+    << addr7 >= u16(0x08) && addr7 <= u16(0x77)
+}
+
+fn vi2c_target_init(tgt $&VirtioI2cTarget, active bool, addr7 u16, read_only bool) {
+    tgt.active = active
+    tgt.read_only = read_only
+    tgt.addr7 = addr7
+    tgt.reg_ptr = u8(0)
+    tgt.pad0 = u8(0)
+    tgt.pad1 = u16(0)
+    tgt.tx_bytes = u32(0)
+    tgt.rx_bytes = u32(0)
+    for r in 0:VIRTIO_I2C_REG_SPACE {
+        tgt.regs[r] = u8(0)
+    }
+}
+
+pub fn virtio_i2c_zero_seg() VirtioI2cReqSeg {
+    << VirtioI2cReqSeg{
+        raw_addr: u16(0),
+        data_len: u16(0),
+        flags: u32(0),
+        buf: [16]u8{}
+    }
+}
+
+pub fn virtio_i2c_batch_zero() VirtioI2cBatch {
+    $b := VirtioI2cBatch{
+        seg_count: u8(0),
+        rx_first: u8(0),
+        pad0: u16(0),
+        statuses: [8]u8{},
+        segs: [8]VirtioI2cReqSeg{}
+    }
+    for i in 0:VIRTIO_I2C_MAX_BATCH_SEGS {
+        b.statuses[i] = VIRTIO_I2C_MSG_ERR
+        b.segs[i] = virtio_i2c_zero_seg()
+    }
+    << b
+}
+
+fn vi2c_inst_init(inst $&VirtioI2cInstance, active bool, drv_id u16, vq_depth u16, zero_len_feat bool) {
+    inst.active = active
+    inst.zero_len_feat = zero_len_feat
+    inst.target_count = u8(0)
+    inst.in_flight_reqs = u8(0)
+    inst.drv_id = drv_id
+    inst.virtio_dev_id = VIRTIO_ID_I2C_ADAPTER
+    inst.vq_depth = vq_depth
+    inst.pad0 = u16(0)
+    inst.req_batches = u32(0)
+    inst.req_segs_ok = u32(0)
+    inst.guard_rejects = u32(0)
+    inst.fail_next_aborts = u32(0)
+    inst.detach_rejects = u32(0)
+    for t in 0:VIRTIO_I2C_MAX_TARGETS {
+        vi2c_target_init($&inst.targets[t], false, u16(0), false)
+    }
+}
+
+pub fn virtio_i2c_table_init(tbl $&VirtioI2cTable) {
+    tbl.active_count = 0
+    for i in 0:VIRTIO_I2C_MAX_INSTANCES {
+        vi2c_inst_init($&tbl.instances[i], false, u16(0), u16(0), false)
+    }
+}
+
+pub fn virtio_i2c_register(tbl $&VirtioI2cTable, drv_id u16, vq_depth u16, zero_len_feat bool) int {
+    if drv_id == u16(0) || !vi2c_valid_vq_depth(vq_depth) {
+        << -1
+    }
+    for i in 0:VIRTIO_I2C_MAX_INSTANCES {
+        if tbl.instances[i].active && tbl.instances[i].drv_id == drv_id {
+            << -1
+        }
+    }
+    for i in 0:VIRTIO_I2C_MAX_INSTANCES {
+        if !tbl.instances[i].active {
+            vi2c_inst_init($&tbl.instances[i], true, drv_id, vq_depth, zero_len_feat)
+            tbl.active_count = tbl.active_count + 1
+            << i
+        }
+    }
+    << -1
+}
+
+fn vi2c_find_target(inst &VirtioI2cInstance, addr7 u16) int {
+    for t in 0:VIRTIO_I2C_MAX_TARGETS {
+        if inst.targets[t].active && inst.targets[t].addr7 == addr7 {
+            << t
+        }
+    }
+    << -1
+}
+
+pub fn virtio_i2c_attach_target(tbl $&VirtioI2cTable, idx int, addr7 u16, read_only bool) bool {
+    if idx < 0 || idx >= VIRTIO_I2C_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if !virtio_i2c_valid_addr7(addr7) {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << false
+    }
+    if vi2c_find_target(&tbl.instances[idx], addr7) >= 0 {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << false
+    }
+    for t in 0:VIRTIO_I2C_MAX_TARGETS {
+        if !tbl.instances[idx].targets[t].active {
+            vi2c_target_init($&tbl.instances[idx].targets[t], true, addr7, read_only)
+            tbl.instances[idx].target_count = tbl.instances[idx].target_count + u8(1)
+            << true
+        }
+    }
+    tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+    << false
+}
+
+pub fn virtio_i2c_write_reg(tbl $&VirtioI2cTable, idx int, addr7 u16, reg u8, val u8) u8 {
+    if idx < 0 || idx >= VIRTIO_I2C_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_I2C_MSG_ERR
+    }
+    if int(reg) >= VIRTIO_I2C_REG_SPACE || !virtio_i2c_valid_addr7(addr7) {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_I2C_MSG_ERR
+    }
+    ti := vi2c_find_target(&tbl.instances[idx], addr7)
+    if ti < 0 || tbl.instances[idx].targets[ti].read_only {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_I2C_MSG_ERR
+    }
+    ridx := int(reg)
+    tbl.instances[idx].targets[ti].reg_ptr = reg
+    tbl.instances[idx].targets[ti].regs[ridx] = val
+    tbl.instances[idx].targets[ti].tx_bytes = tbl.instances[idx].targets[ti].tx_bytes + u32(2)
+    tbl.instances[idx].req_segs_ok = tbl.instances[idx].req_segs_ok + u32(1)
+    << VIRTIO_I2C_MSG_OK
+}
+
+pub fn virtio_i2c_read_reg(tbl $&VirtioI2cTable, idx int, addr7 u16, reg u8, out_val $&u8) u8 {
+    *out_val = u8(0)
+    if idx < 0 || idx >= VIRTIO_I2C_MAX_INSTANCES || !tbl.instances[idx].active {
+        << VIRTIO_I2C_MSG_ERR
+    }
+    if int(reg) >= VIRTIO_I2C_REG_SPACE || !virtio_i2c_valid_addr7(addr7) {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_I2C_MSG_ERR
+    }
+    ti := vi2c_find_target(&tbl.instances[idx], addr7)
+    if ti < 0 {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << VIRTIO_I2C_MSG_ERR
+    }
+    ridx := int(reg)
+    tbl.instances[idx].targets[ti].reg_ptr = reg
+    *out_val = tbl.instances[idx].targets[ti].regs[ridx]
+    tbl.instances[idx].targets[ti].rx_bytes = tbl.instances[idx].targets[ti].rx_bytes + u32(1)
+    tbl.instances[idx].req_segs_ok = tbl.instances[idx].req_segs_ok + u32(1)
+    << VIRTIO_I2C_MSG_OK
+}
+
+pub fn virtio_i2c_submit_batch(tbl $&VirtioI2cTable, idx int, batch $&VirtioI2cBatch) bool {
+    batch.rx_first = u8(0)
+    for z in 0:VIRTIO_I2C_MAX_BATCH_SEGS {
+        batch.statuses[z] = VIRTIO_I2C_MSG_ERR
+    }
+    seg_count := int(batch.seg_count)
+    if idx < 0 || idx >= VIRTIO_I2C_MAX_INSTANCES || !tbl.instances[idx].active ||
+       seg_count <= 0 || seg_count > VIRTIO_I2C_MAX_BATCH_SEGS {
+        << false
+    }
+    tbl.instances[idx].req_batches = tbl.instances[idx].req_batches + u32(1)
+    $abort_chain := false
+    $all_ok := true
+    $captured_rx := false
+    max_valid_flags := VIRTIO_I2C_FLAGS_FAIL_NEXT | VIRTIO_I2C_FLAGS_M_RD
+
+    for s in 0:seg_count {
+        seg_flags := batch.segs[s].flags
+        has_fail_next := (seg_flags & VIRTIO_I2C_FLAGS_FAIL_NEXT) != u32(0)
+        if abort_chain {
+            batch.statuses[s] = VIRTIO_I2C_MSG_ERR
+            tbl.instances[idx].fail_next_aborts = tbl.instances[idx].fail_next_aborts + u32(1)
+            all_ok = false
+            if !has_fail_next {
+                abort_chain = false
+            }
+        } else {
+            raw_a := batch.segs[s].raw_addr
+            dlen := int(batch.segs[s].data_len)
+            addr7 := raw_a >> u16(1)
+            $seg_err := false
+            if (raw_a & u16(1)) != u16(0) ||
+               !virtio_i2c_valid_addr7(addr7) ||
+               seg_flags > max_valid_flags ||
+               dlen > VIRTIO_I2C_SEG_BUF_CAP {
+                seg_err = true
+            }
+            if !seg_err && dlen == 0 && !tbl.instances[idx].zero_len_feat {
+                seg_err = true
+            }
+            $ti := -1
+            if !seg_err {
+                ti = vi2c_find_target(&tbl.instances[idx], addr7)
+                if ti < 0 {
+                    seg_err = true
+                }
+            }
+            is_rd := (seg_flags & VIRTIO_I2C_FLAGS_M_RD) != u32(0)
+            if !seg_err && !is_rd && dlen >= 2 && tbl.instances[idx].targets[ti].read_only {
+                seg_err = true
+            }
+            if seg_err {
+                batch.statuses[s] = VIRTIO_I2C_MSG_ERR
+                tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+                all_ok = false
+                if has_fail_next {
+                    abort_chain = true
+                }
+            } else {
+                if dlen > 0 {
+                    if is_rd {
+                        $rp := int(tbl.instances[idx].targets[ti].reg_ptr)
+                        for b in 0:dlen {
+                            rpos := (rp + b) & 63
+                            bv := tbl.instances[idx].targets[ti].regs[rpos]
+                            if !captured_rx {
+                                batch.rx_first = bv
+                                captured_rx = true
+                            }
+                        }
+                        tbl.instances[idx].targets[ti].reg_ptr = u8((rp + dlen) & 63)
+                        tbl.instances[idx].targets[ti].rx_bytes = tbl.instances[idx].targets[ti].rx_bytes + u32(dlen)
+                    } else {
+                        base_reg := int(batch.segs[s].buf[0]) & 63
+                        tbl.instances[idx].targets[ti].reg_ptr = u8(base_reg)
+                        for b in 1:dlen {
+                            wpos := (base_reg + b - 1) & 63
+                            tbl.instances[idx].targets[ti].regs[wpos] = batch.segs[s].buf[b]
+                        }
+                        tbl.instances[idx].targets[ti].tx_bytes = tbl.instances[idx].targets[ti].tx_bytes + u32(dlen)
+                    }
+                }
+                batch.statuses[s] = VIRTIO_I2C_MSG_OK
+                tbl.instances[idx].req_segs_ok = tbl.instances[idx].req_segs_ok + u32(1)
+            }
+        }
+    }
+    << all_ok
+}
+
+pub fn virtio_i2c_set_inflight(tbl $&VirtioI2cTable, idx int, inflight u8) bool {
+    if idx < 0 || idx >= VIRTIO_I2C_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if u16(inflight) > tbl.instances[idx].vq_depth {
+        tbl.instances[idx].guard_rejects = tbl.instances[idx].guard_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].in_flight_reqs = inflight
+    << true
+}
+
+pub fn virtio_i2c_detach(tbl $&VirtioI2cTable, idx int) bool {
+    if idx < 0 || idx >= VIRTIO_I2C_MAX_INSTANCES || !tbl.instances[idx].active {
+        << false
+    }
+    if tbl.instances[idx].in_flight_reqs != u8(0) {
+        tbl.instances[idx].detach_rejects = tbl.instances[idx].detach_rejects + u32(1)
+        << false
+    }
+    tbl.instances[idx].active = false
+    tbl.active_count = tbl.active_count - 1
+    << true
+}
+
+fn ensure_global_virtio_i2c() {
+    unsafe {
+        tbl := drv_vi2c_tbl()
+        if (tbl as usize) != usize(0) && !g_vi2c_inited {
+            virtio_i2c_table_init(tbl as $&VirtioI2cTable)
+            g_vi2c_inited = true
+        }
+    }
+}
+
+pub fn global_virtio_i2c_reset() {
+    unsafe {
+        tbl := drv_vi2c_tbl()
+        if (tbl as usize) == usize(0) {
+            g_vi2c_inited = false
+            <<
+        }
+        virtio_i2c_table_init(tbl as $&VirtioI2cTable)
+        g_vi2c_inited = true
+    }
+}
+
+pub fn global_virtio_i2c_register(drv_id u16, vq_depth u16, zero_len_feat bool) int {
+    ensure_global_virtio_i2c()
+    tbl := drv_vi2c_tbl()
+    if (tbl as usize) == usize(0) { << -1 }
+    $idx := -1
+    unsafe {
+        idx = virtio_i2c_register(tbl as $&VirtioI2cTable, drv_id, vq_depth, zero_len_feat)
+    }
+    << idx
+}
+
+pub fn global_virtio_i2c_seed_targets(idx int) bool {
+    ensure_global_virtio_i2c()
+    tbl := drv_vi2c_tbl()
+    if (tbl as usize) == usize(0) { << false }
+    $ok := false
+    unsafe {
+        // Seed 0x50 (AT24C256 EEPROM with "XuOS"), 0x68 (DS3231 RTC), 0x48 (TMP102 RO sensor), 0x3C (OLED/PMIC)
+        if virtio_i2c_attach_target(tbl as $&VirtioI2cTable, idx, u16(0x50), false) &&
+           virtio_i2c_attach_target(tbl as $&VirtioI2cTable, idx, u16(0x68), false) &&
+           virtio_i2c_attach_target(tbl as $&VirtioI2cTable, idx, u16(0x48), true) &&
+           virtio_i2c_attach_target(tbl as $&VirtioI2cTable, idx, u16(0x3c), false) &&
+           virtio_i2c_write_reg(tbl as $&VirtioI2cTable, idx, u16(0x50), u8(0), u8(0x58)) == VIRTIO_I2C_MSG_OK &&
+           virtio_i2c_write_reg(tbl as $&VirtioI2cTable, idx, u16(0x50), u8(1), u8(0x75)) == VIRTIO_I2C_MSG_OK &&
+           virtio_i2c_write_reg(tbl as $&VirtioI2cTable, idx, u16(0x50), u8(2), u8(0x4f)) == VIRTIO_I2C_MSG_OK &&
+           virtio_i2c_write_reg(tbl as $&VirtioI2cTable, idx, u16(0x50), u8(3), u8(0x53)) == VIRTIO_I2C_MSG_OK {
+            ok = true
+        }
+    }
+    << ok
+}
+
+pub fn global_virtio_i2c_active_instances() int {
+    ensure_global_virtio_i2c()
+    tbl := drv_vi2c_tbl()
+    if (tbl as usize) == usize(0) { << 0 }
+    $n := 0
+    unsafe {
+        n = (*tbl).active_count
+    }
+    << n
+}
+
+pub fn global_virtio_i2c_total_batches() u32 {
+    ensure_global_virtio_i2c()
+    tbl := drv_vi2c_tbl()
+    if (tbl as usize) == usize(0) { << u32(0) }
+    $tot := u32(0)
+    unsafe {
+        for i in 0:VIRTIO_I2C_MAX_INSTANCES {
+            if (*tbl).instances[i].active {
+                tot = tot + (*tbl).instances[i].req_batches
+            }
+        }
+    }
+    << tot
+}
+
+static_assert(sizeof(VirtioI2cTable) <= 8192, "VirtioI2cTable exceeds shared selftest scratch")
+
+pub fn virtio_i2c_self_test() bool {
+    $ok := false
+    unsafe {
+        st := drv_virtio_st_scratch() as *raw VirtioI2cTable
+        virtio_i2c_table_init(st as $&VirtioI2cTable)
+        ok = virtio_i2c_self_test_on(st as $&VirtioI2cTable)
+    }
+    << ok
+}
+
+fn virtio_i2c_self_test_on(tbl $&VirtioI2cTable) bool {
+    if virtio_i2c_register(tbl, u16(0), u16(64), false) >= 0 ||
+       virtio_i2c_register(tbl, u16(84), u16(24), false) >= 0 ||
+       virtio_i2c_register(tbl, u16(84), u16(512), false) >= 0 {
+        << false
+    }
+    bi := virtio_i2c_register(tbl, u16(84), u16(64), false)
+    bi_zl := virtio_i2c_register(tbl, u16(85), u16(32), true)
+    if bi != 0 || bi_zl != 1 || virtio_i2c_register(tbl, u16(84), u16(32), false) >= 0 {
+        << false
+    }
+    if virtio_i2c_attach_target(tbl, bi, u16(0x00), false) ||
+       virtio_i2c_attach_target(tbl, bi, u16(0x07), false) ||
+       virtio_i2c_attach_target(tbl, bi, u16(0x78), false) ||
+       virtio_i2c_attach_target(tbl, bi, u16(0x7f), false) {
+        << false
+    }
+    if !virtio_i2c_attach_target(tbl, bi, u16(0x50), false) ||
+       virtio_i2c_attach_target(tbl, bi, u16(0x50), false) ||
+       !virtio_i2c_attach_target(tbl, bi, u16(0x48), true) ||
+       !virtio_i2c_attach_target(tbl, bi_zl, u16(0x50), false) {
+        << false
+    }
+    if virtio_i2c_write_reg(tbl, bi, u16(0x48), u8(0x00), u8(0xaa)) != VIRTIO_I2C_MSG_ERR {
+        << false
+    }
+    $batch := virtio_i2c_batch_zero()
+    batch.seg_count = u8(1)
+    batch.segs[0].raw_addr = u16(0x50 << 1)
+    batch.segs[0].data_len = u16(0)
+    batch.segs[0].flags = u32(0)
+    if virtio_i2c_submit_batch(tbl, bi, $&batch) || batch.statuses[0] != VIRTIO_I2C_MSG_ERR {
+        << false
+    }
+    if !virtio_i2c_submit_batch(tbl, bi_zl, $&batch) || batch.statuses[0] != VIRTIO_I2C_MSG_OK {
+        << false
+    }
+    batch = virtio_i2c_batch_zero()
+    batch.seg_count = u8(3)
+    batch.segs[0].raw_addr = u16(0x50 << 1)
+    batch.segs[0].data_len = u16(2)
+    batch.segs[0].flags = VIRTIO_I2C_FLAGS_FAIL_NEXT
+    batch.segs[0].buf[0] = u8(0x20)
+    batch.segs[0].buf[1] = u8(0x7e)
+
+    batch.segs[1].raw_addr = u16(0x50 << 1)
+    batch.segs[1].data_len = u16(1)
+    batch.segs[1].flags = VIRTIO_I2C_FLAGS_FAIL_NEXT
+    batch.segs[1].buf[0] = u8(0x20)
+
+    batch.segs[2].raw_addr = u16(0x50 << 1)
+    batch.segs[2].data_len = u16(1)
+    batch.segs[2].flags = VIRTIO_I2C_FLAGS_M_RD
+    if !virtio_i2c_submit_batch(tbl, bi, $&batch) ||
+       batch.statuses[0] != VIRTIO_I2C_MSG_OK ||
+       batch.statuses[1] != VIRTIO_I2C_MSG_OK ||
+       batch.statuses[2] != VIRTIO_I2C_MSG_OK ||
+       batch.rx_first != u8(0x7e) {
+        << false
+    }
+    batch = virtio_i2c_batch_zero()
+    batch.seg_count = u8(2)
+    batch.segs[0].raw_addr = u16(0x51 << 1)
+    batch.segs[0].data_len = u16(1)
+    batch.segs[0].flags = VIRTIO_I2C_FLAGS_FAIL_NEXT
+    batch.segs[0].buf[0] = u8(0x00)
+
+    batch.segs[1].raw_addr = u16(0x50 << 1)
+    batch.segs[1].data_len = u16(2)
+    batch.segs[1].flags = u32(0)
+    batch.segs[1].buf[0] = u8(0x20)
+    batch.segs[1].buf[1] = u8(0x99)
+    if virtio_i2c_submit_batch(tbl, bi, $&batch) ||
+       batch.statuses[0] != VIRTIO_I2C_MSG_ERR ||
+       batch.statuses[1] != VIRTIO_I2C_MSG_ERR ||
+       tbl.instances[bi].fail_next_aborts != u32(1) {
+        << false
+    }
+    $check_v := u8(0)
+    if virtio_i2c_read_reg(tbl, bi, u16(0x50), u8(0x20), $&check_v) != VIRTIO_I2C_MSG_OK || check_v != u8(0x7e) {
+        << false
+    }
+    if !virtio_i2c_set_inflight(tbl, bi, u8(2)) ||
+       virtio_i2c_detach(tbl, bi) || tbl.instances[bi].detach_rejects != u32(1) ||
+       !virtio_i2c_set_inflight(tbl, bi, u8(0)) ||
+       !virtio_i2c_detach(tbl, bi) || tbl.active_count != 1 {
+        << false
+    }
+    << true
+}

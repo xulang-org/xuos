@@ -1,0 +1,1186 @@
+@xuos/arch/esp32p4/bridge
+$freestanding
+
+
+#xuos/embedded
+#xuos/xkernel
+p4hal #xuos/arch/esp32p4/hal
+p4bus #xuos/arch/esp32p4/bus
+p4inp #xuos/arch/esp32p4/input
+p4disp #xuos/arch/esp32p4/disp
+p4stor #xuos/arch/esp32p4/storage
+p4wifi #xuos/arch/esp32p4/wireless
+p4xunp #xuos/arch/esp32p4/xunp
+p4usb #xuos/arch/esp32p4/usb
+
+// Pure-Xu XUMOS Host Bridge: Touch/Button Event Pump, Snapshot Aggregator,
+// DSI Periodic Telemetry, Preferences, Runtime Bootstrap, and rom_callback Registry.
+
+const K_STR_EMPTY     [1]u8  = [1]u8{ u8(0) }
+const K_STR_ZERO_IP   [8]u8  = [8]u8{ u8(0x30), u8(0x2E), u8(0x30), u8(0x2E), u8(0x30), u8(0x2E), u8(0x30), u8(0) }
+const K_STR_BT_DEF    [14]u8 = [14]u8{ u8(0x58), u8(0x75), u8(0x6C), u8(0x61), u8(0x6E), u8(0x67), u8(0x20), u8(0x41), u8(0x69), u8(0x72), u8(0x4D), u8(0x69), u8(0x63), u8(0) }
+const K_STR_C5_ACT    [15]u8 = [15]u8{ u8(0x43), u8(0x35), u8(0x20), u8(0x53), u8(0x44), u8(0x49), u8(0x4F), u8(0x20), u8(0x61), u8(0x63), u8(0x74), u8(0x69), u8(0x76), u8(0x65), u8(0) }
+const K_STR_C5_OFF    [11]u8 = [11]u8{ u8(0x43), u8(0x35), u8(0x20), u8(0x6F), u8(0x66), u8(0x66), u8(0x6C), u8(0x69), u8(0x6E), u8(0x65), u8(0) }
+
+static $s_ev_x               i32 = i32(0)
+static $s_ev_y               i32 = i32(0)
+static $s_ev_type            i32 = i32(0)
+static $s_ev_ms              i32 = i32(0)
+static $g_xex_pids  [5]u32
+static $g_xex_chans [5]u32
+
+static $s_dsi_stat_last_ms   u32 = u32(0)
+static $s_dsi_stat_last_fr   u32 = u32(0)
+static $s_dsi_stat_last_vs   u32 = u32(0)
+static $s_dsi_stat_last_ur   u32 = u32(0)
+
+static $s_c5_ok              i32 = i32(0)
+static $s_c5_rx_bytes        i32 = i32(0)
+static $s_xb_wifi_ui         p4wifi.P4WifiUiState
+static $s_xb_usb_ui          p4usb.P4UsbUiState
+static $s_bt_state_snap      i32 = i32(0)
+static $s_bt_name_snap       [32]u8
+static $s_board_refresh_cb   usize = usize(0)
+static $s_board_state_int_cb usize = usize(0)
+static $s_board_ui_wake_cb   usize = usize(0)
+static $s_board_str_cb       usize = usize(0)
+
+pub fn xuos_p4_bridge_register_board_ops(refresh_cb int, state_int_cb int, ui_wake_cb int) int {
+    unsafe {
+        s_board_refresh_cb = usize(u32(refresh_cb))
+        s_board_state_int_cb = usize(u32(state_int_cb))
+        s_board_ui_wake_cb = usize(u32(ui_wake_cb))
+    }
+    << 1
+}
+
+pub fn xuos_p4_bridge_register_board_str(str_cb int) int {
+    unsafe {
+        s_board_str_cb = usize(u32(str_cb))
+    }
+    << 1
+}
+
+static $s_pref_theme         i32 = i32(0)
+static $s_pref_dark          i32 = i32(1)
+static $s_pref_orient        i32 = i32(-1)
+static $s_pref_bl            i32 = i32(100)
+
+static $s_chip_uname_buf     [96]u8
+static $s_task_info_buf      [96]u8
+static $s_cast_next_ms       u32 = u32(0)
+static $s_con_buf            [64]u8
+static $s_con_len            i32 = i32(0)
+
+fn con_eq(buf *raw u8, n i32, s string) bool {
+    if n != i32(s.len) { << false }
+    $i := 0
+    unsafe {
+        while i < int(n) {
+            if *(buf + i) != u8(s[i] & 255) { << false }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn con_starts(buf *raw u8, n i32, pfx string) bool {
+    if n < i32(pfx.len) { << false }
+    $i := 0
+    unsafe {
+        while i < pfx.len {
+            if *(buf + i) != u8(pfx[i] & 255) { << false }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn b2i32(v bool) i32 {
+    if v { << i32(1) }
+    << i32(0)
+}
+
+fn con_exec_line(buf *raw u8, n i32) {
+    if n <= i32(0) { << }
+    $msg := [192]u8{}
+    unsafe {
+        mp := ($&msg[0]) as *raw u8
+        if con_eq(buf, n, "msc on") {
+            rc := xumos_usb_msc_set(1)
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] msc on rc=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(rc))
+            p = p4hal.wf_app_str(mp, p, i32(192), " active=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(0)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " host=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(1)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " sd_excl=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(p4stor.sdcard_p4_is_usb_exclusive()))
+            p = p4hal.wf_app_str(mp, p, i32(192), " mode=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), p4usb.usb_p4_get_mode())
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+        if con_eq(buf, n, "msc off") {
+            rc := xumos_usb_msc_set(0)
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] msc off rc=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(rc))
+            p = p4hal.wf_app_str(mp, p, i32(192), " active=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(0)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " mode=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), p4usb.usb_p4_get_mode())
+            p = p4hal.wf_app_str(mp, p, i32(192), " sd_mounted=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(p4stor.sdcard_p4_is_mounted()))
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+        if con_eq(buf, n, "msc stat") {
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] msc active=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(0)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " host=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(1)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " rd_kb=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(2)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " wr_kb=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(3)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " ejected=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(4)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " card=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(xumos_usb_msc_state(5)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " mode=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), p4usb.usb_p4_get_mode())
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+        if con_eq(buf, n, "sd ls") {
+            p4stor.sd0_log_dir("/sdcard")
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] sd mounted=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(p4stor.sdcard_p4_is_mounted()))
+            p = p4hal.wf_app_str(mp, p, i32(192), " ready=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(p4stor.sdcard_p4_card_ready()))
+            p = p4hal.wf_app_str(mp, p, i32(192), " total_mb=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(p4stor.sdcard_p4_total_mb()))
+            p = p4hal.wf_app_str(mp, p, i32(192), " free_mb=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(p4stor.sdcard_p4_free_mb()))
+            p = p4hal.wf_app_str(mp, p, i32(192), " secs=")
+            p = p4hal.wf_app_u32(mp, p, i32(192), p4stor.sdcard_p4_total_sectors())
+            p = p4hal.wf_app_str(mp, p, i32(192), " excl=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(p4stor.sdcard_p4_is_usb_exclusive()))
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+        if con_starts(buf, n, "sd read ") && n > i32(8) {
+            $path := [80]u8{}
+            pp := ($&path[0]) as *raw u8
+            $k := p4hal.wf_app_str(pp, i32(0), i32(80), "/sdcard/")
+            $si := 8
+            while si < int(n) && k < i32(79) {
+                *(pp + int(k)) = *(buf + si)
+                k += i32(1)
+                si += 1
+            }
+            *(pp + int(k)) = u8(0)
+            $clus := u32(0)
+            $fsz := u32(0)
+            $isdir := u8(0)
+            ok := p4stor.sdcard_p4_resolve_path(pp as usize, k, ($&clus) as *raw u32, ($&fsz) as *raw u32, ($&isdir) as *raw u8)
+            $rbuf := [128]u8{}
+            $got := i32(0)
+            if ok && isdir == u8(0) && fsz > u32(0) {
+                got = p4stor.sdcard_p4_read_file_range(clus, fsz, (($&rbuf[0]) as *raw u8) as usize, u32(127))
+            }
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] sd read ok=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(ok))
+            p = p4hal.wf_app_str(mp, p, i32(192), " size=")
+            p = p4hal.wf_app_u32(mp, p, i32(192), fsz)
+            p = p4hal.wf_app_str(mp, p, i32(192), " got=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), got)
+            p = p4hal.wf_app_str(mp, p, i32(192), " data=")
+            $di := 0
+            while di < int(got) && p < i32(190) {
+                ch := rbuf[di]
+                if ch >= u8(0x20) && ch < u8(0x7F) {
+                    *(mp + int(p)) = ch
+                    p += i32(1)
+                }
+                di += 1
+            }
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+        if con_eq(buf, n, "info") {
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] info usb_mode=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), p4usb.usb_p4_get_mode())
+            p = p4hal.wf_app_str(mp, p, i32(192), " sd_mounted=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), b2i32(p4stor.sdcard_p4_is_mounted()))
+            p = p4hal.wf_app_str(mp, p, i32(192), " psram_free_kb=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), xb_psram_free_kb())
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+        if con_eq(buf, n, "dm") {
+            $p := p4hal.wf_app_str(mp, i32(0), i32(192), "[console] dm seq=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(zb_host_state_int(80)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " cnt=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(zb_host_state_int(81)))
+            p = p4hal.wf_app_str(mp, p, i32(192), " tot=")
+            p = p4hal.wf_app_i32(mp, p, i32(192), i32(zb_host_state_int(82)))
+            p = p4hal.wf_app_str(mp, p, i32(192), "\n")
+            p4hal.wf_log_cstr(mp as usize, p)
+            <<
+        }
+    }
+}
+
+fn xuos_p4_console_poll() {
+    unsafe {
+        bp := ($&s_con_buf[0]) as *raw u8
+        while true {
+            ch := p4hal.xuos_p4_console_getc()
+            if ch < i32(0) { <- }
+            if ch == i32(10) || ch == i32(13) {
+                if s_con_len > i32(0) {
+                    con_exec_line(bp, s_con_len)
+                    s_con_len = i32(0)
+                }
+            } else if ch >= i32(0x20) && ch < i32(0x7F) && s_con_len < i32(63) {
+                *(bp + int(s_con_len)) = u8(ch)
+                s_con_len += i32(1)
+            }
+        }
+    }
+}
+
+/* ---------------- Touch, Button & Low-Latency Event Wait ---------------- */
+
+pub fn zb_host_touch_pop(unused int) int {
+    _ := unused
+    $out6 := [6]i32{}
+    unsafe {
+        p6 := (($&out6[0]) as *raw i32) as usize
+        if xuos_p4_cb_touch_pop(int(u32(p6))) == 0 { << 0 }
+        raw_ev := out6[0]
+        $mapped_ev := i32(2)
+        if raw_ev == i32(1) { mapped_ev = i32(0) }
+        else if raw_ev == i32(3) { mapped_ev = i32(1) }
+        else if raw_ev == i32(2) { mapped_ev = i32(2) }
+        s_ev_type = mapped_ev
+        s_ev_x = out6[1]
+        s_ev_y = out6[2]
+        s_ev_ms = out6[5]
+    }
+    << 1
+}
+
+pub fn zb_host_touch_ev_x(unused int) int {
+    _ := unused
+    unsafe { << int(s_ev_x) }
+}
+pub fn zb_host_touch_ev_y(unused int) int {
+    _ := unused
+    unsafe { << int(s_ev_y) }
+}
+pub fn zb_host_touch_ev_type(unused int) int {
+    _ := unused
+    unsafe { << int(s_ev_type) }
+}
+pub fn zb_host_touch_ev_ms(unused int) int {
+    _ := unused
+    unsafe { << int(s_ev_ms) }
+}
+pub fn zb_host_touch_fw_ver(unused int) int {
+    _ := unused
+    << xuos_p4_cb_touch_fw_ver(0)
+}
+pub fn zb_host_button_event(unused int) int {
+    _ := unused
+    << xuos_p4_cb_btn_pop(0)
+}
+
+pub fn zb_host_wait_ui_ms(ms int) int {
+    xuos_p4_console_poll()
+    if ms != 66 {
+        unsafe { s_cast_next_ms = u32(0) }
+    }
+    if ms < 0 {
+        $i := 0
+        while i < 64 {
+            if xuos_p4_cb_touch_has_ev(0) != 0 { <- }
+            p4hal.xuos_p4_sleep_us_raw(u32(250))
+            i += 1
+        }
+        xb_set_last_pace_seq(u32(p4disp.xuos_p4_dsi_frame_count()))
+        << 0
+    }
+    if ms <= 0 {
+        last_seq := xb_get_last_pace_seq()
+        $cur := u32(p4disp.xuos_p4_dsi_frame_count())
+        if cur == last_seq {
+            $i := 0
+            while i < 18 {
+                cur = u32(p4disp.xuos_p4_dsi_frame_count())
+                if cur != last_seq { <- }
+                p4hal.xuos_p4_sleep_ms_raw(u32(1))
+                i += 1
+            }
+        }
+        xb_set_last_pace_seq(cur)
+        << 0
+    }
+
+    $rem := ms
+    if ms == 66 {
+        now := p4hal.wf_now_ms()
+        rem = 1000
+        unsafe {
+            if s_cast_next_ms != u32(0) {
+                delta := int(i32(s_cast_next_ms - now))
+                if delta > 0 && delta <= 1000 {
+                    rem = delta
+                } else if delta <= 0 {
+                    rem = 600
+                }
+            }
+        }
+    }
+    while rem > 0 {
+        $board_wake := false
+        unsafe {
+            if s_board_ui_wake_cb != usize(0) &&
+               c_call6("xuos_p4_call_fn0", int(u32(s_board_ui_wake_cb)), 0, 0, 0, 0, 0) != 0 {
+                board_wake = true
+            }
+        }
+        if xuos_p4_cb_touch_has_ev(0) != 0 ||
+           board_wake ||
+           p4wifi.wifi_p4_wall_consume_ui_wake() != i32(0) {
+            <-
+        }
+        xuos_p4_console_poll()
+        p4hal.xuos_p4_sleep_ms_raw(u32(1))
+        rem -= 1
+    }
+    if ms == 66 {
+        unsafe { s_cast_next_ms = p4hal.wf_now_ms() + u32(1000) }
+    }
+    xb_set_last_pace_seq(u32(p4disp.xuos_p4_dsi_frame_count()))
+    << 0
+}
+
+/* ---------------- State, Strings, Preferences & Telemetry ---------------- */
+
+fn dsi_log_health_periodic() {
+    now_ms := p4hal.wf_now_ms()
+    unsafe {
+        if s_dsi_stat_last_ms == u32(0) {
+            s_dsi_stat_last_ms = now_ms
+            s_dsi_stat_last_fr = u32(p4disp.xuos_p4_dsi_frame_count())
+            s_dsi_stat_last_vs = u32(p4disp.xuos_p4_dsi_vsync_count())
+            s_dsi_stat_last_ur = u32(p4disp.xuos_p4_dsi_underrun_count())
+            <<
+        }
+        dt_ms := (now_ms - s_dsi_stat_last_ms) & u32(0x7FFFFFFF)
+        if dt_ms < u32(4000) { << }
+
+        fr := u32(p4disp.xuos_p4_dsi_frame_count())
+        vs := u32(p4disp.xuos_p4_dsi_vsync_count())
+        ur := u32(p4disp.xuos_p4_dsi_underrun_count())
+        d_fr := fr - s_dsi_stat_last_fr
+        d_vs := vs - s_dsi_stat_last_vs
+        d_ur := ur - s_dsi_stat_last_ur
+        hz_x10 := (d_vs * u32(10000)) / dt_ms
+
+        s_dsi_stat_last_ms = now_ms
+        s_dsi_stat_last_fr = fr
+        s_dsi_stat_last_vs = vs
+        s_dsi_stat_last_ur = ur
+
+        $buf := [160]u8{}
+        bp := ($&buf[0]) as *raw u8
+        $p := i32(0)
+        p = p4hal.wf_app_str(bp, p, i32(160), "[dsi_p4] vsync_hz=")
+        p = p4hal.wf_app_u32(bp, p, i32(160), hz_x10 / u32(10))
+        p = p4hal.wf_app_str(bp, p, i32(160), ".")
+        p = p4hal.wf_app_u32(bp, p, i32(160), hz_x10 % u32(10))
+        p = p4hal.wf_app_str(bp, p, i32(160), " fr=+")
+        p = p4hal.wf_app_u32(bp, p, i32(160), d_fr)
+        p = p4hal.wf_app_str(bp, p, i32(160), " vs=+")
+        p = p4hal.wf_app_u32(bp, p, i32(160), d_vs)
+        p = p4hal.wf_app_str(bp, p, i32(160), " underrun=")
+        p = p4hal.wf_app_u32(bp, p, i32(160), ur)
+        p = p4hal.wf_app_str(bp, p, i32(160), " (+")
+        p = p4hal.wf_app_u32(bp, p, i32(160), d_ur)
+        p = p4hal.wf_app_str(bp, p, i32(160), ") ppa_ok=")
+        p = p4hal.wf_app_u32(bp, p, i32(160), u32(p4disp.xuos_p4_ppa_ok_count()))
+        p = p4hal.wf_app_str(bp, p, i32(160), " ppa_fail=")
+        p = p4hal.wf_app_u32(bp, p, i32(160), u32(p4disp.xuos_p4_ppa_fail_count()))
+        p = p4hal.wf_app_str(bp, p, i32(160), "\n")
+        p4hal.wf_log_cstr(bp as usize, p)
+    }
+}
+
+pub fn zb_host_log(text_in int, ln int) int {
+    text := usize(u32(text_in))
+    if text != usize(0) && ln > 0 {
+        $line := [256]u8{}
+        unsafe {
+            lp := ($&line[0]) as *raw u8
+            $p := p4hal.wf_app_str(lp, i32(0), i32(256), "[xumos] ")
+            $copy_len := i32(ln)
+            max_c := i32(256) - p - i32(2)
+            if copy_len > max_c { copy_len = max_c }
+            if copy_len > i32(0) {
+                p4hal.wf_memcpy((lp + int(p)) as usize, text, u32(copy_len))
+                p += copy_len
+            }
+            *(lp + int(p)) = u8(0x0A)
+            p += i32(1)
+            *(lp + int(p)) = u8(0)
+            p4hal.wf_log_cstr(lp as usize, p)
+        }
+    }
+    << 1
+}
+
+pub fn zb_host_now_ms(unused int) int {
+    _ := unused
+    << int(p4hal.wf_now_ms())
+}
+pub fn zb_host_now_us(unused int) int {
+    _ := unused
+    << int(p4hal.xuos_p4_now_us())
+}
+
+fn xb_read_app_heap_stat(asset_id int) int {
+    $cc_u_4_461_0 := 0
+    unsafe {
+        cc_u_4_461_0 = c_call6("xuos_p4_asset_addr", asset_id, 0, 0, 0, 0, 0)
+    }
+    ptr := usize(u32(cc_u_4_461_0))
+    if ptr == usize(0) { << 0 }
+    unsafe { << int(*(ptr as *raw u32)) }
+}
+
+pub fn zb_host_heap_live(unused int) int {
+    _ := unused
+    << xb_read_app_heap_stat(XB_ASSET_HEAP_LIVE)
+}
+pub fn zb_host_heap_peak(unused int) int {
+    _ := unused
+    << xb_read_app_heap_stat(XB_ASSET_HEAP_PEAK)
+}
+pub fn zb_host_heap_total(unused int) int {
+    _ := unused
+    << 2 * 1024 * 1024
+}
+pub fn zb_host_psram_free_kb(unused int) int {
+    _ := unused
+    << int(xb_psram_free_kb())
+}
+pub fn zb_host_wall_hhmm(unused int) int {
+    _ := unused
+    << int(p4wifi.wifi_p4_wall_hhmm())
+}
+
+pub fn zb_host_state_refresh(unused int) int {
+    _ := unused
+    unsafe {
+        p4wifi.wifi_p4_get_snapshot((($&s_xb_wifi_ui) as *raw p4wifi.P4WifiUiState) as usize)
+        p4wifi.ble_p4_get_snapshot((($&s_bt_state_snap) as *raw i32) as usize,
+                            (($&s_bt_name_snap[0]) as *raw u8) as usize, i32(32))
+        p4usb.usb_p4_get_snapshot((($&s_xb_usb_ui) as *raw p4usb.P4UsbUiState) as usize)
+        if s_board_refresh_cb != usize(0) {
+            _ := c_call6("xuos_p4_call_fn0", int(u32(s_board_refresh_cb)), 0, 0, 0, 0, 0)
+        }
+    }
+    dsi_log_health_periodic()
+    << 1
+}
+
+pub fn zb_host_ui_pref_get(key int) int {
+    unsafe {
+        if key == 0 { << int(s_pref_theme) }
+        if key == 1 { << int(s_pref_dark) }
+        if key == 2 { << int(s_pref_orient) }
+        if key == 3 { << int(s_pref_bl) }
+    }
+    << 0
+}
+
+pub fn zb_host_ui_pref_save(theme int, dark int, orient int, bl_pct int) int {
+    unsafe {
+        s_pref_theme = i32(theme)
+        s_pref_dark = i32(dark)
+        s_pref_orient = i32(orient)
+        s_pref_bl = i32(bl_pct)
+    }
+    << 0
+}
+
+pub fn zb_host_state_int(key int) int {
+    unsafe {
+        if key >= 100 && key < (100 + p4wifi.P4_WIFI_MAX_AP) {
+            idx := key - 100
+            if i32(idx) < s_xb_wifi_ui.ap_count {
+                wb := (($&s_xb_wifi_ui) as *raw u8) as usize
+                ap_base := wb + usize(240 + idx * 40)
+                << int(*((ap_base + usize(36)) as *raw i8))
+            }
+            << 0
+        }
+        if key >= 110 && key < (110 + p4wifi.P4_WIFI_MAX_AP) {
+            idx := key - 110
+            if i32(idx) < s_xb_wifi_ui.ap_count {
+                wb := (($&s_xb_wifi_ui) as *raw u8) as usize
+                ap_base := wb + usize(240 + idx * 40)
+                << int(*((ap_base + usize(37)) as *raw u8))
+            }
+            << 2
+        }
+        if (key >= 0 && key <= 4) || key == 7 || (key >= 11 && key <= 13) || (key >= 15 && key <= 21) || (key >= 80 && key <= 95) {
+            if s_board_state_int_cb != usize(0) {
+                << c_call6("xuos_p4_call_fn1", int(u32(s_board_state_int_cb)), key, 0, 0, 0, 0)
+            }
+            if key == 0 { << 1280 }
+            if key == 1 { << 720 }
+            << 0
+        }
+        if key == 5 { << int(s_xb_usb_ui.uvc_on) }
+        if key == 6 { << int(s_xb_usb_ui.uac_on) }
+        if key == 8 { << int(s_xb_wifi_ui.status) }
+        if key == 9 { << int(s_xb_wifi_ui.rssi) }
+        if key == 10 { << int(s_xb_wifi_ui.band) }
+        if key == 14 { << int(s_bt_state_snap) }
+        if key == 22 { << int(s_xb_wifi_ui.ap_count) }
+        if key == 23 { << zb_host_heap_peak(0) }
+        if key == 24 { << xb_read_app_heap_stat(XB_ASSET_HEAP_ERR) }
+        if key == 25 { << 1 }
+        if key == 26 { << int(s_xb_usb_ui.preset) }
+        if key == 27 { << int(p4usb.usb_p4_preset_count()) }
+        if key == 28 { << int(s_xb_usb_ui.uvc_w) }
+        if key == 29 { << int(s_xb_usb_ui.uvc_h) }
+        if key == 30 { << int(s_xb_usb_ui.uvc_fps) }
+        if key == 31 { << int(s_xb_usb_ui.uvc_match) }
+        if key == 32 { << 1 }
+        if key == 33 { << xuos_p4_cb_kernel_stat(0) }
+        if key == 34 { << xuos_p4_cb_kernel_stat(1) }
+    }
+    << 0
+}
+
+fn slot_str_ptr(slot int) usize {
+    empty := ((&K_STR_EMPTY[0]) as *raw u8) as usize
+    unsafe {
+        if slot == 20 || slot == 21 || slot == 23 || slot == 24 ||
+           slot == 26 || slot == 27 || slot == 28 || slot == 29 ||
+           slot == 70 || slot == 71 || slot == 72 {
+            p := usize(u32(c_call6("_rom_cb_xu_main_xumos_xu_slot_ptr", slot, 0, 0, 0, 0, 0)))
+            if p != usize(0) { << p }
+            << empty
+        }
+        if slot >= 80 && slot <= 95 {
+            if s_board_str_cb != usize(0) {
+                p := usize(u32(c_call6("xuos_p4_call_fn1", int(u32(s_board_str_cb)), slot, 0, 0, 0, 0)))
+                if p != usize(0) { << p }
+            }
+            << empty
+        }
+        if slot == 22 {
+            << (($&s_chip_uname_buf[0]) as *raw u8) as usize
+        }
+        if slot == 25 {
+            tp := ($&s_task_info_buf[0]) as *raw u8
+            $p := i32(0)
+            p = p4hal.wf_app_str(tp, p, i32(96), "kernel=xuos-baremetal tasks=")
+            p = p4hal.wf_app_u32(tp, p, i32(96), u32(xuos_p4_cb_kernel_stat(0)))
+            p = p4hal.wf_app_str(tp, p, i32(96), " procs=")
+            p = p4hal.wf_app_u32(tp, p, i32(96), u32(xuos_p4_cb_kernel_stat(1)))
+            p = p4hal.wf_app_str(tp, p, i32(96), " psram_free=")
+            p = p4hal.wf_app_u32(tp, p, i32(96), u32(xb_psram_free_kb()))
+            _ := p4hal.wf_app_str(tp, p, i32(96), "KB")
+            << tp as usize
+        }
+        if slot >= 10 && slot < (10 + p4wifi.P4_WIFI_MAX_AP) {
+            idx := slot - 10
+            if i32(idx) < s_xb_wifi_ui.ap_count {
+                wb := (($&s_xb_wifi_ui) as *raw u8) as usize
+                << wb + usize(240 + idx * 40)
+            }
+            << empty
+        }
+        if slot >= 30 && slot < 38 {
+            if i32(slot - 30) >= p4usb.usb_p4_preset_count() { << empty }
+            pr := p4usb.usb_p4_get_preset_info(i32(slot - 30))
+            << usize(*((pr + usize(12)) as *raw u32))
+        }
+        if slot >= 40 && slot < 48 {
+            if i32(slot - 40) >= p4usb.usb_p4_preset_count() { << empty }
+            pr := p4usb.usb_p4_get_preset_info(i32(slot - 40))
+            << usize(*((pr + usize(8)) as *raw u32))
+        }
+        if slot >= 50 && slot < 58 {
+            if i32(slot - 50) >= p4usb.usb_p4_preset_count() { << empty }
+            pr := p4usb.usb_p4_get_preset_info(i32(slot - 50))
+            << usize(*((pr + usize(16)) as *raw u32))
+        }
+        if slot >= 60 && slot < 68 {
+            if i32(slot - 60) >= p4usb.usb_p4_preset_count() { << empty }
+            pr := p4usb.usb_p4_get_preset_info(i32(slot - 60))
+            << usize(*((pr + usize(20)) as *raw u32))
+        }
+        pr := p4usb.usb_p4_get_preset_info(s_xb_usb_ui.preset)
+        if slot == 0 { << (($&s_xb_wifi_ui.ssid[0]) as *raw u8) as usize }
+        if slot == 1 { << (($&s_xb_wifi_ui.pass[0]) as *raw u8) as usize }
+        if slot == 2 {
+            if s_xb_wifi_ui.ip[0] != u8(0) { << (($&s_xb_wifi_ui.ip[0]) as *raw u8) as usize }
+            << ((&K_STR_ZERO_IP[0]) as *raw u8) as usize
+        }
+        if slot == 3 {
+            if s_xb_wifi_ui.msg[0] != u8(0) { << (($&s_xb_wifi_ui.msg[0]) as *raw u8) as usize }
+            if s_c5_ok != i32(0) { << ((&K_STR_C5_ACT[0]) as *raw u8) as usize }
+            << ((&K_STR_C5_OFF[0]) as *raw u8) as usize
+        }
+        if slot == 4 {
+            if s_bt_name_snap[0] != u8(0) { << (($&s_bt_name_snap[0]) as *raw u8) as usize }
+            << ((&K_STR_BT_DEF[0]) as *raw u8) as usize
+        }
+        if slot == 5 { << usize(*((pr + usize(16)) as *raw u32)) }
+        if slot == 6 { << usize(*((pr + usize(20)) as *raw u32)) }
+        if slot == 7 { << usize(*((pr + usize(12)) as *raw u32)) }
+        if slot == 8 { << usize(*((pr + usize(8)) as *raw u32)) }
+    }
+    << empty
+}
+
+pub fn zb_host_str_len(slot int) int {
+    << int(p4hal.wf_strlen(slot_str_ptr(slot)))
+}
+
+pub fn zb_host_str_byte(slot int, idx int) int {
+    s := slot_str_ptr(slot)
+    n := int(p4hal.wf_strlen(s))
+    if idx < 0 || idx >= n { << 0 }
+    unsafe { << int(*((s + usize(idx)) as *raw u8)) }
+}
+
+pub fn zb_host_usb_set_preset(idx int) int {
+    rc := p4usb.usb_p4_set_preset(i32(idx))
+    if rc != i32(0) {
+        unsafe { s_xb_usb_ui.preset = i32(idx) }
+    }
+    << int(rc)
+}
+
+pub fn zb_host_wifi_scan(unused int) int {
+    _ := unused
+    p4wifi.wifi_p4_request_scan()
+    << 1
+}
+
+pub fn zb_host_wifi_connect(ssid int, slen int, pass int, plen int) int {
+    p4wifi.wifi_p4_request_connect(usize(u32(ssid)), i32(slen), usize(u32(pass)), i32(plen))
+    << 1
+}
+
+pub fn zb_host_bt_toggle_pair(unused int) int {
+    _ := unused
+    st := p4wifi.ble_p4_toggle_pair()
+    unsafe { s_bt_state_snap = st }
+    << int(st)
+}
+
+pub fn zb_host_bt_set_name(name int, ln int) int {
+    << int(p4wifi.ble_p4_set_name(usize(u32(name)), i32(ln)))
+}
+
+pub fn zb_host_bt_name_max_len(unused int) int {
+    _ := unused
+    << 26
+}
+
+pub fn xumos_usb_msc_set(en int) int {
+    << int(p4usb.usb_msc_p4_set_enabled(i32(en)))
+}
+
+pub fn xumos_usb_msc_state(key int) int {
+    << int(p4usb.usb_msc_p4_get_stat(i32(key)))
+}
+
+pub fn xumos_host_reboot(unused int) int {
+    _ := unused
+    unsafe {
+        _ := c_call6("software_reset", 0, 0, 0, 0, 0, 0)
+    }
+    << 1
+}
+
+fn xb_init_defaults() {
+    unsafe {
+        p4hal.wf_memset((($&s_xb_wifi_ui) as *raw p4wifi.P4WifiUiState) as usize, u32(0), u32(480))
+        s_xb_wifi_ui.band = i32(2)
+        _ := p4hal.wf_app_str(($&s_xb_wifi_ui.ip[0]) as *raw u8, i32(0), i32(32), "0.0.0.0")
+        _ := p4hal.wf_app_str(($&s_xb_wifi_ui.msg[0]) as *raw u8, i32(0), i32(64), "正在初始化C5无线...")
+
+        p4hal.wf_memset((($&s_xb_usb_ui) as *raw p4usb.P4UsbUiState) as usize, u32(0), u32(64))
+        s_xb_usb_ui.high_speed = i32(1)
+        s_xb_usb_ui.uvc_w = i32(1280)
+        s_xb_usb_ui.uvc_h = i32(720)
+        s_xb_usb_ui.uvc_fps = i32(30)
+        s_xb_usb_ui.uvc_profile = i32(1)
+        s_xb_usb_ui.uvc_match = i32(1)
+
+        _ := p4hal.wf_app_str(($&s_bt_name_snap[0]) as *raw u8, i32(0), i32(32), "Xulang AirMic")
+        _ := p4hal.wf_app_str(($&s_chip_uname_buf[0]) as *raw u8, i32(0), i32(96),
+                        "XUMOS (Bare-Metal XuOS SMP) ESP32-P4 2c 16MB-Flash 32MB-PSRAM")
+    }
+}
+
+fn ppa_self_test() i32 {
+    $res := i32(0)
+    unsafe {
+        bg := xb_psram_malloc_128(usize(1024), false)
+        out := xb_psram_malloc_128(usize(1024), false)
+        msk := xb_psram_malloc_128(usize(128), false)
+        if bg != usize(0) && out != usize(0) && msk != usize(0) {
+            if p4disp.xuos_p4_ppa_fill(bg, i32(16), i32(16), i32(0), i32(0), i32(16), i32(16), i32(1), u32(0x00C86432)) != 0 {
+                _ := p4hal.xuos_p4_cache_inv(bg, u32(768))
+                bp := bg as *raw u8
+                if *(bp + 0) == u8(0x32) && *(bp + 1) == u8(0x64) && *(bp + 2) == u8(0xC8) {
+                    res = res | i32(1)
+                }
+            }
+            if p4disp.xuos_p4_ppa_fill(bg, i32(16), i32(16), i32(0), i32(0), i32(16), i32(16), i32(1), u32(0x00C8C8C8)) != 0 {
+                _ := c_call6("memset", int(msk), 0xFF, 128, 0, 0, 0)
+                _ := p4hal.xuos_p4_cache_wb(msk, u32(128))
+                $breq := [25]i32{
+                    i32(u32(bg)), i32(16), i32(16), i32(0), i32(0), i32(1), i32(1), i32(255),
+                    i32(u32(msk)), i32(16), i32(16), i32(0), i32(0), i32(7), i32(1), i32(128), i32(0),
+                    i32(u32(out)), i32(16), i32(16), i32(0), i32(0), i32(1), i32(16), i32(16)
+                }
+                if p4disp.xuos_p4_ppa_blend_req(($&breq[0]) as *raw i32) != 0 {
+                    _ := p4hal.xuos_p4_cache_inv(out, u32(768))
+                    op := out as *raw u8
+                    v := i32(*(op + 0))
+                    if v >= i32(90) && v <= i32(110) && *(op + 1) == *(op + 0) && *(op + 2) == *(op + 0) {
+                        res = res | i32(2)
+                    }
+                }
+            }
+        }
+        if msk != usize(0) { xb_psram_free_128(msk) }
+        if out != usize(0) { xb_psram_free_128(out) }
+        if bg != usize(0) { xb_psram_free_128(bg) }
+    }
+    << res
+}
+
+pub fn xumos_p4_run(fb0 usize, fb1 usize, fb2 usize,
+                    psram_start usize, psram_limit usize, c5_packed i32) i32 {
+    xb_init_defaults()
+    xb_gfx_init_fbs(fb0, fb1, fb2)
+
+    ppa_ok := p4disp.xuos_p4_ppa_init()
+    unsafe {
+        s_dsi_stat_last_ms = p4hal.wf_now_ms()
+        s_dsi_stat_last_fr = u32(p4disp.xuos_p4_dsi_frame_count())
+        s_dsi_stat_last_vs = u32(p4disp.xuos_p4_dsi_vsync_count())
+        s_dsi_stat_last_ur = u32(p4disp.xuos_p4_dsi_underrun_count())
+    }
+    _ := xuos_p4_cb_touch_set_orient(int(xb_get_orient()))
+
+    unsafe {
+        s_c5_ok = (c5_packed >> i32(16)) & i32(0xFFFF)
+        s_c5_rx_bytes = c5_packed & i32(0xFFFF)
+
+        $ns := [16]u8{}
+        $k_theme := [8]u8{}
+        $k_dark := [8]u8{}
+        $k_orient := [8]u8{}
+        $k_bl := [8]u8{}
+        nsp := ($&ns[0]) as *raw u8
+        ktp := ($&k_theme[0]) as *raw u8
+        kdp := ($&k_dark[0]) as *raw u8
+        kop := ($&k_orient[0]) as *raw u8
+        kbp := ($&k_bl[0]) as *raw u8
+        _ := p4hal.wf_app_str(nsp, i32(0), i32(16), "xumos_ui")
+        _ := p4hal.wf_app_str(ktp, i32(0), i32(8), "theme")
+        _ := p4hal.wf_app_str(kdp, i32(0), i32(8), "dark")
+        _ := p4hal.wf_app_str(kop, i32(0), i32(8), "orient")
+        _ := p4hal.wf_app_str(kbp, i32(0), i32(8), "bl_pct")
+
+        $pv := i32(0)
+        pvp := (($&pv) as *raw i32) as usize
+        if p4bus.wifi_p4_nvs_get_i32(nsp as usize, ktp as usize, pvp) != i32(0) && pv >= i32(0) && pv <= i32(2) {
+            s_pref_theme = pv
+        }
+        if p4bus.wifi_p4_nvs_get_i32(nsp as usize, kdp as usize, pvp) != i32(0) && (pv == i32(0) || pv == i32(1)) {
+            s_pref_dark = pv
+        }
+        if p4bus.wifi_p4_nvs_get_i32(nsp as usize, kop as usize, pvp) != i32(0) && pv >= i32(-1) && pv <= i32(1) {
+            s_pref_orient = pv
+        }
+        if p4bus.wifi_p4_nvs_get_i32(nsp as usize, kbp as usize, pvp) != i32(0) && pv >= i32(10) && pv <= i32(100) {
+            s_pref_bl = pv
+        }
+    }
+
+    xb_psram_heap_init(psram_start, psram_limit)
+    $fill_ok := i32(0)
+    $blend_ok := i32(0)
+    if ppa_ok != 0 {
+        st_res := ppa_self_test()
+        fill_ok = st_res & i32(1)
+        blend_ok = (st_res >> i32(1)) & i32(1)
+    }
+    $pbuf := [96]u8{}
+    unsafe {
+        pbp := ($&pbuf[0]) as *raw u8
+        $pp := i32(0)
+        pp = p4hal.wf_app_str(pbp, pp, i32(96), "[ppa_p4] init=")
+        pp = p4hal.wf_app_u32(pbp, pp, i32(96), u32(ppa_ok))
+        pp = p4hal.wf_app_str(pbp, pp, i32(96), " fill_ok=")
+        pp = p4hal.wf_app_u32(pbp, pp, i32(96), u32(fill_ok))
+        pp = p4hal.wf_app_str(pbp, pp, i32(96), " blend_ok=")
+        pp = p4hal.wf_app_u32(pbp, pp, i32(96), u32(blend_ok))
+        pp = p4hal.wf_app_str(pbp, pp, i32(96), " cpu_mhz=")
+        pp = p4hal.wf_app_u32(pbp, pp, i32(96), u32(p4hal.xuos_p4_cpu_mhz()))
+        pp = p4hal.wf_app_str(pbp, pp, i32(96), "\n")
+        p4hal.wf_log_cstr(pbp as usize, pp)
+    }
+    lat_heap := xb_psram_malloc_128(u32(4096), false)
+    if lat_heap == usize(0) {
+        p4hal.wf_log_str("XUOS P4 FAIL: 4KB PSRAM Lat heap alloc failed\n")
+        << i32(-1)
+    }
+    unsafe {
+        _ := c_call6("xuos_lat_rt_init_sized", int(lat_heap), 4096, 0, 0, 0, 0)
+    }
+    xb_ext_font_init()
+
+    xu_heap := xb_psram_malloc_128(u32(2 * 1024 * 1024), false)
+    if xu_heap == usize(0) {
+        p4hal.wf_log_str("XUOS P4 FAIL: 2MB PSRAM Xu heap alloc failed\n")
+        << i32(-1)
+    }
+    unsafe {
+        _ := c_call6("xumos_app_rt_init_sized", int(xu_heap), 2 * 1024 * 1024, 0, 0, 0, 0)
+    }
+
+    $msg := [128]u8{}
+    unsafe {
+        mp := ($&msg[0]) as *raw u8
+        $p := i32(0)
+        p = p4hal.wf_app_str(mp, p, i32(128), "XUOS P4 XUMOS runtime ready: 2MB Xu heap, ")
+        p = p4hal.wf_app_u32(mp, p, i32(128), u32(xb_psram_free_kb()))
+        p = p4hal.wf_app_str(mp, p, i32(128), "KB PSRAM free, c5_rx=")
+        p = p4hal.wf_app_u32(mp, p, i32(128), u32(s_c5_rx_bytes))
+        p = p4hal.wf_app_str(mp, p, i32(128), "B, bl=")
+        p = p4hal.wf_app_u32(mp, p, i32(128), u32(s_pref_bl))
+        p = p4hal.wf_app_str(mp, p, i32(128), "\n")
+        p4hal.wf_log_cstr(mp as usize, p)
+    }
+
+    unsafe {
+        << i32(c_call6("_rom_cb_xu_main_xu_app_main", 0, 0, 0, 0, 0, 0))
+    }
+}
+
+fn p4_bridge_spawn_rt_task_sized(entry usize, stack_base usize, stack_bytes int, prio u8, prio_sub u8, cpu u8) bool {
+    stack_top := stack_base + usize(stack_bytes)
+    sp := p4hal.xuos_p4_init_task_frame(stack_top, entry, 0)
+    if sp == usize(0) { << false }
+    $tid := u32(0)
+    unsafe {
+        << embedded.preempt_spawn_pinned(u32(0), prio, prio_sub, cpu, u64(entry), u64(stack_top), sp, ($&tid) as *raw u32)
+    }
+}
+
+pub fn xuos_p4_os_psram_alloc(bytes int, align int) int {
+    if bytes <= 0 { << 0 }
+    $al := align
+    if al <= 0 { al = 64 }
+    << int(u32(p4hal.psram_alloc_aligned(usize(u32(bytes)), usize(u32(al)))))
+}
+
+pub fn xuos_p4_os_spawn_rt_task(entry int, stack_base int, stack_bytes int, prio int, prio_sub int, cpu int) int {
+    if entry == 0 || stack_base == 0 || stack_bytes <= 0 { << 0 }
+    if p4_bridge_spawn_rt_task_sized(usize(u32(entry)), usize(u32(stack_base)), stack_bytes, u8(prio), u8(prio_sub), u8(cpu)) {
+        << 1
+    }
+    << 0
+}
+
+pub fn xuos_p4_os_log(ptr int, ln int) int {
+    if ptr == 0 || ln <= 0 { << 0 }
+    << p4hal.xuos_p4_log(usize(u32(ptr)), u32(ln))
+}
+
+pub fn xuos_p4_os_now_ms(unused int) int {
+    _ := unused
+    << int(p4hal.xuos_p4_now_ms())
+}
+
+pub fn xuos_p4_os_sleep_ms(ms int) int {
+    if ms < 0 { << 0 }
+    p4hal.xuos_p4_sleep_ms_raw(u32(ms))
+    << 0
+}
+
+pub fn xuos_p4_os_cache_wb(addr int, ln int) int {
+    if addr == 0 || ln <= 0 { << 0 }
+    << p4hal.xuos_p4_cache_wb(usize(u32(addr)), u32(ln))
+}
+
+pub fn xuos_p4_os_cache_wb_inv(addr int, ln int) int {
+    if addr == 0 || ln <= 0 { << 0 }
+    << p4hal.xuos_p4_cache_wb_inv(usize(u32(addr)), u32(ln))
+}
+
+pub fn xuos_p4_os_nvs_get_i32(ns int, key int, out_ptr int) int {
+    if ns == 0 || key == 0 || out_ptr == 0 { << 0 }
+    << int(p4bus.wifi_p4_nvs_get_i32(usize(u32(ns)), usize(u32(key)), usize(u32(out_ptr))))
+}
+
+pub fn xuos_p4_os_ble_snapshot(st_out int, name_out int, cap int) int {
+    p4wifi.ble_p4_get_snapshot(usize(u32(st_out)), usize(u32(name_out)), i32(cap))
+    << 1
+}
+
+pub fn xuos_p4_cb_touch_pop(out6_ptr int) int {
+    $ev := 0
+    $lx := 0
+    $ly := 0
+    $rx := 0
+    $ry := 0
+    $ts_ms := 0
+    unsafe {
+        if !p4inp.touch_p4_pop_event_full(($&ev) as *raw int, ($&lx) as *raw int, ($&ly) as *raw int,
+                                     ($&rx) as *raw int, ($&ry) as *raw int, ($&ts_ms) as *raw int) {
+            << 0
+        }
+        arr := usize(u32(out6_ptr)) as *raw i32
+        *(arr + 0) = i32(ev)
+        *(arr + 1) = i32(lx)
+        *(arr + 2) = i32(ly)
+        *(arr + 3) = i32(rx)
+        *(arr + 4) = i32(ry)
+        *(arr + 5) = i32(ts_ms)
+    }
+    << 1
+}
+
+pub fn xuos_p4_cb_touch_has_ev(unused int) int {
+    _ := unused
+    if p4inp.touch_p4_has_events() || p4inp.btn_p4_has_event() { << 1 }
+    << 0
+}
+
+pub fn xuos_p4_cb_touch_set_orient(orient int) int {
+    p4inp.touch_p4_set_orient(orient)
+    << 1
+}
+
+pub fn xuos_p4_cb_touch_fw_ver(unused int) int {
+    _ := unused
+    unsafe { << int(p4inp.g_tp_fw_ver) }
+}
+
+pub fn xuos_p4_cb_btn_pop(unused int) int {
+    _ := unused
+    << p4inp.btn_p4_pop_event()
+}
+
+pub fn xuos_p4_cb_kernel_stat(which int) int {
+    if which == 0 { << int(xkernel.xtask_active_count()) }
+    if which == 1 { << int(xkernel.proc_active_count()) }
+    if which == 2 { << int(xkernel.xuring_sqpoll_completed_total() & u64(0x7FFFFFFF)) }
+    if which == 3 { << int(p4xunp.xunp_p4_tx_count()) }
+    if which == 4 { << int(p4xunp.xunp_p4_rx_count()) }
+    if which == 5 {
+        if p4xunp.xunp_p4_c5_is_live() { << 1 }
+        << 0
+    }
+    if which == 6 { << int(p4xunp.xunp_p4_ota_commit_count()) }
+    if which == 7 { << int(xkernel.xuring_fixed_vmo_total() & u64(0x7FFFFFFF)) }
+    if which == 8 { << int(p4xunp.xunp_p4_ota_err_count()) }
+    if which == 9 { << int(xkernel.xuring_timer_fires_total() & u64(0x7FFFFFFF)) }
+    if which == 10 { << int(p4xunp.xunp_p4_last_ota_crc32c() & u32(0x7FFFFFFF)) }
+    if which == 11 { << int(xkernel.xuring_timer_cancels_total() & u64(0x7FFFFFFF)) }
+    if which == 12 { << int(xkernel.xuring_cap_ops_total() & u64(0x7FFFFFFF)) }
+    if which == 13 { << int(xkernel.xuring_console_bytes_total() & u64(0x7FFFFFFF)) }
+    if which == 14 { << sizeof(xkernel.XexStartInfo) }
+    if which == 15 { << sizeof(xkernel.XuRingVmarCtl) }
+    if which == 16 { << sizeof(xkernel.XuSqe) }
+    << 0
+}
+
+pub fn xuos_p4_cb_xex_register_app(app_id int, name_ptr int, name_len int) int {
+    if app_id < 0 || app_id >= 5 { << 0 }
+    unsafe {
+        if g_xex_chans[app_id] != u32(0) {
+            xkernel.chan_release_ep(g_xex_chans[app_id])
+            g_xex_chans[app_id] = u32(0)
+        }
+        if g_xex_pids[app_id] != u32(0) {
+            _ := xkernel.proc_exit(g_xex_pids[app_id], i64(0))
+            g_xex_pids[app_id] = u32(0)
+        }
+    }
+    $pid := u32(0)
+    $nlen := name_len
+    if nlen < 0 { nlen = 0 }
+    unsafe {
+        if xkernel.proc_spawn(u32(0), xkernel.PERSONALITY_XUCORE, usize(u32(name_ptr)) as *raw u8, nlen, ($&pid) as *raw u32) != xkernel.KERR_OK || pid == u32(0) {
+            << 0
+        }
+        $ep_host := u32(0)
+        $ep_app := u32(0)
+        if xkernel.chan_create_pair_raw(($&ep_host) as *raw u32, ($&ep_app) as *raw u32) == xkernel.KERR_OK {
+            h := xkernel.proc_grant_handle(pid, xkernel.OBJ_CHANNEL, ep_app, xkernel.RIGHT_ALL)
+            if h < 0 {
+                xkernel.chan_release_ep(ep_app)
+            }
+            g_xex_chans[app_id] = ep_host
+        }
+        g_xex_pids[app_id] = pid
+    }
+    << int(pid)
+}
+
+pub fn xuos_p4_cb_xex_pid(app_id int) int {
+    if app_id < 0 || app_id >= 5 { << 0 }
+    unsafe { << int(g_xex_pids[app_id]) }
+}
+
+pub fn xumos_bridge_register_callbacks() {
+    p4disp.disp_register_rom_callbacks()
+    p4wifi.wireless_register_rom_callbacks()
+    p4usb.usb_register_rom_callbacks()
+    _ := rom_callback(xumos_host_reboot)
+    _ := rom_callback(xumos_k_mpu_check_wx)
+    _ := rom_callback(xumos_k_xex_pid)
+    _ := rom_callback(xumos_k_xex_register_app)
+    _ := rom_callback(xumos_k_xex_validate_header)
+    _ := rom_callback(xumos_k_xex_verify_page)
+    _ := rom_callback(xumos_mem_copy)
+    _ := rom_callback(xumos_mem_free)
+    _ := rom_callback(xumos_os_fs_closedir)
+    _ := rom_callback(xumos_os_fs_opendir)
+    _ := rom_callback(xumos_os_fs_read)
+    _ := rom_callback(xumos_os_fs_readdir)
+    _ := rom_callback(xumos_os_fs_stat_kb)
+    _ := rom_callback(xumos_os_fs_unlink)
+    _ := rom_callback(xumos_os_fs_write)
+    _ := rom_callback(xumos_part_mmap)
+    _ := rom_callback(xumos_part_munmap)
+    _ := rom_callback(xumos_psram_alloc)
+    _ := rom_callback(xumos_sd_exec_complete)
+    _ := rom_callback(xumos_sd_exec_poll_byte)
+    _ := rom_callback(xumos_sd_exec_poll_len)
+    _ := rom_callback(xumos_sd_load_xex)
+    _ := rom_callback(xumos_sd_load_xex_path)
+    _ := rom_callback(xumos_sd_unload_xex)
+    _ := rom_callback(xumos_sha256)
+    _ := rom_callback(xumos_usb_msc_set)
+    _ := rom_callback(xumos_usb_msc_state)
+    _ := rom_callback(xumos_vfs_count)
+    _ := rom_callback(xumos_vfs_delete)
+    _ := rom_callback(xumos_vfs_entry_is_dir)
+    _ := rom_callback(xumos_vfs_entry_is_xex)
+    _ := rom_callback(xumos_vfs_entry_name_byte)
+    _ := rom_callback(xumos_vfs_entry_name_len)
+    _ := rom_callback(xumos_vfs_entry_size)
+    _ := rom_callback(xumos_vfs_list_dir)
+    _ := rom_callback(xumos_vfs_mkdir)
+    _ := rom_callback(xumos_vfs_preview_byte)
+    _ := rom_callback(xumos_vfs_preview_len)
+    _ := rom_callback(xumos_vfs_read_preview)
+    _ := rom_callback(xumos_vfs_storage_info)
+    _ := rom_callback(xumos_xex_import_table)
+    _ := rom_callback(xumos_xex_report_status)
+    _ := rom_callback(xuos_lat_alloc_aligned)
+    _ := rom_callback(xuos_lat_free)
+    _ := rom_callback(xuos_lat_log_alloc_err)
+    _ := rom_callback(xuos_lat_log_wp)
+    _ := rom_callback(xuos_lat_memcpy)
+    _ := rom_callback(xuos_lat_memset)
+    _ := rom_callback(xuos_lat_now_ms)
+    _ := rom_callback(xuos_lat_op_blend_rows)
+    _ := rom_callback(xuos_lat_op_blit_argb32)
+    _ := rom_callback(xuos_lat_op_lookup_mono16)
+    _ := rom_callback(xuos_lat_op_lookup_zh16)
+    _ := rom_callback(xuos_lat_op_lookup_zh20)
+    _ := rom_callback(xuos_lat_op_scale_argb32)
+    _ := rom_callback(xuos_lat_op_set_backlight)
+    _ := rom_callback(xuos_p4_bridge_register_board_ops)
+    _ := rom_callback(xuos_p4_bridge_register_board_str)
+    _ := rom_callback(xuos_p4_gfx_register_video_source)
+    _ := rom_callback(xuos_p4_os_psram_alloc)
+    _ := rom_callback(xuos_p4_os_spawn_rt_task)
+    _ := rom_callback(xuos_p4_os_log)
+    _ := rom_callback(xuos_p4_os_now_ms)
+    _ := rom_callback(xuos_p4_os_sleep_ms)
+    _ := rom_callback(xuos_p4_os_cache_wb)
+    _ := rom_callback(xuos_p4_os_cache_wb_inv)
+    _ := rom_callback(xuos_p4_os_nvs_get_i32)
+    _ := rom_callback(xuos_p4_os_ble_snapshot)
+    _ := rom_callback(zb_host_bt_name_max_len)
+    _ := rom_callback(zb_host_bt_set_name)
+    _ := rom_callback(zb_host_bt_toggle_pair)
+    _ := rom_callback(zb_host_button_event)
+    _ := rom_callback(zb_host_heap_live)
+    _ := rom_callback(zb_host_heap_peak)
+    _ := rom_callback(zb_host_heap_total)
+    _ := rom_callback(zb_host_lcd_begin_scene_slide)
+    _ := rom_callback(zb_host_lcd_blit_app_card)
+    _ := rom_callback(zb_host_lcd_clear_app_snapshot)
+    _ := rom_callback(zb_host_lcd_end_scene_slide)
+    _ := rom_callback(zb_host_lcd_get_orientation)
+    _ := rom_callback(zb_host_lcd_has_app_snapshot)
+    _ := rom_callback(zb_host_lcd_height)
+    _ := rom_callback(zb_host_lcd_invalidate_home_snapshot)
+    _ := rom_callback(zb_host_lcd_long_side)
+    _ := rom_callback(zb_host_lcd_phys_height)
+    _ := rom_callback(zb_host_lcd_phys_width)
+    _ := rom_callback(zb_host_lcd_present)
+    _ := rom_callback(zb_host_lcd_present_scene_card)
+    _ := rom_callback(zb_host_lcd_present_scene_slide)
+    _ := rom_callback(zb_host_lcd_present_scene_slide_ex)
+    _ := rom_callback(zb_host_lcd_save_app_snapshot)
+    _ := rom_callback(zb_host_lcd_save_home_snapshot)
+    _ := rom_callback(zb_host_lcd_set_orientation)
+    _ := rom_callback(zb_host_lcd_short_side)
+    _ := rom_callback(zb_host_lcd_use_app_snapshot)
+    _ := rom_callback(zb_host_lcd_use_home_snapshot)
+    _ := rom_callback(zb_host_lcd_width)
+    _ := rom_callback(zb_host_log)
+    _ := rom_callback(zb_host_now_ms)
+    _ := rom_callback(zb_host_now_us)
+    _ := rom_callback(zb_host_perf_fps)
+    _ := rom_callback(zb_host_perf_frame_us)
+    _ := rom_callback(zb_host_psram_free_kb)
+    _ := rom_callback(zb_host_state_int)
+    _ := rom_callback(zb_host_state_refresh)
+    _ := rom_callback(zb_host_str_byte)
+    _ := rom_callback(zb_host_str_len)
+    _ := rom_callback(zb_host_touch_ev_ms)
+    _ := rom_callback(zb_host_touch_ev_type)
+    _ := rom_callback(zb_host_touch_ev_x)
+    _ := rom_callback(zb_host_touch_ev_y)
+    _ := rom_callback(zb_host_touch_fw_ver)
+    _ := rom_callback(zb_host_touch_pop)
+    _ := rom_callback(zb_host_ui_pref_get)
+    _ := rom_callback(zb_host_ui_pref_save)
+    _ := rom_callback(zb_host_usb_set_preset)
+    _ := rom_callback(zb_host_video_blit_preview)
+    _ := rom_callback(zb_host_wait_ui_ms)
+    _ := rom_callback(zb_host_wall_hhmm)
+    _ := rom_callback(zb_host_wifi_connect)
+    _ := rom_callback(zb_host_wifi_scan)
+}

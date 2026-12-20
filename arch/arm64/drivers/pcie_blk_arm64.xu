@@ -1,0 +1,683 @@
+@xuos/arch/arm64/drivers
+$arm64
+$freestanding
+
+// ARM64 `virt` PCIe ECAM Unified Storage Drivers (`VirtIO-Blk-PCI Modern 1.0` & `NVMe-PCI`).
+// Reuses `#core/virtio` wire layouts and shares `#xuos/arch/arm64/drivers` `g_a64_blks[]`
+// with VirtIO-MMIO so `XuFS` and `xuinstall`/`XuInstaller` treat MMIO & PCIe uniformly.
+
+#core/arch
+#core/mem
+#core/sync
+#core/virtio
+a64hal #xuos/arch/arm64/hal
+pmm #xuos/hal/pmm
+
+const PCIE_ECAM_HI     = 0x4010000000u64
+const PCIE_ECAM_LO     = 0x3F000000u64
+const PCIE_MMIO32_BASE = 0x20000000u64
+const PCIE_MMIO32_LIM  = 0x3EF00000u64
+
+const PCI_REG_VENDOR   = 0x00
+const PCI_REG_CMD      = 0x04
+const PCI_REG_REVID    = 0x08
+const PCI_REG_HDRTYPE  = 0x0E
+const PCI_REG_BAR0     = 0x10
+const PCI_REG_CAPPTR   = 0x34
+
+const NVME_REG_CAP     = 0x00
+const NVME_REG_CC      = 0x14
+const NVME_REG_CSTS    = 0x1C
+const NVME_REG_AQA     = 0x24
+const NVME_REG_ASQ     = 0x28
+const NVME_REG_ACQ     = 0x30
+const NVME_REG_INTMS   = 0x0C
+const NVME_DB_BASE     = 0x1000
+const NVME_Q_DEPTH     = 16
+const NVME_ADMIN_CREATE_IOSQ = 0x01
+const NVME_ADMIN_CREATE_IOCQ = 0x05
+const NVME_ADMIN_IDENTIFY    = 0x06
+const NVME_IO_WRITE          = 0x01
+const NVME_IO_READ           = 0x02
+const MAX_A64_NVME           = 2
+
+@repr("C")
+struct A64NvmeSqe {
+    cdw0 u32
+    nsid u32
+    rsvd2 u32
+    rsvd3 u32
+    mptr u64
+    prp1 u64
+    prp2 u64
+    cdw10 u32
+    cdw11 u32
+    cdw12 u32
+    cdw13 u32
+    cdw14 u32
+    cdw15 u32
+}
+
+@repr("C")
+struct A64NvmeQueue {
+    sq_base u64
+    cq_base u64
+    sq_tail u16
+    cq_head u16
+    depth u16
+    cq_phase u16
+    qid u16
+    next_cid u16
+    sq_db_off u64
+    cq_db_off u64
+}
+
+struct A64NvmeCtrl {
+    ready bool
+    bar0 u64
+    dma_base u64
+    bounce_buf u64
+    dstrd u32
+    nsze u64
+    admin_q A64NvmeQueue
+    io_q A64NvmeQueue
+    lock sync.IrqSpinlock
+}
+
+static $g_a64_ecam_base u64 = u64(0)
+static $g_a64_pcie_mmio32_next u64 = PCIE_MMIO32_BASE
+static $g_a64_nvme [MAX_A64_NVME]A64NvmeCtrl
+static $g_a64_nvme_cnt int = 0
+
+fn a64_ecam_addr(ecam u64, bus int, dev int, func int, reg int) u64 {
+    << ecam + (u64(bus) << u64(20)) + (u64(dev) << u64(15)) + (u64(func) << u64(12)) + u64(reg)
+}
+
+pub fn a64_pcie_cfg_r32(bus int, dev int, func int, reg int) u32 {
+    unsafe {
+        if g_a64_ecam_base == u64(0) { << u32(0xFFFFFFFF) }
+        << volatile_read(usize(a64_ecam_addr(g_a64_ecam_base, bus, dev, func, reg)) as *raw u32)
+    }
+}
+
+pub fn a64_pcie_cfg_r16(bus int, dev int, func int, reg int) u16 {
+    v := a64_pcie_cfg_r32(bus, dev, func, reg & -4)
+    sh := (reg & 2) * 8
+    << u16((v >> u32(sh)) & u32(0xFFFF))
+}
+
+pub fn a64_pcie_cfg_r8(bus int, dev int, func int, reg int) u8 {
+    v := a64_pcie_cfg_r32(bus, dev, func, reg & -4)
+    sh := (reg & 3) * 8
+    << u8((v >> u32(sh)) & u32(0xFF))
+}
+
+fn a64_pcie_cfg_w32(bus int, dev int, func int, reg int, val u32) {
+    unsafe {
+        if g_a64_ecam_base == u64(0) { << }
+        volatile_write(usize(a64_ecam_addr(g_a64_ecam_base, bus, dev, func, reg)) as *raw u32, val)
+    }
+}
+
+fn a64_pcie_cfg_w16(bus int, dev int, func int, reg int, val u16) {
+    aligned := reg & -4
+    old := a64_pcie_cfg_r32(bus, dev, func, aligned)
+    sh := (reg & 2) * 8
+    clr := u32(0xFFFF) << u32(sh)
+    nxt := (old & (clr ^ u32(0xFFFFFFFF))) | (u32(val) << u32(sh))
+    a64_pcie_cfg_w32(bus, dev, func, aligned, nxt)
+}
+
+fn a64_pcie_enable_mmio_busmaster(bus int, dev int, func int) {
+    cmd := a64_pcie_cfg_r16(bus, dev, func, PCI_REG_CMD)
+    a64_pcie_cfg_w16(bus, dev, func, PCI_REG_CMD, cmd | u16(0x0406))
+}
+
+pub fn a64_pcie_ensure_bar_opts(bus int, dev int, func int, bar_idx int, min_span u64, max_span u64, wc bool) u64 {
+    if bar_idx < 0 || bar_idx > 5 {
+        << u64(0)
+    }
+    reg := PCI_REG_BAR0 + bar_idx * 4
+    lo := a64_pcie_cfg_r32(bus, dev, func, reg)
+    if (lo & u32(1)) != u32(0) {
+        << u64(0)
+    }
+    is64 := (lo & u32(6)) == u32(4)
+    $hi := u32(0)
+    if is64 && bar_idx < 5 {
+        hi = a64_pcie_cfg_r32(bus, dev, func, reg + 4)
+    }
+    cur := (u64(hi) << u64(32)) | u64(lo & u32(0xFFFFFFF0))
+    if cur != u64(0) {
+        old_cmd := a64_pcie_cfg_r16(bus, dev, func, PCI_REG_CMD)
+        a64_pcie_cfg_w16(bus, dev, func, PCI_REG_CMD, old_cmd & u16(0xFFFC))
+        a64_pcie_cfg_w32(bus, dev, func, reg, u32(0xFFFFFFFF))
+        mask_lo := a64_pcie_cfg_r32(bus, dev, func, reg) & u32(0xFFFFFFF0)
+        a64_pcie_cfg_w32(bus, dev, func, reg, lo)
+        $span := min_span
+        if span < u64(0x10000) { span = u64(0x10000) }
+        if mask_lo != u32(0) {
+            inv := u64((mask_lo ^ u32(0xFFFFFFFF)) + u32(1))
+            if inv > span { span = inv }
+        }
+        if span > max_span && max_span >= u64(0x10000) { span = max_span }
+        if is64 && bar_idx < 5 {
+            a64_pcie_cfg_w32(bus, dev, func, reg + 4, hi)
+        }
+        a64_pcie_cfg_w16(bus, dev, func, PCI_REG_CMD, old_cmd | u16(0x0406))
+        mapped := a64hal.arm64_map_mmio_region(cur, span, wc)
+        if mapped != u64(0) { << mapped }
+        if a64hal.arm64_is_qemu_virt() && cur < u64(0x40000000) { << cur }
+        << u64(0)
+    }
+    if !a64hal.arm64_is_qemu_virt() {
+        << u64(0)
+    }
+
+    old_cmd := a64_pcie_cfg_r16(bus, dev, func, PCI_REG_CMD)
+    a64_pcie_cfg_w16(bus, dev, func, PCI_REG_CMD, old_cmd & u16(0xFFFD))
+    a64_pcie_cfg_w32(bus, dev, func, reg, u32(0xFFFFFFFF))
+    mask := a64_pcie_cfg_r32(bus, dev, func, reg) & u32(0xFFFFFFF0)
+    $sz := u64(0x10000)
+    if mask != u32(0) {
+        inv := (mask ^ u32(0xFFFFFFFF)) + u32(1)
+        if u64(inv) > sz { sz = u64(inv) }
+    }
+    if sz < u64(0x10000) { sz = u64(0x10000) }
+    $addr := u64(0)
+    unsafe {
+        aligned := ((g_a64_pcie_mmio32_next + sz - u64(1)) / sz) * sz
+        if aligned + sz > PCIE_MMIO32_LIM {
+            a64_pcie_cfg_w32(bus, dev, func, reg, lo)
+            a64_pcie_cfg_w16(bus, dev, func, PCI_REG_CMD, old_cmd)
+            << u64(0)
+        }
+        addr = aligned
+        g_a64_pcie_mmio32_next = aligned + sz
+    }
+    a64_pcie_cfg_w32(bus, dev, func, reg, u32(addr & u64(0xFFFFFFFF)) | (lo & u32(0x0F)))
+    if is64 && bar_idx < 5 {
+        a64_pcie_cfg_w32(bus, dev, func, reg + 4, u32(0))
+    }
+    a64_pcie_cfg_w16(bus, dev, func, PCI_REG_CMD, old_cmd | u16(0x0406))
+    mapped := a64hal.arm64_map_mmio_region(addr, sz, wc)
+    if mapped != u64(0) { << mapped }
+    << addr
+}
+
+fn a64_pcie_ensure_bar32(bus int, dev int, func int, bar_idx int) u64 {
+    << a64_pcie_ensure_bar_opts(bus, dev, func, bar_idx, u64(0x10000), u64(0x04000000), false)
+}
+
+fn a64_nvme_r32(base u64, off int) u32 {
+    unsafe { << volatile_read(usize(base + u64(off)) as *raw u32) }
+}
+
+fn a64_nvme_w32(base u64, off int, val u32) {
+    unsafe { volatile_write(usize(base + u64(off)) as *raw u32, val) }
+}
+
+fn a64_nvme_r64(base u64, off int) u64 {
+    lo := a64_nvme_r32(base, off)
+    hi := a64_nvme_r32(base, off + 4)
+    << u64(lo) | (u64(hi) << u64(32))
+}
+
+fn a64_nvme_w64(base u64, off int, val u64) {
+    a64_nvme_w32(base, off, u32(val & u64(0xFFFFFFFF)))
+    a64_nvme_w32(base, off + 4, u32(val >> u64(32)))
+}
+
+fn a64_nvme_empty_sqe() A64NvmeSqe {
+    << A64NvmeSqe{
+        cdw0: u32(0), nsid: u32(0), rsvd2: u32(0), rsvd3: u32(0),
+        mptr: u64(0), prp1: u64(0), prp2: u64(0),
+        cdw10: u32(0), cdw11: u32(0), cdw12: u32(0), cdw13: u32(0), cdw14: u32(0), cdw15: u32(0)
+    }
+}
+
+fn a64_nvme_queue_init(sq_pa u64, cq_pa u64, qid u16, depth u16, dstrd u32) A64NvmeQueue {
+    stride := u64(4) << u64(dstrd)
+    << A64NvmeQueue{
+        sq_base: sq_pa,
+        cq_base: cq_pa,
+        sq_tail: u16(0),
+        cq_head: u16(0),
+        depth: depth,
+        cq_phase: u16(1),
+        qid: qid,
+        next_cid: u16(1),
+        sq_db_off: u64(NVME_DB_BASE) + u64(qid) * u64(2) * stride,
+        cq_db_off: u64(NVME_DB_BASE) + (u64(qid) * u64(2) + u64(1)) * stride
+    }
+}
+
+fn a64_nvme_wait_ready(bar0 u64, want_ready bool) bool {
+    $spins := 0
+    while spins < 5000000 {
+        csts := a64_nvme_r32(bar0, NVME_REG_CSTS)
+        is_rdy := (csts & u32(1)) != u32(0)
+        if is_rdy == want_ready { << true }
+        arch.pause()
+        spins += 1
+    }
+    << false
+}
+
+fn a64_nvme_submit_and_wait(bar0 u64, q *raw A64NvmeQueue, cmd *raw A64NvmeSqe) bool {
+    unsafe {
+        cid := (*q).next_cid
+        (*q).next_cid = u16(int(cid) + 1)
+        if (*q).next_cid == u16(0) { (*q).next_cid = u16(1) }
+
+        tail := (*q).sq_tail
+        sq_slot := usize((*q).sq_base + u64(tail) * u64(64)) as *raw A64NvmeSqe
+        *sq_slot = *cmd
+        (*sq_slot).cdw0 = ((*cmd).cdw0 & u32(0xFFFF)) | (u32(cid) << u32(16))
+
+        $nxt_tail := u16(int(tail) + 1)
+        if nxt_tail >= (*q).depth { nxt_tail = u16(0) }
+        (*q).sq_tail = nxt_tail
+        arch.wmb()
+        arch.arm64_dsb_sy()
+        volatile_write(usize(bar0 + (*q).sq_db_off) as *raw u32, u32(nxt_tail))
+
+        head := (*q).cq_head
+        cqe_ptr := (*q).cq_base + u64(head) * u64(16)
+        $spins := 0
+        $dw3 := u32(0)
+        $got := false
+        while spins < 10000000 {
+            arch.rmb()
+            dw3 = volatile_read(usize(cqe_ptr + u64(12)) as *raw u32)
+            phase := u16((dw3 >> u32(16)) & u32(1))
+            if phase == (*q).cq_phase {
+                got = true
+                <-
+            }
+            arch.pause()
+            spins += 1
+        }
+        if !got { << false }
+        rcid := u16(dw3 & u32(0xFFFF))
+        st_code := (dw3 >> u32(17)) & u32(0x7FFF)
+
+        $nxt_head := u16(int(head) + 1)
+        if nxt_head >= (*q).depth {
+            nxt_head = u16(0)
+            (*q).cq_phase = (*q).cq_phase ^ u16(1)
+        }
+        (*q).cq_head = nxt_head
+        volatile_write(usize(bar0 + (*q).cq_db_off) as *raw u32, u32(nxt_head))
+        << (rcid == cid) && (st_code == u32(0))
+    }
+}
+
+pub fn a64_nvme_rw_blocks(nidx int, lba u64, count int, buf *raw u8, is_write bool) bool {
+    if count <= 0 || (buf as usize) == usize(0) || nidx < 0 || nidx >= MAX_A64_NVME {
+        << false
+    }
+    unsafe {
+        _g := g_a64_nvme[nidx].lock.acquire()
+        if !g_a64_nvme[nidx].ready || g_a64_nvme[nidx].bar0 == u64(0) || g_a64_nvme[nidx].bounce_buf == u64(0) {
+            << false
+        }
+        if lba >= g_a64_nvme[nidx].nsze || u64(count) > g_a64_nvme[nidx].nsze - lba {
+            << false
+        }
+        bar0 := g_a64_nvme[nidx].bar0
+        bounce := g_a64_nvme[nidx].bounce_buf
+        $done := 0
+        while done < count {
+            $batch := count - done
+            if batch > 8 { batch = 8 }
+            nbytes := batch * 512
+            ubuf := ((buf as usize) + usize(done * 512)) as *raw u8
+            if is_write {
+                mem.memcpy(usize(bounce) as *raw u8, ubuf, nbytes)
+                arch.wmb()
+            }
+            $cmd := a64_nvme_empty_sqe()
+            cmd.cdw0 = u32(NVME_IO_READ)
+            if is_write { cmd.cdw0 = u32(NVME_IO_WRITE) }
+            cmd.nsid = u32(1)
+            cmd.prp1 = a64hal.arm64_kva_to_pa(bounce)
+            cur_lba := lba + u64(done)
+            cmd.cdw10 = u32(cur_lba & u64(0xFFFFFFFF))
+            cmd.cdw11 = u32(cur_lba >> u64(32))
+            cmd.cdw12 = u32(batch - 1)
+            if !a64_nvme_submit_and_wait(bar0, ($&g_a64_nvme[nidx].io_q) as *raw A64NvmeQueue, ($&cmd) as *raw A64NvmeSqe) {
+                << false
+            }
+            if !is_write {
+                arch.rmb()
+                mem.memcpy(ubuf, usize(bounce) as *raw u8, nbytes)
+            }
+            done += batch
+        }
+    }
+    << true
+}
+
+fn a64_pcie_init_virtio_blk(bus int, dev int, func int) {
+    $cap_ptr := int(a64_pcie_cfg_r8(bus, dev, func, PCI_REG_CAPPTR))
+    $common_cfg := u64(0)
+    $notify_base := u64(0)
+    $notify_mult := u32(0)
+    $isr_cfg := u64(0)
+    $dev_cfg := u64(0)
+    $hops := 0
+    while cap_ptr >= 0x40 && cap_ptr <= 0xFC && hops < 48 {
+        cid := a64_pcie_cfg_r8(bus, dev, func, cap_ptr)
+        nxt := int(a64_pcie_cfg_r8(bus, dev, func, cap_ptr + 1))
+        if cid == u8(0x09) {
+            cfg_type := a64_pcie_cfg_r8(bus, dev, func, cap_ptr + 3)
+            bar_idx := int(a64_pcie_cfg_r8(bus, dev, func, cap_ptr + 4))
+            bar_off := u64(a64_pcie_cfg_r32(bus, dev, func, cap_ptr + 8))
+            $bar_pa := u64(0)
+            if cfg_type >= u8(1) && cfg_type <= u8(4) {
+                bar_pa = a64_pcie_ensure_bar32(bus, dev, func, bar_idx)
+            }
+            if bar_pa != u64(0) {
+                if cfg_type == u8(1) {
+                    common_cfg = bar_pa + bar_off
+                } else if cfg_type == u8(2) {
+                    notify_base = bar_pa + bar_off
+                    notify_mult = a64_pcie_cfg_r32(bus, dev, func, cap_ptr + 16)
+                } else if cfg_type == u8(3) {
+                    isr_cfg = bar_pa + bar_off
+                } else if cfg_type == u8(4) {
+                    dev_cfg = bar_pa + bar_off
+                }
+            }
+        }
+        if nxt == 0 || nxt == cap_ptr { <- }
+        cap_ptr = nxt
+        hops += 1
+    }
+    if common_cfg == u64(0) || notify_base == u64(0) || dev_cfg == u64(0) {
+        <<
+    }
+
+    unsafe {
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(0))
+        arch.mb()
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(0))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(1)) // VIRTIO_F_VERSION_1 (bit 32)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK))
+        st_chk := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8)
+        if (st_chk & u8(virtio.VIRTIO_STATUS_FEATURES_OK)) == u8(0) {
+            <<
+        }
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SELECT)) as *raw u16, u16(0))
+        qmax := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16)
+        $qsz := u32(16)
+        if u32(qmax) < qsz { qsz = u32(qmax) }
+        if qsz < u32(4) { << }
+
+        dma_pa := pmm.pmm_alloc_contiguous(11)
+        if dma_pa == u64(0) { << }
+        desc_pa := a64hal.arm64_kva_to_pa(dma_pa)
+        avail_kva := dma_pa + u64(qsz) * u64(16)
+        used_kva := dma_pa + u64(0x1000)
+        avail_pa := a64hal.arm64_kva_to_pa(avail_kva)
+        used_pa := a64hal.arm64_kva_to_pa(used_kva)
+        mem.memset(usize(dma_pa) as *raw u8, u8(0), 8192)
+        arch.fence()
+
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16, u16(qsz))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+        q_noff := volatile_read(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+        volatile_write(usize(common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK | virtio.VIRTIO_STATUS_DRIVER_OK))
+        arch.mb()
+
+        cap_lo := u64(volatile_read(usize(dev_cfg) as *raw u32))
+        cap_hi := u64(volatile_read(usize(dev_cfg + u64(4)) as *raw u32))
+        cap_secs := cap_lo | (cap_hi << u64(32))
+        notify_addr := notify_base + u64(q_noff) * u64(notify_mult)
+        _ := a64_register_pcie_blk_slot(
+            A64_BLK_KIND_VIRTIO_PCI, u8(1), isr_cfg, qsz, dma_pa, avail_kva, used_kva,
+            notify_addr, 0, cap_secs
+        )
+    }
+}
+
+fn a64_pcie_init_nvme(bus int, dev int, func int) {
+    unsafe {
+        if g_a64_nvme_cnt >= MAX_A64_NVME { << }
+    }
+    bar0 := a64_pcie_ensure_bar32(bus, dev, func, 0)
+    if bar0 == u64(0) { << }
+
+    cap := a64_nvme_r64(bar0, NVME_REG_CAP)
+    mqes := int(cap & u64(0xFFFF)) + 1
+    dstrd := u32((cap >> u64(32)) & u64(0xF))
+    mpsmin := int((cap >> u64(48)) & u64(0xF))
+    if mpsmin > 0 || dstrd > u32(14) || mqes < 2 { << }
+
+    $q_depth := NVME_Q_DEPTH
+    if mqes < q_depth { q_depth = mqes }
+
+    cc_cur := a64_nvme_r32(bar0, NVME_REG_CC)
+    if (cc_cur & u32(1)) != u32(0) {
+        a64_nvme_w32(bar0, NVME_REG_CC, cc_cur ^ u32(1))
+    }
+    if !a64_nvme_wait_ready(bar0, false) { << }
+
+    dma_pa := pmm.pmm_alloc_contiguous(5)
+    if dma_pa == u64(0) { << }
+    unsafe { mem.memset(usize(dma_pa) as *raw u8, u8(0), 5 * 4096) }
+
+    asq_pa := dma_pa
+    acq_pa := dma_pa + u64(4096)
+    iosq_pa := dma_pa + u64(2 * 4096)
+    iocq_pa := dma_pa + u64(3 * 4096)
+    bounce_pa := dma_pa + u64(4 * 4096)
+
+    a64_nvme_w32(bar0, NVME_REG_AQA, (u32(q_depth - 1) << u32(16)) | u32(q_depth - 1))
+    a64_nvme_w64(bar0, NVME_REG_ASQ, a64hal.arm64_kva_to_pa(asq_pa))
+    a64_nvme_w64(bar0, NVME_REG_ACQ, a64hal.arm64_kva_to_pa(acq_pa))
+    a64_nvme_w32(bar0, NVME_REG_INTMS, u32(0xFFFFFFFF))
+    a64_nvme_w32(bar0, NVME_REG_CC, u32((6 << 16) | (4 << 20) | 1))
+    if !a64_nvme_wait_ready(bar0, true) {
+        pmm.pmm_free_contiguous(dma_pa, 5)
+        <<
+    }
+
+    $admin_q := a64_nvme_queue_init(asq_pa, acq_pa, u16(0), u16(q_depth), dstrd)
+    unsafe {
+        $id_ctrl := a64_nvme_empty_sqe()
+        id_ctrl.cdw0 = u32(NVME_ADMIN_IDENTIFY)
+        id_ctrl.prp1 = a64hal.arm64_kva_to_pa(bounce_pa)
+        id_ctrl.cdw10 = u32(1)
+        if !a64_nvme_submit_and_wait(bar0, ($&admin_q) as *raw A64NvmeQueue, ($&id_ctrl) as *raw A64NvmeSqe) {
+            pmm.pmm_free_contiguous(dma_pa, 5)
+            <<
+        }
+
+        mem.memset(usize(bounce_pa) as *raw u8, u8(0), 4096)
+        $id_ns := a64_nvme_empty_sqe()
+        id_ns.cdw0 = u32(NVME_ADMIN_IDENTIFY)
+        id_ns.nsid = u32(1)
+        id_ns.prp1 = a64hal.arm64_kva_to_pa(bounce_pa)
+        id_ns.cdw10 = u32(0)
+        if !a64_nvme_submit_and_wait(bar0, ($&admin_q) as *raw A64NvmeQueue, ($&id_ns) as *raw A64NvmeSqe) {
+            pmm.pmm_free_contiguous(dma_pa, 5)
+            <<
+        }
+
+        nsze := *(usize(bounce_pa) as *raw u64)
+        flbas := *(usize(bounce_pa + u64(26)) as *raw u8)
+        lbaf := *(usize(bounce_pa + u64(128 + (int(flbas) & 15) * 4)) as *raw u32)
+        lbads := int((lbaf >> u32(16)) & u32(0xFF))
+        if nsze == u64(0) || lbads != 9 {
+            pmm.pmm_free_contiguous(dma_pa, 5)
+            <<
+        }
+
+        $ccq := a64_nvme_empty_sqe()
+        ccq.cdw0 = u32(NVME_ADMIN_CREATE_IOCQ)
+        ccq.prp1 = a64hal.arm64_kva_to_pa(iocq_pa)
+        ccq.cdw10 = (u32(q_depth - 1) << u32(16)) | u32(1)
+        ccq.cdw11 = u32(1)
+        if !a64_nvme_submit_and_wait(bar0, ($&admin_q) as *raw A64NvmeQueue, ($&ccq) as *raw A64NvmeSqe) {
+            pmm.pmm_free_contiguous(dma_pa, 5)
+            <<
+        }
+
+        $csq := a64_nvme_empty_sqe()
+        csq.cdw0 = u32(NVME_ADMIN_CREATE_IOSQ)
+        csq.prp1 = a64hal.arm64_kva_to_pa(iosq_pa)
+        csq.cdw10 = (u32(q_depth - 1) << u32(16)) | u32(1)
+        csq.cdw11 = (u32(1) << u32(16)) | u32(1)
+        if !a64_nvme_submit_and_wait(bar0, ($&admin_q) as *raw A64NvmeQueue, ($&csq) as *raw A64NvmeSqe) {
+            pmm.pmm_free_contiguous(dma_pa, 5)
+            <<
+        }
+
+        io_q := a64_nvme_queue_init(iosq_pa, iocq_pa, u16(1), u16(q_depth), dstrd)
+        nidx := g_a64_nvme_cnt
+        g_a64_nvme_cnt += 1
+        g_a64_nvme[nidx] = A64NvmeCtrl{
+            ready: true,
+            bar0: bar0,
+            dma_base: dma_pa,
+            bounce_buf: bounce_pa,
+            dstrd: dstrd,
+            nsze: nsze,
+            admin_q: admin_q,
+            io_q: io_q,
+            lock: sync.irq_spinlock_new()
+        }
+        _ := a64_register_pcie_blk_slot(
+            A64_BLK_KIND_NVME_PCI, u8(2), u64(0), u32(0), dma_pa, u64(0), u64(0),
+            u64(0), nidx, nsze
+        )
+    }
+}
+
+pub fn a64_pcie_probe_storage() {
+    $max_bus := 32
+    unsafe {
+        if g_a64_ecam_base != u64(0) { << }
+        ecam_va := a64hal.arm64_ecam_va()
+        if ecam_va != u64(0) {
+            g_a64_ecam_base = ecam_va
+            eb := a64hal.arm64_ecam_bus_end() + 1
+            if eb > max_bus { max_bus = eb }
+            if max_bus > 256 { max_bus = 256 }
+        } else if a64hal.arm64_is_qemu_virt() {
+            g_a64_ecam_base = PCIE_ECAM_HI
+            v_hi := a64_pcie_cfg_r16(0, 0, 0, PCI_REG_VENDOR)
+            if v_hi == u16(0xFFFF) || v_hi == u16(0x0000) {
+                g_a64_ecam_base = PCIE_ECAM_LO
+                v_lo := a64_pcie_cfg_r16(0, 0, 0, PCI_REG_VENDOR)
+                if v_lo == u16(0xFFFF) || v_lo == u16(0x0000) {
+                    g_a64_ecam_base = u64(0)
+                    <<
+                }
+            }
+        } else {
+            <<
+        }
+    }
+    $bus_visit := [256]u8{}
+    $bus_done := [256]u8{}
+    bus_visit[0] = u8(1)
+    if a64hal.arm64_is_qemu_virt() {
+        $qb := 1
+        while qb < max_bus && qb < 32 {
+            bus_visit[qb] = u8(1)
+            qb += 1
+        }
+    }
+    $pass := 0
+    while pass < 8 {
+        $progressed := false
+        for bus in 0:max_bus {
+            if bus_visit[bus] == u8(0) || bus_done[bus] != u8(0) { -> }
+            bus_done[bus] = u8(1)
+            progressed = true
+            for dev in 0:32 {
+                v0 := a64_pcie_cfg_r16(bus, dev, 0, PCI_REG_VENDOR)
+                if v0 == u16(0xFFFF) || v0 == u16(0x0000) { -> }
+                ht0 := a64_pcie_cfg_r8(bus, dev, 0, PCI_REG_HDRTYPE)
+                $fmax := 1
+                if (ht0 & u8(0x80)) != u8(0) { fmax = 8 }
+                for func in 0:fmax {
+                    vid := a64_pcie_cfg_r16(bus, dev, func, PCI_REG_VENDOR)
+                    if vid == u16(0xFFFF) || vid == u16(0x0000) { -> }
+                    ht := a64_pcie_cfg_r8(bus, dev, func, PCI_REG_HDRTYPE) & u8(0x7F)
+                    if ht == u8(1) {
+                        sec := int(a64_pcie_cfg_r8(bus, dev, func, 0x19))
+                        $sub := int(a64_pcie_cfg_r8(bus, dev, func, 0x1A))
+                        if sub < sec { sub = sec }
+                        if sec > 0 && sec < max_bus {
+                            $sb := sec
+                            while sb <= sub && sb < max_bus {
+                                bus_visit[sb] = u8(1)
+                                sb += 1
+                            }
+                        }
+                        ->
+                    }
+                    did := a64_pcie_cfg_r16(bus, dev, func, 2)
+                    rev_cls := a64_pcie_cfg_r32(bus, dev, func, PCI_REG_REVID)
+                    cc := (rev_cls >> u32(24)) & u32(0xFF)
+                    sc := (rev_cls >> u32(16)) & u32(0xFF)
+                    pif := (rev_cls >> u32(8)) & u32(0xFF)
+                    if vid == u16(0x1AF4) && (did == u16(0x1042) || did == u16(0x1001)) {
+                        a64hal.serial_puts("[PCIE] virtio-blk bus=")
+                        a64hal.serial_put_dec(bus)
+                        a64hal.serial_puts(" dev=")
+                        a64hal.serial_put_dec(dev)
+                        a64hal.serial_puts("\n")
+                        a64_pcie_init_virtio_blk(bus, dev, func)
+                    } else if cc == u32(0x01) && sc == u32(0x08) && pif == u32(0x02) {
+                        a64hal.serial_puts("[PCIE] nvme bus=")
+                        a64hal.serial_put_dec(bus)
+                        a64hal.serial_puts(" dev=")
+                        a64hal.serial_put_dec(dev)
+                        a64hal.serial_puts("\n")
+                        a64_pcie_init_nvme(bus, dev, func)
+                    } else if cc == u32(0x0C) && sc == u32(0x03) && pif == u32(0x30) {
+                        a64hal.serial_puts("[PCIE] xhci bus=")
+                        a64hal.serial_put_dec(bus)
+                        a64hal.serial_puts(" dev=")
+                        a64hal.serial_put_dec(dev)
+                        a64hal.serial_puts(" vid=")
+                        a64hal.serial_put_hex(u64(vid))
+                        a64hal.serial_puts(" did=")
+                        a64hal.serial_put_hex(u64(did))
+                        a64hal.serial_puts("\n")
+                        bar0_va := a64_pcie_ensure_bar32(bus, dev, func, 0)
+                        if bar0_va != u64(0) {
+                            _ := a64_xhci_init_pci(bar0_va)
+                        }
+                    } else if vid == u16(0x15AD) && did == u16(0x0406) {
+                        a64hal.serial_puts("[PCIE] vmware-svga3 bus=")
+                        a64hal.serial_put_dec(bus)
+                        a64hal.serial_puts(" dev=")
+                        a64hal.serial_put_dec(dev)
+                        a64hal.serial_puts("\n")
+                        _ := a64_svga3_init_pci(bus, dev, func)
+                    } else if cc == u32(0x02) && sc == u32(0x00) {
+                        a64_pcie_init_net(bus, dev, func, vid, did)
+                    }
+                }
+            }
+        }
+        if !progressed { <- }
+        pass += 1
+    }
+}

@@ -1,0 +1,1127 @@
+@xuos/net
+$freestanding
+
+#core/arch
+#core/mem
+#xuos/hal
+#xuos/hal/pmm
+vnet #xuos/drivers/net
+static $g_arp_cache_ip [4]u32
+static $g_arp_cache_gen [4]u32
+static $g_arp_cache_mac [24]u8
+static $g_arp_cache_next int
+static $g_tcp_port_seq u16
+
+@repr("C")
+struct TcpRxInfo {
+    pub flags u8
+    pub pad0 u8
+    pub src_port u16
+    pub seq u32
+    pub ack u32
+    pub payload_off int
+    pub payload_len int
+}
+
+fn net_tcp_checksum(src_ip u32, dst_ip u32, tcp_buf *raw u8, tcp_len int) u16 {
+    if (tcp_buf as usize) == usize(0) || tcp_len < 20 {
+        << u16(0)
+    }
+    $sum := ((src_ip >> u32(16)) & u32(0xFFFF)) + (src_ip & u32(0xFFFF))
+    sum += ((dst_ip >> u32(16)) & u32(0xFFFF)) + (dst_ip & u32(0xFFFF))
+    sum += u32(vnet.NET_IP_PROTO_TCP) + u32(tcp_len)
+    $i := 0
+    unsafe {
+        while i + 1 < tcp_len {
+            hi := u32(*(((tcp_buf as usize) + usize(i)) as *raw u8))
+            lo := u32(*(((tcp_buf as usize) + usize(i + 1)) as *raw u8))
+            sum += (hi << u32(8)) | lo
+            i += 2
+        }
+        if i < tcp_len {
+            hi := u32(*(((tcp_buf as usize) + usize(i)) as *raw u8))
+            sum += hi << u32(8)
+        }
+    }
+    while (sum >> u32(16)) != u32(0) {
+        sum = (sum & u32(0xFFFF)) + (sum >> u32(16))
+    }
+    << u16(u32(0xFFFF) ^ sum)
+}
+
+fn net_build_tcp_packet(pkt *raw u8, gw_mac *raw u8, src_ip u32, dst_ip u32,
+                        src_port u16, dst_port u16, seq u32, ack u32,
+                        flags u8, payload *raw u8, payload_len int, ip_id u16) int {
+    if (pkt as usize) == usize(0) || (gw_mac as usize) == usize(0) || payload_len < 0 {
+        << 0
+    }
+    if payload_len > 0 && (payload as usize) == usize(0) {
+        << 0
+    }
+    tcp_len := 20 + payload_len
+    ip_len := 20 + tcp_len
+    total_len := 14 + ip_len
+    if total_len > 1514 {
+        << 0
+    }
+    unsafe {
+        mem.memset(pkt, u8(0), total_len)
+        for i in 0:6 {
+            *(((pkt as usize) + usize(i)) as *raw u8) = *(((gw_mac as usize) + usize(i)) as *raw u8)
+            *(((pkt as usize) + usize(6 + i)) as *raw u8) = vnet.g_net_state.mac[i]
+        }
+        vnet.net_put_be16(pkt, 12, u16(vnet.NET_ETHERTYPE_IPV4))
+
+        *(((pkt as usize) + usize(14)) as *raw u8) = u8(0x45)
+        *(((pkt as usize) + usize(15)) as *raw u8) = u8(0x00)
+        vnet.net_put_be16(pkt, 16, u16(ip_len))
+        vnet.net_put_be16(pkt, 18, ip_id)
+        vnet.net_put_be16(pkt, 20, u16(0x4000))
+        *(((pkt as usize) + usize(22)) as *raw u8) = u8(64)
+        *(((pkt as usize) + usize(23)) as *raw u8) = u8(vnet.NET_IP_PROTO_TCP)
+        vnet.net_put_be16(pkt, 24, u16(0))
+        vnet.net_put_be32(pkt, 26, src_ip)
+        vnet.net_put_be32(pkt, 30, dst_ip)
+        ip_csum := vnet.net_checksum(((pkt as usize) + usize(14)) as *raw u8, 20)
+        vnet.net_put_be16(pkt, 24, ip_csum)
+
+        vnet.net_put_be16(pkt, 34, src_port)
+        vnet.net_put_be16(pkt, 36, dst_port)
+        vnet.net_put_be32(pkt, 38, seq)
+        vnet.net_put_be32(pkt, 42, ack)
+        *(((pkt as usize) + usize(46)) as *raw u8) = u8(0x50)
+        *(((pkt as usize) + usize(47)) as *raw u8) = flags
+        vnet.net_put_be16(pkt, 48, u16(49152))
+        vnet.net_put_be16(pkt, 50, u16(0))
+        vnet.net_put_be16(pkt, 52, u16(0))
+
+        if payload_len > 0 {
+            mem.memcpy(((pkt as usize) + usize(54)) as *raw u8, payload, payload_len)
+        }
+        tcp_csum := net_tcp_checksum(src_ip, dst_ip, ((pkt as usize) + usize(34)) as *raw u8, tcp_len)
+        vnet.net_put_be16(pkt, 50, tcp_csum)
+    }
+    << total_len
+}
+
+fn net_check_tcp_reply(pkt *raw u8, pkt_len int, src_ip u32, dst_ip u32,
+                       local_port u16, remote_port u16, out *raw TcpRxInfo) bool {
+    if (pkt as usize) == usize(0) || (out as usize) == usize(0) || pkt_len < 14 + 20 + 20 {
+        << false
+    }
+    if vnet.net_get_be16(pkt, 12) != u16(vnet.NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        ver_ihl := *(((pkt as usize) + usize(14)) as *raw u8)
+        if (ver_ihl >> u8(4)) != u8(4) {
+            << false
+        }
+        ihl := int(ver_ihl & u8(0x0F)) * 4
+        ip_total_len := int(vnet.net_get_be16(pkt, 16))
+        if ihl < 20 || ip_total_len < ihl + 20 || 14 + ip_total_len > pkt_len {
+            << false
+        }
+        if *(((pkt as usize) + usize(23)) as *raw u8) != u8(vnet.NET_IP_PROTO_TCP) {
+            << false
+        }
+        if vnet.net_get_be32(pkt, 26) != dst_ip || vnet.net_get_be32(pkt, 30) != src_ip {
+            << false
+        }
+
+        tcp_off := 14 + ihl
+        tcp_len := ip_total_len - ihl
+        r_port := vnet.net_get_be16(pkt, tcp_off)
+        l_port := vnet.net_get_be16(pkt, tcp_off + 2)
+        if r_port != remote_port || l_port != local_port {
+            << false
+        }
+        if net_tcp_checksum(dst_ip, src_ip, ((pkt as usize) + usize(tcp_off)) as *raw u8, tcp_len) != u16(0) {
+            << false
+        }
+
+        data_off_byte := *(((pkt as usize) + usize(tcp_off + 12)) as *raw u8)
+        data_off := int((data_off_byte >> u8(4)) & u8(0x0F)) * 4
+        if data_off < 20 || data_off > tcp_len {
+            << false
+        }
+        flags := *(((pkt as usize) + usize(tcp_off + 13)) as *raw u8)
+        seq := vnet.net_get_be32(pkt, tcp_off + 4)
+        ack := vnet.net_get_be32(pkt, tcp_off + 8)
+
+        *out = TcpRxInfo{
+            flags: flags,
+            pad0: u8(0),
+            src_port: r_port,
+            seq: seq,
+            ack: ack,
+            payload_off: tcp_off + data_off,
+            payload_len: tcp_len - data_off
+        }
+    }
+    << true
+}
+
+fn net_resolve_mac_for(target_ip u32, tx_ptr *raw u8, rx_ptr *raw u8, gw_ptr *raw u8) bool {
+    if target_ip == u32(0) || (gw_ptr as usize) == usize(0) {
+        << false
+    }
+    cfg_gen := vnet.net_cfg_gen()
+    unsafe {
+        for slot in 0:4 {
+            if g_arp_cache_ip[slot] == target_ip && g_arp_cache_gen[slot] == cfg_gen && cfg_gen != u32(0) {
+                for i in 0:6 {
+                    *(((gw_ptr as usize) + usize(i)) as *raw u8) = g_arp_cache_mac[slot * 6 + i]
+                }
+                << true
+            }
+        }
+        // Also hit slot if gen==0 and valid entry matches target_ip when gen==0
+        for slot in 0:4 {
+            if g_arp_cache_ip[slot] == target_ip && g_arp_cache_gen[slot] == u32(0xFFFFFFFF) && cfg_gen == u32(0) {
+                for i in 0:6 {
+                    *(((gw_ptr as usize) + usize(i)) as *raw u8) = g_arp_cache_mac[slot * 6 + i]
+                }
+                << true
+            }
+        }
+        for _ in 0:3 {
+            vnet.net_build_arp_request_for(tx_ptr, target_ip)
+            if !vnet.net_send_frame(tx_ptr, 42) {
+                << false
+            }
+            dl := hal.arch_ticks() + u64(500)
+            while hal.arch_ticks() < dl {
+                n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && vnet.net_check_arp_reply_for(rx_ptr, n, target_ip, gw_ptr) {
+                    slot := g_arp_cache_next % 4
+                    g_arp_cache_next = (g_arp_cache_next + 1) % 4
+                    g_arp_cache_ip[slot] = target_ip
+                    $gen_tag := cfg_gen
+                    if gen_tag == u32(0) { gen_tag = u32(0xFFFFFFFF) }
+                    g_arp_cache_gen[slot] = gen_tag
+                    for i in 0:6 {
+                        g_arp_cache_mac[slot * 6 + i] = *(((gw_ptr as usize) + usize(i)) as *raw u8)
+                    }
+                    << true
+                }
+                arch.pause()
+            }
+        }
+    }
+    << false
+}
+
+fn net_tcp_resolve_gw_mac(tx_ptr *raw u8, rx_ptr *raw u8, gw_ptr *raw u8) bool {
+    << net_resolve_mac_for(vnet.net_gw_ip(), tx_ptr, rx_ptr, gw_ptr)
+}
+
+fn net_tcp_send_seg(tx_ptr *raw u8, gw_ptr *raw u8, local_port u16,
+                    seq u32, ack u32, flags u8, payload *raw u8,
+                    payload_len int, ip_id u16) bool {
+    pkt_len := net_build_tcp_packet(tx_ptr, gw_ptr, vnet.net_guest_ip(), u32(NET_TCP_DST_IP),
+                                    local_port, u16(NET_TCP_DST_PORT), seq, ack,
+                                    flags, payload, payload_len, ip_id)
+    if pkt_len <= 0 {
+        << false
+    }
+    << vnet.net_send_frame(tx_ptr, pkt_len)
+}
+
+pub fn net_tcp_self_test() bool {
+    if !vnet.net_init() {
+        hal.arch_serial_puts("[TCP] FAIL: VirtIO-Net initialization failed\n")
+        << false
+    }
+
+    $tx_pkt := [128]u8{}
+    $rx_pkt := [1600]u8{}
+    $gw_mac := [6]u8{}
+    $tx_payload := [22]u8{}
+    $echo_buf := [64]u8{}
+    $rx_info := TcpRxInfo{
+        flags: u8(0), pad0: u8(0), src_port: u16(0),
+        seq: u32(0), ack: u32(0), payload_off: 0, payload_len: 0
+    }
+    msg := "XU-OS-TCP-ECHO-PHASE9\n"
+
+    unsafe {
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        gw_ptr := ($&gw_mac[0]) as *raw u8
+        payload_ptr := ($&tx_payload[0]) as *raw u8
+        echo_ptr := ($&echo_buf[0]) as *raw u8
+        info_ptr := ($&rx_info) as *raw TcpRxInfo
+        null_ptr := usize(0) as *raw u8
+
+        if !net_resolve_mac_for(vnet.net_next_hop_ip(u32(NET_TCP_DST_IP)), tx_ptr, rx_ptr, gw_ptr) {
+            hal.arch_serial_puts("[TCP] FAIL: ARP reply timeout for gateway\n")
+            << false
+        }
+
+        local_port := u16(41000 + int(g_tcp_port_seq))
+        g_tcp_port_seq = u16((int(g_tcp_port_seq) + 1) % 10000)
+
+        $local_seq := u32(0x10203040)
+        $peer_seq := u32(0)
+        $ip_id := u16(1)
+        $syn_ack_ok := false
+
+        for _ in 0:3 {
+            if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, u32(0), u8(TCP_SYN), null_ptr, 0, ip_id) {
+                hal.arch_serial_puts("[TCP] FAIL: SYN TX failed\n")
+                << false
+            }
+            ip_id += u16(1)
+
+            syn_dl := hal.arch_ticks() + u64(1500)
+            while hal.arch_ticks() < syn_dl {
+                n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && net_check_tcp_reply(rx_ptr, n, vnet.net_guest_ip(), u32(NET_TCP_DST_IP),
+                                                local_port, u16(NET_TCP_DST_PORT), info_ptr) {
+                    if (rx_info.flags & u8(TCP_RST)) != u8(0) {
+                        hal.arch_serial_puts("[TCP] FAIL: connection reset during handshake\n")
+                        << false
+                    }
+                    if (rx_info.flags & u8(TCP_SYN | TCP_ACK)) == u8(TCP_SYN | TCP_ACK) &&
+                       rx_info.ack == local_seq + u32(1) {
+                        peer_seq = rx_info.seq + u32(1)
+                        syn_ack_ok = true
+                        <-
+                    }
+                }
+                arch.pause()
+            }
+            if syn_ack_ok {
+                <-
+            }
+        }
+        if !syn_ack_ok {
+            hal.arch_serial_puts("[TCP] FAIL: SYN|ACK timeout\n")
+            << false
+        }
+
+        local_seq += u32(1)
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id) {
+            hal.arch_serial_puts("[TCP] FAIL: handshake ACK TX failed\n")
+            << false
+        }
+        ip_id += u16(1)
+
+        for i in 0:22 {
+            tx_payload[i] = u8(msg[i])
+        }
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_PSH | TCP_ACK), payload_ptr, 22, ip_id) {
+            hal.arch_serial_puts("[TCP] FAIL: payload TX failed\n")
+            << false
+        }
+        ip_id += u16(1)
+        local_seq += u32(22)
+
+        $rx_total := 0
+        $peer_closed := false
+        echo_dl := hal.arch_ticks() + u64(2500)
+        while hal.arch_ticks() < echo_dl {
+            n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_tcp_reply(rx_ptr, n, vnet.net_guest_ip(), u32(NET_TCP_DST_IP),
+                                            local_port, u16(NET_TCP_DST_PORT), info_ptr) {
+                if (rx_info.flags & u8(TCP_RST)) != u8(0) {
+                    hal.arch_serial_puts("[TCP] FAIL: connection reset during echo\n")
+                    << false
+                }
+                if rx_info.payload_len > 0 {
+                    if rx_info.seq == peer_seq {
+                        $take := rx_info.payload_len
+                        if rx_total + take > 64 {
+                            take = 64 - rx_total
+                        }
+                        if take > 0 {
+                            mem.memcpy(((echo_ptr as usize) + usize(rx_total)) as *raw u8,
+                                       ((rx_ptr as usize) + usize(rx_info.payload_off)) as *raw u8,
+                                       take)
+                            rx_total += take
+                        }
+                        peer_seq += u32(rx_info.payload_len)
+                        if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                            peer_seq += u32(1)
+                            peer_closed = true
+                        }
+                        if rx_total < 22 {
+                            if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id) {
+                                hal.arch_serial_puts("[TCP] FAIL: partial ACK TX failed\n")
+                                << false
+                            }
+                            ip_id += u16(1)
+                        }
+                    } else {
+                        diff := peer_seq - rx_info.seq
+                        if diff > u32(0) && diff < u32(0x80000000) {
+                            net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                            ip_id += u16(1)
+                        }
+                    }
+                } else if (rx_info.flags & u8(TCP_FIN)) != u8(0) && rx_info.seq == peer_seq {
+                    peer_seq += u32(1)
+                    peer_closed = true
+                }
+                if rx_total >= 22 {
+                    <-
+                }
+            }
+            arch.pause()
+        }
+
+        if rx_total != 22 {
+            hal.arch_serial_puts("[TCP] FAIL: echo timeout or length mismatch\n")
+            << false
+        }
+        for i in 0:22 {
+            if echo_buf[i] != u8(msg[i]) {
+                hal.arch_serial_puts("[TCP] FAIL: echo payload mismatch\n")
+                << false
+            }
+        }
+
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id) {
+            hal.arch_serial_puts("[TCP] FAIL: echo ACK TX failed\n")
+            << false
+        }
+        ip_id += u16(1)
+
+        if !net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_FIN | TCP_ACK), null_ptr, 0, ip_id) {
+            hal.arch_serial_puts("[TCP] FAIL: FIN TX failed\n")
+            << false
+        }
+        local_seq += u32(1)
+        ip_id += u16(1)
+
+        fin_dl := hal.arch_ticks() + u64(600)
+        while hal.arch_ticks() < fin_dl {
+            n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+            if n > 0 && net_check_tcp_reply(rx_ptr, n, vnet.net_guest_ip(), u32(NET_TCP_DST_IP),
+                                            local_port, u16(NET_TCP_DST_PORT), info_ptr) {
+                if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                    if rx_info.seq == peer_seq {
+                        peer_seq += u32(1)
+                    }
+                    net_tcp_send_seg(tx_ptr, gw_ptr, local_port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                    peer_closed = true
+                    <-
+                } else if peer_closed && (rx_info.flags & u8(TCP_ACK)) != u8(0) && rx_info.ack == local_seq {
+                    <-
+                }
+            }
+            arch.pause()
+        }
+
+        hal.arch_serial_puts("[TCP] peer=10.0.2.100:8080 handshake=OK echo=22B fin=OK\n")
+    }
+    << true
+}
+
+
+fn net_parse_http_url(
+    url *raw u8,
+    url_len int,
+    host_out *raw u8,
+    out_host_len *raw int,
+    out_port *raw u16,
+    path_out *raw u8,
+    out_path_len *raw int,
+    out_was_https *raw bool
+) bool {
+    if (url as usize) == usize(0) || url_len <= 0 || url_len > 360 {
+        << false
+    }
+    $pos := 0
+    $was_https := false
+    s_http := "http://"
+    s_https := "https://"
+    if net_ci_starts_lit(url, url_len, &s_http) {
+        pos = 7
+    } else if net_ci_starts_lit(url, url_len, &s_https) {
+        pos = 8
+        was_https = true
+    }
+
+    $hlen := 0
+    $port := 80
+    $in_port := false
+    $pdigits := 0
+    $pval := 0
+    $slash_pos := url_len
+
+    unsafe {
+        for step in 0:360 {
+            idx := pos + step
+            if idx >= url_len { <- }
+            ch := *(((url as usize) + usize(idx)) as *raw u8)
+            if ch == u8(47) || ch == u8(63) || ch == u8(35) {
+                slash_pos = idx
+                <-
+            }
+            if !in_port {
+                if ch == u8(58) {
+                    in_port = true
+                } else {
+                    if hlen >= 120 { << false }
+                    *(((host_out as usize) + usize(hlen)) as *raw u8) = ch
+                    hlen += 1
+                }
+            } else {
+                if ch < u8(48) || ch > u8(57) {
+                    << false
+                }
+                pval = pval * 10 + int(ch - u8(48))
+                pdigits += 1
+                if pdigits > 5 || pval > 65535 {
+                    << false
+                }
+            }
+        }
+        if hlen <= 0 {
+            << false
+        }
+        if in_port {
+            if pdigits == 0 || pval <= 0 { << false }
+            port = pval
+        }
+        *(((host_out as usize) + usize(hlen)) as *raw u8) = u8(0)
+
+        $plen := 0
+        if slash_pos >= url_len {
+            *(((path_out as usize) + usize(0)) as *raw u8) = u8(47)
+            plen = 1
+        } else {
+            ch0 := *(((url as usize) + usize(slash_pos)) as *raw u8)
+            if ch0 != u8(47) {
+                *(((path_out as usize) + usize(0)) as *raw u8) = u8(47)
+                plen = 1
+            }
+            for step in 0:248 {
+                idx := slash_pos + step
+                if idx >= url_len || plen >= 250 { <- }
+                ch := *(((url as usize) + usize(idx)) as *raw u8)
+                if ch == u8(35) { <- } // strip #fragment from HTTP wire request
+                *(((path_out as usize) + usize(plen)) as *raw u8) = ch
+                plen += 1
+            }
+        }
+        *(((path_out as usize) + usize(plen)) as *raw u8) = u8(0)
+        *out_host_len = hlen
+        *out_port = u16(port)
+        *out_path_len = plen
+        *out_was_https = was_https
+    }
+    << true
+}
+
+fn net_buf_append_str(dst *raw u8, off int, cap int, s &string) int {
+    $o := off
+    unsafe {
+        for i in 0:512 {
+            if i >= s.len || o >= cap { <- }
+            *(((dst as usize) + usize(o)) as *raw u8) = u8(s[i] & 255)
+            o += 1
+        }
+    }
+    << o
+}
+
+fn net_buf_append_raw(dst *raw u8, off int, cap int, src *raw u8, len int) int {
+    $o := off
+    unsafe {
+        for i in 0:512 {
+            if i >= len || o >= cap { <- }
+            *(((dst as usize) + usize(o)) as *raw u8) = *(((src as usize) + usize(i)) as *raw u8)
+            o += 1
+        }
+    }
+    << o
+}
+
+fn net_http_has_chunk_end(raw *raw u8, body_off int, raw_len int) bool {
+    if raw_len - body_off < 5 {
+        << false
+    }
+    unsafe {
+        b := ((raw as usize) + usize(raw_len - 5)) as *raw u8
+        if *b == u8(48) &&
+           *(((b as usize) + usize(1)) as *raw u8) == u8(13) &&
+           *(((b as usize) + usize(2)) as *raw u8) == u8(10) &&
+           *(((b as usize) + usize(3)) as *raw u8) == u8(13) &&
+           *(((b as usize) + usize(4)) as *raw u8) == u8(10) {
+            << true
+        }
+    }
+    << false
+}
+
+fn net_buf_append_dec(dst *raw u8, off int, cap int, val int) int {
+    if off >= cap { << off }
+    if val <= 0 {
+        unsafe { *(((dst as usize) + usize(off)) as *raw u8) = u8(48) }
+        << off + 1
+    }
+    $tmp := [12]u8{}
+    $n := val
+    $cnt := 0
+    for _ in 0:10 {
+        if n <= 0 { <- }
+        tmp[cnt] = u8(48 + (n % 10))
+        n = n / 10
+        cnt += 1
+    }
+    $o := off
+    unsafe {
+        for i in 0:10 {
+            if i >= cnt || o >= cap { <- }
+            *(((dst as usize) + usize(o)) as *raw u8) = tmp[cnt - 1 - i]
+            o += 1
+        }
+    }
+    << o
+}
+
+fn net_http_find_hdr_end(raw *raw u8, raw_len int, out_body_off *raw int) int {
+    if raw_len < 4 {
+        << -1
+    }
+    unsafe {
+        for i in 0:8192 {
+            if i + 3 >= raw_len { <- }
+            b0 := *(((raw as usize) + usize(i)) as *raw u8)
+            b1 := *(((raw as usize) + usize(i + 1)) as *raw u8)
+            if b0 == u8(13) && b1 == u8(10) &&
+               *(((raw as usize) + usize(i + 2)) as *raw u8) == u8(13) &&
+               *(((raw as usize) + usize(i + 3)) as *raw u8) == u8(10) {
+                *out_body_off = i + 4
+                << i
+            }
+            if b0 == u8(10) && b1 == u8(10) {
+                *out_body_off = i + 2
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+fn net_http_parse_headers(
+    raw *raw u8,
+    hdr_end int,
+    out_status *raw int,
+    out_clen *raw int,
+    out_chunked *raw bool,
+    loc_buf *raw u8,
+    out_loc_len *raw int
+) {
+    unsafe {
+        *out_status = 200
+        *out_clen = -1
+        *out_chunked = false
+        *out_loc_len = 0
+        if hdr_end < 12 { << }
+
+        // Parse "HTTP/1.x NNN"
+        $sp := -1
+        for i in 0:24 {
+            if i >= hdr_end { <- }
+            ch := *(((raw as usize) + usize(i)) as *raw u8)
+            if ch == u8(32) {
+                sp = i + 1
+                <-
+            }
+        }
+        if sp > 0 && sp + 3 <= hdr_end {
+            d0 := int(*(((raw as usize) + usize(sp)) as *raw u8)) - 48
+            d1 := int(*(((raw as usize) + usize(sp + 1)) as *raw u8)) - 48
+            d2 := int(*(((raw as usize) + usize(sp + 2)) as *raw u8)) - 48
+            if d0 >= 1 && d0 <= 5 && d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9 {
+                *out_status = d0 * 100 + d1 * 10 + d2
+            }
+        }
+
+        h_cl := "content-length:"
+        h_te := "transfer-encoding:"
+        h_loc := "location:"
+        s_chk := "chunked"
+
+        $line_start := 0
+        for pos in 0:8192 {
+            if pos > hdr_end { <- }
+            is_end := pos == hdr_end || *(((raw as usize) + usize(pos)) as *raw u8) == u8(10)
+            if is_end {
+                $lend := pos
+                if lend > line_start && *(((raw as usize) + usize(lend - 1)) as *raw u8) == u8(13) {
+                    lend -= 1
+                }
+                llen := lend - line_start
+                lp := ((raw as usize) + usize(line_start)) as *raw u8
+                if llen > h_cl.len && net_ci_starts_lit(lp, llen, &h_cl) {
+                    $v := 0
+                    $got := false
+                    for k in 0:32 {
+                        idx := h_cl.len + k
+                        if idx >= llen { <- }
+                        c := *(((lp as usize) + usize(idx)) as *raw u8)
+                        if c == u8(32) || c == u8(9) {
+                            if got { <- }
+                        } else if c >= u8(48) && c <= u8(57) {
+                            d := int(c - u8(48))
+                            if v > 214748364 || (v == 214748364 && d > 7) {
+                                v = -1
+                                got = false
+                                <-
+                            }
+                            v = v * 10 + d
+                            got = true
+                        } else {
+                            <-
+                        }
+                    }
+                    if got { *out_clen = v }
+                } else if llen > h_te.len && net_ci_starts_lit(lp, llen, &h_te) {
+                    for k in 0:48 {
+                        idx := h_te.len + k
+                        if idx + s_chk.len > llen { <- }
+                        if net_ci_starts_lit(((lp as usize) + usize(idx)) as *raw u8, llen - idx, &s_chk) {
+                            *out_chunked = true
+                            <-
+                        }
+                    }
+                } else if llen > h_loc.len && net_ci_starts_lit(lp, llen, &h_loc) {
+                    $vs := h_loc.len
+                    for _ in 0:16 {
+                        if vs >= llen { <- }
+                        c := *(((lp as usize) + usize(vs)) as *raw u8)
+                        if c != u8(32) && c != u8(9) { <- }
+                        vs += 1
+                    }
+                    $nloc := llen - vs
+                    if nloc > 340 { nloc = 340 }
+                    if nloc > 0 {
+                        mem.memcpy(loc_buf, ((lp as usize) + usize(vs)) as *raw u8, nloc)
+                        *(((loc_buf as usize) + usize(nloc)) as *raw u8) = u8(0)
+                        *out_loc_len = nloc
+                    }
+                }
+                line_start = pos + 1
+            }
+        }
+    }
+}
+
+fn net_http_decode_chunked(src *raw u8, src_len int, dst *raw u8, dst_cap int) int {
+    $in_pos := 0
+    $out_pos := 0
+    unsafe {
+        for _ in 0:2048 {
+            if in_pos >= src_len || out_pos >= dst_cap { <- }
+            // Skip any leading CR/LF
+            for _ in 0:4 {
+                if in_pos >= src_len { <- }
+                c0 := *(((src as usize) + usize(in_pos)) as *raw u8)
+                if c0 != u8(13) && c0 != u8(10) { <- }
+                in_pos += 1
+            }
+            if in_pos >= src_len { <- }
+            $csz := 0
+            $hdigits := 0
+            $ext := false
+            for _ in 0:64 {
+                if in_pos >= src_len { <- }
+                ch := *(((src as usize) + usize(in_pos)) as *raw u8)
+                in_pos += 1
+                if ch == u8(10) { <- }
+                if ch == u8(13) {
+                    if in_pos < src_len && *(((src as usize) + usize(in_pos)) as *raw u8) == u8(10) {
+                        in_pos += 1
+                    }
+                    <-
+                }
+                if ch == u8(59) || ch == u8(32) {
+                    ext = true
+                } else if !ext {
+                    $hv := -1
+                    if ch >= u8(48) && ch <= u8(57) { hv = int(ch - u8(48)) }
+                    else if ch >= u8(65) && ch <= u8(70) { hv = int(ch - u8(65)) + 10 }
+                    else if ch >= u8(97) && ch <= u8(102) { hv = int(ch - u8(97)) + 10 }
+                    if hv >= 0 && hdigits < 7 {
+                        csz = (csz << 4) | hv
+                        hdigits += 1
+                    }
+                }
+            }
+            if hdigits == 0 || csz <= 0 {
+                <-
+            }
+            $avail := src_len - in_pos
+            if csz < avail { avail = csz }
+            $take := avail
+            if out_pos + take > dst_cap {
+                take = dst_cap - out_pos
+            }
+            if take > 0 {
+                mem.memcpy(((dst as usize) + usize(out_pos)) as *raw u8,
+                           ((src as usize) + usize(in_pos)) as *raw u8,
+                           take)
+                out_pos += take
+            }
+            in_pos += csz
+            if in_pos < src_len && *(((src as usize) + usize(in_pos)) as *raw u8) == u8(13) {
+                in_pos += 1
+            }
+            if in_pos < src_len && *(((src as usize) + usize(in_pos)) as *raw u8) == u8(10) {
+                in_pos += 1
+            }
+        }
+    }
+    << out_pos
+}
+
+fn net_http_tcp_tx(tx_ptr *raw u8, gw_ptr *raw u8, dst_ip u32, lport u16, rport u16,
+                   seq u32, ack u32, flags u8, payload *raw u8, plen int, ip_id u16) bool {
+    flen := net_build_tcp_packet(tx_ptr, gw_ptr, vnet.net_guest_ip(), dst_ip,
+                                 lport, rport, seq, ack, flags, payload, plen, ip_id)
+    if flen <= 0 { << false }
+    << vnet.net_send_frame(tx_ptr, flen)
+}
+
+pub fn net_http_get_url(
+    url_ptr *raw u8,
+    url_len int,
+    dst *raw u8,
+    dst_cap int,
+    out_status *raw int,
+    out_ip *raw u32
+) int {
+    if (url_ptr as usize) == usize(0) || (dst as usize) == usize(0) || dst_cap <= 0 || url_len <= 0 || url_len > 350 {
+        << -1
+    }
+    unsafe {
+        if (out_status as usize) != usize(0) { *out_status = 0 }
+        if (out_ip as usize) != usize(0) { *out_ip = u32(0) }
+    }
+    if !net_ensure_configured() {
+        << -2
+    }
+
+    raw_pa := pmm.pmm_alloc_contiguous(NET_HTTP_RAW_PAGES)
+    if raw_pa == u64(0) {
+        << -2
+    }
+    raw_buf := raw_pa as *raw u8
+
+    $cur_url := [384]u8{}
+    $cur_len := url_len
+    $host := [128]u8{}
+    $path := [256]u8{}
+    $loc := [360]u8{}
+    $req_buf := [768]u8{}
+    $tx_pkt := [1536]u8{}
+    $rx_pkt := [1600]u8{}
+    $gw_mac := [6]u8{}
+    $rx_info := TcpRxInfo{
+        flags: u8(0), pad0: u8(0), src_port: u16(0),
+        seq: u32(0), ack: u32(0), payload_off: 0, payload_len: 0
+    }
+
+    $ret_len := -5
+    unsafe {
+        mem.memcpy(($&cur_url[0]) as *raw u8, url_ptr, url_len)
+        cur_url[url_len] = u8(0)
+
+        tx_ptr := ($&tx_pkt[0]) as *raw u8
+        rx_ptr := ($&rx_pkt[0]) as *raw u8
+        gw_ptr := ($&gw_mac[0]) as *raw u8
+        host_ptr := ($&host[0]) as *raw u8
+        path_ptr := ($&path[0]) as *raw u8
+        loc_ptr := ($&loc[0]) as *raw u8
+        req_ptr := ($&req_buf[0]) as *raw u8
+        info_ptr := ($&rx_info) as *raw TcpRxInfo
+        null_ptr := usize(0) as *raw u8
+
+        for hop in 0:3 {
+            _ := hop
+            $hlen := 0
+            $port := u16(80)
+            $plen := 0
+            $was_https := false
+            if !net_parse_http_url(($&cur_url[0]) as *raw u8, cur_len,
+                                   host_ptr, ($&hlen) as *raw int,
+                                   ($&port) as *raw u16,
+                                   path_ptr, ($&plen) as *raw int,
+                                   ($&was_https) as *raw bool) {
+                ret_len = -1
+                <-
+            }
+
+            $dst_ip := u32(0)
+            if !net_dns_resolve(host_ptr, hlen, ($&dst_ip) as *raw u32) || dst_ip == u32(0) {
+                ret_len = -3
+                <-
+            }
+            if (out_ip as usize) != usize(0) {
+                *out_ip = dst_ip
+            }
+            if !net_resolve_mac_for(vnet.net_next_hop_ip(dst_ip), tx_ptr, rx_ptr, gw_ptr) {
+                ret_len = -2
+                <-
+            }
+
+            g_tcp_port_seq = u16((int(g_tcp_port_seq) + 1) % 10000)
+            lport := u16(42000 + int(g_tcp_port_seq))
+            $local_seq := u32(0x2468ACE0) + u32(g_tcp_port_seq) * u32(4096)
+            $peer_seq := u32(0)
+            $ip_id := u16(0x3000 + int(g_tcp_port_seq))
+            $syn_ok := false
+
+            for _ in 0:2 {
+                if !net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, u32(0), u8(TCP_SYN), null_ptr, 0, ip_id) {
+                    <-
+                }
+                ip_id += u16(1)
+                syn_dl := hal.arch_ticks() + u64(2500)
+                while hal.arch_ticks() < syn_dl {
+                    n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+                    if n > 0 && net_check_tcp_reply(rx_ptr, n, vnet.net_guest_ip(), dst_ip, lport, port, info_ptr) {
+                        if (rx_info.flags & u8(TCP_RST)) != u8(0) {
+                            <-
+                        }
+                        if (rx_info.flags & u8(TCP_SYN | TCP_ACK)) == u8(TCP_SYN | TCP_ACK) &&
+                           rx_info.ack == local_seq + u32(1) {
+                            peer_seq = rx_info.seq + u32(1)
+                            syn_ok = true
+                            <-
+                        }
+                    }
+                    arch.pause()
+                }
+                if syn_ok { <- }
+            }
+            if !syn_ok {
+                ret_len = -4
+                <-
+            }
+
+            local_seq += u32(1)
+            _ := net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+            ip_id += u16(1)
+
+            // Build HTTP/1.1 GET request
+            s_get := "GET "
+            s_v11 := " HTTP/1.1\r\nHost: "
+            $s_ua := "\r\nUser-Agent: XUBrowser/1.0 (XUOS 0.55; x86_64; Pure-Xu)\r\nAccept: text/html,application/xhtml+xml,text/plain,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            if xu_target_arch() == 0 {
+                s_ua = "\r\nUser-Agent: XUBrowser/1.0 (XUOS 0.55; aarch64; Pure-Xu)\r\nAccept: text/html,application/xhtml+xml,text/plain,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+            }
+            $rlen := 0
+            rlen = net_buf_append_str(req_ptr, rlen, 760, &s_get)
+            rlen = net_buf_append_raw(req_ptr, rlen, 760, path_ptr, plen)
+            rlen = net_buf_append_str(req_ptr, rlen, 760, &s_v11)
+            rlen = net_buf_append_raw(req_ptr, rlen, 760, host_ptr, hlen)
+            if port != u16(80) {
+                req_buf[rlen] = u8(58)
+                rlen += 1
+                rlen = net_buf_append_dec(req_ptr, rlen, 760, int(port))
+            }
+            rlen = net_buf_append_str(req_ptr, rlen, 760, &s_ua)
+
+            if !net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, peer_seq, u8(TCP_PSH | TCP_ACK), req_ptr, rlen, ip_id) {
+                ret_len = -4
+                <-
+            }
+            ip_id += u16(1)
+            local_seq += u32(rlen)
+
+            $raw_len := 0
+            $hdr_end := -1
+            $body_off := 0
+            $clen := -1
+            $status := 0
+            $is_chunked := false
+            $loc_len := 0
+            $peer_fin := false
+            http_dl := hal.arch_ticks() + u64(10000)
+            $last_rx_tick := hal.arch_ticks()
+
+            while hal.arch_ticks() < http_dl {
+                n := vnet.net_poll_rx_frame(rx_ptr, 1600)
+                if n > 0 && net_check_tcp_reply(rx_ptr, n, vnet.net_guest_ip(), dst_ip, lport, port, info_ptr) {
+                    last_rx_tick = hal.arch_ticks()
+                    if (rx_info.flags & u8(TCP_RST)) != u8(0) {
+                        peer_fin = true
+                        <-
+                    }
+                    if rx_info.payload_len > 0 {
+                        if rx_info.seq == peer_seq {
+                            $take := rx_info.payload_len
+                            if raw_len + take > NET_HTTP_RAW_CAP {
+                                take = NET_HTTP_RAW_CAP - raw_len
+                            }
+                            if take > 0 {
+                                mem.memcpy(((raw_buf as usize) + usize(raw_len)) as *raw u8,
+                                           ((rx_ptr as usize) + usize(rx_info.payload_off)) as *raw u8,
+                                           take)
+                                raw_len += take
+                            }
+                            peer_seq += u32(rx_info.payload_len)
+                            if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                                peer_seq += u32(1)
+                                peer_fin = true
+                            }
+                            _ := net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                            ip_id += u16(1)
+
+                            if hdr_end < 0 {
+                                hdr_end = net_http_find_hdr_end(raw_buf, raw_len, ($&body_off) as *raw int)
+                                if hdr_end >= 0 {
+                                    net_http_parse_headers(raw_buf, hdr_end,
+                                                           ($&status) as *raw int,
+                                                           ($&clen) as *raw int,
+                                                           ($&is_chunked) as *raw bool,
+                                                           loc_ptr,
+                                                           ($&loc_len) as *raw int)
+                                }
+                            }
+                            if peer_fin || raw_len >= NET_HTTP_RAW_CAP {
+                                <-
+                            }
+                            if hdr_end >= 0 && clen >= 0 && raw_len >= body_off + clen {
+                                <-
+                            }
+                            if hdr_end >= 0 && is_chunked && net_http_has_chunk_end(raw_buf, body_off, raw_len) {
+                                <-
+                            }
+                        } else {
+                            _ := net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                            ip_id += u16(1)
+                        }
+                    } else if (rx_info.flags & u8(TCP_FIN)) != u8(0) && rx_info.seq == peer_seq {
+                        peer_seq += u32(1)
+                        peer_fin = true
+                        _ := net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, peer_seq, u8(TCP_ACK), null_ptr, 0, ip_id)
+                        ip_id += u16(1)
+                        <-
+                    }
+                } else {
+                    if raw_len > 0 && hal.arch_ticks() >= last_rx_tick + u64(1500) {
+                        <-
+                    }
+                }
+                arch.pause()
+            }
+
+            _ := net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, port, local_seq, peer_seq, u8(TCP_FIN | TCP_ACK), null_ptr, 0, ip_id)
+
+            if raw_len <= 0 {
+                ret_len = -5
+                <-
+            }
+
+            if hdr_end < 0 {
+                if (out_status as usize) != usize(0) { *out_status = 200 }
+                $cp := raw_len
+                if cp > dst_cap { cp = dst_cap }
+                mem.memcpy(dst, raw_buf, cp)
+                ret_len = cp
+                <-
+            }
+
+            if (out_status as usize) != usize(0) {
+                *out_status = status
+            }
+
+            is_redir := (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && loc_len > 0
+            if is_redir && hop < 2 {
+                s_https_p := "https://"
+                s_http_p := "http://"
+                if net_ci_starts_lit(loc_ptr, loc_len, &s_https_p) {
+                    // Check if redirecting to exact same host over HTTPS (TLS-only upgrade)
+                    $lh_len := 0
+                    $lport2 := u16(80)
+                    $lp_len := 0
+                    $lw_https := false
+                    $lhost := [128]u8{}
+                    $lpath := [256]u8{}
+                    if net_parse_http_url(loc_ptr, loc_len, ($&lhost[0]) as *raw u8, ($&lh_len) as *raw int,
+                                          ($&lport2) as *raw u16, ($&lpath[0]) as *raw u8, ($&lp_len) as *raw int,
+                                          ($&lw_https) as *raw bool) {
+                        $same_host := lh_len == hlen
+                        if same_host {
+                            for k in 0:120 {
+                                if k >= hlen { <- }
+                                if net_ascii_lower(lhost[k]) != net_ascii_lower(host[k]) {
+                                    same_host = false
+                                    <-
+                                }
+                            }
+                        }
+                        if same_host {
+                            // Synthesize rich HTML redirect summary with live HTTP headers
+                            s_h1 := "<html><head><title>301 TLS Redirect</title></head><body><h1>HTTP "
+                            s_h2 := " — HTTPS Upgrade Required</h1><p>The remote server responded over VirtIO-Net TCP/IP and requested TLS encryption:</p><pre>Location: "
+                            s_h3 := "\n\n"
+                            s_h4 := "</pre><p>Try plain HTTP endpoints such as <a href=\"http://example.com\">http://example.com</a> or <a href=\"http://info.cern.ch\">http://info.cern.ch</a>.</p></body></html>"
+                            $o := 0
+                            o = net_buf_append_str(dst, o, dst_cap, &s_h1)
+                            o = net_buf_append_dec(dst, o, dst_cap, status)
+                            o = net_buf_append_str(dst, o, dst_cap, &s_h2)
+                            o = net_buf_append_raw(dst, o, dst_cap, loc_ptr, loc_len)
+                            o = net_buf_append_str(dst, o, dst_cap, &s_h3)
+                            $hdr_show := hdr_end
+                            if hdr_show > 360 { hdr_show = 360 }
+                            o = net_buf_append_raw(dst, o, dst_cap, raw_buf, hdr_show)
+                            o = net_buf_append_str(dst, o, dst_cap, &s_h4)
+                            ret_len = o
+                            <-
+                        }
+                    }
+                }
+                if net_ci_starts_lit(loc_ptr, loc_len, &s_http_p) || net_ci_starts_lit(loc_ptr, loc_len, &s_https_p) {
+                    mem.memcpy(($&cur_url[0]) as *raw u8, loc_ptr, loc_len)
+                    cur_len = loc_len
+                    cur_url[cur_len] = u8(0)
+                    ->
+                } else if loc[0] == u8(47) {
+                    $nl := 0
+                    nl = net_buf_append_str(($&cur_url[0]) as *raw u8, nl, 376, &s_http_p)
+                    nl = net_buf_append_raw(($&cur_url[0]) as *raw u8, nl, 376, host_ptr, hlen)
+                    if port != u16(80) {
+                        cur_url[nl] = u8(58)
+                        nl += 1
+                        nl = net_buf_append_dec(($&cur_url[0]) as *raw u8, nl, 376, int(port))
+                    }
+                    nl = net_buf_append_raw(($&cur_url[0]) as *raw u8, nl, 376, loc_ptr, loc_len)
+                    cur_len = nl
+                    cur_url[cur_len] = u8(0)
+                    ->
+                }
+            }
+
+            body_ptr := ((raw_buf as usize) + usize(body_off)) as *raw u8
+            $body_avail := raw_len - body_off
+            if body_avail < 0 { body_avail = 0 }
+            if is_chunked {
+                ret_len = net_http_decode_chunked(body_ptr, body_avail, dst, dst_cap)
+            } else {
+                if clen >= 0 && clen < body_avail {
+                    body_avail = clen
+                }
+                if body_avail > dst_cap {
+                    body_avail = dst_cap
+                }
+                if body_avail > 0 {
+                    mem.memcpy(dst, body_ptr, body_avail)
+                }
+                ret_len = body_avail
+            }
+            <-
+        }
+    }
+
+    pmm.pmm_free_contiguous(raw_pa, NET_HTTP_RAW_PAGES)
+    << ret_len
+}
+

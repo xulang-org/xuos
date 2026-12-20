@@ -1,0 +1,999 @@
+@xuos/arch/esp32p4/bus
+$freestanding
+
+#core/sync
+p4hal #xuos/arch/esp32p4/hal
+
+// ESP32-P4 Bare-Metal SDMMC IDMAC DMA Engine & Read-Only NVS Partition Reader (0x40C09000).
+
+const WSD_SDMMC_BASE           = usize(0x50083000)
+
+const WSD_REG_CTRL             = usize(0x000)
+const WSD_REG_CLKDIV           = usize(0x008)
+const WSD_REG_CLKSRC           = usize(0x00C)
+const WSD_REG_CLKENA           = usize(0x010)
+const WSD_REG_CTYPE            = usize(0x018)
+const WSD_REG_BLKSIZ           = usize(0x01C)
+const WSD_REG_BYTCNT           = usize(0x020)
+const WSD_REG_CMDARG           = usize(0x028)
+const WSD_REG_CMD              = usize(0x02C)
+const WSD_REG_RESP0            = usize(0x030)
+const WSD_REG_RESP1            = usize(0x034)
+const WSD_REG_RESP2            = usize(0x038)
+const WSD_REG_RESP3            = usize(0x03C)
+pub const WSD_REG_RINTSTS          = usize(0x044)
+const WSD_REG_STATUS           = usize(0x048)
+pub const WSD_REG_FIFOTH           = usize(0x04C)
+const SD_REG_BMOD              = usize(0x080)
+const SD_REG_PLDMND            = usize(0x084)
+const SD_REG_DBADDR            = usize(0x088)
+const SD_REG_IDSTS             = usize(0x08C)
+const SD_REG_IDINTEN           = usize(0x090)
+
+const SD_CMD_START             = u32(0x80000000)
+const SD_CMD_ERR_MASK          = u32(0x1142)
+const SD_DATA_ERR_MASK         = u32(0xAE80)
+const SD_INT_CD                = u32(0x0004)
+const SD_INT_DTO               = u32(0x0008)
+const SD_INT_ACD               = u32(0x4000)
+
+
+const NVS_FLASH_VADDR_BASE     = u32(0x40C00000)
+const NVS_PAGE_OFFSET          = u32(0x9000)
+const NVS_PAGE_COUNT           = u32(6)
+const NVS_PAGE_SIZE            = u32(4096)
+
+// Cache-line isolated (64B padded) buffers for SDMMC IDMAC (up to 8 chained descriptors = 128B)
+static $s_sdio_desc_raw [256]u8
+static $s_sdio_dma_raw  [4224]u8
+static $s_sdio_desc_aligned usize = usize(0)
+static $s_sdio_dma_aligned  usize = usize(0)
+static $s_sdio_dma_inited i32 = i32(0)
+static $s_sdio_dma_lock sync.AtomicU32
+static $s_nvs_lock            sync.AtomicU32
+static $s_nvs_mapped          i32 = i32(0)
+
+pub fn sdio_dma_preinit_sync() {
+    unsafe {
+        s_sdio_dma_lock = sync.atomic_u32_new(u32(0))
+        s_nvs_lock = sync.atomic_u32_new(u32(0))
+    }
+}
+
+fn wsd_r(off usize) u32 {
+    unsafe { << volatile_read((WSD_SDMMC_BASE + off) as *raw u32) }
+}
+
+pub fn wsd_w(off usize, val u32) {
+    unsafe { volatile_write((WSD_SDMMC_BASE + off) as *raw u32, val) }
+}
+
+fn sdio_dma_ensure_init() {
+    unsafe {
+        if s_sdio_dma_inited == i32(0) {
+            mask := usize(63) ^ usize(0xFFFFFFFF)
+            d_raw := (($&s_sdio_desc_raw[0]) as *raw u8) as usize
+            b_raw := (($&s_sdio_dma_raw[0]) as *raw u8) as usize
+            d_al := (d_raw + usize(63)) & mask
+            b_al := (b_raw + usize(63)) & mask
+            s_sdio_desc_aligned = d_al
+            s_sdio_dma_aligned = b_al
+            _ := p4hal.xuos_p4_cache_wb_inv(d_al, u32(192))
+            _ := p4hal.xuos_p4_cache_wb_inv(b_al, u32(4096))
+            s_sdio_dma_inited = i32(1)
+        }
+    }
+}
+
+fn wsd_wait_cmd_taken() bool {
+    $t := 0
+    while t < 500000 {
+        if (wsd_r(WSD_REG_CMD) & SD_CMD_START) == u32(0) { << true }
+        t += 1
+    }
+    << false
+}
+
+fn sdio_reset_fifo_dma() bool {
+    wsd_w(WSD_REG_CTRL, (u32(1) << u32(1)) | (u32(1) << u32(2)))
+    $t := 0
+    while t < 100000 {
+        if (wsd_r(WSD_REG_CTRL) & ((u32(1) << u32(1)) | (u32(1) << u32(2)))) == u32(0) { << true }
+        t += 1
+    }
+    << false
+}
+
+pub fn wifi_p4_sdio_cmd53_dma(flags i32, addr_in u32, buf_ptr usize, byte_len i32) i32 {
+    is_write := (flags >> i32(24)) & i32(1)
+    block_mode := (flags >> i32(16)) & i32(1)
+    incr := (flags >> i32(8)) & i32(1)
+    func := u32(flags & i32(7))
+
+    if byte_len <= i32(0) || byte_len > i32(4096) || buf_ptr == usize(0) { << i32(-10) }
+
+    $blksiz := u32(0)
+    $count := u32(0)
+    $dma_len := u32(0)
+    if block_mode != i32(0) {
+        if (byte_len & i32(511)) != i32(0) { << i32(-11) }
+        blksiz = u32(512)
+        count = u32(byte_len >> i32(9))
+        dma_len = u32(byte_len)
+    } else {
+        if byte_len > i32(512) { << i32(-12) }
+        blksiz = u32(byte_len)
+        if byte_len == i32(512) { count = u32(0) } else { count = u32(byte_len) }
+        dma_len = (u32(byte_len) + u32(3)) & (u32(3) ^ u32(0xFFFFFFFF))
+    }
+
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        sdio_dma_ensure_init()
+        desc_ca := s_sdio_desc_aligned
+        dma_ca := s_sdio_dma_aligned
+        desc_nc := (desc_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+        dma_nc := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u8
+
+        $rc := i32(0)
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-13)
+        }
+        if !sdio_reset_fifo_dma() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-14)
+        }
+
+        wsd_w(SD_REG_BMOD, u32(1))
+        $bt := 0
+        while bt < 100000 {
+            if (wsd_r(SD_REG_BMOD) & u32(1)) == u32(0) { <- }
+            bt += 1
+        }
+        wsd_w(WSD_REG_FIFOTH, u32(0x20070008))
+        wsd_w(SD_REG_IDINTEN, u32(0x103))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+
+        if is_write != i32(0) {
+            src := buf_ptr as *raw u8
+            if (buf_ptr & usize(3)) == usize(0) {
+                words := int(byte_len >> i32(2))
+                src32 := buf_ptr as *raw u32
+                dma32 := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+                $wi := 0
+                while wi < words {
+                    volatile_write(dma32 + wi, *(src32 + wi))
+                    wi += 1
+                }
+                $bi := words << 2
+                while bi < int(byte_len) {
+                    volatile_write(dma_nc + bi, *(src + bi))
+                    bi += 1
+                }
+            } else {
+                $i := 0
+                while i < int(byte_len) {
+                    volatile_write(dma_nc + i, *(src + i))
+                    i += 1
+                }
+            }
+            $j := u32(byte_len)
+            while j < dma_len {
+                volatile_write(dma_nc + int(j), u8(0))
+                j += u32(1)
+            }
+        }
+
+        volatile_write(desc_nc + 0, u32(0x8000001C))
+        volatile_write(desc_nc + 1, dma_len)
+        volatile_write(desc_nc + 2, u32(dma_ca))
+        volatile_write(desc_nc + 3, u32(0))
+        $di := 4
+        while di < 16 {
+            volatile_write(desc_nc + di, u32(0))
+            di += 1
+        }
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+
+        wsd_w(WSD_REG_BLKSIZ, blksiz)
+        wsd_w(WSD_REG_BYTCNT, u32(byte_len))
+        wsd_w(SD_REG_DBADDR, u32(desc_ca))
+
+        wsd_w(WSD_REG_CTRL, (u32(1) << u32(5)) | (u32(1) << u32(25)))
+        wsd_w(SD_REG_BMOD, (u32(1) << u32(7)) | (u32(1) << u32(1)))
+        wsd_w(SD_REG_PLDMND, u32(1))
+
+        $arg := ((func & u32(7)) << u32(28)) | ((addr_in & u32(0x1FFFF)) << u32(9)) | (count & u32(0x1FF))
+        if is_write != i32(0) { arg = arg | u32(0x80000000) }
+        if block_mode != i32(0) { arg = arg | u32(0x08000000) }
+        if incr != i32(0) { arg = arg | u32(0x04000000) }
+        wsd_w(WSD_REG_CMDARG, arg)
+
+        $cmd := u32(0xA0012375)
+        if is_write != i32(0) { cmd = cmd | u32(0x00000400) }
+        wsd_w(WSD_REG_CMD, cmd)
+
+        $stopped := false
+        if !wsd_wait_cmd_taken() {
+            rc = i32(-15)
+            stopped = true
+        }
+
+        if !stopped {
+            $dma_done_bit := u32(2)
+            if is_write != i32(0) { dma_done_bit = u32(1) }
+            $done := false
+            $spins := 0
+            while spins < 2000000 {
+                st := wsd_r(WSD_REG_RINTSTS)
+                id := wsd_r(SD_REG_IDSTS)
+                if (st & (SD_CMD_ERR_MASK | SD_DATA_ERR_MASK)) != u32(0) {
+                    if is_write != i32(0) { rc = i32(-16) } else { rc = i32(-18) }
+                    <-
+                }
+                if (id & ((u32(1) << u32(2)) | (u32(1) << u32(4)) | (u32(1) << u32(5)))) != u32(0) {
+                    rc = i32(-19)
+                    <-
+                }
+                if (st & SD_INT_DTO) != u32(0) {
+                    _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                    d0 := volatile_read(desc_nc + 0)
+                    if ((d0 & u32(0x80000000)) == u32(0) || (id & dma_done_bit) != u32(0)) &&
+                       (is_write == i32(0) || (wsd_r(WSD_REG_STATUS) & u32(0x200)) == u32(0)) {
+                        done = true
+                        <-
+                    }
+                }
+                spins += 1
+            }
+            if !done && rc == i32(0) {
+                rc = i32(-21)
+            }
+        }
+
+        wsd_w(WSD_REG_CTRL, u32(1) << u32(2))
+        wsd_w(SD_REG_BMOD, u32(0))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        if rc != i32(0) {
+            _ := sdio_reset_fifo_dma()
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << rc
+        }
+
+        if is_write == i32(0) {
+            _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+            dst := buf_ptr as *raw u8
+            if (buf_ptr & usize(3)) == usize(0) {
+                words := int(byte_len >> i32(2))
+                dst32 := buf_ptr as *raw u32
+                dma32 := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+                $wi := 0
+                while wi < words {
+                    *(dst32 + wi) = volatile_read(dma32 + wi)
+                    wi += 1
+                }
+                $bi := words << 2
+                while bi < int(byte_len) {
+                    *(dst + bi) = volatile_read(dma_nc + bi)
+                    bi += 1
+                }
+            } else {
+                $i := 0
+                while i < int(byte_len) {
+                    *(dst + i) = volatile_read(dma_nc + i)
+                    i += 1
+                }
+            }
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+
+    << i32(0)
+}
+
+pub fn sdmmc_p4_slot0_set_clk(card_div0 u32, en bool) bool {
+    $ok := false
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        wsd_w(WSD_REG_CLKENA, wsd_r(WSD_REG_CLKENA) & (u32(1) ^ u32(0xFFFFFFFF)))
+        if wsd_wait_cmd_taken() {
+            wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+            wsd_w(WSD_REG_CMDARG, u32(0))
+            wsd_w(WSD_REG_CMD, u32(0xA0202000))
+            if wsd_wait_cmd_taken() {
+                if !en {
+                    ok = true
+                } else {
+                    wsd_w(WSD_REG_CLKSRC, wsd_r(WSD_REG_CLKSRC) & (u32(3) ^ u32(0xFFFFFFFF)))
+                    wsd_w(WSD_REG_CLKDIV, (wsd_r(WSD_REG_CLKDIV) & u32(0xFFFFFF00)) | (card_div0 & u32(0xFF)))
+                    wsd_w(WSD_REG_CLKENA, wsd_r(WSD_REG_CLKENA) | u32(1))
+                    if wsd_wait_cmd_taken() {
+                        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+                        wsd_w(WSD_REG_CMDARG, u32(0))
+                        wsd_w(WSD_REG_CMD, u32(0xA0202000))
+                        if wsd_wait_cmd_taken() {
+                            ok = true
+                        }
+                    }
+                }
+            }
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+    << ok
+}
+
+pub fn sdmmc_p4_slot0_set_width(is_4bit bool) {
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        $ct := wsd_r(WSD_REG_CTYPE)
+        ct = ct & ((u32(1) | (u32(1) << u32(16))) ^ u32(0xFFFFFFFF))
+        if is_4bit { ct = ct | u32(1) }
+        wsd_w(WSD_REG_CTYPE, ct)
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+}
+
+pub fn sdmmc_p4_slot0_cmd(idx u32, arg u32, resp_type i32, send_init bool, out_r4 usize) i32 {
+    $rc := i32(0)
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-1)
+        }
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        wsd_w(WSD_REG_CMDARG, arg)
+
+        $cmd := u32(0xA0000000) | (idx & u32(0x3F))
+        if send_init { cmd = cmd | u32(0x8000) }
+        else { cmd = cmd | u32(0x2000) }
+        if resp_type == i32(1) { cmd = cmd | u32(0x0140) }
+        else if resp_type == i32(2) { cmd = cmd | u32(0x0040) }
+        else if resp_type == i32(3) { cmd = cmd | u32(0x01C0) }
+        wsd_w(WSD_REG_CMD, cmd)
+
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-2)
+        }
+
+        $err_mask := SD_CMD_ERR_MASK
+        if resp_type == i32(2) {
+            err_mask = SD_CMD_ERR_MASK & (u32(0x40) ^ u32(0xFFFFFFFF))
+        }
+        $t := 0
+        $done := false
+        while t < 500000 {
+            st := wsd_r(WSD_REG_RINTSTS)
+            if (st & SD_INT_CD) != u32(0) {
+                if (st & err_mask) != u32(0) {
+                    wsd_w(WSD_REG_RINTSTS, st)
+                    rc = i32(-3)
+                    done = true
+                    <-
+                }
+                if out_r4 != usize(0) {
+                    rp := out_r4 as *raw u32
+                    *(rp + 0) = wsd_r(WSD_REG_RESP0)
+                    if resp_type == i32(3) {
+                        *(rp + 1) = wsd_r(WSD_REG_RESP1)
+                        *(rp + 2) = wsd_r(WSD_REG_RESP2)
+                        *(rp + 3) = wsd_r(WSD_REG_RESP3)
+                    }
+                }
+                wsd_w(WSD_REG_RINTSTS, st)
+                rc = i32(0)
+                done = true
+                <-
+            }
+            if (st & err_mask) != u32(0) {
+                wsd_w(WSD_REG_RINTSTS, st)
+                rc = i32(-4)
+                done = true
+                <-
+            }
+            t += 1
+        }
+        if !done {
+            wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+            rc = i32(-5)
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+    << rc
+}
+
+pub fn sdmmc_p4_slot0_read_dma(cmd_idx u32, arg u32, dst_ptr usize, byte_len i32, auto_stop bool) i32 {
+    if byte_len < i32(512) || byte_len > i32(4096) || (byte_len & i32(511)) != i32(0) || dst_ptr == usize(0) {
+        << i32(-10)
+    }
+    dma_len := u32(byte_len)
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        sdio_dma_ensure_init()
+        desc_ca := s_sdio_desc_aligned
+        dma_ca := s_sdio_dma_aligned
+        desc_nc := (desc_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+        dma_nc := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u8
+
+        $rc := i32(0)
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-13)
+        }
+        if !sdio_reset_fifo_dma() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-14)
+        }
+
+        wsd_w(SD_REG_BMOD, u32(1))
+        $bt := 0
+        while bt < 100000 {
+            if (wsd_r(SD_REG_BMOD) & u32(1)) == u32(0) { <- }
+            bt += 1
+        }
+        wsd_w(WSD_REG_FIFOTH, u32(0x20070008))
+        wsd_w(SD_REG_IDINTEN, u32(0x103))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+
+        volatile_write(desc_nc + 0, u32(0x8000001C))
+        volatile_write(desc_nc + 1, dma_len)
+        volatile_write(desc_nc + 2, u32(dma_ca))
+        volatile_write(desc_nc + 3, u32(0))
+        $di := 4
+        while di < 16 {
+            volatile_write(desc_nc + di, u32(0))
+            di += 1
+        }
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+
+        wsd_w(WSD_REG_BLKSIZ, u32(512))
+        wsd_w(WSD_REG_BYTCNT, dma_len)
+        wsd_w(SD_REG_DBADDR, u32(desc_ca))
+
+        wsd_w(WSD_REG_CTRL, (u32(1) << u32(5)) | (u32(1) << u32(25)))
+        wsd_w(SD_REG_BMOD, (u32(1) << u32(7)) | (u32(1) << u32(1)))
+        wsd_w(SD_REG_PLDMND, u32(1))
+
+        wsd_w(WSD_REG_CMDARG, arg)
+        $cmd := u32(0xA0002340) | (cmd_idx & u32(0x3F))
+        if auto_stop { cmd = cmd | u32(0x1000) }
+        wsd_w(WSD_REG_CMD, cmd)
+
+        $stopped := false
+        if !wsd_wait_cmd_taken() {
+            rc = i32(-15)
+            stopped = true
+        }
+
+        if !stopped {
+            $done := false
+            $spins := 0
+            while spins < 2000000 {
+                st := wsd_r(WSD_REG_RINTSTS)
+                id := wsd_r(SD_REG_IDSTS)
+                if (st & (SD_CMD_ERR_MASK | SD_DATA_ERR_MASK)) != u32(0) {
+                    rc = i32(-18)
+                    <-
+                }
+                if (id & u32(0x34)) != u32(0) {
+                    rc = i32(-19)
+                    <-
+                }
+                if (st & SD_INT_DTO) != u32(0) && (!auto_stop || (st & SD_INT_ACD) != u32(0)) {
+                    _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                    d0 := volatile_read(desc_nc + 0)
+                    if (d0 & u32(0x80000000)) == u32(0) || (id & u32(2)) != u32(0) {
+                        done = true
+                        <-
+                    }
+                }
+                spins += 1
+            }
+            if !done && rc == i32(0) {
+                rc = i32(-21)
+            }
+        }
+
+        wsd_w(WSD_REG_CTRL, u32(1) << u32(2))
+        wsd_w(SD_REG_BMOD, u32(0))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        if rc != i32(0) {
+            _ := sdio_reset_fifo_dma()
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << rc
+        }
+
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+        dst := dst_ptr as *raw u8
+        if (dst_ptr & usize(3)) == usize(0) {
+            words := int(byte_len >> i32(2))
+            dst32 := dst_ptr as *raw u32
+            dma32 := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+            $wi := 0
+            while wi < words {
+                *(dst32 + wi) = volatile_read(dma32 + wi)
+                wi += 1
+            }
+        } else {
+            $i := 0
+            while i < int(byte_len) {
+                *(dst + i) = volatile_read(dma_nc + i)
+                i += 1
+            }
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+    << i32(0)
+}
+
+pub fn sdmmc_p4_slot0_write_dma(cmd_idx u32, arg u32, src_ptr usize, byte_len i32, auto_stop bool) i32 {
+    if byte_len < i32(512) || byte_len > i32(4096) || (byte_len & i32(511)) != i32(0) || src_ptr == usize(0) {
+        << i32(-10)
+    }
+    dma_len := u32(byte_len)
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        sdio_dma_ensure_init()
+        desc_ca := s_sdio_desc_aligned
+        dma_ca := s_sdio_dma_aligned
+        desc_nc := (desc_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+        dma_nc := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u8
+
+        if (src_ptr & usize(3)) == usize(0) {
+            words := int(byte_len >> i32(2))
+            src32 := src_ptr as *raw u32
+            dma32 := (dma_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+            $wi := 0
+            while wi < words {
+                volatile_write(dma32 + wi, *(src32 + wi))
+                wi += 1
+            }
+        } else {
+            src := src_ptr as *raw u8
+            $i := 0
+            while i < int(byte_len) {
+                volatile_write(dma_nc + i, *(src + i))
+                i += 1
+            }
+        }
+
+        $rc := i32(0)
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-13)
+        }
+        if !sdio_reset_fifo_dma() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-14)
+        }
+
+        wsd_w(SD_REG_BMOD, u32(1))
+        $bt := 0
+        while bt < 100000 {
+            if (wsd_r(SD_REG_BMOD) & u32(1)) == u32(0) { <- }
+            bt += 1
+        }
+        wsd_w(WSD_REG_FIFOTH, u32(0x20070008))
+        wsd_w(SD_REG_IDINTEN, u32(0x103))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+
+        volatile_write(desc_nc + 0, u32(0x8000001C))
+        volatile_write(desc_nc + 1, dma_len)
+        volatile_write(desc_nc + 2, u32(dma_ca))
+        volatile_write(desc_nc + 3, u32(0))
+        $di := 4
+        while di < 16 {
+            volatile_write(desc_nc + di, u32(0))
+            di += 1
+        }
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+
+        wsd_w(WSD_REG_BLKSIZ, u32(512))
+        wsd_w(WSD_REG_BYTCNT, dma_len)
+        wsd_w(SD_REG_DBADDR, u32(desc_ca))
+
+        wsd_w(WSD_REG_CTRL, (u32(1) << u32(5)) | (u32(1) << u32(25)))
+        wsd_w(SD_REG_BMOD, (u32(1) << u32(7)) | (u32(1) << u32(1)))
+        wsd_w(SD_REG_PLDMND, u32(1))
+
+        wsd_w(WSD_REG_CMDARG, arg)
+        $cmd := u32(0xA0002740) | (cmd_idx & u32(0x3F))
+        if auto_stop { cmd = cmd | u32(0x1000) }
+        wsd_w(WSD_REG_CMD, cmd)
+
+        $stopped := false
+        if !wsd_wait_cmd_taken() {
+            rc = i32(-15)
+            stopped = true
+        }
+
+        if !stopped {
+            $done := false
+            $spins := 0
+            while spins < 4000000 {
+                st := wsd_r(WSD_REG_RINTSTS)
+                id := wsd_r(SD_REG_IDSTS)
+                if (st & (SD_CMD_ERR_MASK | SD_DATA_ERR_MASK)) != u32(0) {
+                    rc = i32(-16)
+                    <-
+                }
+                if (id & u32(0x34)) != u32(0) {
+                    rc = i32(-19)
+                    <-
+                }
+                if (st & SD_INT_DTO) != u32(0) && (!auto_stop || (st & SD_INT_ACD) != u32(0)) {
+                    _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                    d0 := volatile_read(desc_nc + 0)
+                    if ((d0 & u32(0x80000000)) == u32(0) || (id & u32(1)) != u32(0)) &&
+                       (wsd_r(WSD_REG_STATUS) & u32(0x200)) == u32(0) {
+                        done = true
+                        <-
+                    }
+                }
+                spins += 1
+            }
+            if !done && rc == i32(0) {
+                rc = i32(-21)
+            }
+        }
+
+        wsd_w(WSD_REG_CTRL, u32(1) << u32(2))
+        wsd_w(SD_REG_BMOD, u32(0))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        if rc != i32(0) {
+            _ := sdio_reset_fifo_dma()
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << rc
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+    << i32(0)
+}
+
+pub fn sdio_cmd53_rx_direct(addr_in u32, dst_ptr usize, byte_len i32) i32 {
+    if byte_len < i32(512) || byte_len > i32(32768) || (byte_len & i32(511)) != i32(0) ||
+       dst_ptr == usize(0) || (dst_ptr & usize(127)) != usize(0) {
+        << i32(-10)
+    }
+    n_desc := int((byte_len + i32(4095)) >> i32(12))
+    if n_desc <= 0 || n_desc > 8 { << i32(-11) }
+    count := u32(byte_len >> i32(9))
+
+    $rc := i32(0)
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        sdio_dma_ensure_init()
+        desc_ca := s_sdio_desc_aligned
+        desc_nc := (desc_ca + p4hal.SRAM_NON_CACHE_OFFSET) as *raw u32
+
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-13)
+        }
+        if !sdio_reset_fifo_dma() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-14)
+        }
+
+        wsd_w(SD_REG_BMOD, u32(1))
+        $bt := 0
+        while bt < 100000 {
+            if (wsd_r(SD_REG_BMOD) & u32(1)) == u32(0) { <- }
+            bt += 1
+        }
+        wsd_w(WSD_REG_FIFOTH, u32(0x20070008))
+        wsd_w(SD_REG_IDINTEN, u32(0x103))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+
+        $rem := byte_len
+        $k := 0
+        while k < n_desc {
+            $chunk := rem
+            if chunk > i32(4096) { chunk = i32(4096) }
+            $des0 := u32(0x80000010) /* OWN | CH */
+            if k == 0 { des0 = des0 | u32(0x00000008) } /* FS */
+            if k == n_desc - 1 {
+                des0 = des0 | u32(0x00000004) /* LD */
+            } else {
+                des0 = des0 | u32(0x00000002) /* DIC */
+            }
+            $next_ptr := u32(0)
+            if k + 1 < n_desc {
+                next_ptr = u32(desc_ca + usize((k + 1) * 16))
+            }
+            di_off := k * 4
+            volatile_write(desc_nc + di_off + 0, des0)
+            volatile_write(desc_nc + di_off + 1, u32(chunk))
+            volatile_write(desc_nc + di_off + 2, u32(dst_ptr + usize(k * 4096)))
+            volatile_write(desc_nc + di_off + 3, next_ptr)
+            rem -= chunk
+            k += 1
+        }
+        _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+
+        wsd_w(WSD_REG_BLKSIZ, u32(512))
+        wsd_w(WSD_REG_BYTCNT, u32(byte_len))
+        wsd_w(SD_REG_DBADDR, u32(desc_ca))
+
+        wsd_w(WSD_REG_CTRL, (u32(1) << u32(5)) | (u32(1) << u32(25)))
+        wsd_w(SD_REG_BMOD, (u32(1) << u32(7)) | (u32(1) << u32(1)))
+        wsd_w(SD_REG_PLDMND, u32(1))
+
+        arg := (u32(1) << u32(28)) | u32(0x08000000) | u32(0x04000000) | ((addr_in & u32(0x1FFFF)) << u32(9)) | (count & u32(0x1FF))
+        wsd_w(WSD_REG_CMDARG, arg)
+        wsd_w(WSD_REG_CMD, u32(0xA0012375))
+
+        $stopped := false
+        if !wsd_wait_cmd_taken() {
+            rc = i32(-15)
+            stopped = true
+        }
+
+        if !stopped {
+            last_off := (n_desc - 1) * 4
+            $done := false
+            $spins := 0
+            while spins < 2000000 {
+                st := wsd_r(WSD_REG_RINTSTS)
+                id := wsd_r(SD_REG_IDSTS)
+                if (st & (SD_CMD_ERR_MASK | SD_DATA_ERR_MASK)) != u32(0) {
+                    rc = i32(-18)
+                    <-
+                }
+                if (id & ((u32(1) << u32(2)) | (u32(1) << u32(4)) | (u32(1) << u32(5)))) != u32(0) {
+                    rc = i32(-19)
+                    <-
+                }
+                if (st & SD_INT_DTO) != u32(0) {
+                    _ := c_call6("xuos_p4_fence_rw", 0, 0, 0, 0, 0, 0)
+                    d0 := volatile_read(desc_nc + last_off + 0)
+                    if (d0 & u32(0x80000000)) == u32(0) || (id & u32(2)) != u32(0) {
+                        done = true
+                        <-
+                    }
+                }
+                spins += 1
+            }
+            if !done && rc == i32(0) {
+                rc = i32(-21)
+            }
+        }
+
+        wsd_w(WSD_REG_CTRL, u32(1) << u32(2))
+        wsd_w(SD_REG_BMOD, u32(0))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        wsd_w(SD_REG_IDSTS, u32(0xFFFFFFFF))
+        if rc != i32(0) {
+            _ := sdio_reset_fifo_dma()
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+    }
+
+    if rc == i32(0) {
+        _ := p4hal.xuos_p4_cache_inv(dst_ptr, u32(byte_len))
+    }
+    << rc
+}
+
+pub fn sdio_cmd53_fifo_read_u32(reg_off u32, out_val *raw u32) i32 {
+    if (out_val as usize) == usize(0) { << i32(-10) }
+    $rc := i32(0)
+    $val := u32(0)
+    unsafe {
+        prev := p4hal.wf_lock($&s_sdio_dma_lock)
+        if !wsd_wait_cmd_taken() {
+            p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+            << i32(-13)
+        }
+        wsd_w(SD_REG_BMOD, u32(0))
+        wsd_w(WSD_REG_CTRL, u32(0x2))
+        $ft := 0
+        while ft < 100000 {
+            if (wsd_r(WSD_REG_CTRL) & u32(0x2)) == u32(0) { <- }
+            ft += 1
+        }
+        wsd_w(WSD_REG_FIFOTH, u32(0x00070008))
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        wsd_w(WSD_REG_BLKSIZ, u32(4))
+        wsd_w(WSD_REG_BYTCNT, u32(4))
+
+        arg := (u32(1) << u32(28)) | u32(0x04000000) | ((reg_off & u32(0x3FF)) << u32(9)) | u32(4)
+        wsd_w(WSD_REG_CMDARG, arg)
+        wsd_w(WSD_REG_CMD, u32(0xA0012375))
+
+        if !wsd_wait_cmd_taken() {
+            rc = i32(-15)
+        } else {
+            $done := false
+            $spins := 0
+            while spins < 500000 {
+                st := wsd_r(WSD_REG_RINTSTS)
+                if (st & (SD_CMD_ERR_MASK | SD_DATA_ERR_MASK)) != u32(0) {
+                    rc = i32(-18)
+                    <-
+                }
+                if (st & SD_INT_DTO) != u32(0) &&
+                   ((wsd_r(WSD_REG_STATUS) >> u32(17)) & u32(0x1FFF)) >= u32(1) {
+                    val = wsd_r(usize(0x200))
+                    done = true
+                    <-
+                }
+                spins += 1
+            }
+            if !done && rc == i32(0) { rc = i32(-21) }
+        }
+        wsd_w(WSD_REG_RINTSTS, u32(0xFFFFFFFF))
+        if rc != i32(0) {
+            wsd_w(WSD_REG_CTRL, u32(0x2))
+        }
+        p4hal.wf_unlock($&s_sdio_dma_lock, prev)
+        if rc == i32(0) { *out_val = val }
+    }
+    << rc
+}
+
+/* ---------------- Read-Only NVS Partition Reader (0x40C09000) ---------------- */
+
+fn nvs_ensure_mapped_locked() {
+    unsafe {
+        if s_nvs_mapped == i32(0) {
+            entry := (NVS_FLASH_VADDR_BASE >> u32(16)) & u32(0x3FF)
+            mmu_val := p4hal.SOC_MMU_FLASH_VALID | p4hal.SOC_MMU_ACCESS_FLASH
+            volatile_write(p4hal.SPI_MEM_C_MMU_ITEM_INDEX_REG as *raw u32, entry)
+            volatile_write(p4hal.SPI_MEM_C_MMU_ITEM_CONTENT_REG as *raw u32, mmu_val)
+            _ := c_call6("Cache_Invalidate_Addr", 0x33, int(NVS_FLASH_VADDR_BASE), 0x10000, 0, 0, 0)
+            _ := c_call6("xuos_p4_fence_i", 0, 0, 0, 0, 0, 0)
+            s_nvs_mapped = i32(1)
+        }
+    }
+}
+
+fn nvs_key_eq(entry_key *raw u8, target usize) bool {
+    $klen := p4hal.wf_strlen(target)
+    if klen > u32(15) { klen = u32(15) }
+    unsafe {
+        if p4hal.wf_memcmp(entry_key as usize, target, klen) != i32(0) { << false }
+        << *(entry_key + int(klen)) == u8(0)
+    }
+}
+
+fn nvs_find_latest_entry(ns usize, target_type u8, key usize,
+                         str_out *raw u8, str_cap i32, i32_out *raw i32) i32 {
+    if ns == usize(0) || key == usize(0) { << i32(0) }
+    $pages := [6]usize{ usize(0), usize(0), usize(0), usize(0), usize(0), usize(0) }
+    $seqs := [6]u32{ u32(0), u32(0), u32(0), u32(0), u32(0), u32(0) }
+    $order := [6]int{ 0, 1, 2, 3, 4, 5 }
+    $valid_cnt := 0
+
+    unsafe {
+        prev := p4hal.wf_lock($&s_nvs_lock)
+        nvs_ensure_mapped_locked()
+        $p := u32(0)
+        while p < NVS_PAGE_COUNT {
+            pg_addr := usize(NVS_FLASH_VADDR_BASE + NVS_PAGE_OFFSET + p * NVS_PAGE_SIZE)
+            st := p4hal.wf_rd32_le(pg_addr as *raw u8)
+            if st == u32(0xFFFFFFFE) || st == u32(0xFFFFFFFC) {
+                pages[valid_cnt] = pg_addr
+                seqs[valid_cnt] = p4hal.wf_rd32_le((pg_addr + usize(4)) as *raw u8)
+                order[valid_cnt] = valid_cnt
+                valid_cnt += 1
+            }
+            p += u32(1)
+        }
+        if valid_cnt == 0 {
+            p4hal.wf_unlock($&s_nvs_lock, prev)
+            << i32(0)
+        }
+
+        $i := 0
+        while i < valid_cnt {
+            $j := i + 1
+            while j < valid_cnt {
+                if seqs[order[j]] < seqs[order[i]] {
+                    tmp := order[i]
+                    order[i] = order[j]
+                    order[j] = tmp
+                }
+                j += 1
+            }
+            i += 1
+        }
+
+        $ns_id := i32(-1)
+        $idx := 0
+        while idx < valid_cnt {
+            pg := pages[order[idx]] as *raw u8
+            bm := pg + 32
+            $ei := 0
+            while ei < 126 {
+                est := (*(bm + (ei >> 2)) >> u8((ei & 3) * 2)) & u8(0x03)
+                if est == u8(2) {
+                    e := pg + 64 + ei * 32
+                    if *(e + 0) == u8(0) && *(e + 1) == u8(0x01) && nvs_key_eq(e + 8, ns) {
+                        ns_id = i32(*(e + 24))
+                    }
+                }
+                ei += 1
+            }
+            idx += 1
+        }
+        if ns_id <= i32(0) {
+            p4hal.wf_unlock($&s_nvs_lock, prev)
+            << i32(0)
+        }
+
+        $found := i32(0)
+        idx = 0
+        while idx < valid_cnt {
+            pg := pages[order[idx]] as *raw u8
+            bm := pg + 32
+            $ei := 0
+            while ei < 126 {
+                est := (*(bm + (ei >> 2)) >> u8((ei & 3) * 2)) & u8(0x03)
+                if est == u8(2) {
+                    e := pg + 64 + ei * 32
+                    if *(e + 0) == u8(ns_id) && *(e + 1) == target_type && nvs_key_eq(e + 8, key) {
+                        if target_type == u8(0x21) && (str_out as usize) != usize(0) && str_cap > i32(1) {
+                            span := *(e + 2)
+                            dsz := p4hal.wf_rd16_le(e + 24)
+                            if span >= u8(2) && (ei + int(span)) <= 126 && dsz > u16(0) && dsz <= (u16(span - u8(1)) * u16(32)) {
+                                val := pg + 64 + (ei + 1) * 32
+                                $n := i32(dsz) - i32(1)
+                                if n >= str_cap { n = str_cap - i32(1) }
+                                p4hal.wf_memcpy(str_out as usize, val as usize, u32(n))
+                                *(str_out + int(n)) = u8(0)
+                                found = i32(1)
+                            }
+                        } else if target_type == u8(0x14) && (i32_out as usize) != usize(0) {
+                            *i32_out = i32(p4hal.wf_rd32_le(e + 24))
+                            found = i32(1)
+                        }
+                    }
+                }
+                ei += 1
+            }
+            idx += 1
+        }
+        p4hal.wf_unlock($&s_nvs_lock, prev)
+        << found
+    }
+}
+
+pub fn wifi_p4_nvs_get_str(ns usize, key usize, out usize, cap i32) i32 {
+    if out == usize(0) || cap <= i32(1) { << i32(0) }
+    unsafe {
+        *(out as *raw u8) = u8(0)
+        << nvs_find_latest_entry(ns, u8(0x21), key, out as *raw u8, cap, usize(0) as *raw i32)
+    }
+}
+
+pub fn wifi_p4_nvs_get_i32(ns usize, key usize, out usize) i32 {
+    if out == usize(0) { << i32(0) }
+    unsafe {
+        << nvs_find_latest_entry(ns, u8(0x14), key, usize(0) as *raw u8, i32(0), out as *raw i32)
+    }
+}
+
+pub fn nvs_load_wifi_creds(out_ssid *raw u8, ssid_cap i32, out_pass *raw u8, pass_cap i32) bool {
+    $ns := [8]u8{ u8(0x7A), u8(0x62), u8(0x5F), u8(0x77), u8(0x69), u8(0x66), u8(0x69), u8(0) } // "zb_wifi"
+    $k_ssid := [5]u8{ u8(0x73), u8(0x73), u8(0x69), u8(0x64), u8(0) } // "ssid"
+    $k_pass := [5]u8{ u8(0x70), u8(0x61), u8(0x73), u8(0x73), u8(0) } // "pass"
+    unsafe {
+        ns_u := (($&ns[0]) as *raw u8) as usize
+        if wifi_p4_nvs_get_str(ns_u, (($&k_ssid[0]) as *raw u8) as usize, out_ssid as usize, ssid_cap) == i32(0) || *(out_ssid + 0) == u8(0) {
+            << false
+        }
+        _ := wifi_p4_nvs_get_str(ns_u, (($&k_pass[0]) as *raw u8) as usize, out_pass as usize, pass_cap)
+    }
+    << true
+}

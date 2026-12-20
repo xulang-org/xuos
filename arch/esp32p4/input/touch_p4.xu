@@ -1,0 +1,434 @@
+@xuos/arch/esp32p4/input
+$freestanding
+
+#core/sync
+p4hal #xuos/arch/esp32p4/hal
+
+// Pure-Xu Bare-Metal AXS15260 I2C0 Touch & GPIO47 Button Driver (ESP32-P4).
+// Dedicated CPU1 500Hz sampler -> lock-free 64-entry SPSC ring -> CPU0 UI consumer.
+
+pub const TP_I2C_ADDR = 0x3B
+pub const TP_EV_NONE  = 0
+pub const TP_EV_DOWN  = 1
+pub const TP_EV_MOVE  = 2
+pub const TP_EV_UP    = 3
+
+pub const BTN_EV_NONE  = 0
+pub const BTN_EV_SHORT = 1
+pub const BTN_EV_LONG  = 2
+
+const TP_RAW_MAX_X = 451
+const TP_RAW_MAX_Y = 1279
+const TP_RING_CAP  = 64
+
+pub static $g_tp_ready bool = false
+pub static $g_tp_fw_ver u32 = u32(0)
+pub static $g_tp_hz int = 0
+pub static $g_tp_events int = 0
+pub static $g_tp_downs int = 0
+pub static $g_tp_errors int = 0
+pub static $g_tp_irqs int = 0
+pub static $g_tp_pressed bool = false
+pub static $g_tp_raw_x int = 0
+pub static $g_tp_raw_y int = 0
+pub static $g_tp_lx int = 0
+pub static $g_tp_ly int = 0
+pub static $g_tp_ev_type int = 0
+pub static $g_tp_orient int = 1
+
+pub static $g_tp_task_ready sync.AtomicU32
+
+static $g_tp_ring_lock  sync.AtomicU32
+static $g_tp_ring_head  sync.AtomicU32
+static $g_tp_ring_tail  sync.AtomicU32
+static $g_tp_ring_count sync.AtomicU32
+static $g_tp_ring_ev    [TP_RING_CAP]u32
+static $g_tp_ring_ts    [TP_RING_CAP]u32
+static $g_btn_ring_ev   sync.AtomicU32
+
+static $g_tp_last_seen_ms int = 0
+static $g_tp_last_push_rx int = -1
+static $g_tp_last_push_ry int = -1
+static $g_tp_last_push_ms int = 0
+static $g_tp_last_poll_ms int = 0
+static $g_btn_prev bool = false
+static $g_btn_down_ms int = 0
+static $g_btn_long_sent bool = false
+static $g_btn_last_change_ms int = 0
+
+pub fn touch_p4_preinit_sync() {
+    unsafe {
+        g_tp_task_ready = sync.atomic_u32_new(u32(0))
+        g_tp_ring_lock = sync.atomic_u32_new(u32(0))
+        g_tp_ring_head = sync.atomic_u32_new(u32(0))
+        g_tp_ring_tail = sync.atomic_u32_new(u32(0))
+        g_tp_ring_count = sync.atomic_u32_new(u32(0))
+        g_btn_ring_ev = sync.atomic_u32_new(u32(0))
+    }
+}
+
+pub fn touch_p4_set_orient(orient int) {
+    unsafe {
+        if orient == 0 {
+            g_tp_orient = 0
+        } else {
+            g_tp_orient = 1
+        }
+    }
+}
+
+fn tp_delay_us(us int) {
+    _ := p4hal.xuos_p4_delay_us(us)
+}
+
+fn tp_probe_at_hz(hz int) bool {
+    _ := p4hal.xuos_p4_i2c0_init(hz)
+    tp_delay_us(5000)
+
+    $tx := [4]u8{}
+    $rx := [4]u8{}
+    tx[0] = u8(0x0C)
+
+    $attempt := 0
+    while attempt < 3 {
+        $rc := -1
+        unsafe {
+            tx_ptr := (($&tx[0]) as *raw u8) as usize
+            rx_ptr := (($&rx[0]) as *raw u8) as usize
+            rc = p4hal.xuos_p4_i2c0_write_read(TP_I2C_ADDR, tx_ptr, 1, rx_ptr, 2)
+        }
+        if rc == 0 {
+            unsafe {
+                g_tp_fw_ver = (u32(rx[0]) << u32(8)) | u32(rx[1])
+                g_tp_hz = hz
+                g_tp_ready = true
+            }
+            << true
+        }
+        tp_delay_us(30000)
+        attempt += 1
+    }
+    << false
+}
+
+pub fn touch_p4_init() int {
+    _ := p4hal.xuos_p4_input_gpio_init()
+    unsafe {
+        g_tp_ready = false
+        g_tp_fw_ver = u32(0)
+        g_tp_hz = 0
+        g_tp_events = 0
+        g_tp_downs = 0
+        g_tp_errors = 0
+        g_tp_irqs = 0
+        g_tp_pressed = false
+        g_tp_raw_x = 0
+        g_tp_raw_y = 0
+        g_tp_lx = 0
+        g_tp_ly = 0
+        g_tp_ev_type = TP_EV_NONE
+        g_tp_last_seen_ms = 0
+        g_tp_last_push_rx = -1
+        g_tp_last_push_ry = -1
+        g_tp_last_push_ms = 0
+        g_tp_last_poll_ms = 0
+        prev_lk := p4hal.wf_lock($&g_tp_ring_lock)
+        g_tp_ring_head.store(u32(0))
+        g_tp_ring_tail.store(u32(0))
+        g_tp_ring_count.store(u32(0))
+        p4hal.wf_unlock($&g_tp_ring_lock, prev_lk)
+        g_btn_ring_ev.store(u32(0))
+    }
+
+    if tp_probe_at_hz(400000) {
+        << 0
+    }
+    if tp_probe_at_hz(100000) {
+        << 0
+    }
+    << -1
+}
+
+fn push_ring_ev(ev_type int, rx int, ry int, now_ms int) {
+    $cx := rx
+    if cx < 0 { cx = 0 }
+    if cx > TP_RAW_MAX_X { cx = TP_RAW_MAX_X }
+    $cy := ry
+    if cy < 0 { cy = 0 }
+    if cy > TP_RAW_MAX_Y { cy = TP_RAW_MAX_Y }
+
+    unsafe {
+        if ev_type == TP_EV_MOVE && cx == g_tp_last_push_rx && cy == g_tp_last_push_ry &&
+           (now_ms - g_tp_last_push_ms) < 40 {
+            <<
+        }
+        prev_lk := p4hal.wf_lock($&g_tp_ring_lock)
+        head := g_tp_ring_head.load()
+        $tail := g_tp_ring_tail.load()
+        if (head - tail) >= u32(TP_RING_CAP) {
+            tail += u32(1)
+            g_tp_ring_tail.store(tail)
+        }
+        idx := int(head & u32(TP_RING_CAP - 1))
+        packed := u32(ev_type & 0xF) | (u32(cx & 0xFFF) << u32(4)) | (u32(cy & 0xFFF) << u32(16))
+        g_tp_ring_ev[idx] = packed
+        g_tp_ring_ts[idx] = u32(now_ms)
+        new_head := head + u32(1)
+        g_tp_ring_head.store(new_head)
+        g_tp_ring_count.store(new_head - tail)
+        g_tp_last_push_rx = cx
+        g_tp_last_push_ry = cy
+        g_tp_last_push_ms = now_ms
+        p4hal.wf_unlock($&g_tp_ring_lock, prev_lk)
+    }
+}
+
+fn map_raw_to_logical(raw_x int, raw_y int, out_lx *raw int, out_ly *raw int) {
+    $rx := raw_x
+    $ry := raw_y
+    if rx < 0 { rx = 0 }
+    if rx > TP_RAW_MAX_X { rx = TP_RAW_MAX_X }
+    if ry < 0 { ry = 0 }
+    if ry > TP_RAW_MAX_Y { ry = TP_RAW_MAX_Y }
+
+    unsafe {
+        if g_tp_orient == 0 {
+            *out_lx = ry
+            *out_ly = TP_RAW_MAX_X - rx
+        } else {
+            *out_lx = rx
+            *out_ly = ry
+        }
+    }
+}
+
+fn read_one_touch_packet(now_ms int) int {
+    /* Returns: 1 = pushed packet & more may follow, 0 = idle/empty/up/error */
+    $was_pressed := false
+    $last_seen := 0
+    $last_rx := 0
+    $last_ry := 0
+    unsafe {
+        was_pressed = g_tp_pressed
+        last_seen = g_tp_last_seen_ms
+        last_rx = g_tp_raw_x
+        last_ry = g_tp_raw_y
+    }
+
+    $buf := [8]u8{}
+    $rc := -1
+    unsafe {
+        rx_ptr := (($&buf[0]) as *raw u8) as usize
+        rc = p4hal.xuos_p4_i2c0_write_read(TP_I2C_ADDR, usize(0), 0, rx_ptr, 8)
+    }
+    if rc != 0 {
+        unsafe {
+            g_tp_errors += 1
+            if g_tp_pressed && (now_ms - g_tp_last_seen_ms) > 200 {
+                g_tp_pressed = false
+                g_tp_events += 1
+                push_ring_ev(TP_EV_UP, last_rx, last_ry, now_ms)
+            }
+        }
+        << 0
+    }
+
+    $all_ff := true
+    $k := 0
+    while k < 8 {
+        if buf[k] != u8(0xFF) {
+            all_ff = false
+            <-
+        }
+        k += 1
+    }
+    if all_ff {
+        if was_pressed && (now_ms - last_seen) > 200 {
+            unsafe {
+                g_tp_pressed = false
+                g_tp_events += 1
+            }
+            push_ring_ev(TP_EV_UP, last_rx, last_ry, now_ms)
+        }
+        << 0
+    }
+
+    if buf[0] != u8(0) || (buf[1] >> u8(4)) != u8(0) || (buf[1] & u8(0x0F)) > u8(5) {
+        << 0
+    }
+
+    num_pts := int(buf[1] & u8(0x0F))
+    if num_pts == 0 {
+        if was_pressed {
+            unsafe {
+                g_tp_pressed = false
+                g_tp_events += 1
+            }
+            push_ring_ev(TP_EV_UP, last_rx, last_ry, now_ms)
+        }
+        << 0
+    }
+
+    ev_code := int((buf[2] >> u8(6)) & u8(0x03))
+    rx := (int(buf[2] & u8(0x0F)) << 8) | int(buf[3])
+    ry := (int(buf[4] & u8(0x0F)) << 8) | int(buf[5])
+    if ev_code == 3 || rx > TP_RAW_MAX_X || ry > TP_RAW_MAX_Y {
+        << 0
+    }
+
+    unsafe {
+        g_tp_raw_x = rx
+        g_tp_raw_y = ry
+        g_tp_last_seen_ms = now_ms
+    }
+
+    if ev_code == 1 {
+        if was_pressed {
+            unsafe {
+                g_tp_pressed = false
+                g_tp_events += 1
+            }
+            push_ring_ev(TP_EV_UP, rx, ry, now_ms)
+        }
+        << 0
+    }
+
+    if !was_pressed {
+        unsafe {
+            g_tp_pressed = true
+            g_tp_downs += 1
+            g_tp_events += 1
+        }
+        push_ring_ev(TP_EV_DOWN, rx, ry, now_ms)
+        << 1
+    }
+
+    unsafe { g_tp_events += 1 }
+    push_ring_ev(TP_EV_MOVE, rx, ry, now_ms)
+    << 1
+}
+
+pub fn touch_p4_sample_once(now_ms int) {
+    unsafe {
+        if !g_tp_ready { << }
+    }
+
+    /* Sample physical GPIO47 button at 500Hz too */
+    bev := btn_p4_poll(now_ms)
+    if bev != BTN_EV_NONE {
+        unsafe { g_btn_ring_ev.store(u32(bev)) }
+    }
+
+    irq := p4hal.xuos_p4_tp_int_active()
+    $pressed := false
+    $since_poll := 0
+    $last_seen := 0
+    unsafe {
+        if irq != 0 { g_tp_irqs += 1 }
+        pressed = g_tp_pressed
+        since_poll = now_ms - g_tp_last_poll_ms
+        last_seen = g_tp_last_seen_ms
+    }
+    if irq == 0 {
+        if !pressed { << }
+        if (now_ms - last_seen) < 24 || since_poll < 8 { << }
+    }
+    unsafe { g_tp_last_poll_ms = now_ms }
+
+    $burst := 0
+    while burst < 8 {
+        cont := read_one_touch_packet(now_ms)
+        if cont == 0 { <- }
+        if p4hal.xuos_p4_tp_int_raw_low() == 0 { <- }
+        burst += 1
+    }
+}
+
+pub fn touch_p4_has_events() bool {
+    unsafe { << g_tp_ring_count.load() != u32(0) }
+}
+
+pub fn touch_p4_pop_event(out_ev *raw int, out_lx *raw int, out_ly *raw int) bool {
+    $rx := 0
+    $ry := 0
+    $ts_ms := 0
+    unsafe {
+        << touch_p4_pop_event_full(out_ev, out_lx, out_ly, ($&rx) as *raw int, ($&ry) as *raw int, ($&ts_ms) as *raw int)
+    }
+}
+
+pub fn touch_p4_pop_event_full(out_ev *raw int, out_lx *raw int, out_ly *raw int,
+                               out_rx *raw int, out_ry *raw int, out_ts_ms *raw int) bool {
+    $packed := u32(0)
+    $ts_u := u32(0)
+    unsafe {
+        prev_lk := p4hal.wf_lock($&g_tp_ring_lock)
+        head := g_tp_ring_head.load()
+        tail := g_tp_ring_tail.load()
+        if head == tail {
+            p4hal.wf_unlock($&g_tp_ring_lock, prev_lk)
+            << false
+        }
+        idx := int(tail & u32(TP_RING_CAP - 1))
+        packed = g_tp_ring_ev[idx]
+        ts_u = g_tp_ring_ts[idx]
+        new_tail := tail + u32(1)
+        g_tp_ring_tail.store(new_tail)
+        g_tp_ring_count.store(head - new_tail)
+        p4hal.wf_unlock($&g_tp_ring_lock, prev_lk)
+
+        ev_type := int(packed & u32(0xF))
+        rx := int((packed >> u32(4)) & u32(0xFFF))
+        ry := int((packed >> u32(16)) & u32(0xFFF))
+        $lx := 0
+        $ly := 0
+        map_raw_to_logical(rx, ry, ($&lx) as *raw int, ($&ly) as *raw int)
+        g_tp_lx = lx
+        g_tp_ly = ly
+        g_tp_ev_type = ev_type
+        *out_ev = ev_type
+        *out_lx = lx
+        *out_ly = ly
+        *out_rx = rx
+        *out_ry = ry
+        *out_ts_ms = int(ts_u & u32(0x7FFFFFFF))
+    }
+    << true
+}
+
+pub fn btn_p4_has_event() bool {
+    unsafe { << g_btn_ring_ev.load() != u32(0) }
+}
+
+pub fn btn_p4_pop_event() int {
+    unsafe { << int(g_btn_ring_ev.swap(u32(0))) }
+}
+
+pub fn btn_p4_poll(now_ms int) int {
+    cur := (p4hal.xuos_p4_btn_pressed() != 0)
+    unsafe {
+        if cur != g_btn_prev {
+            if (now_ms - g_btn_last_change_ms) < 30 {
+                << BTN_EV_NONE
+            }
+            g_btn_last_change_ms = now_ms
+            g_btn_prev = cur
+            if cur {
+                g_btn_down_ms = now_ms
+                g_btn_long_sent = false
+                << BTN_EV_NONE
+            } else {
+                held := now_ms - g_btn_down_ms
+                if !g_btn_long_sent && held >= 30 && held < 650 {
+                    << BTN_EV_SHORT
+                }
+                << BTN_EV_NONE
+            }
+        }
+        if cur && !g_btn_long_sent && (now_ms - g_btn_down_ms) >= 650 {
+            g_btn_long_sent = true
+            << BTN_EV_LONG
+        }
+    }
+    << BTN_EV_NONE
+}

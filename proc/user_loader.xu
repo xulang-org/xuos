@@ -1,0 +1,1346 @@
+@xuos/proc
+$freestanding
+$x64
+
+#core/arch
+#core/elf
+#core/fmt
+#core/mem
+#xuos/xkernel
+#xuos/hal/pmm
+#xuos/xucore
+#xuos/hal/x64
+fn rd_u32(p *raw u8, off usize) u32 {
+    unsafe {
+        << *(((p as usize) + off) as *raw u32)
+    }
+}
+
+fn rd_u64(p *raw u8, off usize) u64 {
+    unsafe {
+        << *(((p as usize) + off) as *raw u64)
+    }
+}
+
+fn segname_eq(p *raw u8, name &string) bool {
+    unsafe {
+        $i := 0
+        while i < name.len {
+            b := *(((p as usize) + usize(i)) as *raw u8)
+            if int(b) != (name[i] & 255) {
+                << false
+            }
+            i += 1
+        }
+        tail := *(((p as usize) + usize(name.len)) as *raw u8)
+        << tail == u8(0)
+    }
+}
+
+pub fn map_seg_pages(user_pml4 u64, file_buf *raw u8, seg_va u64, seg_memsz u64, file_off u64, filesz u64, pte_flags u64) bool {
+    if seg_memsz == u64(0) {
+        << true
+    }
+    seg_end := seg_va + seg_memsz
+    file_end := seg_va + filesz
+    $page_va := seg_va - (seg_va & u64(0xFFF))
+    page_end := ((seg_end + u64(4095)) / u64(4096)) * u64(4096)
+    unsafe {
+        while page_va < page_end {
+            if x64.vmm_translate(user_pml4, page_va) != u64(0) {
+                << false
+            }
+            frame := pmm.pmm_alloc_frame()
+            if frame == u64(0) {
+                << false
+            }
+            if page_va < file_end {
+                $c_start := page_va
+                if seg_va > c_start { c_start = seg_va }
+                $c_end := page_va + u64(4096)
+                if file_end < c_end { c_end = file_end }
+                if c_end > c_start {
+                    src_off := file_off + (c_start - seg_va)
+                    dst_off := c_start - page_va
+                    mem.memcpy((frame + dst_off) as *raw u8, ((file_buf as usize) + usize(src_off)) as *raw u8, int(c_end - c_start))
+                }
+            }
+            if !x64.vmm_map_page(user_pml4, page_va, frame, pte_flags) {
+                pmm.pmm_free_frame(frame)
+                << false
+            }
+            page_va += u64(4096)
+        }
+    }
+    << true
+}
+
+fn rd_i64(p *raw u8, off usize) i64 {
+    unsafe {
+        << *(((p as usize) + off) as *raw i64)
+    }
+}
+
+fn validate_elf64_any(bin_buf *raw u8, bin_size int) bool {
+    if (bin_buf as usize) == usize(0) || bin_size < 64 {
+        << false
+    }
+    eh := bin_buf as *raw elf.Elf64Ehdr
+    unsafe {
+        if (*eh).magic != u32(elf.ELF_MAGIC) { << false }
+        if (*eh).elf_class != u8(elf.ELFCLASS64) { << false }
+        if (*eh).elf_data != u8(elf.ELFDATA2LSB) { << false }
+        if (*eh).elf_version != u8(1) { << false }
+        if (*eh).e_type != u16(elf.ET_EXEC) && (*eh).e_type != u16(elf.ET_DYN) { << false }
+        if (*eh).e_machine != u16(elf.EM_X86_64) { << false }
+        if (*eh).e_phentsize != u16(56) || (*eh).e_phnum == u16(0) { << false }
+        phoff := (*eh).e_phoff
+        phsz := u64((*eh).e_phnum) * u64(56)
+        total := u64(bin_size)
+        if phoff > total || phsz > total - phoff {
+            << false
+        }
+    }
+    << true
+}
+
+pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64, out_abi *raw u64) bool {
+    if !validate_elf64_any(bin_buf, bin_size) {
+        << false
+    }
+    img := elf.elf64_parse(bin_buf, usize(bin_size))
+    eh := img.ehdr()
+    $is_pie := false
+    unsafe {
+        is_pie = (*eh).e_type == u16(elf.ET_DYN)
+    }
+    $entry := img.entry()
+    $is_native := false
+    $load_bias := u64(0)
+    unsafe {
+        g_last_elf_pie = 0
+        g_last_elf_relro = 0
+        g_last_elf_wx_ok = 1
+        g_last_relro_pte = u64(0)
+        g_last_elf_load_bias = u64(0)
+        g_last_elf_reloc_count = u64(0)
+        if is_pie { g_last_elf_pie = 1 }
+    }
+    if is_pie {
+        $max_vaddr_end := u64(0)
+        window := USER_PIE_LIMIT - USER_PIE_BASE
+        ph_cnt_scan := img.phdr_count()
+        $psi := 0
+        while psi < ph_cnt_scan {
+            ph_s := img.phdr_at(psi)
+            unsafe {
+                if (*ph_s).p_type == u32(elf.PT_LOAD) && (*ph_s).p_memsz > u64(0) {
+                    pv := (*ph_s).p_vaddr
+                    pm := (*ph_s).p_memsz
+                    if pv >= window || pm > window - pv {
+                        << false
+                    }
+                    if pv + pm > max_vaddr_end {
+                        max_vaddr_end = pv + pm
+                    }
+                }
+            }
+            psi += 1
+        }
+        max_vaddr_end = ((max_vaddr_end + u64(4095)) / u64(4096)) * u64(4096)
+        if max_vaddr_end > window {
+            << false
+        }
+        avail_pages := (window - max_vaddr_end) / u64(4096)
+        $slide := u64(0)
+        if avail_pages > u64(0) {
+            unsafe {
+                cl := cpu_local()
+                $x := (*cl).rng_state ^ arch.rdtsc() ^ 0x9E3779B97F4A7C15u64
+                if x == u64(0) {
+                    x = 0x9E3779B97F4A7C15u64
+                }
+                x = x ^ (x >> u64(12))
+                x = x ^ (x << u64(25))
+                x = x ^ (x >> u64(27))
+                (*cl).rng_state = x
+                r := x * u64(0x2545F4914F6CDD1D)
+                $pages := (r >> u64(16)) & u64(0xFFFFF)
+                if pages == u64(0) {
+                    pages = u64(1)
+                }
+                while pages > avail_pages {
+                    pages = pages >> u64(1)
+                }
+                if pages == u64(0) {
+                    pages = u64(1)
+                }
+                slide = pages * u64(4096)
+            }
+        }
+        load_bias = USER_PIE_BASE + slide
+        entry = load_bias + entry
+        if entry < USER_PIE_BASE || entry >= USER_PIE_LIMIT {
+            << false
+        }
+        unsafe {
+            g_last_elf_load_bias = load_bias
+        }
+    } else if entry >= USER_VA_BASE && entry < USER_VA_LIMIT {
+        is_native = true
+    } else if entry < USER_LINUX_BASE || entry >= USER_LINUX_LIMIT {
+        << false
+    }
+
+    ph_cnt := img.phdr_count()
+    $has_relro := false
+    $relro_va := u64(0)
+    $relro_memsz := u64(0)
+    $has_writable_load := false
+    $has_relro_zero := false
+    $relro_zero_va := u64(0)
+    $dyn_off := u64(0)
+    $dyn_sz := u64(0)
+
+    $pi := 0
+    while pi < ph_cnt {
+        ph := img.phdr_at(pi)
+        unsafe {
+            ptype := (*ph).p_type
+            if ptype == u32(elf.PT_LOAD) {
+                if !img.segment_valid(ph) {
+                    << false
+                }
+                seg_start := load_bias + (*ph).p_vaddr
+                seg_memsz := (*ph).p_memsz
+                if seg_memsz == u64(0) {
+                    pi += 1
+                    ->
+                }
+                $pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+                pflags := (*ph).p_flags
+                is_w := (pflags & u32(elf.PF_W)) != u32(0)
+                is_x := (pflags & u32(elf.PF_X)) != u32(0)
+
+                if is_native {
+                    if seg_start < USER_VA_BASE || seg_start >= USER_TLS_VA || seg_memsz > (USER_TLS_VA - seg_start) {
+                        << false
+                    }
+                    if is_w && is_x {
+                        g_last_elf_wx_ok = 0
+                        << false
+                    }
+                } else if is_pie {
+                    if seg_start < USER_PIE_BASE || seg_start >= USER_PIE_LIMIT || seg_memsz > (USER_PIE_LIMIT - seg_start) {
+                        << false
+                    }
+                    // Strict W^X enforced for Xu Static-PIE ET_DYN binaries
+                    if is_w && is_x {
+                        g_last_elf_wx_ok = 0
+                        << false
+                    }
+                } else {
+                    if seg_start < USER_LINUX_BASE || seg_start >= USER_LINUX_LIMIT || seg_memsz > (USER_LINUX_LIMIT - seg_start) {
+                        << false
+                    }
+                }
+                if is_w {
+                    pte_flags = pte_flags | u64(x64.VMM_PAGE_WRITABLE)
+                    has_writable_load = true
+                }
+                if !is_x { pte_flags = pte_flags | x64.vmm_nx_bit() }
+
+                if !map_seg_pages(user_pml4, bin_buf, seg_start, seg_memsz, (*ph).p_offset, (*ph).p_filesz, pte_flags) {
+                    << false
+                }
+            } else if ptype == u32(ELF_PT_DYNAMIC) {
+                dyn_off = (*ph).p_offset
+                dyn_sz = (*ph).p_filesz
+            } else if ptype == u32(ELF_PT_GNU_RELRO) {
+                $win_lo := USER_LINUX_BASE
+                $win_hi := USER_LINUX_LIMIT
+                if is_native {
+                    win_lo = USER_VA_BASE
+                    win_hi = USER_TLS_VA
+                } else if is_pie {
+                    win_lo = USER_PIE_BASE
+                    win_hi = USER_PIE_LIMIT
+                }
+                r_va := load_bias + (*ph).p_vaddr
+                if r_va < load_bias || r_va < win_lo || r_va >= win_hi || (*ph).p_memsz > (win_hi - r_va) {
+                    << false
+                }
+                if (*ph).p_memsz > u64(0) {
+                    has_relro = true
+                    relro_va = r_va
+                    relro_memsz = (*ph).p_memsz
+                } else {
+                    has_relro_zero = true
+                    relro_zero_va = r_va
+                }
+            }
+        }
+        pi += 1
+    }
+
+    // Apply any R_X86_64_RELATIVE entries in DT_RELA for ET_DYN PIE images before freezing RELRO
+    if is_pie && dyn_sz >= u64(16) && dyn_off <= u64(bin_size) && dyn_sz <= (u64(bin_size) - dyn_off) {
+        $rela_va := u64(0)
+        $rela_sz := u64(0)
+        $rela_ent := u64(24)
+        $di := u64(0)
+        while di + u64(16) <= dyn_sz {
+            dptr := ((bin_buf as usize) + usize(dyn_off + di)) as *raw u8
+            dtag := rd_i64(dptr, usize(0))
+            dval := rd_u64(dptr, usize(8))
+            if dtag == i64(ELF_DT_NULL) { <- }
+            if dtag == i64(ELF_DT_RELA) { rela_va = load_bias + dval }
+            else if dtag == i64(ELF_DT_RELASZ) { rela_sz = dval }
+            else if dtag == i64(ELF_DT_RELAENT) && dval > u64(0) { rela_ent = dval }
+            di += u64(16)
+        }
+        if rela_ent == u64(24) && rela_va >= USER_PIE_BASE && rela_va < USER_PIE_LIMIT && rela_sz >= rela_ent {
+            $ri := u64(0)
+            while ri + u64(24) <= rela_sz {
+                r_va := rela_va + ri
+                if r_va < USER_PIE_BASE || r_va > USER_PIE_LIMIT - u64(24) {
+                    <-
+                }
+                r_pa := x64.vmm_translate(user_pml4, r_va)
+                if r_pa != u64(0) && (r_va & u64(0xFFF)) <= u64(4072) {
+                    rp := r_pa as *raw u8
+                    r_off := load_bias + rd_u64(rp, usize(0))
+                    r_info := rd_u64(rp, usize(8))
+                    r_addend := rd_i64(rp, usize(16))
+                    if (r_info & u64(0xFFFFFFFF)) == u64(ELF_R_X86_64_RELATIVE) && r_off >= USER_PIE_BASE && r_off <= USER_PIE_LIMIT - u64(8) && (r_off & u64(0xFFF)) <= u64(4088) {
+                        t_pte := x64.vmm_get_pte(user_pml4, r_off)
+                        if (t_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
+                            t_pa := x64.vmm_translate(user_pml4, r_off)
+                            if t_pa != u64(0) {
+                                unsafe {
+                                    *(t_pa as *raw u64) = u64(i64(load_bias) + r_addend)
+                                    g_last_elf_reloc_count += u64(1)
+                                }
+                            }
+                        }
+                    }
+                }
+                ri += rela_ent
+            }
+        }
+    }
+
+    // Lock PT_GNU_RELRO pages strictly Read-Only + NX
+    if has_relro {
+        ro_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+        $rva := relro_va - (relro_va & u64(0xFFF))
+        rend := ((relro_va + relro_memsz + u64(4095)) / u64(4096)) * u64(4096)
+        $protected := false
+        while rva < rend {
+            if x64.vmm_translate(user_pml4, rva) != u64(0) {
+                _ := x64.vmm_protect_page(user_pml4, rva, ro_flags)
+                if !protected {
+                    unsafe { g_last_relro_pte = x64.vmm_get_pte(user_pml4, rva) }
+                    protected = true
+                }
+            }
+            rva += u64(4096)
+        }
+        if protected {
+            unsafe { g_last_elf_relro = 1 }
+        }
+    } else if has_relro_zero && !has_writable_load {
+        rva := relro_zero_va - (relro_zero_va & u64(0xFFF))
+        nx := x64.vmm_nx_bit()
+        if x64.vmm_translate(user_pml4, rva) != u64(0) {
+            pte := x64.vmm_get_pte(user_pml4, rva)
+            if (pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) &&
+               (pte & u64(x64.VMM_PAGE_WRITABLE)) == u64(0) &&
+               (pte & nx) == nx {
+                unsafe {
+                    g_last_relro_pte = pte
+                    g_last_elf_relro = 1
+                }
+            }
+        }
+    }
+
+    unsafe {
+        *out_entry = entry
+        if is_native { *out_abi = u64(0) } else { *out_abi = u64(1) }
+    }
+    << true
+}
+
+fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64) bool {
+    if bin_size < 32 {
+        << false
+    }
+    magic := rd_u32(bin_buf, usize(0))
+    cputype := rd_u32(bin_buf, usize(4))
+    filetype := rd_u32(bin_buf, usize(12))
+    ncmds := int(rd_u32(bin_buf, usize(16)))
+    sizeofcmds := int(rd_u32(bin_buf, usize(20)))
+    if magic != u32(MACHO_MAGIC_64) || cputype != u32(MACHO_CPU_X86_64) || filetype != u32(MACHO_FILETYPE_EXEC) {
+        << false
+    }
+    if sizeofcmds <= 0 || 32 + sizeofcmds > bin_size {
+        << false
+    }
+
+    $text_vmaddr := u64(0)
+    $data_vmaddr := u64(0)
+    $data_const_vmaddr := u64(0)
+    $data_const_vmsize := u64(0)
+    $data_const_flags := u32(0)
+    $entry_off := u64(0)
+    $has_main := false
+    $off := 32
+    $ci := 0
+    s_text := "__TEXT"
+    s_data := "__DATA"
+    s_data_const := "__DATA_CONST"
+    s_dwarf := "__DWARF"
+
+    unsafe {
+        g_last_macho_ro_got = 0
+        g_last_got_pte = u64(0)
+    }
+
+    while ci < ncmds && off + 8 <= 32 + sizeofcmds {
+        cmd_ptr := ((bin_buf as usize) + usize(off)) as *raw u8
+        cmd := rd_u32(cmd_ptr, usize(0))
+        cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+        if cmdsize < 8 || off + cmdsize > 32 + sizeofcmds {
+            << false
+        }
+        if cmd == u32(LC_SEGMENT_64) {
+            if cmdsize < 72 { << false }
+            sname_ptr := ((cmd_ptr as usize) + usize(8)) as *raw u8
+            vmaddr := rd_u64(cmd_ptr, usize(24))
+            vmsize := rd_u64(cmd_ptr, usize(32))
+            fileoff := rd_u64(cmd_ptr, usize(40))
+            filesize := rd_u64(cmd_ptr, usize(48))
+            initprot := rd_u32(cmd_ptr, usize(60))
+            seg_flags := rd_u32(cmd_ptr, usize(68))
+
+            if vmsize > u64(0) && initprot != u32(0) && !segname_eq(sname_ptr, &s_dwarf) {
+                if vmaddr < USER_MACHO_BASE || vmaddr >= USER_MACHO_LIMIT || vmsize > (USER_MACHO_LIMIT - vmaddr) {
+                    << false
+                }
+                if filesz_bad(fileoff, filesize, u64(bin_size)) {
+                    << false
+                }
+                if segname_eq(sname_ptr, &s_text) {
+                    text_vmaddr = vmaddr
+                } else if segname_eq(sname_ptr, &s_data_const) {
+                    data_const_vmaddr = vmaddr
+                    data_const_vmsize = vmsize
+                    data_const_flags = seg_flags
+                } else if segname_eq(sname_ptr, &s_data) {
+                    data_vmaddr = vmaddr
+                }
+                is_w := (initprot & u32(2)) != u32(0)
+                is_x := (initprot & u32(4)) != u32(0)
+                if is_w && is_x {
+                    << false
+                }
+                $pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+                if is_w { pte_flags = pte_flags | u64(x64.VMM_PAGE_WRITABLE) }
+                if !is_x { pte_flags = pte_flags | x64.vmm_nx_bit() }
+                if !map_seg_pages(user_pml4, bin_buf, vmaddr, vmsize, fileoff, filesize, pte_flags) {
+                    << false
+                }
+            }
+        } else if cmd == u32(LC_MAIN) {
+            if cmdsize < 24 { << false }
+            entry_off = rd_u64(cmd_ptr, usize(8))
+            has_main = true
+        }
+        off += cmdsize
+        ci += 1
+    }
+
+    if !has_main || text_vmaddr == u64(0) {
+        << false
+    }
+    entry := text_vmaddr + entry_off
+    if entry < USER_MACHO_BASE || entry >= USER_MACHO_LIMIT {
+        << false
+    }
+
+    // Install RX _clock_gettime trampoline page: mov eax, 228; syscall; ret
+    tramp_frame := pmm.pmm_alloc_frame()
+    if tramp_frame == u64(0) {
+        << false
+    }
+    unsafe {
+        tb := tramp_frame as *raw u8
+        *(((tb as usize) + usize(0)) as *raw u8) = u8(0xB8)
+        *(((tb as usize) + usize(1)) as *raw u8) = u8(0xE4)
+        *(((tb as usize) + usize(2)) as *raw u8) = u8(0x00)
+        *(((tb as usize) + usize(3)) as *raw u8) = u8(0x00)
+        *(((tb as usize) + usize(4)) as *raw u8) = u8(0x00)
+        *(((tb as usize) + usize(5)) as *raw u8) = u8(0x0F)
+        *(((tb as usize) + usize(6)) as *raw u8) = u8(0x05)
+        *(((tb as usize) + usize(7)) as *raw u8) = u8(0xC3)
+    }
+    if !x64.vmm_map_page(user_pml4, USER_MACHO_TRAMP_VA, tramp_frame, u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) {
+        pmm.pmm_free_frame(tramp_frame)
+        << false
+    }
+
+    // Bind libSystem/_clock_gettime GOT slot in __DATA_CONST (v0.14.4+) or __DATA (legacy), then lock SG_READ_ONLY
+    $got_vmaddr := data_vmaddr
+    if data_const_vmaddr != u64(0) {
+        got_vmaddr = data_const_vmaddr
+    }
+    if got_vmaddr >= USER_MACHO_BASE && got_vmaddr <= USER_MACHO_LIMIT - u64(8) && (got_vmaddr & u64(0xFFF)) <= u64(4088) {
+        got_pte := x64.vmm_get_pte(user_pml4, got_vmaddr)
+        if (got_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
+            got_pa := x64.vmm_translate(user_pml4, got_vmaddr)
+            if got_pa != u64(0) {
+                unsafe {
+                    *(got_pa as *raw u64) = USER_MACHO_TRAMP_VA
+                }
+            }
+        }
+    }
+    if data_const_vmaddr != u64(0) && (data_const_flags & u32(MACHO_SG_READ_ONLY)) != u32(0) {
+        ro_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+        $dva := data_const_vmaddr - (data_const_vmaddr & u64(0xFFF))
+        dend := ((data_const_vmaddr + data_const_vmsize + u64(4095)) / u64(4096)) * u64(4096)
+        $locked := false
+        while dva < dend {
+            if x64.vmm_translate(user_pml4, dva) != u64(0) {
+                _ := x64.vmm_protect_page(user_pml4, dva, ro_flags)
+                if !locked {
+                    unsafe { g_last_got_pte = x64.vmm_get_pte(user_pml4, dva) }
+                    locked = true
+                }
+            }
+            dva += u64(4096)
+        }
+        if locked {
+            unsafe { g_last_macho_ro_got = 1 }
+        }
+    }
+
+    unsafe {
+        *out_entry = entry
+    }
+    << true
+}
+
+fn filesz_bad(fileoff u64, filesize u64, total u64) bool {
+    if fileoff > total { << true }
+    << filesize > (total - fileoff)
+}
+
+fn prepare_user_binary_argv(
+    path *raw u8,
+    path_len int,
+    argc int,
+    arg_pool *raw u8,
+    arg_offs *raw int,
+    arg_lens *raw int,
+    out_entry *raw u64,
+    out_abi *raw u64,
+    out_rsp *raw u64,
+    out_argv_va *raw u64,
+    out_envp_va *raw u64
+) u64 {
+    $fsize_u := u64(0)
+    $fmode := u32(0)
+    $fino := u64(0)
+    unsafe {
+        if !vfs_stat_any(path, path_len, ($&fsize_u) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
+            << u64(0)
+        }
+    }
+    if fsize_u < u64(32) || (fmode & u32(0xF000)) == u32(0x4000) {
+        << u64(0)
+    }
+
+    hdr_pa := pmm.pmm_alloc_frame()
+    if hdr_pa == u64(0) {
+        << u64(0)
+    }
+    $hdr_req := 4096
+    if fsize_u < u64(4096) { hdr_req = int(fsize_u) }
+    hdr_got := vfs_read_any_at(path, path_len, u64(0), hdr_pa as *raw u8, hdr_req)
+    if hdr_got < 32 {
+        pmm.pmm_free_frame(hdr_pa)
+        << u64(0)
+    }
+
+    user_pml4 := x64.vmm_create_user_pml4()
+    if user_pml4 == u64(0) {
+        pmm.pmm_free_frame(hdr_pa)
+        << u64(0)
+    }
+
+    $entry := u64(0)
+    $abi := u64(0)
+    $xex_load_bias := u64(0)
+    $load_ok := false
+    $aux := ElfAuxInfo{phdr_va: u64(0), phent: u64(56), phnum: u64(0), base_va: u64(0), entry_va: u64(0)}
+    magic := rd_u32(hdr_pa as *raw u8, usize(0))
+    if magic == u32(0x464C457F) {
+        unsafe {
+            load_ok = load_elf_vfs(path, path_len, fsize_u, hdr_pa as *raw u8, hdr_got, user_pml4, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&aux) as *raw ElfAuxInfo)
+        }
+    } else if magic == xkernel.XEX_MAGIC && fsize_u <= u64(16777216) {
+        abi = u64(4)
+        fsize := int(fsize_u)
+        scratch_pages := (fsize + 4095) / 4096
+        bin_phys := pmm.pmm_alloc_contiguous(scratch_pages)
+        if bin_phys != u64(0) {
+            if vfs_read_any_at(path, path_len, u64(0), bin_phys as *raw u8, fsize) == fsize {
+                unsafe {
+                    load_ok = load_xex_binary(bin_phys as *raw u8, fsize, user_pml4, ($&entry) as *raw u64, ($&xex_load_bias) as *raw u64)
+                }
+            }
+            pmm.pmm_free_contiguous(bin_phys, scratch_pages)
+        }
+    } else if magic == u32(MACHO_MAGIC_64) && fsize_u <= u64(16777216) {
+        abi = u64(2)
+        fsize := int(fsize_u)
+        scratch_pages := (fsize + 4095) / 4096
+        bin_phys := pmm.pmm_alloc_contiguous(scratch_pages)
+        if bin_phys != u64(0) {
+            if vfs_read_any_at(path, path_len, u64(0), bin_phys as *raw u8, fsize) == fsize {
+                unsafe {
+                    load_ok = load_macho_binary(bin_phys as *raw u8, fsize, user_pml4, ($&entry) as *raw u64)
+                }
+            }
+            pmm.pmm_free_contiguous(bin_phys, scratch_pages)
+        }
+    } else if (magic & u32(0xFFFF)) == u32(0x5A4D) && fsize_u <= u64(16777216) {
+        abi = u64(3)
+        fsize := int(fsize_u)
+        scratch_pages := (fsize + 4095) / 4096
+        bin_phys := pmm.pmm_alloc_contiguous(scratch_pages)
+        if bin_phys != u64(0) {
+            if vfs_read_any_at(path, path_len, u64(0), bin_phys as *raw u8, fsize) == fsize {
+                unsafe {
+                    load_ok = bridge_load_pe(bin_phys as *raw u8, fsize, user_pml4, ($&entry) as *raw u64)
+                }
+            }
+            pmm.pmm_free_contiguous(bin_phys, scratch_pages)
+        }
+    }
+    pmm.pmm_free_frame(hdr_pa)
+
+    // Map eager top 256 KiB of user stack [USER_ELF_STACK_EAGER_BASE, USER_ELF_STACK_TOP) (lower 14.75 MiB demand-paged on #PF)
+    $si := 0
+    stk_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+    while si < USER_ELF_STACK_PAGES && load_ok {
+        va := USER_ELF_STACK_EAGER_BASE + u64(si * pmm.PAGE_SIZE)
+        frame := pmm.pmm_alloc_frame()
+        if frame == u64(0) {
+            load_ok = false
+            <-
+        }
+        if !x64.vmm_map_page(user_pml4, va, frame, stk_flags) {
+            pmm.pmm_free_frame(frame)
+            load_ok = false
+            <-
+        }
+        si += 1
+    }
+
+    if !load_ok {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+
+    tls_frame := pmm.pmm_alloc_frame()
+    if tls_frame == u64(0) {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+    unsafe {
+        mem.memset(tls_frame as *raw u8, u8(0), 4096)
+        if abi == u64(1) || abi == u64(2) || abi == u64(4) {
+            *(tls_frame as *raw u64) = USER_TLS_VA
+        } else if abi == u64(3) {
+            // Minimal XUOS-tailored Win64 TEB: StackBase (+0x08), StackLimit (+0x10), Self (+0x30)
+            *((tls_frame + u64(0x08)) as *raw u64) = USER_ELF_STACK_TOP
+            *((tls_frame + u64(0x10)) as *raw u64) = USER_ELF_STACK_BASE
+            *((tls_frame + u64(0x30)) as *raw u64) = USER_TLS_VA
+        }
+    }
+    if !x64.vmm_map_page(user_pml4, USER_TLS_VA, tls_frame, stk_flags) {
+        pmm.pmm_free_frame(tls_frame)
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+    if abi == u64(4) {
+        si_frame := pmm.pmm_alloc_frame()
+        if si_frame == u64(0) {
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << u64(0)
+        }
+        unsafe {
+            mem.memset(si_frame as *raw u8, u8(0), 4096)
+            cl_si := cpu_local()
+            seed_a := (*cl_si).rng_state ^ arch.rdtsc() ^ 0x9E3779B97F4A7C15u64
+            seed_b := (seed_a * 0xBF58476D1CE4E5B9u64) ^ (xex_load_bias | u64(1))
+            (*cl_si).rng_state = seed_b
+            $nc := u32(1)
+            if x64.smp_ap_is_online() { nc = u32(2) }
+            si := si_frame as *raw xkernel.XexStartInfo
+            (*si).magic = xkernel.XEX_START_MAGIC
+            (*si).abi_version = u32(1)
+            (*si).pid = u32(1)
+            (*si).load_bias = xex_load_bias
+            (*si).tls_base = USER_TLS_VA
+            (*si).sysinfo_ro_va = USER_XEX_STARTINFO_VA
+            (*si).commpage_va = COMMPAGE_VA
+            (*si).tsc_khz = bridge_commpage_tsc_khz()
+            (*si).boot_tsc = bridge_commpage_boot_tsc()
+            (*si).boot_unix_sec = bridge_commpage_boot_sec()
+            (*si).ncpus = nc
+            $cof := xkernel.XEX_CO_FLAG_TIME_RNG
+            if x64.xsave_avx2_ready() {
+                cof = cof | xkernel.XEX_CO_FLAG_AVX2
+            }
+            if x64.xsave_sse42_ready() {
+                cof = cof | xkernel.XEX_CO_FLAG_SSE42
+            }
+            if x64.xsave_aes_gcm_ready() {
+                cof = cof | xkernel.XEX_CO_FLAG_AES_GCM
+            }
+            cof = cof | xkernel.XEX_CO_FLAG_KECCAK
+            cof = cof | xkernel.XEX_CO_FLAG_MMAP_MLKEM
+            cof = cof | xkernel.XEX_CO_FLAG_SIGNAL_MLDSA
+            cof = cof | xkernel.XEX_CO_FLAG_EXEC_SM
+            cof = cof | xkernel.XEX_CO_FLAG_SHELL_ZUC
+            cof = cof | xkernel.XEX_CO_FLAG_PROC_SM2
+            cof = cof | xkernel.XEX_CO_FLAG_SYSFS_SECP
+            cof = cof | xkernel.XEX_CO_FLAG_BUS_P256
+            cof = cof | xkernel.XEX_CO_FLAG_FENCE_P384
+            cof = cof | xkernel.XEX_CO_FLAG_IOMMU_P521
+            cof = cof | xkernel.XEX_CO_FLAG_SUSPEND_X448
+            cof = cof | xkernel.XEX_CO_FLAG_QOS_ED448
+            cof = cof | xkernel.XEX_CO_FLAG_RAS_RISTRETTO
+            cof = cof | xkernel.XEX_CO_FLAG_PMU_BLAKE2B
+            cof = cof | xkernel.XEX_CO_FLAG_PCIE_XCHACHA
+            cof = cof | xkernel.XEX_CO_FLAG_CXL_HKDF
+            cof = cof | xkernel.XEX_CO_FLAG_UFSHCI_KMAC
+            cof = cof | xkernel.XEX_CO_FLAG_NVME_ZNS_CMAC_SIV
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_FS_GCMSIV_KW
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_VSOCK_BLAKE2S_OCB3
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_IOMMU_SIPHASH_EAX
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_CRYPTO_ASCON
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_MEM_XTS_RMD160
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_PMEM_XSALSA_SHA512T
+            cof = cof | xkernel.XEX_CO_FLAG_VIRTIO_SND_KT128_DRBG
+            if nc >= u32(2) {
+                cof = cof | xkernel.XEX_CO_FLAG_SQPOLL
+            }
+            (*si).co_flags = cof
+            (*si).co_flags_ext = xkernel.XEX_CO_FLAG2_VIRTIO_GPIO_TUPLE_FF1 | xkernel.XEX_CO_FLAG2_VIRTIO_I2C_KMAC_FF3_1 | xkernel.XEX_CO_FLAG2_VIRTIO_CAN_AEGIS_CTRDRBG | xkernel.XEX_CO_FLAG2_VIRTIO_SPI_HASHDRBG_KBKDF | xkernel.XEX_CO_FLAG2_VIRTIO_RTC_ASCONCXOF_KDM56C | xkernel.XEX_CO_FLAG2_VIRTIO_SCMI_H2C9380_HPKEKDF
+            (*si).rng_seed0 = seed_a
+            (*si).rng_seed1 = seed_b
+        }
+        ro_nx := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+        if !x64.vmm_map_page(user_pml4, USER_XEX_STARTINFO_VA, si_frame, ro_nx) {
+            pmm.pmm_free_frame(si_frame)
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << u64(0)
+        }
+    }
+
+    unsafe {
+        $user_rsp := USER_ELF_STACK_TOP - u64(8)
+        if argc > 0 && (abi == u64(1) || abi == u64(2)) {
+            user_rsp = build_sysv_user_stack(user_pml4, abi, argc, arg_pool, arg_offs, arg_lens, &aux, out_argv_va, out_envp_va)
+        } else if abi == u64(1) {
+            user_rsp = USER_ELF_STACK_TOP - u64(32)
+            if (out_argv_va as usize) != usize(0) { *out_argv_va = user_rsp + u64(8) }
+            if (out_envp_va as usize) != usize(0) { *out_envp_va = user_rsp + u64(16) }
+        } else if abi == u64(2) {
+            user_rsp = USER_ELF_STACK_TOP - u64(16)
+            if (out_argv_va as usize) != usize(0) { *out_argv_va = user_rsp }
+            if (out_envp_va as usize) != usize(0) { *out_envp_va = user_rsp }
+        } else if abi == u64(3) {
+            user_rsp = USER_ELF_STACK_TOP - u64(40)
+        } else if abi == u64(4) {
+            user_rsp = USER_ELF_STACK_TOP - u64(16)
+        }
+        *out_entry = entry
+        *out_abi = abi
+        *out_rsp = user_rsp
+    }
+    bridge_commpage_refresh()
+    << user_pml4
+}
+
+fn prepare_user_binary(path *raw u8, path_len int, out_entry *raw u64, out_abi *raw u64, out_rsp *raw u64) u64 {
+    << prepare_user_binary_argv(path, path_len, 0, 0 as *raw u8, 0 as *raw int, 0 as *raw int, out_entry, out_abi, out_rsp, 0 as *raw u64, 0 as *raw u64)
+}
+
+pub fn init_cl_for_abi(cl *raw CpuLocal, user_pml4 u64, abi u64, user_rsp u64) {
+    unsafe {
+        ps := user_proc_state_for(x64.smp_current_cpu_idx()) as $&UserProcState
+        $si := 0
+        while si < 32 {
+            ps.sig_handlers[si] = u64(0)
+            ps.sig_restorers[si] = u64(0)
+            ps.sig_flags[si] = u64(0)
+            si += 1
+        }
+        ps.sig_mask = u64(0)
+        ps.sig_pending = u64(0)
+        (*cl).active_syscall_frame = u64(0)
+        (*cl).sig_deliver_rdi = u64(0)
+        (*cl).sig_deliver_rsi = u64(0)
+        (*cl).user_exit_code = u64(0)
+        (*cl).syscall_count = u64(0)
+        (*cl).rejected_ptrs = u64(0)
+        (*cl).fault_vec = u64(0)
+        (*cl).fault_rip = u64(0)
+        (*cl).fault_cr2 = u64(0)
+        (*cl).fault_err = u64(0)
+        (*cl).fb_presents = u64(0)
+        (*cl).guest_abi = abi
+        (*cl).active_user_pml4 = user_pml4
+        (*cl).mmap_cursor = USER_MMAP_BASE
+        ps.mmap_free_count = 0
+        if abi == u64(2) {
+            (*cl).init_rdi = u64(0)
+            (*cl).init_rsi = user_rsp
+            (*cl).init_rdx = user_rsp
+        } else if abi == u64(4) {
+            (*cl).init_rdi = USER_XEX_STARTINFO_VA
+            (*cl).init_rsi = u64(0)
+            (*cl).init_rdx = u64(0)
+        } else {
+            (*cl).init_rdi = u64(0)
+            (*cl).init_rsi = u64(0)
+            (*cl).init_rdx = u64(0)
+        }
+    }
+}
+
+pub fn user_run_binary(path *raw u8, path_len int) u64 {
+    << user_run_binary_caps(path, path_len, u32(0), 0 as *raw u8, 0)
+}
+
+fn user_run_binary_caps(path *raw u8, path_len int, cap_mask u32, app_id_ptr *raw u8, app_id_len int) u64 {
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $user_pml4 := u64(0)
+    unsafe {
+        vfs_set_proc_exe(path, path_len)
+        user_pml4 = prepare_user_binary(path, path_len, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if user_pml4 == u64(0) {
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+
+    $exit_code := 0xFFFFFFFFFFFFFFFFu64
+    pers := proc_infer_personality(abi, path, path_len)
+    ctx := proc_ctx_push(user_pml4, pers, path, path_len, false)
+    if (ctx as usize) == usize(0) {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    unsafe {
+        x64.harden_reset_pkru()
+        if abi == u64(4) {
+            si_pa := x64.vmm_translate(user_pml4, USER_XEX_STARTINFO_VA)
+            if si_pa != u64(0) {
+                $boot_h := u64(0)
+                $cap_cnt := u32(0)
+                $caps := [16]u64{}
+                if xkernel.syscall_session_seed_xex(cap_mask, ($&boot_h) as *raw u64, ($&caps[0]) as *raw u64, ($&cap_cnt) as *raw u32) {
+                    xkernel.syscall_session_set_app_id(app_id_ptr, app_id_len)
+                    si := si_pa as *raw xkernel.XexStartInfo
+                    (*si).pid = (*ctx).pid
+                    (*si).bootstrap_chan_h = boot_h
+                    (*si).cap_count = cap_cnt
+                    (*si).cap_handles = caps
+                }
+            }
+        }
+        if (app_id_ptr as usize) != usize(0) && !xkernel.syscall_session_is_sandboxed() {
+            xkernel.syscall_session_attach(u32(0), cap_mask)
+            if app_id_len > 0 {
+                xkernel.syscall_session_set_app_id(app_id_ptr, app_id_len)
+            } else {
+                anon_s := "xapp.anonymous"
+                $anon_buf := [16]u8{}
+                for ai in 0:anon_s.len {
+                    anon_buf[ai] = u8(anon_s[ai] & 255)
+                }
+                xkernel.syscall_session_set_app_id(($&anon_buf[0]) as *raw u8, anon_s.len)
+            }
+        }
+        cl := cpu_local()
+        init_cl_for_abi(cl, user_pml4, abi, user_rsp)
+        if abi == u64(4) {
+            si_pw := x64.vmm_translate(user_pml4, USER_XEX_STARTINFO_VA)
+            if si_pw != u64(0) {
+                xucore.xucore_prewarm_xex_session(user_pml4, si_pw as *raw xkernel.XexStartInfo)
+            }
+        }
+        if abi == u64(1) || abi == u64(4) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        } else if abi == u64(2) || abi == u64(3) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), USER_TLS_VA)
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        }
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+        exit_code = user_enter_ring3_raw(entry, user_rsp, cl as u64, user_pml4)
+    }
+    proc_ctx_pop(ctx, i64(exit_code), false)
+    x64.vmm_destroy_user_pml4(user_pml4)
+    << exit_code
+}
+
+pub fn user_exec_with_argv(
+    path *raw u8,
+    path_len int,
+    argc int,
+    arg_pool *raw u8,
+    arg_offs *raw int,
+    arg_lens *raw int,
+    from_ring3 bool,
+    clear_cap bool
+) u64 {
+    if path_len <= 0 || path_len >= 256 {
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    unsafe {
+        pbuf := ($&child_path_buf[0]) as *raw u8
+        mem.memcpy(pbuf, path, path_len)
+        *(((pbuf as usize) + usize(path_len)) as *raw u8) = u8(0)
+        vfs_set_proc_exe(pbuf, path_len)
+
+        $entry := u64(0)
+        $abi := u64(0)
+        $user_rsp := u64(0)
+        $argv_va := u64(0)
+        $envp_va := u64(0)
+        child_pml4 := prepare_user_binary_argv(
+            pbuf,
+            path_len,
+            argc,
+            arg_pool,
+            arg_offs,
+            arg_lens,
+            ($&entry) as *raw u64,
+            ($&abi) as *raw u64,
+            ($&user_rsp) as *raw u64,
+            ($&argv_va) as *raw u64,
+            ($&envp_va) as *raw u64
+        )
+        if child_pml4 == u64(0) {
+            if clear_cap { app_cap_len = 0 }
+            app_last_rc = 0xFFFFFFFFFFFFFFFFu64
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+
+        pers := proc_infer_personality(abi, pbuf, path_len)
+        ctx := proc_ctx_push(child_pml4, pers, pbuf, path_len, from_ring3)
+        if (ctx as usize) == usize(0) {
+            if clear_cap { app_cap_len = 0 }
+            app_last_rc = 0xFFFFFFFFFFFFFFFFu64
+            x64.vmm_destroy_user_pml4(child_pml4)
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        saved_aid_ptr := ((ctx as usize) + usize(offsetof(ProcContext, saved_app_id))) as *raw u8
+        xkernel.syscall_session_inherit((*ctx).saved_caps, saved_aid_ptr, (*ctx).saved_app_id_len)
+
+        cl := cpu_local()
+        (*cl).ui_smoke_mode = u64(0)
+        init_cl_for_abi(cl, child_pml4, abi, user_rsp)
+        if abi == u64(2) && argc > 0 {
+            (*cl).init_rdi = u64(argc)
+            (*cl).init_rsi = argv_va
+            (*cl).init_rdx = envp_va
+        }
+
+        if clear_cap {
+            app_cap_len = 0
+        }
+        app_cap_active = 1
+        if abi == u64(1) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        } else if abi == u64(2) || abi == u64(3) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), USER_TLS_VA)
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        }
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+
+        rc := user_enter_ring3_raw(entry, user_rsp, cl as u64, child_pml4)
+
+        arch.cli()
+        app_cap_active = 0
+        app_last_rc = rc
+        if (*cl).fault_vec != u64(0) {
+            $caid := [48]u8{}
+            $caid_len := 0
+            unsafe {
+                xkernel.syscall_session_get_app_id(($&caid[0]) as *raw u8, ($&caid_len) as *raw int)
+                xkernel.crash_record_push(
+                    proc_current_pid(),
+                    u32((*cl).fault_vec),
+                    (*cl).fault_rip,
+                    (*cl).fault_cr2,
+                    (*cl).fault_err,
+                    i64(rc),
+                    xkernel.CRASH_ARCH_X64,
+                    u32((*cl).syscall_count),
+                    ($&caid[0]) as *raw u8,
+                    caid_len
+                )
+            }
+            if app_cap_len == 0 {
+                $fb := fmt.fmt_buf_new(app_cap_ptr(), usize(APP_CAP_MAX))
+                fb.write_str("Contained Ring3 exception vec=")
+                fb.write_u64((*cl).fault_vec)
+                fb.write_str(" rip=")
+                fb.write_u64((*cl).fault_rip)
+                fb.write_str(" cr2=")
+                fb.write_u64((*cl).fault_cr2)
+                app_cap_len = int(fb.len)
+            }
+        }
+
+        proc_ctx_pop(ctx, i64(rc), true)
+        x64.vmm_destroy_user_pml4(child_pml4)
+        if !from_ring3 {
+            arch.sti()
+        }
+        << rc
+    }
+}
+
+fn user_exec_subapp(path &string) u64 {
+    if path.len <= 0 || path.len >= 128 {
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    $raw := [128]u8{}
+    $offs := [1]int{0}
+    $lens := [1]int{path.len}
+    unsafe {
+        for i in 0:path.len {
+            raw[i] = u8(path[i] & 255)
+        }
+        raw[path.len] = u8(0)
+        rp := ($&raw[0]) as *raw u8
+        << user_exec_with_argv(rp, path.len, 1, rp, ($&offs[0]) as *raw int, ($&lens[0]) as *raw int, true, true)
+    }
+}
+
+pub fn user_run_elf(path *raw u8, path_len int) u64 {
+    << user_run_binary(path, path_len)
+}
+
+pub fn user_spawn_elf_async_root(
+    path *raw u8,
+    path_len int,
+    cap_mask u32,
+    app_id_ptr *raw u8,
+    app_id_len int,
+    init_arg u64,
+    out_pid *raw u32
+) int {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len >= 128 || (out_pid as usize) == usize(0) {
+        << -1
+    }
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $user_pml4 := u64(0)
+    unsafe {
+        user_pml4 = prepare_user_binary(path, path_len, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if user_pml4 == u64(0) {
+        << -1
+    }
+    pers := proc_infer_personality(abi, path, path_len)
+    tid := sched_spawn_user_async(
+        path, path_len, user_pml4, entry, user_rsp,
+        init_arg, u64(0), u64(0), abi, pers,
+        u32(0), u32(0), cap_mask, u32(0),
+        app_id_ptr, app_id_len, u8(0), xkernel.PRIO_NORMAL, true,
+        out_pid
+    )
+    if tid < 0 {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    << tid
+}
+
+pub fn user_spawn_xapp_async_root(
+    bundle_ptr *raw u8,
+    bundle_len int,
+    boot_msg_ptr *raw u8,
+    boot_msg_len int,
+    out_pid *raw u32
+) int {
+    if (bundle_ptr as usize) == usize(0) || bundle_len <= 0 || bundle_len >= 128 || (out_pid as usize) == usize(0) {
+        << -1
+    }
+    $epath := [112]u8{}
+    $elen := 0
+    $cap_mask := u32(0)
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&cap_mask) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+            << -1
+        }
+    }
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $user_pml4 := u64(0)
+    unsafe {
+        user_pml4 = prepare_user_binary(($&epath[0]) as *raw u8, elen, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if user_pml4 == u64(0) || abi != u64(4) {
+        if user_pml4 != u64(0) {
+            x64.vmm_destroy_user_pml4(user_pml4)
+        }
+        << -1
+    }
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    $child_boot_h := u32(0)
+    if (boot_msg_ptr as usize) != usize(0) && boot_msg_len > 0 && boot_msg_len <= xkernel.CHAN_INLINE_MAX {
+        $ep_parent := u32(0)
+        $ep_child := u32(0)
+        unsafe {
+            if xkernel.chan_create_pair_raw(($&ep_parent) as *raw u32, ($&ep_child) as *raw u32) != xkernel.KERR_OK {
+                x64.vmm_destroy_user_pml4(user_pml4)
+                << -1
+            }
+            if xkernel.chan_send_raw(ep_parent, u32(0x58424F4F), boot_msg_ptr, boot_msg_len, u32(0)) != xkernel.KERR_OK {
+                xkernel.chan_release_ep(ep_parent)
+                xkernel.chan_release_ep(ep_child)
+                x64.vmm_destroy_user_pml4(user_pml4)
+                << -1
+            }
+        }
+        xkernel.chan_release_ep(ep_parent)
+        bh := child_ht.insert(xkernel.OBJ_CHANNEL, ep_child, xkernel.RIGHT_ALL)
+        if bh < 0 {
+            xkernel.chan_release_ep(ep_child)
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << -1
+        }
+        child_boot_h = u32(bh)
+    }
+    child_ht_id := child_ht.into_raw()
+    $tid := -1
+    unsafe {
+        tid = sched_spawn_user_async(
+            ($&epath[0]) as *raw u8, elen, user_pml4, entry, user_rsp,
+            USER_XEX_STARTINFO_VA, u64(child_boot_h), u64(0), u64(4), xkernel.PERSONALITY_XUCORE,
+            u32(0), child_ht_id, cap_mask, child_boot_h,
+            ($&app_id[0]) as *raw u8, app_id_len, xkernel.CORE_ANY, xkernel.PRIO_NORMAL, true,
+            out_pid
+        )
+    }
+    if tid < 0 {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << -1
+    }
+    << tid
+}
+
+pub fn user_spawn_drvhost_async(
+    path *raw u8,
+    path_len int,
+    host_id u16,
+    drv_rights u8,
+    srv_chan_ep u32,
+    chan_rights u8,
+    init_mode u64,
+    app_id_ptr *raw u8,
+    app_id_len int,
+    out_pid *raw u32
+) int {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len >= 128 || host_id == u16(0) || (out_pid as usize) == usize(0) {
+        << -1
+    }
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $user_pml4 := u64(0)
+    unsafe {
+        user_pml4 = prepare_user_binary(path, path_len, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if user_pml4 == u64(0) {
+        << -1
+    }
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    if !xkernel.cap_retain_object(xkernel.OBJ_DRVHOST, u32(host_id)) {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    drv_h := child_ht.insert(xkernel.OBJ_DRVHOST, u32(host_id), drv_rights)
+    if drv_h <= 0 {
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(host_id))
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    $srv_h := 0
+    if srv_chan_ep != u32(0) {
+        if !xkernel.cap_retain_object(xkernel.OBJ_CHANNEL, srv_chan_ep) {
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << -1
+        }
+        srv_h = child_ht.insert(xkernel.OBJ_CHANNEL, srv_chan_ep, chan_rights)
+        if srv_h <= 0 {
+            xkernel.cap_release_object(xkernel.OBJ_CHANNEL, srv_chan_ep)
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << -1
+        }
+    }
+    child_ht_id := child_ht.into_raw()
+    tid := sched_spawn_user_async(
+        path, path_len, user_pml4, entry, user_rsp,
+        u64(drv_h), u64(srv_h), init_mode, u64(4), xkernel.PERSONALITY_XUCORE,
+        u32(0), child_ht_id, u32(0), u32(srv_h),
+        app_id_ptr, app_id_len, xkernel.CORE_ANY, xkernel.PRIO_NORMAL, true,
+        out_pid
+    )
+    if tid < 0 {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << -1
+    }
+    << tid
+}
+
+pub fn user_wait_pid_reap(pid u32, timeout_ticks u64, out_exit_code *raw u64, out_syscalls *raw u64, out_fault_vec *raw u64) bool {
+    if pid == u32(0) {
+        << false
+    }
+    deadline := x64.trap_ticks() + timeout_ticks
+    $info := xkernel.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    $exited := false
+    while x64.trap_ticks() < deadline {
+        unsafe {
+            if xkernel.proc_query_status(pid, ($&info) as *raw xkernel.ProcStatusInfo) == xkernel.KERR_OK {
+                if info.state == xkernel.PROC_EXITED {
+                    exited = true
+                    <-
+                }
+            }
+        }
+        sched_sleep(2)
+    }
+    if !exited {
+        xkernel.cap_release_object(xkernel.OBJ_PROC, pid)
+        << false
+    }
+    unsafe {
+        if (out_exit_code as usize) != usize(0) {
+            *out_exit_code = u64(info.exit_code)
+        }
+    }
+    res := sched_reap_user_by_pid(pid, u64(50), false, out_exit_code, out_syscalls, out_fault_vec)
+    xkernel.cap_release_object(xkernel.OBJ_PROC, pid)
+    << res
+}
+
+pub fn run_bin_path(path &string) u64 {
+    pbuf := pmm.pmm_alloc_frame()
+    if pbuf == u64(0) {
+        << 0xFFFFFFFFFFFFFFFFu64
+    }
+    unsafe {
+        for i in 0:path.len {
+            *((pbuf + u64(i)) as *raw u8) = u8(path[i] & 255)
+        }
+    }
+    rc := user_run_binary(pbuf as *raw u8, path.len)
+    pmm.pmm_free_frame(pbuf)
+    << rc
+}
+
+
+pub fn user_run_installer_session() {
+    unsafe {
+        cl := cpu_local()
+        (*cl).ui_smoke_mode = u64(0)
+    }
+    bp := "/apps/XuInstaller.xapp"
+    x64.serial_puts("[UI] Launching Ring3 Graphical Installer (/apps/XuInstaller.xapp)...\n")
+    rc := user_run_xapp(&bp)
+    x64.serial_puts("[UI] Ring3 Installer exited rc=")
+    x64.serial_put_dec(int(rc))
+    x64.serial_puts("\n")
+}
+
+pub fn user_run_desktop_session(start_macos bool) {
+    unsafe {
+        cl := cpu_local()
+        (*cl).ui_smoke_mode = u64(0)
+    }
+    // 0 = XuCore Native .xapp, 1 = Linux ELF64, 2 = macOS Mach-O
+    $mode := 0
+    if start_macos { mode = 2 }
+    while true {
+        $rc := u64(0)
+        if mode == 0 {
+            bp := "/apps/XuDesktop.xapp"
+            x64.serial_puts("[UI] Launching Ring3 #ui/widgets Desktop (XuCore Native .xapp + Zero-Copy FB)...\n")
+            rc = user_run_xapp(&bp)
+        } else if mode == 2 {
+            p := "/bin/desktop_macos"
+            x64.serial_puts("[UI] Launching Ring3 #ui/widgets Desktop (macOS x86_64 Mach-O)...\n")
+            rc = run_bin_path(&p)
+        } else {
+            p := "/bin/desktop_linux"
+            x64.serial_puts("[UI] Launching Ring3 #ui/widgets Desktop (Linux x86_64 ELF64)...\n")
+            rc = run_bin_path(&p)
+        }
+        if rc == u64(72) {
+            mode = 2
+            ->
+        }
+        if rc == u64(71) {
+            mode = 1
+            ->
+        }
+        if rc == u64(73) {
+            mode = 0
+            ->
+        }
+        <-
+    }
+}
+

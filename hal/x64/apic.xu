@@ -1,0 +1,230 @@
+@xuos/hal/x64
+$freestanding
+$x64
+
+#core/acpi
+#core/arch
+#core/mem
+#core/sync
+#xuos/xkernel
+
+const APIC_MAX_ISOS = 16
+const IOAPIC_FLAG_ACTIVE_LOW = u32(1 << 13)
+const IOAPIC_FLAG_LEVEL = u32(1 << 15)
+const IOAPIC_FLAG_MASKED = u32(1 << 16)
+
+static $g_apic_active u8 = u8(0)
+static $g_apic_lapic_base u64 = u64(0)
+static $g_apic_ioapic_base u64 = u64(0)
+static $g_apic_bsp_id u8 = u8(0)
+static $g_apic_ioapic_ver u32 = u32(0)
+static $g_apic_ioapic_max u32 = u32(0)
+static $g_apic_irq0_gsi u8 = u8(0)
+static $g_apic_iso_count int = 0
+static $g_apic_isos [APIC_MAX_ISOS]acpi.MadtIso
+static $g_msix51_count sync.AtomicU64
+static $g_msix51_hook *raw u8
+static $g_msix52_count sync.AtomicU64
+
+@interrupt
+pub fn apic_spurious_isr() {
+    // Spurious APIC interrupt does NOT receive LAPIC EOI.
+}
+
+@interrupt
+pub fn apic_msix51_isr() {
+    unsafe {
+        _ := g_msix51_count.fetch_add(u64(1))
+        _ := xkernel.waitset_notify_irq(u32(0x51))
+        if g_msix51_hook != 0 as *raw u8 {
+            h := g_msix51_hook as fn()
+            h()
+        }
+        if g_apic_lapic_base != u64(0) {
+            arch.lapic_eoi(g_apic_lapic_base)
+        } else {
+            arch.lapic_eoi(arch.lapic_base())
+        }
+    }
+}
+
+pub fn apic_register_msix51_hook(f fn()) {
+    unsafe {
+        g_msix51_hook = (f) as *raw u8
+    }
+}
+
+pub fn apic_msix51_count() u64 {
+    unsafe {
+        << g_msix51_count.load()
+    }
+}
+
+@interrupt
+pub fn apic_msix52_isr() {
+    unsafe {
+        _ := g_msix52_count.fetch_add(u64(1))
+        _ := xkernel.waitset_notify_irq(u32(0x52))
+        if g_apic_lapic_base != u64(0) {
+            arch.lapic_eoi(g_apic_lapic_base)
+        } else {
+            arch.lapic_eoi(arch.lapic_base())
+        }
+    }
+}
+
+pub fn apic_msix52_count() u64 {
+    unsafe {
+        << g_msix52_count.load()
+    }
+}
+
+pub fn apic_ioapic_init() bool {
+    rsdp := acpi.find_rsdp()
+    if rsdp == u64(0) {
+        << false
+    }
+    madt_addr := acpi.find_table(rsdp, u8(65), u8(80), u8(73), u8(67)) // "APIC"
+    if madt_addr == u64(0) {
+        << false
+    }
+
+    $madt := acpi.MadtInfo{
+        lapic_addr: u64(0),
+        ioapic_addr: u64(0),
+        ioapic_id: u8(0),
+        ioapic_gsi_base: u32(0),
+        lapic_count: 0,
+        lapic_ids: [32]u8{},
+        iso_count: 0,
+        isos: [16]acpi.MadtIso{}
+    }
+    $ok := false
+    unsafe {
+        ok = acpi.parse_madt(madt_addr, ($&madt) as *raw acpi.MadtInfo)
+    }
+    if !ok || madt.lapic_addr == u64(0) || madt.ioapic_addr == u64(0) {
+        << false
+    }
+
+    pml4 := vmm_kernel_pml4()
+    mmio_flags := u64(VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+    lapic_page := madt.lapic_addr - (madt.lapic_addr & u64(4095))
+    ioapic_page := madt.ioapic_addr - (madt.ioapic_addr & u64(4095))
+    if !vmm_map_page(pml4, lapic_page, lapic_page, mmio_flags) ||
+       !vmm_map_page(pml4, ioapic_page, ioapic_page, mmio_flags) {
+        << false
+    }
+
+    ver := arch.ioapic_version(madt.ioapic_addr)
+    max_r := arch.ioapic_max_redir(madt.ioapic_addr)
+    if ver == u32(0) {
+        << false
+    }
+
+    idt_set_gate_pub(0xFF, (apic_spurious_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
+    idt_set_gate_pub(0x50, (idt_msix50_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
+    idt_set_gate_pub(0x51, (apic_msix51_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
+    idt_set_gate_pub(0x52, (apic_msix52_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
+
+    // Hand over from legacy 8259A PIC to LAPIC + IOAPIC
+    arch.pic_disable()
+    arch.lapic_enable(madt.lapic_addr, u8(0xFF))
+    bsp_id := u8(arch.lapic_id(madt.lapic_addr) & u32(0xFF))
+
+    // Mask every IOAPIC redirection entry until explicitly routed
+    $r := u32(0)
+    while r <= max_r && r < u32(64) {
+        arch.ioapic_set_irq(madt.ioapic_addr, u8(r), u8(0x20), bsp_id, IOAPIC_FLAG_MASKED)
+        r += u32(1)
+    }
+
+    unsafe {
+        g_apic_lapic_base = madt.lapic_addr
+        g_apic_ioapic_base = madt.ioapic_addr
+        g_apic_bsp_id = bsp_id
+        g_apic_ioapic_ver = ver
+        g_apic_ioapic_max = max_r
+
+        $icnt := madt.iso_count
+        if icnt < 0 { icnt = 0 }
+        if icnt > APIC_MAX_ISOS { icnt = APIC_MAX_ISOS }
+        g_apic_iso_count = icnt
+        g_apic_irq0_gsi = u8(0)
+        $i := 0
+        while i < icnt {
+            g_apic_isos[i] = madt.isos[i]
+            if madt.isos[i].bus == u8(0) && madt.isos[i].irq == u8(0) {
+                g_apic_irq0_gsi = u8(madt.isos[i].gsi & u32(0xFF))
+            }
+            i += 1
+        }
+        g_msix51_count = sync.atomic_u64_new(u64(0))
+        g_msix52_count = sync.atomic_u64_new(u64(0))
+        smp_register_bsp_percpu(bsp_id, madt.lapic_addr)
+        g_apic_active = u8(1)
+    }
+    << true
+}
+
+pub fn apic_route_isa_irq(irq u8, vector u8) {
+    unsafe {
+        if g_apic_active == u8(0) || g_apic_ioapic_base == u64(0) {
+            <<
+        }
+        $gsi := u32(irq)
+        $flags := u32(0)
+        $i := 0
+        while i < g_apic_iso_count {
+            iso := g_apic_isos[i]
+            if iso.bus == u8(0) && iso.irq == irq {
+                gsi = iso.gsi
+                if (iso.flags & u16(3)) == u16(3) {
+                    flags = flags | IOAPIC_FLAG_ACTIVE_LOW
+                }
+                if ((iso.flags >> u16(2)) & u16(3)) == u16(3) {
+                    flags = flags | IOAPIC_FLAG_LEVEL
+                }
+                <-
+            }
+            i += 1
+        }
+        if gsi <= g_apic_ioapic_max {
+            arch.ioapic_set_irq(g_apic_ioapic_base, u8(gsi & u32(0xFF)), vector, g_apic_bsp_id, flags)
+        }
+    }
+}
+
+pub fn apic_eoi_if_active() bool {
+    unsafe {
+        if g_apic_active != u8(0) && g_apic_lapic_base != u64(0) {
+            arch.lapic_eoi(g_apic_lapic_base)
+            << true
+        }
+    }
+    << false
+}
+
+pub fn apic_ioapic_is_active() bool {
+    unsafe { << g_apic_active != u8(0) }
+}
+
+pub fn apic_lapic_base() u64 {
+    unsafe { << g_apic_lapic_base }
+}
+
+pub fn apic_bsp_id() u8 {
+    unsafe { << g_apic_bsp_id }
+}
+
+pub fn apic_ioapic_version() u32 {
+    unsafe { << g_apic_ioapic_ver }
+}
+
+pub fn apic_ioapic_max_redir() u32 {
+    unsafe { << g_apic_ioapic_max }
+}
+
+pub fn apic_irq0_gsi() u8 {
+    unsafe { << g_apic_irq0_gsi }
+}

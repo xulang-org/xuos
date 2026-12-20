@@ -1,0 +1,470 @@
+@xuos/xkernel
+$freestanding
+
+// vHarness Run-to-Completion Capability Policy Kernel (`#xuos/xkernel`):
+// Mediates async dispatch across driver hosts and tool hosts using unforgeable
+// value-type capability tickets `(subject_id, gen_epoch, req_rights, ticket_id)`
+// wrapped in `IoStep#AsyncCapTicket`. All admission, attenuation, revocation,
+// epoch advancement, and completion commits run synchronously to completion under
+// a single non-reentrant leaf spinlock so stale-epoch/revoked/replayed completions
+// fail closed with zero ABA or TOCTOU races.
+
+#core/sync
+
+pub const POLICY_MAX_SUBJECTS = 16
+pub const POLICY_MAX_TICKETS = 64
+
+pub const POLICY_OP_MMIO = u8(1)
+pub const POLICY_OP_DMA = u8(2)
+pub const POLICY_OP_IRQ = u8(3)
+pub const POLICY_OP_IPC = u8(4)
+pub const POLICY_OP_TOOL = u8(5)
+
+pub const POLICY_TICKET_FREE = u8(0)
+pub const POLICY_TICKET_INFLIGHT = u8(1)
+pub const POLICY_TICKET_COMMITTED = u8(2)
+pub const POLICY_TICKET_REVOKED = u8(3)
+
+@repr("C")
+pub struct AsyncCapTicket {
+    pub subject_id u16
+    pub gen_epoch u16
+    pub op_kind u8
+    pub slot_idx u8
+    pub pad0 u16
+    pub req_rights u32
+    pub reserved u32
+    pub ticket_id u64
+    pub resource_key u64
+}
+
+static_assert(sizeof(AsyncCapTicket) == 32, "AsyncCapTicket ABI layout mismatch")
+
+struct PolicySubject {
+    subject_id u16
+    gen_epoch u16
+    granted_rights u32
+    active bool
+    revoked bool
+    pad0 u16
+}
+
+struct PolicyTicketSlot {
+    ticket_id u64
+    resource_key u64
+    req_rights u32
+    subject_id u16
+    gen_epoch u16
+    op_kind u8
+    state u8
+    pad0 u16
+}
+
+pub struct PolicyMetrics {
+    pub issued u64
+    pub committed u64
+    pub denied_issue u64
+    pub denied_epoch u64
+    pub denied_rights u64
+    pub denied_revoked u64
+    pub denied_replay u64
+    pub revocations u64
+    pub inflight u32
+    pub pad0 u32
+}
+
+static $g_policy_lock sync.IrqSpinlock
+static $g_policy_subjects [POLICY_MAX_SUBJECTS]PolicySubject
+static $g_policy_tickets [POLICY_MAX_TICKETS]PolicyTicketSlot
+static $g_policy_inited bool = false
+static $g_policy_next_ticket_id u64 = u64(1)
+static $g_policy_slot_cursor int = 0
+
+static $g_pol_issued u64 = u64(0)
+static $g_pol_committed u64 = u64(0)
+static $g_pol_denied_issue u64 = u64(0)
+static $g_pol_denied_epoch u64 = u64(0)
+static $g_pol_denied_rights u64 = u64(0)
+static $g_pol_denied_revoked u64 = u64(0)
+static $g_pol_denied_replay u64 = u64(0)
+static $g_pol_revocations u64 = u64(0)
+static $g_pol_inflight u32 = u32(0)
+
+fn policy_clear_subject(s $&PolicySubject) {
+    s.subject_id = u16(0)
+    s.gen_epoch = u16(0)
+    s.granted_rights = u32(0)
+    s.active = false
+    s.revoked = false
+    s.pad0 = u16(0)
+}
+
+fn policy_clear_ticket(t $&PolicyTicketSlot) {
+    t.ticket_id = u64(0)
+    t.resource_key = u64(0)
+    t.req_rights = u32(0)
+    t.subject_id = u16(0)
+    t.gen_epoch = u16(0)
+    t.op_kind = u8(0)
+    t.state = POLICY_TICKET_FREE
+    t.pad0 = u16(0)
+}
+
+fn policy_init_all_locked() {
+    unsafe {
+        $i := 0
+        while i < POLICY_MAX_SUBJECTS {
+            policy_clear_subject($&g_policy_subjects[i])
+            i += 1
+        }
+        $k := 0
+        while k < POLICY_MAX_TICKETS {
+            policy_clear_ticket($&g_policy_tickets[k])
+            k += 1
+        }
+        g_policy_next_ticket_id = u64(1)
+        g_policy_slot_cursor = 0
+        g_pol_issued = u64(0)
+        g_pol_committed = u64(0)
+        g_pol_denied_issue = u64(0)
+        g_pol_denied_epoch = u64(0)
+        g_pol_denied_rights = u64(0)
+        g_pol_denied_revoked = u64(0)
+        g_pol_denied_replay = u64(0)
+        g_pol_revocations = u64(0)
+        g_pol_inflight = u32(0)
+        g_policy_inited = true
+    }
+}
+
+fn policy_ensure_init_locked() {
+    unsafe {
+        if !g_policy_inited {
+            policy_init_all_locked()
+        }
+    }
+}
+
+fn policy_find_subject_locked(subject_id u16) int {
+    if subject_id == u16(0) {
+        << -1
+    }
+    unsafe {
+        $i := 0
+        while i < POLICY_MAX_SUBJECTS {
+            if g_policy_subjects[i].active && g_policy_subjects[i].subject_id == subject_id {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn policy_revoke_inflight_for_subject_locked(subject_id u16, keep_epoch u16) {
+    unsafe {
+        $i := 0
+        while i < POLICY_MAX_TICKETS {
+            if g_policy_tickets[i].state == POLICY_TICKET_INFLIGHT &&
+               g_policy_tickets[i].subject_id == subject_id &&
+               (keep_epoch == u16(0) || g_policy_tickets[i].gen_epoch != keep_epoch) {
+                g_policy_tickets[i].state = POLICY_TICKET_REVOKED
+                if g_pol_inflight > u32(0) {
+                    g_pol_inflight -= u32(1)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+fn policy_alloc_ticket_slot_locked() int {
+    unsafe {
+        $pass := 0
+        while pass < 3 {
+            $step := 0
+            while step < POLICY_MAX_TICKETS {
+                idx := (g_policy_slot_cursor + step) % POLICY_MAX_TICKETS
+                st := g_policy_tickets[idx].state
+                if (pass == 0 && st == POLICY_TICKET_FREE) ||
+                   (pass == 1 && st == POLICY_TICKET_REVOKED) ||
+                   (pass == 2 && st == POLICY_TICKET_COMMITTED) {
+                    g_policy_slot_cursor = (idx + 1) % POLICY_MAX_TICKETS
+                    << idx
+                }
+                step += 1
+            }
+            pass += 1
+        }
+    }
+    << -1
+}
+
+pub fn policy_reset() {
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_init_all_locked()
+    }
+}
+
+pub fn policy_register_subject(subject_id u16, gen_epoch u16, granted_rights u32) int {
+    if subject_id == u16(0) || gen_epoch == u16(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        $idx := policy_find_subject_locked(subject_id)
+        if idx < 0 {
+            $i := 0
+            while i < POLICY_MAX_SUBJECTS && idx < 0 {
+                if !g_policy_subjects[i].active {
+                    idx = i
+                }
+                i += 1
+            }
+        }
+        if idx < 0 {
+            << KERR_NO_SPACE
+        }
+        g_policy_subjects[idx].subject_id = subject_id
+        g_policy_subjects[idx].gen_epoch = gen_epoch
+        g_policy_subjects[idx].granted_rights = granted_rights
+        g_policy_subjects[idx].active = true
+        g_policy_subjects[idx].revoked = false
+        policy_revoke_inflight_for_subject_locked(subject_id, gen_epoch)
+        << KERR_OK
+    }
+}
+
+pub fn policy_attenuate_rights(subject_id u16, new_rights u32) int {
+    if subject_id == u16(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        idx := policy_find_subject_locked(subject_id)
+        if idx < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_policy_subjects[idx].revoked {
+            << KERR_CANCELED
+        }
+        g_policy_subjects[idx].granted_rights = g_policy_subjects[idx].granted_rights & new_rights
+        << KERR_OK
+    }
+}
+
+pub fn policy_advance_epoch(subject_id u16, new_epoch u16, new_rights u32) int {
+    if subject_id == u16(0) || new_epoch == u16(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        idx := policy_find_subject_locked(subject_id)
+        if idx < 0 {
+            << KERR_NOT_FOUND
+        }
+        if g_policy_subjects[idx].revoked {
+            << KERR_CANCELED
+        }
+        if g_policy_subjects[idx].gen_epoch == new_epoch {
+            << KERR_INVALID_ARG
+        }
+        g_policy_subjects[idx].gen_epoch = new_epoch
+        g_policy_subjects[idx].granted_rights = new_rights
+        policy_revoke_inflight_for_subject_locked(subject_id, new_epoch)
+        << KERR_OK
+    }
+}
+
+pub fn policy_revoke_subject(subject_id u16) int {
+    if subject_id == u16(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        idx := policy_find_subject_locked(subject_id)
+        if idx < 0 {
+            << KERR_NOT_FOUND
+        }
+        if !g_policy_subjects[idx].revoked {
+            g_policy_subjects[idx].revoked = true
+            g_policy_subjects[idx].granted_rights = u32(0)
+            g_pol_revocations += u64(1)
+        }
+        policy_revoke_inflight_for_subject_locked(subject_id, u16(0))
+        << KERR_OK
+    }
+}
+
+pub fn policy_issue(subject_id u16, expected_epoch u16, req_rights u32, op_kind u8, resource_key u64) IoStep#AsyncCapTicket {
+    if subject_id == u16(0) || expected_epoch == u16(0) || req_rights == u32(0) {
+        unsafe {
+            _g := g_policy_lock.acquire()
+            policy_ensure_init_locked()
+            g_pol_denied_issue += u64(1)
+        }
+        << IoStep#AsyncCapTicket.Err(KERR_ACCESS_DENIED)
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        sidx := policy_find_subject_locked(subject_id)
+        if sidx < 0 || g_policy_subjects[sidx].revoked {
+            g_pol_denied_issue += u64(1)
+            << IoStep#AsyncCapTicket.Err(KERR_ACCESS_DENIED)
+        }
+        if g_policy_subjects[sidx].gen_epoch != expected_epoch {
+            g_pol_denied_issue += u64(1)
+            << IoStep#AsyncCapTicket.Err(KERR_ACCESS_DENIED)
+        }
+        if (g_policy_subjects[sidx].granted_rights & req_rights) != req_rights {
+            g_pol_denied_issue += u64(1)
+            << IoStep#AsyncCapTicket.Err(KERR_ACCESS_DENIED)
+        }
+        slot_idx := policy_alloc_ticket_slot_locked()
+        if slot_idx < 0 {
+            << IoStep#AsyncCapTicket.Err(KERR_BUSY)
+        }
+        tid := g_policy_next_ticket_id
+        g_policy_next_ticket_id += u64(1)
+        g_policy_tickets[slot_idx].ticket_id = tid
+        g_policy_tickets[slot_idx].resource_key = resource_key
+        g_policy_tickets[slot_idx].req_rights = req_rights
+        g_policy_tickets[slot_idx].subject_id = subject_id
+        g_policy_tickets[slot_idx].gen_epoch = expected_epoch
+        g_policy_tickets[slot_idx].op_kind = op_kind
+        g_policy_tickets[slot_idx].state = POLICY_TICKET_INFLIGHT
+        g_pol_issued += u64(1)
+        g_pol_inflight += u32(1)
+        << IoStep#AsyncCapTicket.Ready(AsyncCapTicket{
+            subject_id: subject_id,
+            gen_epoch: expected_epoch,
+            op_kind: op_kind,
+            slot_idx: u8(slot_idx),
+            pad0: u16(0),
+            req_rights: req_rights,
+            reserved: u32(0),
+            ticket_id: tid,
+            resource_key: resource_key
+        })
+    }
+}
+
+pub fn policy_commit(ticket &AsyncCapTicket) int {
+    slot_idx := int(ticket.slot_idx)
+    if slot_idx < 0 || slot_idx >= POLICY_MAX_TICKETS || ticket.ticket_id == u64(0) {
+        unsafe {
+            _g := g_policy_lock.acquire()
+            policy_ensure_init_locked()
+            g_pol_denied_revoked += u64(1)
+        }
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        slot := &g_policy_tickets[slot_idx]
+        if slot.ticket_id != ticket.ticket_id ||
+           slot.subject_id != ticket.subject_id ||
+           slot.op_kind != ticket.op_kind ||
+           slot.req_rights != ticket.req_rights ||
+           slot.resource_key != ticket.resource_key {
+            g_pol_denied_revoked += u64(1)
+            << KERR_INVALID_ARG
+        }
+        if slot.state == POLICY_TICKET_COMMITTED {
+            g_pol_denied_replay += u64(1)
+            << KERR_ALREADY_EXISTS
+        }
+        sidx := policy_find_subject_locked(ticket.subject_id)
+        if slot.state == POLICY_TICKET_REVOKED {
+            if sidx >= 0 && !g_policy_subjects[sidx].revoked && g_policy_subjects[sidx].gen_epoch != ticket.gen_epoch {
+                g_pol_denied_epoch += u64(1)
+            } else {
+                g_pol_denied_revoked += u64(1)
+            }
+            << KERR_CANCELED
+        }
+        if slot.state != POLICY_TICKET_INFLIGHT {
+            g_pol_denied_revoked += u64(1)
+            << KERR_CANCELED
+        }
+        if sidx < 0 || g_policy_subjects[sidx].revoked {
+            g_policy_tickets[slot_idx].state = POLICY_TICKET_REVOKED
+            if g_pol_inflight > u32(0) {
+                g_pol_inflight -= u32(1)
+            }
+            g_pol_denied_revoked += u64(1)
+            << KERR_CANCELED
+        }
+        if g_policy_subjects[sidx].gen_epoch != ticket.gen_epoch || slot.gen_epoch != ticket.gen_epoch {
+            g_policy_tickets[slot_idx].state = POLICY_TICKET_REVOKED
+            if g_pol_inflight > u32(0) {
+                g_pol_inflight -= u32(1)
+            }
+            g_pol_denied_epoch += u64(1)
+            << KERR_CANCELED
+        }
+        if (g_policy_subjects[sidx].granted_rights & ticket.req_rights) != ticket.req_rights {
+            g_policy_tickets[slot_idx].state = POLICY_TICKET_REVOKED
+            if g_pol_inflight > u32(0) {
+                g_pol_inflight -= u32(1)
+            }
+            g_pol_denied_rights += u64(1)
+            << KERR_ACCESS_DENIED
+        }
+        g_policy_tickets[slot_idx].state = POLICY_TICKET_COMMITTED
+        if g_pol_inflight > u32(0) {
+            g_pol_inflight -= u32(1)
+        }
+        g_pol_committed += u64(1)
+        << KERR_OK
+    }
+}
+
+pub fn policy_cancel(ticket &AsyncCapTicket) int {
+    slot_idx := int(ticket.slot_idx)
+    if slot_idx < 0 || slot_idx >= POLICY_MAX_TICKETS || ticket.ticket_id == u64(0) {
+        << KERR_INVALID_ARG
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        if g_policy_tickets[slot_idx].ticket_id != ticket.ticket_id {
+            << KERR_NOT_FOUND
+        }
+        if g_policy_tickets[slot_idx].state == POLICY_TICKET_INFLIGHT {
+            g_policy_tickets[slot_idx].state = POLICY_TICKET_REVOKED
+            if g_pol_inflight > u32(0) {
+                g_pol_inflight -= u32(1)
+            }
+            << KERR_OK
+        }
+        << KERR_ALREADY_EXISTS
+    }
+}
+
+pub fn policy_metrics(out *raw PolicyMetrics) {
+    if (out as usize) == usize(0) {
+        <<
+    }
+    unsafe {
+        _g := g_policy_lock.acquire()
+        policy_ensure_init_locked()
+        (*out).issued = g_pol_issued
+        (*out).committed = g_pol_committed
+        (*out).denied_issue = g_pol_denied_issue
+        (*out).denied_epoch = g_pol_denied_epoch
+        (*out).denied_rights = g_pol_denied_rights
+        (*out).denied_revoked = g_pol_denied_revoked
+        (*out).denied_replay = g_pol_denied_replay
+        (*out).revocations = g_pol_revocations
+        (*out).inflight = g_pol_inflight
+        (*out).pad0 = u32(0)
+    }
+}

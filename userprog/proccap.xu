@@ -1,0 +1,445 @@
+@main
+$freestanding
+
+// Pure-Xu Ring 3 P9.2 Asynchronous Multi-Process & Capability Delegation E2E Test (/bin/proccap.elf).
+// Role 0: Sandboxed Parent (XAPP_CAP_VFS_RO | XAPP_CAP_VFS_TMP_RW)
+// Role 1: Zero-Cap Sandboxed Child 1 (receives attenuated RO OBJ_VNODE over XuChannel, exits 0x5A)
+// Role 2: Preemptively Killed Child 2 (infinite Ring-3 spin until Parent calls XU_SYS_PROC_KILL -> 0x77)
+
+#core/arch
+
+const XU_SYS_EXIT           = 0x03000000u64
+const XU_SYS_HANDLE_DUP     = 0x03000010u64
+const XU_SYS_HANDLE_CLOSE   = 0x03000011u64
+const XU_SYS_CHAN_CREATE    = 0x03000030u64
+const XU_SYS_CHAN_SEND      = 0x03000031u64
+const XU_SYS_CHAN_RECV      = 0x03000032u64
+const XU_SYS_WAITSET_CREATE = 0x03000040u64
+const XU_SYS_WAITSET_BIND   = 0x03000041u64
+const XU_SYS_WAITSET_WAIT   = 0x03000043u64
+const XU_SYS_VNODE_OPEN     = 0x030000B0u64
+const XU_SYS_VNODE_READ     = 0x030000B1u64
+const XU_SYS_VNODE_WRITE    = 0x030000B2u64
+const XU_SYS_VNODE_STAT     = 0x030000B3u64
+const XU_SYS_PROC_SPAWN     = 0x030000B8u64
+const XU_SYS_PROC_WAIT      = 0x030000B9u64
+const XU_SYS_PROC_KILL      = 0x030000BAu64
+const XU_SYS_PROC_INFO      = 0x030000BBu64
+
+const RIGHT_READ     = u64(1)
+const RIGHT_WRITE    = u64(2)
+const RIGHT_TRANSFER = u64(4)
+const RIGHT_WAIT     = u64(8)
+
+const SIG_READABLE    = u64(1)
+const SIG_PROC_EXITED = u64(16)
+
+const VNODE_OPEN_READ   = u64(1)
+const VNODE_OPEN_WRITE  = u64(2)
+const VNODE_OPEN_CREATE = u64(4)
+const VNODE_OPEN_TRUNC  = u64(8)
+
+const PROC_SPAWN_SANDBOX = u64(1)
+const PROC_SPAWN_PIN_AP  = u64(2)
+const PROC_EXITED        = u8(2)
+
+const KERR_INVALID_ARG   = 0xFFFFFFFFFFFFFFFEu64 // -2
+const KERR_BAD_HANDLE    = 0xFFFFFFFFFFFFFFFDu64 // -3
+const KERR_ACCESS_DENIED = 0xFFFFFFFFFFFFFFFCu64 // -4
+const KERR_WOULD_BLOCK   = 0xFFFFFFFFFFFFFFF9u64 // -7
+
+extern "C" fn xucore_syscall5(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 = "xucore_syscall5_asm"
+
+static cap_file_path [16]u8 = "/tmp/p92_cap.txt"
+static self_exe_path [16]u8 = "/bin/proccap.elf"
+static file_payload  [18]u8 = "XUOS-P92-VNODE-OK!"
+static req_msg       [11]u8 = "P92-CAP-REQ"
+static rep_msg       [16]u8 = "P92-CHILD1-DONE!"
+static bad_patch     [4]u8  = "NOPE"
+
+static $chan_pair [2]i32
+static $meta      [3]u64
+static $io_buf    [64]u8
+static $ws_evs    [16]u64
+static $stat_raw  [3]u64
+static $info1_raw [4]u64
+static $info2_raw [4]u64
+
+@repr("C")
+struct WaitEventView {
+    key u64
+    signals u32
+    pending u32
+}
+
+@repr("C")
+struct ProcStatusView {
+    pid u32
+    parent_pid u32
+    state u8
+    personality u8
+    kill_pending u8
+    pad0 u8
+    live_tasks u32
+    exit_code i64
+    cap_refs u32
+    pad1 u32
+}
+
+fn sys0(nr u64) u64 {
+    unsafe { << xucore_syscall5(nr, u64(0), u64(0), u64(0), u64(0), u64(0)) }
+}
+
+fn sys1(nr u64, a0 u64) u64 {
+    unsafe { << xucore_syscall5(nr, a0, u64(0), u64(0), u64(0), u64(0)) }
+}
+
+fn sys2(nr u64, a0 u64, a1 u64) u64 {
+    unsafe { << xucore_syscall5(nr, a0, a1, u64(0), u64(0), u64(0)) }
+}
+
+fn sys3(nr u64, a0 u64, a1 u64, a2 u64) u64 {
+    unsafe { << xucore_syscall5(nr, a0, a1, a2, u64(0), u64(0)) }
+}
+
+fn sys4(nr u64, a0 u64, a1 u64, a2 u64, a3 u64) u64 {
+    unsafe { << xucore_syscall5(nr, a0, a1, a2, a3, u64(0)) }
+}
+
+fn sys5(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+    unsafe { << xucore_syscall5(nr, a0, a1, a2, a3, a4) }
+}
+
+fn is_err(v u64) bool {
+    << v >= 0xFFFFFFFFFFFFF000u64
+}
+
+@noreturn
+fn fail_exit(code u64) {
+    _ := sys1(XU_SYS_EXIT, code)
+    while true {
+        arch.pause()
+    }
+}
+
+@noreturn
+fn run_child2_spinner() {
+    while true {
+        arch.pause()
+    }
+}
+
+@noreturn
+fn run_child1_worker(boot_chan_h u64) {
+    if boot_chan_h == u64(0) {
+        fail_exit(u64(61))
+    }
+    unsafe {
+        p_va := ((&cap_file_path[0]) as *raw u8) as u64
+        exe_va := ((&self_exe_path[0]) as *raw u8) as u64
+
+        // 1. Zero-cap sandboxed child must be denied ambient Vnode open & ambient Proc spawn.
+        if sys4(XU_SYS_VNODE_OPEN, p_va, u64(16), VNODE_OPEN_READ, u64(0)) != KERR_ACCESS_DENIED {
+            fail_exit(u64(62))
+        }
+        if sys5(XU_SYS_PROC_SPAWN, exe_va, u64(16), PROC_SPAWN_SANDBOX << u64(32), u64(0), u64(2)) != KERR_ACCESS_DENIED {
+            fail_exit(u64(63))
+        }
+
+        // 2. Wait on bootstrap channel via WaitSet until Parent's capability message arrives.
+        ws := sys0(XU_SYS_WAITSET_CREATE)
+        if is_err(ws) || ws == u64(0) {
+            fail_exit(u64(64))
+        }
+        if sys4(XU_SYS_WAITSET_BIND, ws, boot_chan_h, SIG_READABLE, u64(1)) != u64(0) {
+            fail_exit(u64(65))
+        }
+        ev_va := (($&ws_evs[0]) as *raw u64) as u64
+        $got_ev := u64(0)
+        $rounds := 0
+        while rounds < 20 {
+            got := sys4(XU_SYS_WAITSET_WAIT, ws, ev_va, u64(4), u64(200))
+            if !is_err(got) && got > u64(0) {
+                got_ev = got
+                <-
+            }
+            rounds += 1
+        }
+        if got_ev == u64(0) {
+            fail_exit(u64(66))
+        }
+
+        buf_va := (($&io_buf[0]) as *raw u8) as u64
+        meta_va := (($&meta[0]) as *raw u64) as u64
+        if sys4(XU_SYS_CHAN_RECV, boot_chan_h, buf_va, u64(64), meta_va) != u64(0) {
+            fail_exit(u64(67))
+        }
+        if meta[1] != u64(11) {
+            fail_exit(u64(68))
+        }
+        for i in 0:11 {
+            if io_buf[i] != req_msg[i] {
+                fail_exit(u64(69))
+            }
+        }
+        vf_ro := meta[2]
+        if vf_ro == u64(0) {
+            fail_exit(u64(70))
+        }
+
+        // 3. Verify attenuated RO OBJ_VNODE rejects WRITE even if Child attempts write.
+        bad_va := ((&bad_patch[0]) as *raw u8) as u64
+        if sys5(XU_SYS_VNODE_WRITE, vf_ro, u64(0), bad_va, u64(4), u64(0)) != KERR_ACCESS_DENIED {
+            fail_exit(u64(71))
+        }
+
+        // 4. Verify capability-delegated STAT + READ succeed without ambient VFS caps.
+        st_va := (($&stat_raw[0]) as *raw u64) as u64
+        if sys2(XU_SYS_VNODE_STAT, vf_ro, st_va) != u64(0) {
+            fail_exit(u64(72))
+        }
+        if stat_raw[0] != u64(18) {
+            fail_exit(u64(73))
+        }
+        rn := sys4(XU_SYS_VNODE_READ, vf_ro, u64(0), buf_va, u64(32))
+        if rn != u64(18) {
+            fail_exit(u64(74))
+        }
+        for k in 0:18 {
+            if io_buf[k] != file_payload[k] {
+                fail_exit(u64(75))
+            }
+        }
+
+        // 5. Send completion reply to Parent and exit cleanly with 0x5A.
+        rep_va := ((&rep_msg[0]) as *raw u8) as u64
+        if sys5(XU_SYS_CHAN_SEND, boot_chan_h, u64(0x50393232), rep_va, u64(16), u64(0)) != u64(0) {
+            fail_exit(u64(76))
+        }
+        _ := sys1(XU_SYS_HANDLE_CLOSE, vf_ro)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, ws)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, boot_chan_h)
+        _ := sys1(XU_SYS_EXIT, u64(0x5A))
+    }
+    while true {
+        arch.pause()
+    }
+}
+
+@export("_start")
+@noreturn
+pub fn user_start(role u64, boot_chan_h u64) {
+    if role == u64(1) {
+        run_child1_worker(boot_chan_h)
+    }
+    if role == u64(2) {
+        run_child2_spinner()
+    }
+
+    unsafe {
+        p_va := ((&cap_file_path[0]) as *raw u8) as u64
+        exe_va := ((&self_exe_path[0]) as *raw u8) as u64
+        pay_va := ((&file_payload[0]) as *raw u8) as u64
+        bad_va := ((&bad_patch[0]) as *raw u8) as u64
+        req_va := ((&req_msg[0]) as *raw u8) as u64
+        buf_va := (($&io_buf[0]) as *raw u8) as u64
+        meta_va := (($&meta[0]) as *raw u64) as u64
+        ev_va := (($&ws_evs[0]) as *raw u64) as u64
+
+        // 1. Create /tmp/p92_cap.txt via XU_SYS_VNODE_OPEN and write payload.
+        oflags := VNODE_OPEN_READ | VNODE_OPEN_WRITE | VNODE_OPEN_CREATE | VNODE_OPEN_TRUNC
+        vf_rw := sys4(XU_SYS_VNODE_OPEN, p_va, u64(16), oflags, u64(0))
+        if is_err(vf_rw) || vf_rw == u64(0) {
+            fail_exit(u64(11))
+        }
+        if sys5(XU_SYS_VNODE_WRITE, vf_rw, u64(0), pay_va, u64(18), u64(0)) != u64(18) {
+            fail_exit(u64(12))
+        }
+
+        // 2. Attenuate vf_rw -> vf_ro and prove write denial on RO handle.
+        vf_ro := sys2(XU_SYS_HANDLE_DUP, vf_rw, RIGHT_READ | RIGHT_TRANSFER)
+        if is_err(vf_ro) || vf_ro == u64(0) {
+            fail_exit(u64(13))
+        }
+        if sys5(XU_SYS_VNODE_WRITE, vf_ro, u64(0), bad_va, u64(4), u64(0)) != KERR_ACCESS_DENIED {
+            fail_exit(u64(14))
+        }
+
+        // 3. Create IPC channel pair (ch_p, ch_c).
+        pair_va := (($&chan_pair[0]) as *raw i32) as u64
+        if sys1(XU_SYS_CHAN_CREATE, pair_va) != u64(0) {
+            fail_exit(u64(15))
+        }
+        ch_p := u64(chan_pair[0])
+        ch_c := u64(chan_pair[1])
+        if ch_p == u64(0) || ch_c == u64(0) {
+            fail_exit(u64(16))
+        }
+
+        // 4. Spawn Child 1 asynchronously (sandboxed, 0 caps), moving ch_c into Child 1.
+        flags1 := PROC_SPAWN_SANDBOX << u64(32)
+        p1_h := sys5(XU_SYS_PROC_SPAWN, exe_va, u64(16), flags1, ch_c, u64(1))
+        if is_err(p1_h) || p1_h == u64(0) {
+            fail_exit(u64(17))
+        }
+        if sys1(XU_SYS_HANDLE_CLOSE, ch_c) != KERR_BAD_HANDLE {
+            fail_exit(u64(18))
+        }
+        i1_va := (($&info1_raw[0]) as *raw u64) as u64
+        if sys2(XU_SYS_PROC_INFO, p1_h, i1_va) != u64(0) {
+            fail_exit(u64(19))
+        }
+        iv1 := (($&info1_raw[0]) as *raw u64) as *raw ProcStatusView
+        if (*iv1).pid == u32(0) || (*iv1).parent_pid == u32(0) {
+            fail_exit(u64(20))
+        }
+
+        // 5. Spawn Child 2 asynchronously (sandboxed, AP-pinned when available) as infinite Ring-3 spinner.
+        flags2 := (PROC_SPAWN_SANDBOX | PROC_SPAWN_PIN_AP) << u64(32)
+        p2_h := sys5(XU_SYS_PROC_SPAWN, exe_va, u64(16), flags2, u64(0), u64(2))
+        if is_err(p2_h) || p2_h == u64(0) {
+            fail_exit(u64(21))
+        }
+        i2_va := (($&info2_raw[0]) as *raw u64) as u64
+        if sys2(XU_SYS_PROC_INFO, p2_h, i2_va) != u64(0) {
+            fail_exit(u64(22))
+        }
+        iv2 := (($&info2_raw[0]) as *raw u64) as *raw ProcStatusView
+        if (*iv2).pid == u32(0) || (*iv2).pid == (*iv1).pid {
+            fail_exit(u64(23))
+        }
+
+        // 6. Send request + attenuated vf_ro over ch_p (moves vf_ro out of Parent).
+        if sys5(XU_SYS_CHAN_SEND, ch_p, u64(0x50393231), req_va, u64(11), vf_ro) != u64(0) {
+            fail_exit(u64(24))
+        }
+        if sys1(XU_SYS_HANDLE_CLOSE, vf_ro) != KERR_BAD_HANDLE {
+            fail_exit(u64(25))
+        }
+
+        // 7. Multiplex channel read + both OBJ_PROC exit events on one WaitSet.
+        ws := sys0(XU_SYS_WAITSET_CREATE)
+        if is_err(ws) || ws == u64(0) {
+            fail_exit(u64(26))
+        }
+        if sys4(XU_SYS_WAITSET_BIND, ws, ch_p, SIG_READABLE, u64(101)) != u64(0) {
+            fail_exit(u64(27))
+        }
+        if sys4(XU_SYS_WAITSET_BIND, ws, p1_h, SIG_PROC_EXITED, u64(102)) != u64(0) {
+            fail_exit(u64(28))
+        }
+        if sys4(XU_SYS_WAITSET_BIND, ws, p2_h, SIG_PROC_EXITED, u64(103)) != u64(0) {
+            fail_exit(u64(29))
+        }
+
+        $got_c1_msg := false
+        $got_p1_exit := false
+        $ec1 := u64(0)
+        $iter1 := 0
+        while (!got_c1_msg || !got_p1_exit) && iter1 < 30 {
+            n_ev := sys4(XU_SYS_WAITSET_WAIT, ws, ev_va, u64(8), u64(200))
+            if !is_err(n_ev) {
+                $ei := 0
+                while ei < int(n_ev) {
+                    evp := (((($&ws_evs[0]) as *raw u64) as usize) + usize(ei * 16)) as *raw WaitEventView
+                    if (*evp).key == u64(101) && ((*evp).signals & u32(SIG_READABLE)) != u32(0) {
+                        if sys4(XU_SYS_CHAN_RECV, ch_p, buf_va, u64(64), meta_va) != u64(0) {
+                            fail_exit(u64(30))
+                        }
+                        if meta[1] != u64(16) || meta[2] != u64(0) {
+                            fail_exit(u64(31))
+                        }
+                        for rk in 0:16 {
+                            if io_buf[rk] != rep_msg[rk] {
+                                fail_exit(u64(32))
+                            }
+                        }
+                        got_c1_msg = true
+                    } else if (*evp).key == u64(102) && ((*evp).signals & u32(SIG_PROC_EXITED)) != u32(0) {
+                        if sys3(XU_SYS_PROC_WAIT, p1_h, (($&ec1) as *raw u64) as u64, u64(200)) != u64(0) {
+                            fail_exit(u64(33))
+                        }
+                        if ec1 != u64(0x5A) {
+                            fail_exit(u64(34))
+                        }
+                        if sys4(XU_SYS_WAITSET_BIND, ws, p1_h, u64(0), u64(0)) != u64(0) {
+                            fail_exit(u64(46))
+                        }
+                        got_p1_exit = true
+                    } else if (*evp).key == u64(103) {
+                        fail_exit(u64(35))
+                    }
+                    ei += 1
+                }
+            }
+            iter1 += 1
+        }
+        if !got_c1_msg || !got_p1_exit {
+            fail_exit(u64(36))
+        }
+
+        // 8. Verify attenuated OBJ_PROC denies KILL, non-blocking WAIT returns WOULD_BLOCK while spinning.
+        p2_ro := sys2(XU_SYS_HANDLE_DUP, p2_h, RIGHT_READ | RIGHT_WAIT)
+        if is_err(p2_ro) || p2_ro == u64(0) {
+            fail_exit(u64(37))
+        }
+        if sys2(XU_SYS_PROC_KILL, p2_ro, u64(0x99)) != KERR_ACCESS_DENIED {
+            fail_exit(u64(38))
+        }
+        $ec2 := u64(0)
+        if sys3(XU_SYS_PROC_WAIT, p2_h, (($&ec2) as *raw u64) as u64, u64(0)) != KERR_WOULD_BLOCK {
+            fail_exit(u64(39))
+        }
+
+        // 9. Preemptively kill Child 2 via full OBJ_PROC handle and wait via WaitSet + PROC_WAIT.
+        if sys2(XU_SYS_PROC_KILL, p2_h, u64(0x77)) != u64(0) {
+            fail_exit(u64(40))
+        }
+        $got_p2_exit := false
+        $iter2 := 0
+        while !got_p2_exit && iter2 < 30 {
+            n_ev2 := sys4(XU_SYS_WAITSET_WAIT, ws, ev_va, u64(8), u64(200))
+            if !is_err(n_ev2) {
+                $ej := 0
+                while ej < int(n_ev2) {
+                    evp2 := (((($&ws_evs[0]) as *raw u64) as usize) + usize(ej * 16)) as *raw WaitEventView
+                    if (*evp2).key == u64(103) && ((*evp2).signals & u32(SIG_PROC_EXITED)) != u32(0) {
+                        got_p2_exit = true
+                    }
+                    ej += 1
+                }
+            }
+            iter2 += 1
+        }
+        if !got_p2_exit {
+            fail_exit(u64(41))
+        }
+        if sys3(XU_SYS_PROC_WAIT, p2_h, (($&ec2) as *raw u64) as u64, u64(300)) != u64(0) {
+            fail_exit(u64(42))
+        }
+        if ec2 != u64(0x77) {
+            fail_exit(u64(43))
+        }
+        if sys2(XU_SYS_PROC_INFO, p2_h, i2_va) != u64(0) {
+            fail_exit(u64(44))
+        }
+        if (*iv2).state != PROC_EXITED || (*iv2).exit_code != i64(0x77) {
+            fail_exit(u64(45))
+        }
+
+        _ := sys1(XU_SYS_HANDLE_CLOSE, vf_rw)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, ch_p)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, ws)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, p1_h)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, p2_ro)
+        _ := sys1(XU_SYS_HANDLE_CLOSE, p2_h)
+        _ := sys1(XU_SYS_EXIT, u64(0))
+    }
+    while true {
+        arch.pause()
+    }
+}
+
+fn main() int {
+    << 0
+}
