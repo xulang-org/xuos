@@ -255,6 +255,8 @@ def main() -> int:
     xupkgd_xex = os.path.join(build_dir, "xupkgd.xex")
     xunetd_xex = os.path.join(build_dir, "xunetd.xex")
     xuaudiod_xex = os.path.join(build_dir, "xuaudiod.xex")
+    xusecagentd_xex = os.path.join(build_dir, "xusecagentd.xex")
+    xukeychaind_xex = os.path.join(build_dir, "xukeychaind.xex")
     xumobile_xex = os.path.join(build_dir, "xumobile.xex")
     xuembedded_xex = os.path.join(build_dir, "xuembedded.xex")
     xunative_manifest = os.path.join(root_dir, "apps", "native", "manifest.xun")
@@ -278,6 +280,8 @@ def main() -> int:
     xupkgd_manifest = os.path.join(root_dir, "services", "pkgd", "manifest.xun")
     xunetd_manifest = os.path.join(root_dir, "services", "netd", "manifest.xun")
     xuaudiod_manifest = os.path.join(root_dir, "services", "audiod", "manifest.xun")
+    xusecagentd_manifest = os.path.join(root_dir, "services", "secagentd", "manifest.xun")
+    xukeychaind_manifest = os.path.join(root_dir, "services", "keychaind", "manifest.xun")
     xumobile_manifest = os.path.join(root_dir, "shells", "mobile", "manifest.xun")
     xuembedded_manifest = os.path.join(root_dir, "shells", "embedded", "manifest.xun")
     linux_app = os.path.join(build_dir, "linux_app")
@@ -322,6 +326,8 @@ def main() -> int:
         xupkgd_xex,
         xunetd_xex,
         xuaudiod_xex,
+        xusecagentd_xex,
+        xukeychaind_xex,
         xumobile_xex,
         xuembedded_xex,
         xunative_manifest,
@@ -343,6 +349,8 @@ def main() -> int:
         xupkgd_manifest,
         xunetd_manifest,
         xuaudiod_manifest,
+        xusecagentd_manifest,
+        xukeychaind_manifest,
         xumobile_manifest,
         xuembedded_manifest,
         linux_app,
@@ -418,6 +426,10 @@ def main() -> int:
             f"/apps/XuNetD.xapp/bin/main-x64.xex={xunetd_xex}",
             f"/apps/XuAudioD.xapp/manifest.xun={xuaudiod_manifest}",
             f"/apps/XuAudioD.xapp/bin/main-x64.xex={xuaudiod_xex}",
+            f"/apps/XuSecAgentD.xapp/manifest.xun={xusecagentd_manifest}",
+            f"/apps/XuSecAgentD.xapp/bin/main-x64.xex={xusecagentd_xex}",
+            f"/apps/XuKeychainD.xapp/manifest.xun={xukeychaind_manifest}",
+            f"/apps/XuKeychainD.xapp/bin/main-x64.xex={xukeychaind_xex}",
             f"/apps/XuMobile.xapp/manifest.xun={xumobile_manifest}",
             f"/apps/XuMobile.xapp/bin/main-x64.xex={xumobile_xex}",
             f"/apps/XuEmbedded.xapp/manifest.xun={xuembedded_manifest}",
@@ -1547,7 +1559,57 @@ def main() -> int:
                 "sechardentest",
                 eq={"clamp": "OK", "deny": "OK", "ws_retain": "OK"},
             )
+            must_parse_kv(
+                out_sec,
+                "EXEC-GUARD-E2E",
+                "sechardentest:execguard",
+                eq={"status": "PASS"},
+                eq_ints={"tests": 11, "passed": 11},
+                min_ints={"blocked": 4, "approved": 2, "requarantined": 2},
+            )
+            must_parse_kv(
+                out_sec,
+                "PERM-E2E",
+                "sechardentest:perm",
+                eq={"status": "PASS"},
+                eq_ints={"tests": 10, "passed": 10},
+                min_ints={"esc_blocked": 1, "spoofs_blocked": 1, "revokes": 1, "self_drops": 1},
+            )
+            must_parse_kv(
+                out_sec,
+                "AUTH-E2E",
+                "sechardentest:auth",
+                eq={"status": "PASS"},
+                eq_ints={"tests": 12, "passed": 12, "leak": 0},
+                min_ints={"logins": 3, "lockouts": 1, "elevations": 1},
+            )
+            must_parse_kv(
+                out_sec,
+                "SECGOV-E2E",
+                "sechardentest:secgov",
+                eq={"status": "PASS"},
+                eq_ints={"tests": 12, "passed": 12, "leak": 0},
+                min_ints={"audit_events": 4, "denied": 4, "quota_hits": 2},
+            )
+            must_match_regex(out_sec, r"\[PCC-GATE\]\s+PASS", "sechardentest:pcc_gate")
             must_pass(out_sec, "SECHARDEN", "sechardentest")
+
+            out_ag = sess.send_cmd("appguard status")
+            m_ag = must_match_regex(out_ag, r"EXEC-GUARD\s+enabled=(\d+)\s+.*blocked=(\d+)", "appguard")
+            if int(m_ag.group(1)) != 1 or int(m_ag.group(2)) < 4:
+                raise AssertionError(f"[appguard] Unexpected status: enabled={m_ag.group(1)} blocked={m_ag.group(2)}")
+
+            out_pm = sess.send_cmd("perm status")
+            must_match_regex(out_pm, r"PERM-MGR\s+policies=\d+\s+revocations=\d+\s+grants=\d+\s+revokes=\d+\s+esc_blocked=\d+", "perm_status")
+
+            out_who = sess.send_cmd("whoami")
+            must_match_regex(out_who, r"USER\s+uid=\d+\s+name=\S+\s+role=admin\s+locked=0\s+elevated=\d+", "whoami")
+
+            out_au = sess.send_cmd("auth status")
+            must_match_regex(out_au, r"AUTH-MGR\s+active=\S+\s+uid=\d+\s+role=admin\s+locked=0\s+elevated=\d+\s+users=\d+", "auth_status")
+
+            out_aud = sess.send_cmd("audit status")
+            must_match_regex(out_aud, r"AUDIT-LOG\s+total=\d+\s+denied=\d+\s+auth=\d+\s+exec=\d+\s+perm=\d+\s+quota=\d+", "audit_status")
 
             out_p6 = sess.send_cmd("p6test")
             must_parse_kv(out_p6, "P6-METRICS", "p6test", min_ints={"e820": 1, "grows": 1, "slab": 16, "msix50": 1, "cpus": 2, "vhits": 1}, eq_ints={"gsi": 2})

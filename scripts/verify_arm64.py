@@ -928,6 +928,39 @@ def verify_qemu_arm64() -> tuple[bool, str]:
 
         must_parse_kv(
             out,
+            "EXEC-GUARD-E2E",
+            "arm64_execguard",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 10, "passed": 10},
+            min_ints={"blocked": 4, "approved": 2, "requarantined": 2},
+        )
+        must_parse_kv(
+            out,
+            "PERM-E2E",
+            "arm64_perm",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 10, "passed": 10, "leak": 0},
+            min_ints={"esc_blocked": 1, "spoofs_blocked": 1, "revokes": 1, "self_drops": 1},
+        )
+        must_parse_kv(
+            out,
+            "AUTH-E2E",
+            "arm64_auth",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 12, "passed": 12, "leak": 0},
+            min_ints={"logins": 3, "lockouts": 1, "elevations": 1},
+        )
+        must_parse_kv(
+            out,
+            "SECGOV-E2E",
+            "arm64_secgov",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 12, "passed": 12, "leak": 0},
+            min_ints={"audit_events": 4, "denied": 4, "quota_hits": 2},
+        )
+        must_match_regex(out, r"\[PCC-GATE\]\s+PASS", "arm64_pcc_gate")
+        must_parse_kv(
+            out,
             "A64-SECHARDEN",
             "arm64_secharden",
             eq={"konly_l2": "OK", "ro_lock": "OK", "dma_pin": "OK", "aspace_iso": "OK", "ubuf_pte": "OK", "l3_batch_64": "OK"},

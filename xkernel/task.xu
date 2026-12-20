@@ -34,6 +34,7 @@ pub const PRIO_INTERACTIVE = u8(3)
 
 pub const XTASK_DEFAULT_QUANTUM = u16(10)
 pub const XTASK_USER_QUANTUM = u16(3)
+pub const XTASK_WS_CPUS = 8
 
 @repr("C")
 struct XuTaskSlot {
@@ -75,6 +76,66 @@ static $g_xtask_saved_count u32 = u32(0)
 static $g_xtask_saved_wakes u64 = u64(0)
 static $g_xtask_saved_mask u8 = u8(0)
 static $g_xtask_saved_wake_tick u64 = XTASK_NO_DEADLINE
+
+static $g_cpu_ws_rq [XTASK_WS_CPUS]sync.ChaseLevDeque64
+
+pub fn xtask_ws_reset() {
+    unsafe {
+        $i := 0
+        while i < XTASK_WS_CPUS {
+            g_cpu_ws_rq[i].reset()
+            i += 1
+        }
+    }
+}
+
+pub fn xtask_ws_enqueue(cpu_id u8, tid u32) bool {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS || tid == u32(0) {
+        << false
+    }
+    unsafe {
+        << g_cpu_ws_rq[idx].try_push(u64(tid))
+    }
+}
+
+pub fn xtask_ws_pop_local(cpu_id u8) u32 {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS {
+        << u32(0)
+    }
+    $val := u64(0)
+    unsafe {
+        if g_cpu_ws_rq[idx].try_pop($&val) {
+            << u32(val)
+        }
+    }
+    << u32(0)
+}
+
+pub fn xtask_ws_steal(cpu_id u8) u32 {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS {
+        << u32(0)
+    }
+    $val := u64(0)
+    unsafe {
+        if g_cpu_ws_rq[idx].try_steal($&val) {
+            << u32(val)
+        }
+    }
+    << u32(0)
+}
+
+pub fn xtask_ws_count(cpu_id u8) int {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS {
+        << 0
+    }
+    unsafe {
+        << g_cpu_ws_rq[idx].approx_len()
+    }
+}
 
 fn mark_prio_ready_locked(prio u8) {
     if prio <= PRIO_INTERACTIVE {
@@ -544,40 +605,55 @@ pub fn xtask_sleep_until(tid u32, wake_tick u64) int {
 }
 
 fn xtask_wake_expired_locked(now_tick u64) int {
+    $cur_now := now_tick
     unsafe {
+        now_p := ($&cur_now) as *raw u64
         // O(1) Tickless fastpath: skip 64-slot scan when earliest deadline has not arrived!
-        if now_tick < g_next_wake_tick {
+        if *now_p < g_next_wake_tick {
             << 0
         }
+        base := (($&g_xtasks[0]) as *raw XuTaskSlot) as usize
         $woken := 0
+        $woke_mask := u8(0)
         $min_next := XTASK_NO_DEADLINE
         $i := 0
         while i < XTASK_MAX {
-            st := g_xtasks[i].state
-            wt := g_xtasks[i].wake_tick
+            slot := (base + usize(i * sizeof(XuTaskSlot))) as *raw XuTaskSlot
+            st := (*slot).state
+            wt := (*slot).wake_tick
             if st == XTASK_BLOCKED_SLEEP {
-                if now_tick >= wt {
-                    g_xtasks[i].state = XTASK_READY
-                    g_xtasks[i].wake_tick = u64(0)
-                    mark_prio_ready_locked(g_xtasks[i].priority)
+                if *now_p >= wt {
+                    (*slot).state = XTASK_READY
+                    (*slot).wake_tick = u64(0)
+                    prio := (*slot).priority
+                    if prio <= PRIO_INTERACTIVE {
+                        woke_mask = woke_mask | (u8(1) << prio)
+                    }
                     woken += 1
-                    g_xtask_total_wakes += u64(1)
                 } else if wt < min_next {
                     min_next = wt
                 }
             } else if st == XTASK_BLOCKED_WAIT && wt != u64(0) {
-                if now_tick >= wt {
-                    g_xtasks[i].state = XTASK_READY
-                    g_xtasks[i].wait_chan_ep = u32(0)
-                    g_xtasks[i].wake_tick = u64(0)
-                    mark_prio_ready_locked(g_xtasks[i].priority)
+                if *now_p >= wt {
+                    (*slot).state = XTASK_READY
+                    (*slot).wait_chan_ep = u32(0)
+                    (*slot).wake_tick = u64(0)
+                    prio := (*slot).priority
+                    if prio <= PRIO_INTERACTIVE {
+                        woke_mask = woke_mask | (u8(1) << prio)
+                    }
                     woken += 1
-                    g_xtask_total_wakes += u64(1)
                 } else if wt < min_next {
                     min_next = wt
                 }
             }
             i += 1
+        }
+        if woke_mask != u8(0) {
+            g_ready_prio_mask = g_ready_prio_mask | woke_mask
+        }
+        if woken > 0 {
+            g_xtask_total_wakes += u64(woken)
         }
         g_next_wake_tick = min_next
         << woken
@@ -643,6 +719,7 @@ pub fn xtask_selftest_save() bool {
                 g_xtask_total_wakes = u64(0)
                 g_ready_prio_mask = u8(0)
                 g_next_wake_tick = XTASK_NO_DEADLINE
+                xtask_ws_reset()
             }
         }
     }
@@ -675,6 +752,7 @@ pub fn xtask_selftest_restore() {
                 g_xtask_total_wakes = g_xtask_saved_wakes
                 g_ready_prio_mask = g_xtask_saved_mask
                 g_next_wake_tick = g_xtask_saved_wake_tick
+                xtask_ws_reset()
                 g_xtask_saved_active = u8(0)
                 g_xtask_selftest_pause = u8(0)
             }

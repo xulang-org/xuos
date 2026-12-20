@@ -563,39 +563,69 @@ fn a64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h
     if is_xapp {
         $man_caps := u32(0)
         unsafe {
+            if xucore.xucore_exec_guard_check_bundle(($&norm_p[0]) as *raw u8, nlen, 0 as *raw u8, 0) != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+            }
             if !xucore.xucore_parse_xapp_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&man_caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
                 << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
+            }
+            if xucore.xucore_exec_guard_check_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
             }
             if !xkernel.vfs_check_path_access(($&epath[0]) as *raw u8, elen, false) {
                 << xucore.xucore_kerr_u64(xkernel.KERR_ACCESS_DENIED)
             }
-            is_trusted_svc := xucore.xapp_bundle_is_trusted(($&norm_p[0]) as *raw u8, nlen) &&
-                              xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SVC_ADMIN)
-            if !xkernel.syscall_session_is_sandboxed() || is_trusted_svc {
-                if req_caps != u32(0) {
-                    child_caps = man_caps & req_caps
-                } else {
-                    child_caps = man_caps
-                }
-            } else {
-                child_caps = man_caps & xkernel.syscall_session_cap_mask()
-                if req_caps != u32(0) {
-                    child_caps = child_caps & req_caps
-                }
+            $parent_sb := xkernel.syscall_session_is_sandboxed()
+            $parent_caps := xkernel.syscall_session_cap_mask()
+            $eff_caps := u32(0)
+            $child_tier := xkernel.TRUST_SANDBOX_CHILD
+            prc := xucore.xucore_resolve_bundle_launch_policy(
+                ($&norm_p[0]) as *raw u8, nlen, man_caps, ($&app_id[0]) as *raw u8, app_id_len,
+                parent_sb, parent_caps,
+                (parent_caps & xkernel.XAPP_CAP_SVC_ADMIN) != u32(0),
+                (parent_caps & xkernel.XAPP_CAP_EXEC_APPROVE) != u32(0),
+                req_caps, ($&eff_caps) as *raw u32, ($&child_tier) as *raw u8
+            )
+            if prc != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(prc)
             }
+            child_caps = eff_caps
+            a64_sched_set_next_trust_tier(child_tier)
             exec_p = ($&epath[0]) as *raw u8
             exec_len = elen
         }
     } else {
         unsafe {
-            if xkernel.syscall_session_is_sandboxed() {
-                child_caps = req_caps & xkernel.syscall_session_cap_mask()
+            if xkernel.syscall_session_get_trust_tier() == xkernel.TRUST_USER_APPROVED &&
+               !xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SPAWN) {
+                << xucore.xucore_kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            $parent_sb := xkernel.syscall_session_is_sandboxed()
+            $parent_caps := xkernel.syscall_session_cap_mask()
+            if parent_sb {
+                child_caps = req_caps & parent_caps
                 xkernel.syscall_session_get_app_id(($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int)
             } else if (sflags & xkernel.PROC_SPAWN_SANDBOX) != u32(0) {
                 sb_id := "xuos.sandbox.child"
                 for si in 0:sb_id.len { app_id[si] = u8(sb_id[si] & 255) }
                 app_id[sb_id.len] = u8(0)
                 app_id_len = sb_id.len
+            }
+            $force_sb := false
+            $eff_caps := child_caps
+            $b_tier := xkernel.TRUST_KERNEL
+            $drop_id := [48]u8{}
+            $drop_len := 0
+            xucore.xucore_resolve_bare_exec_policy(
+                ($&norm_p[0]) as *raw u8, nlen, child_caps, parent_sb, parent_caps,
+                ($&force_sb) as *raw bool, ($&eff_caps) as *raw u32, ($&b_tier) as *raw u8,
+                ($&drop_id[0]) as *raw u8, ($&drop_len) as *raw int
+            )
+            if force_sb {
+                child_caps = eff_caps
+                mem.memcpy(($&app_id[0]) as *raw u8, ($&drop_id[0]) as *raw u8, drop_len + 1)
+                app_id_len = drop_len
+                a64_sched_set_next_trust_tier(b_tier)
             }
             exec_p = ($&norm_p[0]) as *raw u8
             exec_len = nlen
@@ -627,6 +657,9 @@ fn a64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h
 
     $entry := u64(0)
     $bias := u64(0)
+    if xucore.xucore_exec_guard_check_file(exec_p, exec_len) != xkernel.KERR_OK {
+        << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+    }
     child_l0 := a64_prepare_xex_from_fs(exec_p, exec_len, ($&entry) as *raw u64, ($&bias) as *raw u64)
     if child_l0 == u64(0) {
         << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
@@ -1239,6 +1272,9 @@ fn a64_log_xex_fail(step int) {
 }
 
 fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias *raw u64) u64 {
+    if xucore.xucore_exec_guard_check_file(epath, elen) != xkernel.KERR_OK {
+        << u64(0)
+    }
     fsize := fs.fs_file_size(epath, elen)
     if fsize <= 128 || fsize > 16777216 {
         a64_log_xex_fail(1)
@@ -1379,6 +1415,39 @@ fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias
 // xucore_parse_xapp_bundle now lives in proc/xucore_sys.xu.
 
 pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw u8, app_id_len int, msg_ptr *raw u8, msg_len int, capture_out bool) u64 {
+    << a64_exec_xex_path_caps_tier(epath, elen, cap_mask, app_id, app_id_len, msg_ptr, msg_len, capture_out, xkernel.TRUST_SYSTEM)
+}
+
+pub fn a64_exec_xex_path_caps_tier(epath *raw u8, elen int, in_cap_mask u32, in_app_id *raw u8, in_app_id_len int, msg_ptr *raw u8, msg_len int, capture_out bool, in_tier u8) u64 {
+    if xucore.xucore_exec_guard_check_file(epath, elen) != xkernel.KERR_OK {
+        << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+    }
+    $cap_mask := in_cap_mask
+    $app_id := in_app_id
+    $app_id_len := in_app_id_len
+    $trust_tier := in_tier
+    $drop_id := [48]u8{}
+    if (app_id as usize) == usize(0) || app_id_len <= 0 {
+        $force_sb := false
+        $eff_caps := in_cap_mask
+        $b_tier := xkernel.TRUST_KERNEL
+        $drop_len := 0
+        unsafe {
+            xucore.xucore_resolve_bare_exec_policy(
+                epath, elen, in_cap_mask, xkernel.syscall_session_is_sandboxed(), xkernel.syscall_session_cap_mask(),
+                ($&force_sb) as *raw bool, ($&eff_caps) as *raw u32, ($&b_tier) as *raw u8,
+                ($&drop_id[0]) as *raw u8, ($&drop_len) as *raw int
+            )
+            if force_sb {
+                cap_mask = eff_caps
+                app_id = ($&drop_id[0]) as *raw u8
+                app_id_len = drop_len
+                trust_tier = b_tier
+            } else {
+                trust_tier = xkernel.TRUST_KERNEL
+            }
+        }
+    }
     unsafe {
         next_d := g_a64_depth + 1
         if next_d < 0 || next_d >= A64_MAX_NEST {
@@ -1400,6 +1469,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
         $saved_app_id_len := 0
         xkernel.syscall_session_get_app_id(($&saved_app_id[0]) as *raw u8, ($&saved_app_id_len) as *raw int)
         saved_boot_h := xkernel.syscall_session_get_boot_h()
+        saved_trust_tier := xkernel.syscall_session_get_trust_tier()
         xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
 
         g_a64_depth = next_d
@@ -1435,7 +1505,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
             xucore.xucore_prewarm_xex_session(child_l0, usize(si_pa) as *raw xkernel.XexStartInfo)
         }
         if !xkernel.syscall_session_is_sandboxed() {
-            xkernel.syscall_session_attach(u32(0), cap_mask)
+            xkernel.syscall_session_attach(xkernel.syscall_current_ht_id(), cap_mask)
             if app_id_len > 0 {
                 xkernel.syscall_session_set_app_id(app_id, app_id_len)
             } else if saved_app_id_len > 0 {
@@ -1447,6 +1517,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
                 xkernel.syscall_session_set_app_id(($&anon_buf[0]) as *raw u8, anon_s.len)
             }
         }
+        xkernel.syscall_session_set_trust_tier(trust_tier)
 
         $prev_cap := 0
         if capture_out {
@@ -1482,6 +1553,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
         a64hal.arm64_write_tpidr_el0(prev_tpidr_el0)
         xkernel.syscall_session_attach(saved_ht, saved_caps)
         xkernel.syscall_session_set_boot_h(saved_boot_h)
+        xkernel.syscall_session_set_trust_tier(saved_trust_tier)
         xkernel.syscall_session_set_app_id(($&saved_app_id[0]) as *raw u8, saved_app_id_len)
         g_a64_procs[next_d].user_l0 = u64(0)
         g_a64_depth = next_d - 1
@@ -1495,6 +1567,9 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
 }
 
 pub fn a64_exec_xapp_raw(bundle_ptr *raw u8, bundle_len int, msg_ptr *raw u8, msg_len int, capture_out bool) u64 {
+    if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, 0 as *raw u8, 0) != xkernel.KERR_OK {
+        << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+    }
     $epath := [112]u8{}
     $elen := 0
     $caps := u32(0)
@@ -1504,10 +1579,24 @@ pub fn a64_exec_xapp_raw(bundle_ptr *raw u8, bundle_len int, msg_ptr *raw u8, ms
         if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
             << 0xFFFFFFFFFFFFFFFFu64
         }
-        if xkernel.syscall_session_is_sandboxed() && !xucore.xapp_bundle_is_trusted(bundle_ptr, bundle_len) {
-            caps = caps & xkernel.syscall_session_cap_mask()
+        if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+            << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
         }
-        << a64_exec_xex_path_caps(($&epath[0]) as *raw u8, elen, caps, ($&app_id[0]) as *raw u8, app_id_len, msg_ptr, msg_len, capture_out)
+        $parent_sb := xkernel.syscall_session_is_sandboxed()
+        $parent_caps := xkernel.syscall_session_cap_mask()
+        $eff_caps := caps
+        $tier := xkernel.TRUST_SANDBOX_CHILD
+        prc := xucore.xucore_resolve_bundle_launch_policy(
+            bundle_ptr, bundle_len, caps, ($&app_id[0]) as *raw u8, app_id_len,
+            parent_sb, parent_caps,
+            (parent_caps & xkernel.XAPP_CAP_SVC_ADMIN) != u32(0),
+            (parent_caps & xkernel.XAPP_CAP_EXEC_APPROVE) != u32(0),
+            u32(0), ($&eff_caps) as *raw u32, ($&tier) as *raw u8
+        )
+        if prc != xkernel.KERR_OK {
+            << xucore.xucore_kerr_u64(prc)
+        }
+        << a64_exec_xex_path_caps_tier(($&epath[0]) as *raw u8, elen, eff_caps, ($&app_id[0]) as *raw u8, app_id_len, msg_ptr, msg_len, capture_out, tier)
     }
 }
 
