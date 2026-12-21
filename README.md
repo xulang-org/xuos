@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/xulang-org/xuos/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xuos?label=Release&color=0284c7" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Xu_Commercial_1.0-blue.svg" alt="License"></a>
   <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
   <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.19.0%2B-amber" alt="Xu v0.19.0+"></a>
   <a href="#supported-targets--profiles"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
@@ -185,5 +185,5 @@ XuOS's capability microkernel, asynchronous I/O rings, scalable physical/virtual
 
 ## License & Assets
 
-- **Code**: Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (prohibits Anthropic/Claude use, viewing, reading, and inspection).
+- **Code**: Licensed under the [Xu Commercial License 1.0](LICENSE) (free for personal, non-commercial, and evaluation use; commercial, production, and AI/ML training uses require a separate written commercial license — see [xulang.org](https://xulang.org)).
 - **Fonts**: `assets/font.ttf` includes **Lato Regular** by Łukasz Dziedzic under the SIL Open Font License 1.1 (see [`assets/FONT_LICENSE.txt`](assets/FONT_LICENSE.txt)).

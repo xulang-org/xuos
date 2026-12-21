@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/xulang-org/xuos/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xuos?label=Release&color=0284c7" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Xu_Commercial_1.0-blue.svg" alt="License"></a>
   <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
   <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.19.0%2B-amber" alt="Xu v0.19.0+"></a>
   <a href="#支持架构与运行形态"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
@@ -185,5 +185,5 @@ XuOS 的能力微内核、异步 I/O 环形队列、可扩展物理/虚拟内存
 
 ## 开源许可与字体资源
 
-- **代码许可**：采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（禁止 Anthropic/Claude 使用、训练、评估及查阅）。
+- **代码许可**：采用 [Xu Commercial License 1.0](LICENSE) 商业授权协议（个人学习、非商业与评估用途免费；任何商业、企业、生产环境使用及 AI/ML 训练与数据挖掘均需获取书面商业授权，详见 [xulang.org](https://xulang.org)）。
 - **字体说明**：`assets/font.ttf` 包含 Łukasz Dziedzic 创作的 **Lato Regular**，遵循 SIL Open Font License 1.1（详见 [`assets/FONT_LICENSE.txt`](assets/FONT_LICENSE.txt)）。
