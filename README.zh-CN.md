@@ -152,36 +152,7 @@ tar -xzf xuos-v0.65.2-embedded-qemu.tar.gz && cd xuos-v0.65.2-embedded-qemu
 
 ## 参考文献与致谢
 
-XuOS 的能力微内核、异步 I/O 环形队列、可扩展物理/虚拟内存分配器、虚拟文件系统、网络协议栈、后量子隧道与跨系统兼容桥接站在操作系统、计算机体系结构、网络与密码学领域众多开创性研究与开放规范之上。谨向以下论文与标准规范的作者，以及更广泛的系统研究与标准社区（ACM SOSP、USENIX ATC / OSDI / FREENIX、IETF、NIST、OASIS、UEFI Forum、RISC-V International、ARM 等）致以诚挚感谢；除下文学术文献外，XuOS 的句柄能力模型与异步 I/O 工程实践亦受益于 [Fuchsia / Zircon](https://fuchsia.dev/fuchsia-src/concepts/kernel/handles) 内核文档与 Linux [`io_uring`](https://kernel.dk/io_uring.pdf)。
-
-### 微内核能力模型、IPC 与异步 I/O
-
-- **对象能力安全模型（Object-Capability Model）**：Jack B. Dennis & Earl C. Van Horn (CACM, 1966), [*Programming Semantics for Multiprogrammed Computations*](https://doi.org/10.1145/365230.365252) — 对应 `xkernel/handle.xu`、`xkernel/syscall.xu` 与 `xkernel/owned.xu` 中的单调权限衰减、代际句柄表与写时复制 VMO。
-- **通信顺序进程（CSP）与类型化通道**：C. A. R. Hoare (CACM, 1978), [*Communicating Sequential Processes*](https://doi.org/10.1145/359576.359585) — 对应 `xkernel/channel.xu`、`xkernel/waitset.xu` 与 `xkernel/fence.xu` 中的类型化 IPC 通道、缓存行隔离无锁 SPSC 共享内存环、`WaitSet` 多路复用与显式同步栅栏。
-- **数据面异步 I/O 环（Demikernel PDPIX & `SQPOLL`）**：Irene Zhang, Amanda Raybuck, Pratyush Patel, et al. (ACM SOSP 2021), [*The Demikernel Datapath OS Architecture for Microsecond-scale Datacenter Systems*](https://doi.org/10.1145/3477132.3483569) — 对应 `xkernel/xuring.xu`、`hal/x64/smp.xu` 与 `arch/arm64/hal/smp_arm64.xu` 中的共享内存 `XuRing` 提交/完成队列与 `SQPOLL` 轮询工作线程。
-- **硬件内存保护综合（PMP / MPU）**：RISC-V International, *The RISC-V Instruction Set Manual, Volume II: Privileged Architecture*（§3.7.1 Physical Memory Protection）；ARM, *ARMv7-M Architecture Reference Manual*（§B3.5 PMSAv7 MPU） — 对应 `xkernel/mpu.xu`、`arch/embedded/pmp_rv32.xu` 与 `arch/embedded/pmp_thumb.xu` 的能力到 PMP/MPU 区域综合。
-
-### 内存管理、压缩虚拟内存与硬件加固
-
-- **可扩展多核内核设计与每核弹匣缓存（Magazines）**：Austin T. Clements, M. Frans Kaashoek, Nickolai Zeldovich, Robert T. Morris, Eddie Kohler (ACM SOSP 2013), [*The Scalable Commutativity Rule: Designing Scalable Software for Multicore Processors*](https://doi.org/10.1145/2517349.2522712)；Jeff Bonwick & Jonathan Adams (USENIX ATC 2001), [*Magazines and Vmem: Extending the Slab Allocator to Many CPUs and Arbitrary Resources*](https://www.usenix.org/publications/library/proceedings/usenix01/full_papers/bonwick/bonwick.pdf) — 对应 `hal/pmm/pmm.xu` 中的每 CPU 页框弹匣缓存。
-- **伙伴分配器与 Slab 对象缓存分配器**：Kenneth C. Knowlton (CACM, 1965), [*A Fast Storage Allocator*](https://doi.org/10.1145/365628.365655)；Jeff Bonwick (USENIX Summer 1994), [*The Slab Allocator: An Object-Caching Kernel Memory Allocator*](https://www.usenix.org/publications/library/proceedings/usenix94/bonwick.html) — 对应 `hal/x64/slab.xu` 与 `hal/x64/heap.xu` 中的 2 的幂次伙伴页与带 SeqLock 保护的 8 档 Slab 缓存。
-- **WKdm 压缩虚拟内存**：Paul R. Wilson, Scott F. Kaplan, Yannis Smaragdakis (USENIX ATC 1999), [*The Case for Compressed Caching in Virtual Memory Systems*](https://www.usenix.org/conference/1999-usenix-annual-technical-conference/case-compressed-caching-virtual-memory-systems) — 对应 `hal/x64/vm_compress.xu` 中的 WKdm 4 KiB 内存页压缩与压缩池淘汰。
-- **虚拟内存、硬件加固与引导标准**：四级页表、CoW、批量 TLB Shootdown、PCID/PKU/SMEP/SMAP `.ex_table` 异常修复、UEFI / Multiboot、ISO 9660（ECMA-119）与 IETF [*RFC 1951 (DEFLATE)*](https://www.rfc-editor.org/rfc/rfc1951) — 对应 `hal/x64/vmm.xu`、`hal/x64/harden.xu`、`hal/x64/xsave.xu`、`arch/x86_64/boot.S`、`arch/arm64/hal/uart_mmu.xu`、`arch/common/efi_boot_ro.h`、`arch/common/iso9660_ro.h` 与 `arch/common/inflate_ro.h`。
-
-### 调度、虚拟文件系统与存储
-
-- **SunOS VFS / Vnode 抽象**：S. R. Kleiman (USENIX Summer 1986), *Vnodes: An Architecture for Multiple File System Types in Sun UNIX* — 对应 `xkernel/vnode.xu` 中的统一 vnode 分发与挂载表。
-- **XuFS、校验和与块文件系统**：IETF [*RFC 3720 (Castagnoli CRC-32C)*](https://www.rfc-editor.org/rfc/rfc3720)、UEFI GPT 1.0、FAT32 与 ext2 — 对应 `fs/xufs.xu` 中的双超级块代际乒乓提交与区段（Extent）存储、`xkernel/block_fs.xu` 与 `fs/installer.xu` 中的块/FAT32/ext2 回写 LRU 缓存，以及 `xkernel/task.xu`、`proc/sched.xu`、`arch/arm64/proc/sched_arm64.xu` 与 `arch/embedded/preempt_sched.xu` 中的 4 频带 O(1) 位图抢占式 SMP 调度器。
-
-### 驱动、设备协议与用户态隔离
-
-- **用户态驱动隔离（`XuDF`）与硬件总线规范**：OASIS [*Virtual I/O Device (VirtIO) Specification*](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)、NVM Express（NVMe 1.x / 2.0 ZNS）、Serial ATA AHCI 1.3、Intel xHCI 1.0、PCIe SR-IOV、CXL 3.0、UFS 4.0 MCQ 与 Plan 9 `9P2000.L` — 对应 `drivers/devmgr.xu`、`drivers/drvhost.xu` 与 `drivers/iommu_msix.xu` 中的微内核 `DriverHost` 隔离与软件强制 IOVA 弹跳窗口，以及 `drivers/cxl_mem.xu`、`drivers/pcie_sriov.xu`、`drivers/nvme_zns.xu` 与 `drivers/ufshci_mcq.xu` 中的协议仿真模型（`$!cfg(release)`）。
-
-### 网络协议栈、后量子隧道与跨生态桥接
-
-- **IETF TCP/IP 与核心互联网协议**：IETF [*RFC 791 (IPv4)*](https://www.rfc-editor.org/rfc/rfc791)、[*RFC 792 (ICMP)*](https://www.rfc-editor.org/rfc/rfc792)、[*RFC 793 (TCP)*](https://www.rfc-editor.org/rfc/rfc793)、[*RFC 768 (UDP)*](https://www.rfc-editor.org/rfc/rfc768)、[*RFC 826 (ARP)*](https://www.rfc-editor.org/rfc/rfc826)、[*RFC 1035 (DNS)*](https://www.rfc-editor.org/rfc/rfc1035)、[*RFC 2131 (DHCP)*](https://www.rfc-editor.org/rfc/rfc2131) 与 [*RFC 4330 (SNTP)*](https://www.rfc-editor.org/rfc/rfc4330) — 对应 `netstack/wire.xu` 与 `services/netd/main.xu`。
-- **后量子隧道（`XUNP`）与软件包签名校验**：NIST [*FIPS 203 (ML-KEM)*](https://doi.org/10.6028/NIST.FIPS.203)、IETF [*RFC 8439 (ChaCha20-Poly1305)*](https://www.rfc-editor.org/rfc/rfc8439) 与 NIST [*FIPS 180-4 (SHA-256)*](https://doi.org/10.6028/NIST.FIPS.180-4) — 对应 `netstack/crypto_tunnel.xu`、`proc/personality.xu` 与 `pkg/crypto.xu`。
-- **Mach IPC、BSD `kqueue` 与 TrustedBSD MAC 兼容桥接**：Mike Accetta, Robert Baron, William Bolosky, David Golub, Richard Rashid, Avadis Tevanian, Michael Young (USENIX Summer 1986), *Mach: A New Kernel Foundation for UNIX Development*；Jonathan Lemon (USENIX ATC 2001, FREENIX Track), [*Kqueue: A Generic and Scalable Event Notification Facility*](https://www.usenix.org/publications/library/proceedings/usenix01/freenix01/full_papers/lemon/lemon.pdf)；Robert N. M. Watson (USENIX ATC 2001, FREENIX Track), [*TrustedBSD: Adding Trusted Operating System Features to FreeBSD*](https://www.usenix.org/publications/library/proceedings/usenix01/freenix01/full_papers/watson/watson.pdf) — 对应 `bridge/macos/mach.xu`、`bridge/macos/kqueue.xu`、`bridge/macos/sandbox.xu`、`bridge/macos/apfs.xu` 与 `bridge/macos/oslog.xu`，以及 `services/herald/main.xu`、`services/displayd/main.xu` 与 `compositor/protocol.xu` 中的 PID-1 服务监督与 VMO+Fence 合成协议。
+XuOS 的能力微内核、异步 I/O 环形队列、可扩展物理/虚拟内存分配器、虚拟文件系统、网络协议栈、后量子隧道与跨系统兼容桥接站在操作系统、计算机体系结构、网络与密码学领域众多开创性研究与开放规范之上。完整论文、标准规范与致谢清单见 [REFERENCES.md](REFERENCES.md)（每次正式发布前强制核对并更新）。
 
 ## 开源许可与字体资源
 
