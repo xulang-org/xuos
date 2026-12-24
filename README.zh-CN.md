@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xuos/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xuos?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Xu_Commercial_1.0-blue.svg" alt="License"></a>
   <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
-  <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.19.0%2B-amber" alt="Xu v0.19.0+"></a>
+  <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.20.24%2B-amber" alt="Xu v0.20.24+"></a>
   <a href="#支持架构与运行形态"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
 </p>
 
 ---
 
-**XUOS**（`xuos`，`v0.65.2`）是使用 **Xu（`Xu v0.19.0+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
+**XUOS**（`xuos`，`v0.65.2`）是使用 **Xu（`Xu v0.20.24+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
 
 内核核心（`@xuos/xkernel`、`@xuos/proc`、`@xuos/hal`、`@xuos/drivers`）负责能力对象治理（`HandleTable`、`Vmo`、`XuChannel`、`WaitSet`、`XuRing` SQPOLL、`DmaFence`、`IommuDomain`）；图形合成、网络协议栈、跨端 XUNP 传输、包管理、音频混音、电源与门户策略则由 **PID-1 `XuHerald`** 监管的 9 个用户态 `.xapp` 系统守护进程隔离承担，彻底迁出 Ring 0 / EL1 特权边界。
 
@@ -78,7 +78,7 @@
 
 ### 依赖环境
 
-- **Xu 编译器工具链**：`Xu v0.19.0+`（默认位于 `../xu`，或通过 `XU=/path/to/xu`、`XU_ROOT=/path/to/xu` 指定）
+- **Xu 编译器工具链**：`Xu v0.20.24+`（默认位于 `../xu`，或通过 `XU=/path/to/xu`、`XU_ROOT=/path/to/xu` 指定）
 - **QEMU**：`qemu-system-x86_64`、`qemu-system-aarch64`、`qemu-system-riscv32`、`qemu-system-arm`
 - **交叉工具链与 Python**：`x86_64-elf-ld`、`x86_64-elf-objcopy`、`aarch64-elf-ld`、`riscv32-esp-elf-*` / `clang`（嵌入式）、Python 3.10+
 

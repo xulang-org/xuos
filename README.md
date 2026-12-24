@@ -17,13 +17,13 @@
   <a href="https://github.com/xulang-org/xuos/releases"><img src="https://img.shields.io/github/v/release/xulang-org/xuos?label=Release&color=0284c7" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Xu_Commercial_1.0-blue.svg" alt="License"></a>
   <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
-  <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.19.0%2B-amber" alt="Xu v0.19.0+"></a>
+  <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.20.24%2B-amber" alt="Xu v0.20.24+"></a>
   <a href="#supported-targets--profiles"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
 </p>
 
 ---
 
-**XUOS** (`xuos`, `v0.65.2`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.19.0+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
+**XUOS** (`xuos`, `v0.65.2`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.20.24+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
 
 The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provides capability-scoped objects (`HandleTable`, `Vmo`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `DmaFence`, `IommuDomain`), while 9 isolated userspace `.xapp` system daemons governed by **PID-1 `XuHerald`** host compositing, networking, cross-device XUNP transport, package lifecycle, audio mixing, power, and portal policy enforcement outside Ring 0 / EL1.
 
@@ -78,7 +78,7 @@ Supervised by **PID-1 `XuHerald`** (`services/herald/`) with ACL-enforced Servic
 
 ### Prerequisites
 
-- **Xu compiler toolchain**: `Xu v0.19.0+` checked out at `../xu` (or set `XU=/path/to/xu` and `XU_ROOT=/path/to/xu`)
+- **Xu compiler toolchain**: `Xu v0.20.24+` checked out at `../xu` (or set `XU=/path/to/xu` and `XU_ROOT=/path/to/xu`)
 - **QEMU**: `qemu-system-x86_64`, `qemu-system-aarch64`, `qemu-system-riscv32`, `qemu-system-arm`
 - **Cross binutils & tools**: `x86_64-elf-ld`, `x86_64-elf-objcopy`, `aarch64-elf-ld`, `riscv32-esp-elf-*` / `clang` (embedded), Python 3.10+
 
