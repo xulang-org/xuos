@@ -11,7 +11,7 @@ $x64
 #xuos/hal/x64
 
 const TCB_STRIDE = sizeof(TaskControlBlock)
-const MAX_TASKS = 24
+const MAX_TASKS = 64
 const TASK_STACK_PAGES = 4
 const TASK_STACK_BYTES = 16384
 const USER_TASK_STACK_PAGES = 8
@@ -280,6 +280,56 @@ pub fn sched_current_xtid() u32 {
         }
     }
     << u32(0)
+}
+
+pub fn sched_current_is_user() bool {
+    cpu := x64.smp_current_cpu_idx()
+    unsafe {
+        cur := g_cpu_current_tid[cpu]
+        if cur >= 0 && cur < MAX_TASKS {
+            << (*tcb_at(cur)).is_user != u8(0)
+        }
+    }
+    << false
+}
+
+pub fn proc_yield_tick() {
+    $irq_flags := u64(0)
+    unsafe { irq_flags = arch.irq_save() }
+    if sched_current_is_user() {
+        cur_xtid := sched_current_xtid()
+        if cur_xtid != u32(0) {
+            _ := xkernel.xtask_yield(cur_xtid)
+            arch.sti()
+            arch.halt()
+            arch.cli()
+            _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+            unsafe { arch.irq_restore(irq_flags) }
+            <<
+        }
+    }
+    arch.sti()
+    arch.halt()
+    unsafe { arch.irq_restore(irq_flags) }
+}
+
+pub fn sched_update_current_exec_pml4(new_pml4 u64, new_abi u64, new_fs u64) {
+    cpu := x64.smp_current_cpu_idx()
+    unsafe {
+        cur := g_cpu_current_tid[cpu]
+        if cur >= 0 && cur < MAX_TASKS {
+            tcb := tcb_at(cur)
+            if (*tcb).is_user != u8(0) && (*tcb).sched_user_ptr != u64(0) {
+                (*tcb).cr3 = new_pml4
+                (*tcb).user_fs_base = new_fs
+                us := (*tcb).sched_user_ptr as *raw SchedUserState
+                (*us).user_pml4 = new_pml4
+                (*us).guest_abi = new_abi
+                (*us).init_fs_base = new_fs
+                (*us).flags = (*us).flags & (SUS_FLAG_FORK_ENTRY ^ u8(0xFF))
+            }
+        }
+    }
 }
 
 fn sched_find_tcb_by_xtid(xtid u32) int {
@@ -641,7 +691,10 @@ fn sched_on_tick_cpu(cpu int, tf *raw task.TrapFrame) u64 {
             if (*next_us).started != u8(0) {
                 next_cl_src := ((*next_tcb).sched_user_ptr + u64(offsetof(SchedUserState, saved_cpu_local))) as *raw CpuLocal
                 next_sys_src := ((*next_tcb).sched_user_ptr + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState
-                next_ps_ptr := ((*next_tcb).sched_user_ptr + u64(offsetof(SchedUserState, proc_state))) as *raw UserProcState
+                $next_ps_ptr := ((*next_tcb).sched_user_ptr + u64(offsetof(SchedUserState, proc_state))) as *raw UserProcState
+                if (*next_us).shared_ps != u64(0) {
+                    next_ps_ptr = (*next_us).shared_ps as *raw UserProcState
+                }
                 *cl = *next_cl_src
                 rsp0 := (*next_tcb).stack_base + u64(USER_TASK_TRAP_OFFSET)
                 (*cl).kernel_rsp = rsp0
@@ -723,13 +776,20 @@ fn sched_user_task_trampoline(tid int) {
         (*cl).rng_state = 0x9E3779B97F4A7C15u64 ^ u64(tid + 1) ^ u64(cpu << 8)
         (*cl).guest_abi = (*us_ptr).guest_abi
         (*cl).active_user_pml4 = (*us_ptr).user_pml4
-        (*cl).mmap_cursor = USER_MMAP_BASE
+        if (*us_ptr).init_mmap_cursor != u64(0) {
+            (*cl).mmap_cursor = (*us_ptr).init_mmap_cursor
+        } else {
+            (*cl).mmap_cursor = USER_MMAP_BASE
+        }
         (*cl).init_rdi = (*us_ptr).init_rdi
         (*cl).init_rsi = (*us_ptr).init_rsi
         (*cl).init_rdx = (*us_ptr).init_rdx
         (*tss).rsp0 = rsp0
 
-        ps_ptr := ((*tcb).sched_user_ptr + u64(offsetof(SchedUserState, proc_state))) as *raw UserProcState
+        $ps_ptr := ((*tcb).sched_user_ptr + u64(offsetof(SchedUserState, proc_state))) as *raw UserProcState
+        if (*us_ptr).shared_ps != u64(0) {
+            ps_ptr = (*us_ptr).shared_ps as *raw UserProcState
+        }
         sys_ptr := ((*tcb).sched_user_ptr + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState
         user_set_active_proc_state(cpu, ps_ptr)
         xkernel.syscall_session_restore(sys_ptr)
@@ -748,7 +808,11 @@ fn sched_user_task_trampoline(tid int) {
             }
         }
         if (*us_ptr).guest_abi == u64(1) || (*us_ptr).guest_abi == u64(4) {
-            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            $fs_init := USER_TLS_VA
+            if (*us_ptr).init_fs_base != u64(0) {
+                fs_init = (*us_ptr).init_fs_base
+            }
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), fs_init)
             arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
         } else if (*us_ptr).guest_abi == u64(2) || (*us_ptr).guest_abi == u64(3) {
             arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
@@ -760,7 +824,11 @@ fn sched_user_task_trampoline(tid int) {
         arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
 
         (*us_ptr).started = u8(1)
-        exit_rc = user_enter_ring3_raw((*us_ptr).entry_rip, (*us_ptr).user_rsp, cl as u64, (*us_ptr).user_pml4)
+        if ((*us_ptr).flags & SUS_FLAG_FORK_ENTRY) != u8(0) {
+            exit_rc = user_enter_ring3_fork_raw((us_ptr as u64) + u64(offsetof(SchedUserState, fork_regs)), cl as u64, (*us_ptr).user_pml4)
+        } else {
+            exit_rc = user_enter_ring3_raw((*us_ptr).entry_rip, (*us_ptr).user_rsp, cl as u64, (*us_ptr).user_pml4)
+        }
 
         // Mask interrupts immediately on return from .Lsys_exit (which does sti; ret)
         arch.cli()
@@ -794,9 +862,23 @@ fn sched_user_task_trampoline(tid int) {
         flags := (*us_ptr).flags
         owns_pml4 := (flags & SUS_FLAG_OWNS_PML4) != u8(0)
         owns_ht := (flags & SUS_FLAG_OWNS_HT) != u8(0)
+        is_clone := (flags & SUS_FLAG_CLONE_THREAD) != u8(0)
 
-        ufd_close_proc_fds()
-        drvhost_cleanup_pml4_dma((*us_ptr).user_pml4)
+        if is_clone && (*us_ptr).clear_tid_va != u64(0) {
+            ct_va := (*us_ptr).clear_tid_va
+            ct_pa := x64.vmm_translate((*us_ptr).user_pml4, ct_va)
+            if ct_pa != u64(0) {
+                *(ct_pa as *raw u32) = u32(0)
+            }
+            _ := xkernel.futex_wake((*us_ptr).user_pml4, ct_va, xkernel.FUTEX_MAX_WAITERS, xkernel.FUTEX_BITSET_MATCH_ANY)
+            _ := xkernel.futex_wake(u64(0), ct_va, xkernel.FUTEX_MAX_WAITERS, xkernel.FUTEX_BITSET_MATCH_ANY)
+        }
+
+        if (*us_ptr).shared_ps == u64(0) {
+            ufd_close_proc_fds()
+            drvhost_cleanup_pml4_dma((*us_ptr).user_pml4)
+            fdrv_on_pml4_exit((*us_ptr).user_pml4)
+        }
         if owns_ht {
             xkernel.syscall_session_cleanup()
         }
@@ -819,7 +901,7 @@ fn sched_user_task_trampoline(tid int) {
             (*tcb).xtid = u32(0)
             (*us_ptr).done = u32(1)
         }
-        if xpid != u32(0) {
+        if xpid != u32(0) && !is_clone {
             if owns_pml4 {
                 _ := xkernel.proc_mark_exited(xpid, i64(exit_rc))
             } else {
@@ -1017,6 +1099,15 @@ pub fn sched_gc_dead_users() int {
                         sbase = (*tcb).stack_base
                         upml4 = (*us).user_pml4
                         xpid = (*us).xproc_pid
+                        mem.memset(tcb as *raw u8, u8(0), sizeof(TaskControlBlock))
+                        if (*st).task_count > 0 {
+                            (*st).task_count -= 1
+                        }
+                    } else if ((*us).flags & SUS_FLAG_CLONE_THREAD) != u8(0) && (*us).done != u32(0) {
+                        us_pa = (*tcb).sched_user_ptr
+                        sbase = (*tcb).stack_base
+                        upml4 = u64(0)
+                        xpid = u32(0)
                         mem.memset(tcb as *raw u8, u8(0), sizeof(TaskControlBlock))
                         if (*st).task_count > 0 {
                             (*st).task_count -= 1
@@ -1299,6 +1390,585 @@ pub fn sched_spawn_user_async(
         *out_pid = xpid
         << tid
     }
+}
+
+pub fn sched_reap_clone_threads_for_pml4(pml4 u64) {
+    if pml4 == u64(0) {
+        <<
+    }
+    deadline := x64.trap_ticks() + u64(200)
+    st := sched_state()
+    while x64.trap_ticks() < deadline {
+        $alive := false
+        unsafe {
+            _g := (*st).lock.acquire()
+            $i := 1
+            while i < MAX_TASKS {
+                tcb := tcb_at(i)
+                if (*tcb).is_user != u8(0) && (*tcb).cr3 == pml4 && (*tcb).sched_user_ptr != u64(0) {
+                    us := (*tcb).sched_user_ptr as *raw SchedUserState
+                    if ((*us).flags & SUS_FLAG_CLONE_THREAD) != u8(0) &&
+                       ((*us).done == u32(0) || (*tcb).on_cpu != u8(0)) {
+                        alive = true
+                        <-
+                    }
+                }
+                i += 1
+            }
+        }
+        if !alive {
+            <-
+        }
+        arch.sti()
+        arch.halt()
+        arch.cli()
+    }
+    _ := sched_gc_dead_users()
+}
+
+pub fn sched_fork_linux_process(flags u64, child_stack u64, ptid_va u64, ctid_va u64) u64 {
+    _ := sched_gc_dead_users()
+    $parent_pml4 := u64(0)
+    $parent_pid := u32(1)
+    $fs_base := u64(0)
+    $cur_cursor := USER_MMAP_BASE
+    $frame_u := u64(0)
+    unsafe {
+        cl := cpu_local()
+        if (*cl).active_syscall_frame == u64(0) || (*cl).active_user_pml4 == u64(0) {
+            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+        }
+        frame_u = (*cl).active_syscall_frame
+        parent_pml4 = (*cl).active_user_pml4
+        cur_cursor = (*cl).mmap_cursor
+        parent_pid = proc_current_pid()
+        if parent_pid == u32(0) { parent_pid = u32(1) }
+        fs_base = arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+    }
+    child_pml4 := x64.vmm_clone_user_pml4_cow(parent_pml4)
+    if child_pml4 == u64(0) {
+        << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM
+    }
+    stack_base := pmm.pmm_alloc_contiguous(USER_TASK_STACK_PAGES)
+    if stack_base == u64(0) {
+        x64.vmm_destroy_user_pml4(child_pml4)
+        << 0xFFFFFFFFFFFFFFF4u64
+    }
+    us_pa := pmm.pmm_alloc_contiguous(SCHED_USER_STATE_PAGES)
+    if us_pa == u64(0) {
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        x64.vmm_destroy_user_pml4(child_pml4)
+        << 0xFFFFFFFFFFFFFFF4u64
+    }
+    $xpid := u32(0)
+    $nm := [8]u8{u8(102), u8(111), u8(114), u8(107), u8(0), u8(0), u8(0), u8(0)} // "fork"
+    unsafe {
+        mem.memset(stack_base as *raw u8, u8(0), USER_TASK_STACK_BYTES)
+        mem.memset(us_pa as *raw u8, u8(0), SCHED_USER_STATE_PAGES * pmm.PAGE_SIZE)
+        us := us_pa as *raw SchedUserState
+        parent_ps := user_proc_state()
+        (*us).proc_state = *parent_ps
+        $fi := 3
+        while fi < UFD_CAP {
+            if (*us).proc_state.ufd_table[fi].kind != u8(UFD_NONE) {
+                ent := (*us).proc_state.ufd_table[fi]
+                ufd_add_ref(&ent)
+            }
+            fi += 1
+        }
+        frame := frame_u as *raw SyscallFrame
+        $rsp_child := (*frame).rsp
+        if child_stack != u64(0) { rsp_child = child_stack }
+        fr := (us_pa + u64(offsetof(SchedUserState, fork_regs))) as *raw u64
+        *fr = (*frame).rip
+        *(fr + 1) = rsp_child
+        *(fr + 2) = (*frame).rflags
+        *(fr + 3) = (*frame).rbp
+        *(fr + 4) = (*frame).rbx
+        *(fr + 5) = (*frame).r12
+        *(fr + 6) = (*frame).r13
+        *(fr + 7) = (*frame).r14
+        *(fr + 8) = (*frame).r15
+        *(fr + 9)  = *((frame_u - u64(8)) as *raw u64)  // rdi
+        *(fr + 10) = *((frame_u - u64(16)) as *raw u64) // rsi
+        *(fr + 11) = *((frame_u - u64(24)) as *raw u64) // rdx
+        *(fr + 12) = *((frame_u - u64(32)) as *raw u64) // r8
+        *(fr + 13) = *((frame_u - u64(40)) as *raw u64) // r9
+        *(fr + 14) = *((frame_u - u64(48)) as *raw u64) // r10
+        *(fr + 15) = u64(0)                             // rax = 0 in child
+
+        (*us).entry_rip = (*frame).rip
+        (*us).user_rsp = rsp_child
+        (*us).user_pml4 = child_pml4
+        (*us).guest_abi = u64(1)
+        (*us).personality = u8(xkernel.PERSONALITY_LINUX)
+        (*us).personality_locked = u8(1)
+        (*us).flags = SUS_FLAG_OWNS_PML4 | SUS_FLAG_FORK_ENTRY
+        (*us).shared_ps = u64(0)
+        (*us).init_fs_base = fs_base
+        (*us).init_mmap_cursor = cur_cursor
+        (*us).ppid = parent_pid
+        if (flags & u64(0x200000)) != u64(0) { // CLONE_CHILD_CLEARTID
+            (*us).clear_tid_va = ctid_va
+        }
+        xkernel.syscall_session_save((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
+
+        if xkernel.proc_attach_existing(parent_pid, u8(xkernel.PERSONALITY_LINUX), child_pml4, u32(0),
+                                        ($&nm[0]) as *raw u8, 4, ($&xpid) as *raw u32) != xkernel.KERR_OK {
+            $ci := 3
+            while ci < UFD_CAP {
+                if (*us).proc_state.ufd_table[ci].kind != u8(UFD_NONE) {
+                    ent := (*us).proc_state.ufd_table[ci]
+                    ufd_release_entry(&ent)
+                }
+                ci += 1
+            }
+            pmm.pmm_free_contiguous(us_pa, SCHED_USER_STATE_PAGES)
+            pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+            x64.vmm_destroy_user_pml4(child_pml4)
+            << 0xFFFFFFFFFFFFFFF5u64
+        }
+        (*us).xproc_pid = xpid
+    }
+    if (flags & u64(0x100000)) != u64(0) && ptid_va != u64(0) && user_range_ok(ptid_va, u64(4), u64(4)) {
+        $v32 := xpid
+        unsafe { _ := user_copy_to_user(ptid_va, ($&v32) as *raw u8, usize(4)) }
+    }
+    if (flags & u64(0x01000000)) != u64(0) && ctid_va != u64(0) && user_range_ok(ctid_va, u64(4), u64(4)) {
+        _ := x64.vmm_resolve_cow_page(child_pml4, ctid_va - (ctid_va & u64(0xFFF)), true)
+        ct_pa := x64.vmm_translate(child_pml4, ctid_va)
+        if ct_pa != u64(0) {
+            unsafe { *(ct_pa as *raw u32) = xpid }
+        }
+    }
+    $tid := -1
+    unsafe {
+        us := us_pa as *raw SchedUserState
+        st := sched_state()
+        if true {
+            _g := (*st).lock.acquire()
+            $i := 1
+            while i < MAX_TASKS {
+                t := tcb_at(i)
+                if (*t).state == task.TASK_UNUSED {
+                    tid = i
+                    <-
+                }
+                i += 1
+            }
+            if tid >= 0 {
+                stack_top := stack_base + u64(USER_TASK_STACK_BYTES)
+                tf_addr := stack_top - u64(192)
+                tf := tf_addr as *raw task.TrapFrame
+                (*tf).rip = sched_user_task_trampoline as u64
+                (*tf).cs = u64(0x08)
+                (*tf).rflags = u64(0x002)
+                (*tf).rsp = stack_top - u64(8)
+                (*tf).ss = u64(0x10)
+                (*tf).rdi = u64(tid)
+                $xtid := u32(0)
+                if xkernel.xtask_spawn_pinned(xpid, xkernel.PRIO_NORMAL, u8(0), xkernel.CORE_ANY, true, (*us).entry_rip, tf_addr, ($&xtid) as *raw u32) == xkernel.KERR_OK {
+                    _ := xkernel.proc_enable_cap_managed(xpid, i32(tid), xtid, false)
+                    tcb := tcb_at(tid)
+                    *tcb = TaskControlBlock{
+                        tid: tid,
+                        state: task.TASK_READY,
+                        saved_rsp: tf_addr,
+                        stack_base: stack_base,
+                        stack_size: u64(USER_TASK_STACK_BYTES),
+                        ticks: u64(0),
+                        switches: u64(0),
+                        wake_tick: u64(0),
+                        name_len: 4,
+                        name_w0: 0x000000006B726F66u64, // "fork"
+                        name_w1: u64(0),
+                        xtid: xtid,
+                        is_user: u8(1),
+                        core_affinity: xkernel.CORE_ANY,
+                        on_cpu: u8(0),
+                        task_flags: u8(0),
+                        cr3: child_pml4,
+                        user_fs_base: fs_base,
+                        user_gs_base: u64(0),
+                        sched_user_ptr: us_pa
+                    }
+                    (*st).task_count += 1
+                } else {
+                    tid = -1
+                }
+            }
+        }
+        if tid < 0 {
+            $ci := 3
+            while ci < UFD_CAP {
+                if (*us).proc_state.ufd_table[ci].kind != u8(UFD_NONE) {
+                    ent := (*us).proc_state.ufd_table[ci]
+                    ufd_release_entry(&ent)
+                }
+                ci += 1
+            }
+            _ := xkernel.proc_detach_and_reap(xpid, i64(-1))
+            pmm.pmm_free_contiguous(us_pa, SCHED_USER_STATE_PAGES)
+            pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+            x64.vmm_destroy_user_pml4(child_pml4)
+            << 0xFFFFFFFFFFFFFFF5u64
+        }
+    }
+    << u64(xpid)
+}
+
+pub fn sys_wait4_impl(pid_arg u64, status_va u64, options u64, rusage_va u64) u64 {
+    _ := rusage_va
+    want := i64(i32(pid_arg))
+    wnohang := (options & u64(1)) != u64(0)
+    $self_pid := proc_current_pid()
+    if self_pid == u32(0) { self_pid = u32(1) }
+    deadline := x64.trap_ticks() + u64(15000)
+    st := sched_state()
+    while x64.trap_ticks() < deadline {
+        $found_any := false
+        $reap_pid := u32(0)
+        $reap_ec := u64(0)
+        unsafe {
+            _g := (*st).lock.acquire()
+            $i := 1
+            while i < MAX_TASKS {
+                tcb := tcb_at(i)
+                if (*tcb).is_user != u8(0) && (*tcb).sched_user_ptr != u64(0) {
+                    us := (*tcb).sched_user_ptr as *raw SchedUserState
+                    if ((*us).flags & SUS_FLAG_CLONE_THREAD) == u8(0) {
+                        $match_child := ((*us).ppid == self_pid) || (want > i64(0) && (*us).xproc_pid == u32(want))
+                        if want > i64(0) && (*us).xproc_pid != u32(want) {
+                            match_child = false
+                        }
+                        if match_child {
+                            found_any = true
+                            if (*us).done != u32(0) && (*tcb).on_cpu == u8(0) {
+                                reap_pid = (*us).xproc_pid
+                                reap_ec = (*us).exit_code
+                                <-
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+        }
+        if reap_pid != u32(0) {
+            _ := xkernel.proc_reap(reap_pid, 0 as *raw i64)
+            _ := sched_gc_dead_users()
+            if status_va != u64(0) && user_range_ok(status_va, u64(4), u64(4)) {
+                $wstatus := u32((reap_ec & u64(0xFF)) << u64(8))
+                unsafe { _ := user_copy_to_user(status_va, ($&wstatus) as *raw u8, usize(4)) }
+            }
+            << u64(reap_pid)
+        }
+        if !found_any {
+            << 0xFFFFFFFFFFFFFFF6u64 // -ECHILD
+        }
+        if wnohang {
+            << u64(0)
+        }
+        proc_yield_tick()
+    }
+    << 0xFFFFFFFFFFFFFFFCu64 // -EINTR
+}
+
+pub fn sched_spawn_linux_thread(flags u64, child_stack u64, ptid_va u64, ctid_va u64, newtls u64) u64 {
+    // Require CLONE_VM (0x100) and CLONE_THREAD (0x10000) and a valid user stack
+    if (flags & u64(0x100)) == u64(0) || (flags & u64(0x10000)) == u64(0) || child_stack == u64(0) {
+        << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+    }
+    if child_stack < u64(16) || !user_ptr_ok(child_stack - u64(16), u64(16)) {
+        << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+    }
+    _ := sched_gc_dead_users()
+    $child_rip := u64(0)
+    $pml4 := u64(0)
+    $cur_cursor := USER_MMAP_BASE
+    $shared_ps_u := u64(0)
+    $parent_pid := u32(0)
+    $fs_base := u64(0)
+    unsafe {
+        fs_base = arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+    }
+    if (flags & u64(0x80000)) != u64(0) { // CLONE_SETTLS
+        fs_base = newtls
+    }
+    $ctid_clear := u64(0)
+    if (flags & u64(0x200000)) != u64(0) { // CLONE_CHILD_CLEARTID
+        ctid_clear = ctid_va
+    }
+    unsafe {
+        cl := cpu_local()
+        if (*cl).active_syscall_frame == u64(0) || (*cl).active_user_pml4 == u64(0) {
+            << 0xFFFFFFFFFFFFFFF5u64
+        }
+        frame := (*cl).active_syscall_frame as *raw SyscallFrame
+        child_rip = (*frame).rip
+        pml4 = (*cl).active_user_pml4
+        cur_cursor = (*cl).mmap_cursor
+        shared_ps_u = user_proc_state() as u64
+        parent_pid = proc_current_pid()
+        if parent_pid == u32(0) { parent_pid = u32(1) }
+    }
+    stack_base := pmm.pmm_alloc_contiguous(USER_TASK_STACK_PAGES)
+    if stack_base == u64(0) {
+        << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM
+    }
+    us_pa := pmm.pmm_alloc_contiguous(SCHED_USER_STATE_PAGES)
+    if us_pa == u64(0) {
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        << 0xFFFFFFFFFFFFFFF4u64
+    }
+    $tid := -1
+    $linux_tid := u64(0)
+    unsafe {
+        mem.memset(stack_base as *raw u8, u8(0), USER_TASK_STACK_BYTES)
+        mem.memset(us_pa as *raw u8, u8(0), SCHED_USER_STATE_PAGES * pmm.PAGE_SIZE)
+        us := us_pa as *raw SchedUserState
+        (*us).entry_rip = child_rip
+        (*us).user_rsp = child_stack
+        (*us).user_pml4 = pml4
+        (*us).init_rdi = flags
+        (*us).init_rsi = child_stack
+        (*us).init_rdx = ptid_va
+        (*us).guest_abi = u64(1)
+        (*us).personality = u8(xkernel.PERSONALITY_LINUX)
+        (*us).personality_locked = u8(1)
+        (*us).flags = SUS_FLAG_CLONE_THREAD
+        (*us).shared_ps = shared_ps_u
+        (*us).init_fs_base = fs_base
+        (*us).clear_tid_va = ctid_clear
+        (*us).init_mmap_cursor = cur_cursor
+        (*us).ppid = parent_pid
+        xkernel.syscall_session_save((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
+
+        st := sched_state()
+        if true {
+            _g := (*st).lock.acquire()
+            $i := 1
+            while i < MAX_TASKS {
+                t := tcb_at(i)
+                if (*t).state == task.TASK_UNUSED {
+                    (*t).state = task.TASK_BLOCKED
+                    tid = i
+                    <-
+                }
+                i += 1
+            }
+            if tid >= 0 {
+                linux_tid = u64(tid + 100)
+            }
+        }
+    }
+    if tid < 0 {
+        pmm.pmm_free_contiguous(us_pa, SCHED_USER_STATE_PAGES)
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        << 0xFFFFFFFFFFFFFFF5u64
+    }
+    if (flags & u64(0x100000)) != u64(0) && ptid_va != u64(0) && user_range_ok(ptid_va, u64(4), u64(4)) {
+        $v32 := u32(linux_tid)
+        unsafe { _ := user_copy_to_user(ptid_va, ($&v32) as *raw u8, usize(4)) }
+    }
+    if (flags & u64(0x01000000)) != u64(0) && ctid_va != u64(0) && user_range_ok(ctid_va, u64(4), u64(4)) {
+        $v32 := u32(linux_tid)
+        unsafe { _ := user_copy_to_user(ctid_va, ($&v32) as *raw u8, usize(4)) }
+    }
+    $spawned := false
+    unsafe {
+        us := us_pa as *raw SchedUserState
+        st := sched_state()
+        if true {
+            _g := (*st).lock.acquire()
+            stack_top := stack_base + u64(USER_TASK_STACK_BYTES)
+            tf_addr := stack_top - u64(192)
+            tf := tf_addr as *raw task.TrapFrame
+            (*tf).rip = sched_user_task_trampoline as u64
+            (*tf).cs = u64(0x08)
+            (*tf).rflags = u64(0x002)
+            (*tf).rsp = stack_top - u64(8)
+            (*tf).ss = u64(0x10)
+            (*tf).rdi = u64(tid)
+
+            $xtid := u32(0)
+            if xkernel.xtask_spawn_pinned(u32(0), xkernel.PRIO_NORMAL, u8(0), xkernel.CORE_ANY, true, child_rip, tf_addr, ($&xtid) as *raw u32) == xkernel.KERR_OK {
+                (*us).xproc_pid = u32(linux_tid)
+                tcb := tcb_at(tid)
+                *tcb = TaskControlBlock{
+                    tid: tid,
+                    state: task.TASK_READY,
+                    saved_rsp: tf_addr,
+                    stack_base: stack_base,
+                    stack_size: u64(USER_TASK_STACK_BYTES),
+                    ticks: u64(0),
+                    switches: u64(0),
+                    wake_tick: u64(0),
+                    name_len: 6,
+                    name_w0: 0x0000646165726874u64, // "thread"
+                    name_w1: u64(0),
+                    xtid: xtid,
+                    is_user: u8(1),
+                    core_affinity: xkernel.CORE_ANY,
+                    on_cpu: u8(0),
+                    task_flags: u8(0),
+                    cr3: pml4,
+                    user_fs_base: fs_base,
+                    user_gs_base: u64(0),
+                    sched_user_ptr: us_pa
+                }
+                (*st).task_count += 1
+                spawned = true
+            } else {
+                (*tcb_at(tid)).state = task.TASK_UNUSED
+            }
+        }
+    }
+    if !spawned {
+        pmm.pmm_free_contiguous(us_pa, SCHED_USER_STATE_PAGES)
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        << 0xFFFFFFFFFFFFFFF5u64
+    }
+    << linux_tid
+}
+
+pub fn sched_spawn_user_thread_ext(entry_rip u64, child_stack u64, init_rdi u64, ctid_va u64, guest_abi u64, personality u8) u64 {
+    if entry_rip == u64(0) || child_stack < u64(16) || !user_ptr_ok(child_stack - u64(16), u64(16)) || !user_range_ok(entry_rip, u64(1), u64(1)) {
+        << u64(0)
+    }
+    _ := sched_gc_dead_users()
+    $pml4 := u64(0)
+    $cur_cursor := USER_MMAP_BASE
+    $shared_ps_u := u64(0)
+    $parent_pid := u32(0)
+    unsafe {
+        cl := cpu_local()
+        if (*cl).active_user_pml4 == u64(0) {
+            << u64(0)
+        }
+        pml4 = (*cl).active_user_pml4
+        cur_cursor = (*cl).mmap_cursor
+        shared_ps_u = user_proc_state() as u64
+        parent_pid = proc_current_pid()
+        if parent_pid == u32(0) { parent_pid = u32(1) }
+    }
+    $t_fs := u64(0)
+    $t_gs := u64(0)
+    if guest_abi == u64(1) || guest_abi == u64(4) {
+        t_fs = USER_TLS_VA
+    } else if guest_abi == u64(2) || guest_abi == u64(3) {
+        t_gs = USER_TLS_VA
+    }
+    stack_base := pmm.pmm_alloc_contiguous(USER_TASK_STACK_PAGES)
+    if stack_base == u64(0) {
+        << u64(0)
+    }
+    us_pa := pmm.pmm_alloc_contiguous(SCHED_USER_STATE_PAGES)
+    if us_pa == u64(0) {
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        << u64(0)
+    }
+    $tid := -1
+    $out_tid := u64(0)
+    unsafe {
+        mem.memset(stack_base as *raw u8, u8(0), USER_TASK_STACK_BYTES)
+        mem.memset(us_pa as *raw u8, u8(0), SCHED_USER_STATE_PAGES * pmm.PAGE_SIZE)
+        us := us_pa as *raw SchedUserState
+        (*us).entry_rip = entry_rip
+        (*us).user_rsp = child_stack
+        (*us).user_pml4 = pml4
+        (*us).init_rdi = init_rdi
+        (*us).init_rsi = u64(0)
+        (*us).init_rdx = u64(0)
+        (*us).guest_abi = guest_abi
+        (*us).personality = personality
+        (*us).personality_locked = u8(1)
+        (*us).flags = SUS_FLAG_CLONE_THREAD
+        (*us).shared_ps = shared_ps_u
+        (*us).init_fs_base = t_fs
+        (*us).clear_tid_va = ctid_va
+        (*us).init_mmap_cursor = cur_cursor
+        (*us).ppid = parent_pid
+        xkernel.syscall_session_save((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
+
+        st := sched_state()
+        if true {
+            _g := (*st).lock.acquire()
+            $i := 1
+            while i < MAX_TASKS {
+                t := tcb_at(i)
+                if (*t).state == task.TASK_UNUSED {
+                    (*t).state = task.TASK_BLOCKED
+                    tid = i
+                    <-
+                }
+                i += 1
+            }
+            if tid >= 0 {
+                out_tid = u64(tid + 100)
+            }
+        }
+    }
+    if tid < 0 {
+        pmm.pmm_free_contiguous(us_pa, SCHED_USER_STATE_PAGES)
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        << u64(0)
+    }
+    $spawned := false
+    unsafe {
+        us := us_pa as *raw SchedUserState
+        st := sched_state()
+        if true {
+            _g := (*st).lock.acquire()
+            stack_top := stack_base + u64(USER_TASK_STACK_BYTES)
+            tf_addr := stack_top - u64(192)
+            tf := tf_addr as *raw task.TrapFrame
+            (*tf).rip = sched_user_task_trampoline as u64
+            (*tf).cs = u64(0x08)
+            (*tf).rflags = u64(0x002)
+            (*tf).rsp = stack_top - u64(8)
+            (*tf).ss = u64(0x10)
+            (*tf).rdi = u64(tid)
+
+            $xtid := u32(0)
+            if xkernel.xtask_spawn_pinned(u32(0), xkernel.PRIO_NORMAL, u8(0), xkernel.CORE_ANY, true, entry_rip, tf_addr, ($&xtid) as *raw u32) == xkernel.KERR_OK {
+                (*us).xproc_pid = u32(out_tid)
+                tcb := tcb_at(tid)
+                *tcb = TaskControlBlock{
+                    tid: tid,
+                    state: task.TASK_READY,
+                    saved_rsp: tf_addr,
+                    stack_base: stack_base,
+                    stack_size: u64(USER_TASK_STACK_BYTES),
+                    ticks: u64(0),
+                    switches: u64(0),
+                    wake_tick: u64(0),
+                    name_len: 6,
+                    name_w0: 0x0000646165726874u64, // "thread"
+                    name_w1: u64(0),
+                    xtid: xtid,
+                    is_user: u8(1),
+                    core_affinity: xkernel.CORE_ANY,
+                    on_cpu: u8(0),
+                    task_flags: u8(0),
+                    cr3: pml4,
+                    user_fs_base: t_fs,
+                    user_gs_base: t_gs,
+                    sched_user_ptr: us_pa
+                }
+                (*st).task_count += 1
+                spawned = true
+            } else {
+                (*tcb_at(tid)).state = task.TASK_UNUSED
+            }
+        }
+    }
+    if !spawned {
+        pmm.pmm_free_contiguous(us_pa, SCHED_USER_STATE_PAGES)
+        pmm.pmm_free_contiguous(stack_base, USER_TASK_STACK_PAGES)
+        << u64(0)
+    }
+    << out_tid
 }
 
 @noreturn

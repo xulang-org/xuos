@@ -1,0 +1,730 @@
+@xuos/arch/riscv64/proc
+$riscv64
+$freestanding
+
+// RISC-V 64 S-mode -> U-mode DriverHost Capability Supervisor (`XU_SYS_DRV_*`),
+// borrowed MMIO mapping, DMA pinning, and `IOMMU_BACKEND_RISCV_IOPMP` domain isolation.
+
+#core/arch
+#core/mem
+#core/sync
+#core/virtio
+#xuos/drivers
+#xuos/hal/pmm
+#xuos/xkernel
+rv64hal #xuos/arch/riscv64/hal
+rv64drv #xuos/arch/riscv64/drivers
+
+const RV64_MAX_DRV_DMA_BUFS = 16
+const RV64_MAX_DRV_MMIO_MAPS = 16
+
+struct Rv64DrvDmaBuf {
+    active u8
+    domain_id u8
+    host_id u16
+    pages u16
+    pad0 u16
+    user_root u64
+    user_va u64
+    iova u64
+    phys_pa u64
+    byte_len u64
+}
+
+struct Rv64DrvMmioMap {
+    active u8
+    pad0 u8
+    host_id u16
+    pad1 u32
+    user_root u64
+    user_va u64
+    map_len u64
+}
+
+static $g_rv64_drv_dma [RV64_MAX_DRV_DMA_BUFS]Rv64DrvDmaBuf
+static $g_rv64_drv_mmio [RV64_MAX_DRV_MMIO_MAPS]Rv64DrvMmioMap
+static $g_rv64_drv_iova_cur [8]u64
+static $g_rv64_drv_lock sync.IrqSpinlock
+static $g_rv64_drv_lock_init u32 = u32(0)
+
+fn rv64_drv_ensure_lock() {
+    unsafe {
+        if g_rv64_drv_lock_init == u32(0) {
+            g_rv64_drv_lock = sync.irq_spinlock_new()
+            g_rv64_drv_lock_init = u32(1)
+        }
+    }
+}
+
+fn rv64_kerr(err int) u64 {
+    << u64(i64(err))
+}
+
+fn rv64_drv_resolve(drv_h u64, req_rights u8, out_hid *raw u16) int {
+    if drv_h == u64(0) || drv_h > u64(0x7FFFFFFF) || (out_hid as usize) == usize(0) {
+        << xkernel.KERR_BAD_HANDLE
+    }
+    $oid := u32(0)
+    $rc := xkernel.KERR_OK
+    unsafe {
+        rc = xkernel.syscall_resolve_drvhost_retain(int(drv_h), req_rights, ($&oid) as *raw u32)
+    }
+    if rc != xkernel.KERR_OK { << rc }
+    if oid == u32(0) || oid > u32(0xFFFF) {
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, oid)
+        << xkernel.KERR_BAD_HANDLE
+    }
+    unsafe { *out_hid = u16(oid) }
+    << xkernel.KERR_OK
+}
+
+fn rv64_drv_free_dma_slot(idx int, unmap_user bool) {
+    if idx < 0 || idx >= RV64_MAX_DRV_DMA_BUFS { << }
+    $dom := u8(0)
+    $iova := u64(0)
+    $hid := u16(0)
+    $blen := u64(0)
+    $root := u64(0)
+    $uva := u64(0)
+    $phys_pa := u64(0)
+    $pages := 0
+    $was_active := false
+    rv64_drv_ensure_lock()
+    unsafe {
+        if true {
+            _g := g_rv64_drv_lock.acquire()
+            if g_rv64_drv_dma[idx].active != u8(0) {
+                was_active = true
+                dom = g_rv64_drv_dma[idx].domain_id
+                iova = g_rv64_drv_dma[idx].iova
+                hid = g_rv64_drv_dma[idx].host_id
+                blen = g_rv64_drv_dma[idx].byte_len
+                root = g_rv64_drv_dma[idx].user_root
+                uva = g_rv64_drv_dma[idx].user_va
+                phys_pa = g_rv64_drv_dma[idx].phys_pa
+                pages = int(g_rv64_drv_dma[idx].pages)
+                g_rv64_drv_dma[idx].active = u8(0)
+                g_rv64_drv_dma[idx].domain_id = u8(0)
+                g_rv64_drv_dma[idx].host_id = u16(0)
+                g_rv64_drv_dma[idx].pages = u16(0)
+                g_rv64_drv_dma[idx].user_root = u64(0)
+                g_rv64_drv_dma[idx].user_va = u64(0)
+                g_rv64_drv_dma[idx].iova = u64(0)
+                g_rv64_drv_dma[idx].phys_pa = u64(0)
+                g_rv64_drv_dma[idx].byte_len = u64(0)
+            }
+        }
+    }
+    if !was_active { << }
+    if dom != u8(0) && iova != u64(0) {
+        _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+    }
+    if hid != u16(0) && blen > u64(0) {
+        drivers.global_drvhost_dma_release(hid, blen)
+    }
+    if unmap_user && root != u64(0) && uva != u64(0) && blen > u64(0) {
+        rv64hal.vmm_unmap_and_free_range_force(root, uva, blen)
+    } else if phys_pa != u64(0) && pages > 0 {
+        for p in 0:pages {
+            pmm.pmm_free_frame(phys_pa + u64(p * 4096))
+        }
+    }
+}
+
+pub fn rv64_drvhost_revoke_and_cleanup(host_id u16) bool {
+    if host_id == u16(0) { << false }
+    rv64_drv_ensure_lock()
+    dom := drivers.global_drvhost_iommu_domain(host_id)
+    if dom >= u8(1) && int(dom) <= 8 {
+        unsafe {
+            _g := g_rv64_drv_lock.acquire()
+            g_rv64_drv_iova_cur[int(dom) - 1] = u64(0)
+        }
+    }
+    for i in 0:RV64_MAX_DRV_DMA_BUFS {
+        $matched := false
+        $has_root := false
+        unsafe {
+            _g := g_rv64_drv_lock.acquire()
+            if g_rv64_drv_dma[i].active != u8(0) && g_rv64_drv_dma[i].host_id == host_id {
+                matched = true
+                has_root = g_rv64_drv_dma[i].user_root != u64(0)
+            }
+        }
+        if matched {
+            rv64_drv_free_dma_slot(i, has_root)
+        }
+    }
+    for j in 0:RV64_MAX_DRV_MMIO_MAPS {
+        $mm_root := u64(0)
+        $mm_va := u64(0)
+        $mm_len := u64(0)
+        unsafe {
+            _g := g_rv64_drv_lock.acquire()
+            if g_rv64_drv_mmio[j].active != u8(0) && g_rv64_drv_mmio[j].host_id == host_id {
+                mm_root = g_rv64_drv_mmio[j].user_root
+                mm_va = g_rv64_drv_mmio[j].user_va
+                mm_len = g_rv64_drv_mmio[j].map_len
+                g_rv64_drv_mmio[j].active = u8(0)
+                g_rv64_drv_mmio[j].host_id = u16(0)
+                g_rv64_drv_mmio[j].user_root = u64(0)
+                g_rv64_drv_mmio[j].user_va = u64(0)
+                g_rv64_drv_mmio[j].map_len = u64(0)
+            }
+        }
+        if mm_root != u64(0) && mm_va != u64(0) && mm_len > u64(0) {
+            // Borrowed MMIO frames satisfy !rv64_is_ram_frame() and are unmapped without freeing PMM frames.
+            rv64hal.vmm_unmap_and_free_range_force(mm_root, mm_va, mm_len)
+        }
+    }
+    << drivers.global_drvhost_revoke(host_id)
+}
+
+fn rv64_drv_map_mmio(drv_h u64, phys_addr u64, len u64) u64 {
+    if len == u64(0) || len > u64(0x1000000) || (phys_addr & u64(0x1FF)) != u64(0) {
+        << rv64_kerr(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := rv64_drv_resolve(drv_h, xkernel.RIGHT_MAP, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+    }
+    $res := rv64_kerr(xkernel.KERR_ACCESS_DENIED)
+    if drivers.global_drvhost_validate_mmio(hid, phys_addr, len) {
+        root := rv64_active_aspace()
+        if root == u64(0) {
+            res = rv64_kerr(xkernel.KERR_NO_MEM)
+        } else {
+            page_pa := phys_addr & 0xFFFFFFFFFFFFF000u64
+            page_off := phys_addr & u64(0xFFF)
+            map_len := (page_off + len + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+            rv64_drv_ensure_lock()
+            $slot := -1
+            unsafe {
+                _g := g_rv64_drv_lock.acquire()
+                for si in 0:RV64_MAX_DRV_MMIO_MAPS {
+                    if g_rv64_drv_mmio[si].active == u8(0) {
+                        g_rv64_drv_mmio[si].active = u8(1)
+                        g_rv64_drv_mmio[si].host_id = hid
+                        g_rv64_drv_mmio[si].user_root = root
+                        slot = si
+                        <-
+                    }
+                }
+            }
+            if slot < 0 {
+                res = rv64_kerr(xkernel.KERR_NO_SPACE)
+            } else {
+                va_base := rv64_vmar_reserve_va(map_len)
+                if va_base == 0xFFFFFFFFFFFFFFFFu64 {
+                    unsafe {
+                        _g := g_rv64_drv_lock.acquire()
+                        g_rv64_drv_mmio[slot].active = u8(0)
+                    }
+                    res = rv64_kerr(xkernel.KERR_NO_MEM)
+                } else {
+                    pte_fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+                    pages := int(map_len / u64(4096))
+                    $mapped := 0
+                    $ok := true
+                    while mapped < pages {
+                        off := u64(mapped * 4096)
+                        if !rv64hal.vmm_map_page(root, va_base + off, page_pa + off, pte_fl) {
+                            ok = false
+                            <-
+                        }
+                        mapped += 1
+                    }
+                    if !ok {
+                        if mapped > 0 {
+                            rv64hal.vmm_unmap_and_free_range_force(root, va_base, u64(mapped * 4096))
+                        }
+                        unsafe {
+                            _g := g_rv64_drv_lock.acquire()
+                            g_rv64_drv_mmio[slot].active = u8(0)
+                        }
+                        res = rv64_kerr(xkernel.KERR_NO_MEM)
+                    } else {
+                        unsafe {
+                            _g := g_rv64_drv_lock.acquire()
+                            g_rv64_drv_mmio[slot].user_va = va_base
+                            g_rv64_drv_mmio[slot].map_len = map_len
+                        }
+                        res = va_base + page_off
+                    }
+                }
+            }
+        }
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn rv64_drv_unmap_mmio(drv_h u64, va u64, len u64) u64 {
+    $hid := u16(0)
+    unsafe {
+        rc := rv64_drv_resolve(drv_h, xkernel.RIGHT_MAP, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+    }
+    root := rv64_active_aspace()
+    $found := false
+    $map_len := u64(0)
+    rv64_drv_ensure_lock()
+    unsafe {
+        _g := g_rv64_drv_lock.acquire()
+        for si in 0:RV64_MAX_DRV_MMIO_MAPS {
+            if g_rv64_drv_mmio[si].active != u8(0) &&
+               g_rv64_drv_mmio[si].host_id == hid &&
+               g_rv64_drv_mmio[si].user_root == root &&
+               g_rv64_drv_mmio[si].user_va == (va & 0xFFFFFFFFFFFFF000u64) &&
+               (len == u64(0) || len <= g_rv64_drv_mmio[si].map_len) {
+                map_len = g_rv64_drv_mmio[si].map_len
+                g_rv64_drv_mmio[si].active = u8(0)
+                g_rv64_drv_mmio[si].host_id = u16(0)
+                g_rv64_drv_mmio[si].user_root = u64(0)
+                g_rv64_drv_mmio[si].user_va = u64(0)
+                g_rv64_drv_mmio[si].map_len = u64(0)
+                found = true
+                <-
+            }
+        }
+    }
+    $res := rv64_kerr(xkernel.KERR_NOT_FOUND)
+    if found {
+        rv64hal.vmm_unmap_and_free_range_force(root, va & 0xFFFFFFFFFFFFF000u64, map_len)
+        res = u64(0)
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn rv64_drv_alloc_dma(drv_h u64, byte_len u64, out_iova_uptr u64) u64 {
+    if byte_len == u64(0) || byte_len > u64(0x00100000) {
+        << rv64_kerr(xkernel.KERR_INVALID_ARG)
+    }
+    $hid := u16(0)
+    unsafe {
+        rc := rv64_drv_resolve(drv_h, xkernel.RIGHT_MAP | xkernel.RIGHT_WRITE, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+    }
+    aligned := (byte_len + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+    pages := int(aligned / u64(4096))
+    root := rv64_active_aspace()
+    $res := rv64_kerr(xkernel.KERR_ACCESS_DENIED)
+
+    if root != u64(0) &&
+       drivers.global_drvhost_validate_dma(hid, aligned) &&
+       drivers.global_drvhost_dma_reserve(hid, aligned) {
+        dom := drivers.global_drvhost_iommu_domain(hid)
+        $ap_base := u64(0)
+        $ap_end := u64(0)
+        $ap_ok := false
+        if dom != u8(0) && int(dom) <= 8 {
+            unsafe {
+                ap_ok = drivers.global_drvhost_iommu_aperture(dom, ($&ap_base) as *raw u64, ($&ap_end) as *raw u64)
+            }
+        }
+        $iova := u64(0)
+        $iova_ok := false
+        if ap_ok {
+            rv64_drv_ensure_lock()
+            unsafe {
+                _g := g_rv64_drv_lock.acquire()
+                didx := int(dom) - 1
+                if g_rv64_drv_iova_cur[didx] < ap_base || g_rv64_drv_iova_cur[didx] >= ap_end {
+                    g_rv64_drv_iova_cur[didx] = ap_base
+                }
+                if g_rv64_drv_iova_cur[didx] + aligned <= ap_end {
+                    iova = g_rv64_drv_iova_cur[didx]
+                    g_rv64_drv_iova_cur[didx] += aligned
+                    iova_ok = true
+                }
+            }
+        }
+        pa := pmm.pmm_alloc_contiguous(pages)
+        if !iova_ok || pa == u64(0) {
+            if pa != u64(0) { pmm.pmm_free_contiguous(pa, pages) }
+            drivers.global_drvhost_dma_release(hid, aligned)
+            res = rv64_kerr(xkernel.KERR_NO_MEM)
+        } else {
+            unsafe { mem.memset(usize(pa) as *raw u8, u8(0), int(aligned)) }
+            mapped_io := drivers.global_drvhost_iommu_map(dom, u32(hid), iova, pa, aligned, drivers.IOMMU_PERM_RW)
+            va_base := rv64_vmar_reserve_va(aligned)
+            if !mapped_io || va_base == 0xFFFFFFFFFFFFFFFFu64 {
+                if mapped_io { _ := drivers.global_drvhost_iommu_unmap(dom, iova) }
+                pmm.pmm_free_contiguous(pa, pages)
+                drivers.global_drvhost_dma_release(hid, aligned)
+                res = rv64_kerr(xkernel.KERR_NO_MEM)
+            } else {
+                pte_fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.PTE_RSW_DMA_PINNED | rv64hal.VMM_NX_FLAG
+                $mapped := 0
+                $ok := true
+                while mapped < pages {
+                    off := u64(mapped * 4096)
+                    if !rv64hal.vmm_map_page(root, va_base + off, pa + off, pte_fl) {
+                        ok = false
+                        <-
+                    }
+                    mapped += 1
+                }
+                $slot := -1
+                if ok {
+                    rv64_drv_ensure_lock()
+                    unsafe {
+                        _g := g_rv64_drv_lock.acquire()
+                        for si in 0:RV64_MAX_DRV_DMA_BUFS {
+                            if g_rv64_drv_dma[si].active == u8(0) {
+                                g_rv64_drv_dma[si] = Rv64DrvDmaBuf{
+                                    active: u8(1),
+                                    domain_id: dom,
+                                    host_id: hid,
+                                    pages: u16(pages),
+                                    pad0: u16(0),
+                                    user_root: root,
+                                    user_va: va_base,
+                                    iova: iova,
+                                    phys_pa: pa,
+                                    byte_len: aligned
+                                }
+                                slot = si
+                                <-
+                            }
+                        }
+                    }
+                }
+                if !ok || slot < 0 {
+                    if mapped > 0 {
+                        rv64hal.vmm_unmap_and_free_range_force(root, va_base, u64(mapped * 4096))
+                    }
+                    for rp in mapped:pages {
+                        pmm.pmm_free_frame(pa + u64(rp * 4096))
+                    }
+                    _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+                    drivers.global_drvhost_dma_release(hid, aligned)
+                    res = rv64_kerr(xkernel.KERR_NO_SPACE)
+                } else {
+                    $cp_ok := true
+                    if out_iova_uptr != u64(0) {
+                        unsafe {
+                            cp_ok = rv64_copy_to_user(out_iova_uptr, ($&iova) as *raw u8, usize(8))
+                        }
+                    }
+                    if !cp_ok {
+                        rv64_drv_free_dma_slot(slot, true)
+                        res = rv64_kerr(xkernel.KERR_BAD_ADDRESS)
+                    } else {
+                        res = va_base
+                    }
+                }
+            }
+        }
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn rv64_drv_free_dma(drv_h u64, user_va u64) u64 {
+    $hid := u16(0)
+    unsafe {
+        rc := rv64_drv_resolve(drv_h, xkernel.RIGHT_MAP | xkernel.RIGHT_WRITE, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+    }
+    root := rv64_active_aspace()
+    $slot := -1
+    rv64_drv_ensure_lock()
+    unsafe {
+        _g := g_rv64_drv_lock.acquire()
+        for si in 0:RV64_MAX_DRV_DMA_BUFS {
+            if g_rv64_drv_dma[si].active != u8(0) &&
+               g_rv64_drv_dma[si].host_id == hid &&
+               g_rv64_drv_dma[si].user_root == root &&
+               g_rv64_drv_dma[si].user_va == user_va {
+                slot = si
+                <-
+            }
+        }
+    }
+    $res := rv64_kerr(xkernel.KERR_NOT_FOUND)
+    if slot >= 0 {
+        rv64_drv_free_dma_slot(slot, true)
+        res = u64(0)
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+fn rv64_drv_dma_sync(drv_h u64, user_va u64, byte_len u64) u64 {
+    $hid := u16(0)
+    unsafe {
+        rc := rv64_drv_resolve(drv_h, xkernel.RIGHT_READ, ($&hid) as *raw u16)
+        if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+    }
+    root := rv64_active_aspace()
+    $ok := false
+    rv64_drv_ensure_lock()
+    unsafe {
+        _g := g_rv64_drv_lock.acquire()
+        for si in 0:RV64_MAX_DRV_DMA_BUFS {
+            if g_rv64_drv_dma[si].active != u8(0) &&
+               g_rv64_drv_dma[si].host_id == hid &&
+               g_rv64_drv_dma[si].user_root == root &&
+               g_rv64_drv_dma[si].user_va == user_va &&
+               byte_len <= g_rv64_drv_dma[si].byte_len {
+                ok = true
+                <-
+            }
+        }
+    }
+    $res := rv64_kerr(xkernel.KERR_NOT_FOUND)
+    if ok {
+        arch.fence()
+        res = u64(0)
+    }
+    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+    << res
+}
+
+pub fn rv64_drvhost_syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64) u64 {
+    _ := a3
+    if nr == xkernel.XU_SYS_DRV_MAP_MMIO { << rv64_drv_map_mmio(a0, a1, a2) }
+    if nr == xkernel.XU_SYS_DRV_UNMAP_MMIO { << rv64_drv_unmap_mmio(a0, a1, a2) }
+    if nr == xkernel.XU_SYS_DRV_ALLOC_DMA { << rv64_drv_alloc_dma(a0, a1, a2) }
+    if nr == xkernel.XU_SYS_DRV_FREE_DMA { << rv64_drv_free_dma(a0, a1) }
+    if nr == xkernel.XU_SYS_DRV_DMA_SYNC { << rv64_drv_dma_sync(a0, a1, a2) }
+    if nr == xkernel.XU_SYS_DRV_HEARTBEAT {
+        $hid := u16(0)
+        unsafe {
+            rc := rv64_drv_resolve(a0, xkernel.RIGHT_READ, ($&hid) as *raw u16)
+            if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+        }
+        $res := rv64_kerr(xkernel.KERR_ACCESS_DENIED)
+        if drivers.global_drvhost_heartbeat(hid, rv64hal.trap_ticks()) {
+            res = u64(0)
+        }
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+        << res
+    }
+    if nr == xkernel.XU_SYS_DRV_INFO {
+        $hid := u16(0)
+        unsafe {
+            rc := rv64_drv_resolve(a0, xkernel.RIGHT_READ, ($&hid) as *raw u16)
+            if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+        }
+        $ent := drivers.empty_host_entry()
+        $res := rv64_kerr(xkernel.KERR_NOT_FOUND)
+        if drivers.global_drvhost_get_by_id(hid, $&ent) {
+            res = (u64(ent.dev_id) << u64(32)) | u64(ent.state)
+        }
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+        << res
+    }
+    if nr == xkernel.XU_SYS_DRV_IRQ_ACK || nr == xkernel.XU_SYS_DRV_IRQ_BIND {
+        $hid := u16(0)
+        unsafe {
+            rc := rv64_drv_resolve(a0, xkernel.RIGHT_WAIT, ($&hid) as *raw u16)
+            if rc != xkernel.KERR_OK { << rv64_kerr(rc) }
+        }
+        $res := rv64_kerr(xkernel.KERR_ACCESS_DENIED)
+        if drivers.global_drvhost_validate_irq(hid, u16(a1 & u64(0xFFFF))) {
+            res = u64(0)
+        }
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+        << res
+    }
+    << rv64_kerr(xkernel.KERR_INVALID_ARG)
+}
+
+pub fn rv64_drvhost_self_test(
+    out_magic *raw u32,
+    out_bad_cap *raw bool,
+    out_oob_mmio *raw bool,
+    out_xlate *raw bool,
+    out_flt_deny *raw bool,
+    out_leak *raw int
+) bool {
+    free0 := pmm.pmm_free_frames()
+    mmio_base := rv64drv.rng_mmio_base()
+    $bad_cap_ok := false
+    $oob_mmio_ok := false
+    $mmio_magic := u32(0)
+    $xlate_ok := false
+    $flt_deny_ok := false
+    $pin_held_ok := false
+    $backend_ok := false
+
+    $dn := drivers.empty_device_node()
+    dn.bus = drivers.BUS_VIRTIO
+    dn.dev_class = drivers.DRV_CLASS_CRYPTO_RNG
+    dn.res_base = mmio_base
+    dn.res_size = u64(4096)
+    dn.irq_domain = drivers.IRQ_DOMAIN_RISCV_PLIC
+    dn.irq_line = u16(1)
+    dn.state = drivers.DEV_STATE_ACTIVE
+    dn.power = drivers.PWR_D0_ACTIVE
+    dev_id := drivers.global_devmgr_add_device(u16(0), &dn)
+
+    host_name := "rv64_rng_udrv"
+    rights := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_DMA_MAP | drivers.DRV_CAP_RIGHT_IRQ_WAIT
+    hid := drivers.global_drvhost_register(dev_id, &host_name, drivers.DRV_ISOLATION_USER_HOST, u32(77), u32(0), rights, mmio_base, u64(4096), drivers.IRQ_DOMAIN_RISCV_PLIC, u16(1), u16(2))
+
+    code_pa := pmm.pmm_alloc_frame()
+    stack_pa := pmm.pmm_alloc_frame()
+    data_pa := pmm.pmm_alloc_frame()
+    user_root := rv64hal.vmm_create_user_root()
+
+    $saved_ht := u32(0)
+    $saved_caps := u32(0)
+    $ht_id := u32(0)
+
+    if dev_id != u16(0) && hid != u16(0) && code_pa != u64(0) && stack_pa != u64(0) && data_pa != u64(0) && user_root != u64(0) {
+        if true {
+            $ht := xkernel.handle_table_create()
+            if ht.is_valid() && xkernel.cap_retain_object(xkernel.OBJ_DRVHOST, u32(hid)) {
+                drv_h := ht.insert(xkernel.OBJ_DRVHOST, u32(hid), xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_MAP)
+                ht_id = ht.into_raw()
+                if drv_h > 0 {
+                    unsafe {
+                        mem.memset(usize(code_pa) as *raw u8, u8(0), 4096)
+                        mem.memset(usize(stack_pa) as *raw u8, u8(0), 4096)
+                        mem.memset(usize(data_pa) as *raw u8, u8(0), 4096)
+                        // Emit compact RV64I U-mode DriverHost test program:
+                        // a0 (x10) starts as RV64_USER_DATA_VA -> save into s1 (x9)
+                        // s2 (x18) holds drv_h; s3 (x19) holds dma_va
+                        cp := usize(code_pa) as *raw u32
+                        $n := 0
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(9), u32(0), u32(10), 0))          // mv s1, a0
+                        n = rv_emit_li32(cp, n, u32(18), u32(drv_h))                            // li s2, drv_h
+
+                        // 1. Bad handle probe: MAP_MMIO(99, mmio_base, 4096, 0) -> store a0 at 24(s1)
+                        n = rv_emit_li32(cp, n, u32(17), u32(xkernel.XU_SYS_DRV_MAP_MMIO))
+                        n = rv_emit_li32(cp, n, u32(10), u32(99))
+                        n = rv_emit_li32(cp, n, u32(11), u32(mmio_base))
+                        n = rv_emit_li32(cp, n, u32(12), u32(4096))
+                        n = rv_emit_li32(cp, n, u32(13), u32(0))
+                        n = rv_emit(cp, n, u32(0x00000073))
+                        n = rv_emit(cp, n, rv_s(u32(0x23), u32(3), u32(9), u32(10), 24))        // sd a0, 24(s1)
+
+                        // 2. OOB MMIO probe: MAP_MMIO(drv_h, UART0_BASE_PA, 4096, 0) -> store a0 at 32(s1)
+                        n = rv_emit_li32(cp, n, u32(17), u32(xkernel.XU_SYS_DRV_MAP_MMIO))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(18), 0))        // mv a0, s2
+                        n = rv_emit_li32(cp, n, u32(11), u32(rv64hal.UART0_BASE_PA))
+                        n = rv_emit_li32(cp, n, u32(12), u32(4096))
+                        n = rv_emit_li32(cp, n, u32(13), u32(0))
+                        n = rv_emit(cp, n, u32(0x00000073))
+                        n = rv_emit(cp, n, rv_s(u32(0x23), u32(3), u32(9), u32(10), 32))        // sd a0, 32(s1)
+
+                        // 3. Valid MMIO probe: MAP_MMIO(drv_h, mmio_base, 4096, 0) -> read u32 magic -> 0(s1)
+                        n = rv_emit_li32(cp, n, u32(17), u32(xkernel.XU_SYS_DRV_MAP_MMIO))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(18), 0))
+                        n = rv_emit_li32(cp, n, u32(11), u32(mmio_base))
+                        n = rv_emit_li32(cp, n, u32(12), u32(4096))
+                        n = rv_emit_li32(cp, n, u32(13), u32(0))
+                        n = rv_emit(cp, n, u32(0x00000073))
+                        n = rv_emit(cp, n, rv_i(u32(0x03), u32(5), u32(2), u32(10), 0))         // lw t0, 0(a0)
+                        n = rv_emit(cp, n, rv_s(u32(0x23), u32(2), u32(9), u32(5), 0))          // sw t0, 0(s1)
+
+                        // 4. ALLOC_DMA(drv_h, 4096, s1 + 8) -> write "RV64" (0x52563634) -> DMA_SYNC + HEARTBEAT
+                        n = rv_emit_li32(cp, n, u32(17), u32(xkernel.XU_SYS_DRV_ALLOC_DMA))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(18), 0))
+                        n = rv_emit_li32(cp, n, u32(11), u32(4096))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(12), u32(0), u32(9), 8))         // addi a2, s1, 8
+                        n = rv_emit(cp, n, u32(0x00000073))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(19), u32(0), u32(10), 0))        // mv s3, a0
+                        n = rv_emit(cp, n, rv_s(u32(0x23), u32(3), u32(9), u32(19), 16))        // sd s3, 16(s1)
+                        n = rv_emit_li32(cp, n, u32(6), u32(0x52563634))                        // "RV64"
+                        n = rv_emit(cp, n, rv_s(u32(0x23), u32(2), u32(19), u32(6), 0))         // sw t1, 0(s3)
+
+                        n = rv_emit_li32(cp, n, u32(17), u32(xkernel.XU_SYS_DRV_DMA_SYNC))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(18), 0))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(11), u32(0), u32(19), 0))
+                        n = rv_emit_li32(cp, n, u32(12), u32(4096))
+                        n = rv_emit(cp, n, u32(0x00000073))
+
+                        n = rv_emit_li32(cp, n, u32(17), u32(xkernel.XU_SYS_DRV_HEARTBEAT))
+                        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(18), 0))
+                        n = rv_emit(cp, n, u32(0x00000073))
+
+                        n = rv_emit_li32(cp, n, u32(17), u32(rv64hal.RV64_SYS_UMODE_EXIT))
+                        n = rv_emit_li32(cp, n, u32(10), u32(0))
+                        n = rv_emit(cp, n, u32(0x00000073))
+                        arch.fence()
+                        asm!(".u32 0x0000100F") // fence.i
+
+                        rx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+                        rw_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+                        _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_CODE_VA, code_pa, rx_u)
+                        _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_STACK_VA, stack_pa, rw_nx_u)
+                        _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_DATA_VA, data_pa, rw_nx_u)
+
+                        xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
+                        xkernel.syscall_session_attach(ht_id, u32(0xFFFFFFFF))
+                        g_active_user_root = user_root
+                        g_vmar_next = rv64hal.RV64_USER_MMAP_BASE
+
+                        _ := rv64hal.rv64_umode_call(user_root, rv64hal.RV64_USER_CODE_VA, rv64hal.RV64_USER_STACK_VA + u64(4080), rv64hal.RV64_USER_DATA_VA)
+
+                        xkernel.syscall_session_attach(saved_ht, saved_caps)
+                        g_active_user_root = u64(0)
+
+                        mmio_magic = *(usize(data_pa) as *raw u32)
+                        iova := *(usize(data_pa + u64(8)) as *raw u64)
+                        dma_va := *(usize(data_pa + u64(16)) as *raw u64)
+                        bad_rc := *(usize(data_pa + u64(24)) as *raw u64)
+                        oob_rc := *(usize(data_pa + u64(32)) as *raw u64)
+                        bad_cap_ok = i64(bad_rc) < i64(0)
+                        oob_mmio_ok = i64(oob_rc) == i64(xkernel.KERR_ACCESS_DENIED)
+
+                        dom := drivers.global_drvhost_iommu_domain(hid)
+                        backend_ok = dom != u8(0) && drivers.global_drvhost_iommu_backend(dom) == drivers.IOMMU_BACKEND_RISCV_IOPMP
+                        $xpa := u64(0)
+                        $flt := u8(0)
+                        if backend_ok && iova != u64(0) {
+                            if drivers.global_drvhost_iommu_translate(dom, iova, u64(64), drivers.IOMMU_PERM_READ, $&xpa, $&flt) {
+                                xlate_ok = xpa != u64(0) && *(usize(xpa) as *raw u32) == u32(0x52563634)
+                            }
+                            $xpa2 := u64(0)
+                            $flt2 := u8(0)
+                            flt_deny_ok = !drivers.global_drvhost_iommu_translate(dom, iova + u64(0x02000000), u64(64), drivers.IOMMU_PERM_READ, $&xpa2, $&flt2)
+                        }
+                        if dma_va != u64(0) {
+                            pin_held_ok = rv64hal.vmm_unmap_page(user_root, dma_va) == u64(0)
+                        }
+                    }
+                } else {
+                    xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+                }
+            }
+        }
+    } else {
+        if code_pa != u64(0) { pmm.pmm_free_frame(code_pa) }
+        if stack_pa != u64(0) { pmm.pmm_free_frame(stack_pa) }
+        if data_pa != u64(0) { pmm.pmm_free_frame(data_pa) }
+    }
+
+    if hid != u16(0) {
+        _ := rv64_drvhost_revoke_and_cleanup(hid)
+        _ := drivers.global_drvhost_unregister(hid)
+    }
+    if ht_id != u32(0) {
+        xkernel.handle_table_destroy_id(ht_id)
+    }
+    if user_root != u64(0) {
+        rv64hal.vmm_destroy_user_root(user_root)
+    }
+    if dev_id != u16(0) {
+        _ := drivers.global_devmgr_remove_device(dev_id)
+    }
+
+    leak := int(free0) - int(pmm.pmm_free_frames())
+    unsafe {
+        *out_magic = mmio_magic
+        *out_bad_cap = bad_cap_ok
+        *out_oob_mmio = oob_mmio_ok
+        *out_xlate = xlate_ok
+        *out_flt_deny = flt_deny_ok
+        *out_leak = leak
+    }
+    << mmio_magic == u32(virtio.VIRTIO_MAGIC) &&
+       bad_cap_ok && oob_mmio_ok && backend_ok &&
+       xlate_ok && flt_deny_ok && pin_held_ok && leak == 0
+}

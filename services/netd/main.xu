@@ -114,7 +114,6 @@ fn netd_serve_loop() int {
                     while t < 300 {
                         crc := netstack.rt_chan_recv_bytes(cli_h, $&rtag, $&rcap, rptr, netstack.NETD_MSG_BYTES, $&rlen)
                         if crc == 0 {
-                            if rcap > 0 { _ := netstack.rt_handle_close(rcap) }
                             got_msg = true
                             <-
                         }
@@ -230,6 +229,87 @@ fn netd_serve_loop() int {
                                         rep.status = netstack.NETD_ERR_IO
                                     }
                                 }
+                            } else if req.op == netstack.NETD_OP_SEND_RO_VMO {
+                                pages := int(req.arg0)
+                                blen := int(req.arg1)
+                                if rcap <= 0 || pages <= 0 || pages > 64 || blen <= 0 || blen > pages * 4096 {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    va_rw := netstack.rt_vmo_map(rcap, pages, true)
+                                    if va_rw != u64(0) {
+                                        _ := netstack.rt_vmar_free(va_rw, u64(pages * 4096))
+                                        rep.status = netstack.NETD_ERR_DENIED
+                                    } else {
+                                        va_ro := netstack.rt_vmo_map(rcap, pages, false)
+                                        if va_ro == u64(0) {
+                                            rep.status = netstack.NETD_ERR_DENIED
+                                        } else {
+                                            crc := netstack.netd_crc32c_raw(va_ro, blen)
+                                            $guest_ip6 := [16]u8{}
+                                            $gw_ip6 := [16]u8{}
+                                            $gw_mac := [6]u8{u8(0x52), u8(0x55), u8(0x0A), u8(0x00), u8(0x02), u8(0x02)}
+                                            if st.gw_ok {
+                                                for mi in 0:6 { gw_mac[mi] = st.gw_mac[mi] }
+                                            }
+                                            netstack.wire_ipv6_eui64_link_local(&st.mac, $&guest_ip6)
+                                            gw_ip6[0] = u8(0xFE)
+                                            gw_ip6[1] = u8(0x80)
+                                            gw_ip6[15] = u8(0x02)
+                                            $off := 0
+                                            $segs := u32(0)
+                                            while off < blen {
+                                                $chunk := blen - off
+                                                if chunk > 1200 { chunk = 1200 }
+                                                fl := netstack.wire_build_udpv6_frame(pkt_tx, &gw_mac, &st.mac, &guest_ip6, &gw_ip6, u16(5359), req.dst_port, va_ro + u64(off), chunk)
+                                                if fl > 0 && st.backend != sys.NET_BACKEND_NONE {
+                                                    _ := netstack.rt_net_ctl_tx_frame(pkt_tx, fl)
+                                                }
+                                                off += chunk
+                                                segs += u32(1)
+                                            }
+                                            _ := netstack.rt_vmar_free(va_ro, u64(pages * 4096))
+                                            rep.arg0 = crc
+                                            rep.arg1 = segs
+                                            rep.aux = u16(1)
+                                        }
+                                    }
+                                }
+                            } else if req.op == netstack.NETD_OP_IPV6_NDP_LOOP {
+                                plen := int(req.pay_len)
+                                if plen <= 0 || plen > netstack.NETD_MAX_PAYLOAD {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    for i in 0:plen { pay_tx[i] = req.payload[i] }
+                                    $got6 := 0
+                                    $tamper6 := false
+                                    if netstack.netstack_ipv6_ndp_udp_loop($&st, ptx, plen, prx, netstack.NETD_MAX_PAYLOAD, $&got6, $&tamper6, pkt_tx, pkt_rx) && got6 == plen {
+                                        if tamper6 { rep.aux = u16(1) }
+                                        _ := netstack.netd_msg_set_payload($&rep, prx, got6)
+                                    } else {
+                                        rep.status = netstack.NETD_ERR_IO
+                                    }
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_TCPV6_XUNP_LOOP {
+                                if netstack.netstack_tcpv6_xunp_loop($&st, req.seq, pkt_tx, pkt_rx) {
+                                    rep.aux = u16(1)
+                                } else {
+                                    rep.status = netstack.NETD_ERR_IO
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_XUNP_SEC_V6 {
+                                if netstack.netstack_xunp_sec_ipv6_loop($&st, req.seq, pkt_tx, pkt_rx) {
+                                    rep.aux = u16(1)
+                                } else {
+                                    rep.status = netstack.NETD_ERR_IO
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
                             } else {
                                 rep.status = netstack.NETD_ERR
                             }
@@ -237,6 +317,7 @@ fn netd_serve_loop() int {
                             _ := netstack.rt_chan_send_bytes(cli_h, rtag, tptr, netstack.NETD_MSG_BYTES, 0)
                         }
                     }
+                    if rcap > 0 { _ := netstack.rt_handle_close(rcap) }
                 }
                 _ := netstack.rt_handle_close(cli_h)
             }
@@ -272,6 +353,10 @@ fn netd_smoke_check() int {
     $tcp_ok := false
     $udp_ok := false
     $sec_xunp_ok := false
+    $ipv6_ndp_ok := false
+    $tcpv6_ok := false
+    $sec_v6_ok := false
+    $ro_vmo_ok := false
     $tamper_ok := false
 
     $cf_tx := [96]u8{}
@@ -373,6 +458,42 @@ fn netd_smoke_check() int {
                     sec_xunp_ok = true
                 }
             }
+
+            // RFC 8200 / RFC 4443 / RFC 4861 IPv6 + NDP + ICMPv6 + UDPv6 self-test
+            $got6 := 0
+            $t6_ok := false
+            if slen_sec > 0 && netstack.netstack_ipv6_ndp_udp_loop($&st, cf_tx_p, slen_sec, cf_rx_p, 96, $&got6, $&t6_ok, pkt_tx, pkt_rx) && got6 == slen_sec && t6_ok {
+                ipv6_ndp_ok = true
+            }
+            // RFC 8200 §8.1 / RFC 9293 TCPv6 3-way handshake + XUNP echo + tamper rejection
+            tcpv6_ok = netstack.netstack_tcpv6_xunp_loop($&st, u32(7), pkt_tx, pkt_rx)
+            // XUNP-SEC v2: HKDF KeyUpdate ratchet + RFC 6479 64-pkt window + UDPv6 PQ tunnel
+            sec_v6_ok = netstack.netstack_xunp_sec_ipv6_loop($&st, u32(9), pkt_tx, pkt_rx)
+        }
+
+        // Zero-copy read-only VMO attenuation & CRC-32C check (2 pages)
+        vh := netstack.rt_vmo_create(2)
+        if vh > 0 {
+            va_rw := netstack.rt_vmo_map(vh, 2, true)
+            if va_rw != u64(0) {
+                for bi in 0:6000 {
+                    *(usize(va_rw + u64(bi)) as *raw u8) = u8((bi * 131 + 17) & 255)
+                }
+                exp_crc := netstack.netd_crc32c_raw(va_rw, 6000)
+                _ := netstack.rt_vmar_free(va_rw, u64(8192))
+                ro_h := netstack.rt_handle_dup(vh, int(sys.RIGHT_READ | sys.RIGHT_MAP))
+                if ro_h > 0 {
+                    va_deny := netstack.rt_vmo_map(ro_h, 2, true)
+                    va_ro := netstack.rt_vmo_map(ro_h, 2, false)
+                    if va_deny == u64(0) && va_ro != u64(0) {
+                        ro_vmo_ok = netstack.netd_crc32c_raw(va_ro, 6000) == exp_crc
+                    }
+                    if va_deny != u64(0) { _ := netstack.rt_vmar_free(va_deny, u64(8192)) }
+                    if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(8192)) }
+                    _ := netstack.rt_handle_close(ro_h)
+                }
+            }
+            _ := netstack.rt_handle_close(vh)
         }
     }
 
@@ -389,7 +510,7 @@ fn netd_smoke_check() int {
     rel_clean := netstack.rt_net_ctl_query($&after_info) == 0 && after_info.master_ht == u32(0)
 
     master_ok := acq_ok && query_ok && mac_ok && rel_ok && rel_clean
-    all_ok := master_ok && arp_ok && icmp_ok && dhcp_ok && dns_ok && tcp_ok && udp_ok && sec_xunp_ok && tamper_ok
+    all_ok := master_ok && arp_ok && icmp_ok && dhcp_ok && dns_ok && tcp_ok && udp_ok && sec_xunp_ok && ipv6_ndp_ok && tcpv6_ok && sec_v6_ok && ro_vmo_ok && tamper_ok
 
     line := "[NETD] ABI=xuos profile=" + prof_name +
             " backend=" + backend_name(ninfo.backend) +
@@ -400,6 +521,10 @@ fn netd_smoke_check() int {
             " tcp_xunp=" + ok_str(tcp_ok) +
             " udp_xunp=" + ok_str(udp_ok) +
             " sec_xunp=" + ok_str(sec_xunp_ok) +
+            " ipv6_ndp=" + ok_str(ipv6_ndp_ok) +
+            " tcpv6_xunp=" + ok_str(tcpv6_ok) +
+            " sec_v6=" + ok_str(sec_v6_ok) +
+            " ro_vmo=" + ok_str(ro_vmo_ok) +
             " tamper_reject=" + ok_str(tamper_ok) +
             " master=" + ok_str(master_ok) +
             " tx=" + str(int(stats_info.tx_frames)) +

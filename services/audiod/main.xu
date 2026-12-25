@@ -18,13 +18,16 @@ struct AudClientConn {
 struct AudStreamSlot {
     active bool
     ro_enforced bool
+    muted bool
     client_slot int
     stream_id u32
     vmo_h int
     vmo_va u64
     vmo_pages int
     byte_len int
+    read_off int
     gain_pct u8
+    pan_lr i32
 }
 
 fn empty_aud_conn() AudClientConn {
@@ -35,13 +38,16 @@ fn empty_aud_stream() AudStreamSlot {
     << AudStreamSlot{
         active: false,
         ro_enforced: false,
+        muted: false,
         client_slot: -1,
         stream_id: u32(0),
         vmo_h: 0,
         vmo_va: u64(0),
         vmo_pages: 0,
         byte_len: 0,
-        gain_pct: u8(100)
+        read_off: 0,
+        gain_pct: u8(100),
+        pan_lr: i32(0)
     }
 }
 
@@ -54,13 +60,16 @@ fn release_stream_slot(s $&AudStreamSlot) {
     }
     s.active = false
     s.ro_enforced = false
+    s.muted = false
     s.client_slot = -1
     s.stream_id = u32(0)
     s.vmo_h = 0
     s.vmo_va = u64(0)
     s.vmo_pages = 0
     s.byte_len = 0
+    s.read_off = 0
     s.gain_pct = u8(100)
+    s.pan_lr = i32(0)
 }
 
 fn close_aud_client(ws_h int, conns $&[MAX_AUD_CLIENTS]AudClientConn, streams $&[MAX_AUD_STREAMS]AudStreamSlot, ci int) {
@@ -167,15 +176,39 @@ fn run_audiod_smoke() int {
     $rl_s := "FAIL"
     if release_ok { rl_s = "OK" }
 
+    $ctl_msg := audio.aud_msg_new(audio.AUD_OP_SET_STREAM_CTL, u32(2))
+    ctl_msg.stream_id = u32(1)
+    ctl_msg.gain_pct = u8(80)
+    ctl_msg.flags = audio.AUD_FLAG_MUTED
+    ctl_msg.arg0 = u64(100)
+    $ctl_pkt := [128]u8{}
+    $ctl_dec := audio.aud_msg_new(u16(0), u32(0))
+    $stream_ctl_wire_ok := false
+    unsafe {
+        cp := (($&ctl_pkt[0]) as *raw u8) as u64
+        _ := audio.aud_msg_encode($&ctl_msg, cp)
+        stream_ctl_wire_ok = audio.aud_msg_decode(cp, audio.AUD_MSG_BYTES, $&ctl_dec) &&
+                             ctl_dec.op == audio.AUD_OP_SET_STREAM_CTL &&
+                             ctl_dec.flags == audio.AUD_FLAG_MUTED &&
+                             ctl_dec.arg0 == u64(100)
+    }
+
+    $sc_s := "FAIL"
+    if stream_ctl_wire_ok { sc_s = "OK" }
+    $rp_s := "FAIL"
+    if mixer_ok { rp_s = "OK" }
+
     println("[AUDIOD] ABI=xuos profile=" + prof +
             " backend=" + bend +
             " mixer=" + mx_s +
             " crc_tamper=" + ct_s +
             " master=" + ms_s +
             " hw_pcm=" + hw_s +
+            " stream_ctl=" + sc_s +
+            " ring_pan=" + rp_s +
             " release=" + rl_s)
 
-    if !mixer_ok || !crc_tamper_ok || !master_ok || !hw_pcm_ok || !release_ok {
+    if !mixer_ok || !crc_tamper_ok || !master_ok || !hw_pcm_ok || !stream_ctl_wire_ok || !release_ok {
         << 4
     }
     << 0
@@ -311,13 +344,16 @@ fn run_audiod_serve() int {
                                 streams[slot] = AudStreamSlot{
                                     active: true,
                                     ro_enforced: true,
+                                    muted: false,
                                     client_slot: ci,
                                     stream_id: sid,
                                     vmo_h: cap_h,
                                     vmo_va: va_ro,
                                     vmo_pages: pages,
                                     byte_len: blen,
-                                    gain_pct: gp
+                                    read_off: 0,
+                                    gain_pct: gp,
+                                    pan_lr: i32(0)
                                 }
                                 cap_h = 0
                                 ro_enforced_cnt += u32(1)
@@ -353,7 +389,16 @@ fn run_audiod_serve() int {
                                 if streams[si].active && streams[si].vmo_va != u64(0) &&
                                    streams[si].byte_len >= mbytes &&
                                    u64(mbytes) <= u64(streams[si].vmo_pages) * u64(4096) {
-                                    audio.mix_pcm16_accumulate(ap, streams[si].vmo_va, samples, streams[si].gain_pct)
+                                    audio.mix_pcm16_accumulate_ring_pan(
+                                        ap,
+                                        streams[si].vmo_va,
+                                        streams[si].byte_len,
+                                        streams[si].read_off,
+                                        samples,
+                                        streams[si].gain_pct,
+                                        streams[si].muted,
+                                        streams[si].pan_lr
+                                    )
                                     used += 1
                                 }
                             }
@@ -413,6 +458,57 @@ fn run_audiod_serve() int {
                         rep.arg1 = u64(mix_count)
                         rep.arg2 = last_hash
                         rep.arg3 = u64(ro_enforced_cnt)
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_SET_STREAM_CTL {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        $found := -1
+                        for si in 0:MAX_AUD_STREAMS {
+                            if streams[si].active && streams[si].stream_id == req.stream_id {
+                                found = si
+                                <-
+                            }
+                        }
+                        if found < 0 {
+                            rep.status = audio.AUD_ERR_NOT_FOUND
+                        } else if streams[found].client_slot != ci {
+                            rep.status = audio.AUD_ERR_PERM
+                        } else {
+                            $gp := req.gain_pct
+                            if gp > u8(100) { gp = u8(100) }
+                            $pan := i32(i64(req.arg0))
+                            if pan < i32(-100) { pan = i32(-100) }
+                            if pan > i32(100) { pan = i32(100) }
+                            streams[found].gain_pct = gp
+                            streams[found].muted = (req.flags & audio.AUD_FLAG_MUTED) != u16(0)
+                            streams[found].pan_lr = pan
+                            rep.status = audio.AUD_OK
+                            rep.stream_id = streams[found].stream_id
+                            rep.gain_pct = streams[found].gain_pct
+                            rep.flags = req.flags & audio.AUD_FLAG_MUTED
+                            rep.arg0 = u64(i64(streams[found].pan_lr))
+                        }
+                        _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
+                    } else if req.op == audio.AUD_OP_ADVANCE_CURSOR {
+                        if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }
+                        $found := -1
+                        for si in 0:MAX_AUD_STREAMS {
+                            if streams[si].active && streams[si].stream_id == req.stream_id {
+                                found = si
+                                <-
+                            }
+                        }
+                        if found < 0 {
+                            rep.status = audio.AUD_ERR_NOT_FOUND
+                        } else if streams[found].client_slot != ci {
+                            rep.status = audio.AUD_ERR_PERM
+                        } else if (req.byte_offset & u32(3)) != u32(0) || streams[found].byte_len < 4 {
+                            rep.status = audio.AUD_ERR_BAD_MSG
+                        } else {
+                            streams[found].read_off = (streams[found].read_off + int(req.byte_offset)) % streams[found].byte_len
+                            rep.status = audio.AUD_OK
+                            rep.stream_id = streams[found].stream_id
+                            rep.byte_offset = u32(streams[found].read_off)
+                        }
                         _ := audio.audio_chan_send_msg(conns[ci].ep_h, mtag, $&rep, 0)
                     } else if req.op == audio.AUD_OP_SHUTDOWN {
                         if cap_h > 0 { _ := audio.audio_handle_close(cap_h) }

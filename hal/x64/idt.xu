@@ -172,7 +172,7 @@ pub fn pmm_init() {
         bi := boot_info()
         mmap_addr := os_boot_mmap_addr
         mmap_len := os_boot_mmap_len
-        pmm_cap_pa := u64(524288) * u64(pmm.PAGE_SIZE) // 2 GiB
+        pmm_cap_pa := u64(pmm.PMM_MAX_FRAMES) * u64(pmm.PAGE_SIZE) // 4 GiB
 
         $cnt := 0
         $u_cnt := 0
@@ -227,8 +227,8 @@ pub fn pmm_init() {
         if frames < 4096 {
             frames = 4096
         }
-        if frames > 524288 {
-            frames = 524288
+        if frames > pmm.PMM_MAX_FRAMES {
+            frames = pmm.PMM_MAX_FRAMES
         }
 
         bitmap_pages := ((frames + 7) / 8 + 4095) / 4096
@@ -426,6 +426,93 @@ fn idt_irq_eoi(irq u8) {
     }
 }
 
+fn vsys_write_bytes(pml4 u64, dst_va u64, src *raw u8, n int) bool {
+    unsafe {
+        $i := 0
+        while i < n {
+            va := dst_va + u64(i)
+            if va >= 0x0000800000000000u64 { << false }
+            pa := vmm_translate(pml4, va)
+            if pa == u64(0) { << false }
+            *(pa as *raw u8) = *(((src as usize) + usize(i)) as *raw u8)
+            i += 1
+        }
+    }
+    << true
+}
+
+fn vsys_read_u64(pml4 u64, src_va u64, out_v *raw u64) bool {
+    $v := u64(0)
+    unsafe {
+        $i := 0
+        while i < 8 {
+            va := src_va + u64(i)
+            if va >= 0x0000800000000000u64 { << false }
+            pa := vmm_translate(pml4, va)
+            if pa == u64(0) { << false }
+            b := *(pa as *raw u8)
+            v = v | (u64(b) << u64(i * 8))
+            i += 1
+        }
+        *out_v = v
+    }
+    << true
+}
+
+fn idt_try_linux_vsyscall(tf *raw task.TrapFrame, cr2 u64) bool {
+    unsafe {
+        rip := (*tf).rip
+        if cr2 != rip { << false }
+        if rip != 0xFFFFFFFFFF600000u64 && rip != 0xFFFFFFFFFF600400u64 && rip != 0xFFFFFFFFFF600800u64 {
+            << false
+        }
+        pml4 := arch.read_cr3() & u64(VMM_ADDR_MASK)
+        if pml4 == u64(0) { << false }
+        $ret_rip := u64(0)
+        if !vsys_read_u64(pml4, (*tf).rsp, ($&ret_rip) as *raw u64) { << false }
+        if rip == 0xFFFFFFFFFF600000u64 { // gettimeofday
+            $sec := u64(0)
+            $sub := u64(0)
+            rtc_unix_clock(($&sec) as *raw u64, ($&sub) as *raw u64)
+            if (*tf).rdi != u64(0) {
+                $tv := [2]u64{sec, sub * u64(1000)}
+                if !vsys_write_bytes(pml4, (*tf).rdi, ($&tv[0]) as *raw u8, 16) {
+                    (*tf).rax = 0xFFFFFFFFFFFFFFF2u64
+                    (*tf).rsp += u64(8)
+                    (*tf).rip = ret_rip
+                    << true
+                }
+            }
+            if (*tf).rsi != u64(0) {
+                $tz := u64(0)
+                _ := vsys_write_bytes(pml4, (*tf).rsi, ($&tz) as *raw u8, 8)
+            }
+            (*tf).rax = u64(0)
+        } else if rip == 0xFFFFFFFFFF600400u64 { // time
+            $sec := u64(0)
+            $sub := u64(0)
+            rtc_unix_clock(($&sec) as *raw u64, ($&sub) as *raw u64)
+            if (*tf).rdi != u64(0) {
+                _ := vsys_write_bytes(pml4, (*tf).rdi, ($&sec) as *raw u8, 8)
+            }
+            (*tf).rax = sec
+        } else { // getcpu
+            if (*tf).rdi != u64(0) {
+                $cpu := u32(smp_current_cpu_idx())
+                _ := vsys_write_bytes(pml4, (*tf).rdi, ($&cpu) as *raw u8, 4)
+            }
+            if (*tf).rsi != u64(0) {
+                $node := u32(0)
+                _ := vsys_write_bytes(pml4, (*tf).rsi, ($&node) as *raw u8, 4)
+            }
+            (*tf).rax = u64(0)
+        }
+        (*tf).rsp += u64(8)
+        (*tf).rip = ret_rip
+        << true
+    }
+}
+
 @export("xu_trap_handler")
 pub fn trap_handler(tf *raw task.TrapFrame) u64 {
     unsafe {
@@ -450,6 +537,9 @@ pub fn trap_handler(tf *raw task.TrapFrame) u64 {
                 }
             }
             if vec == u64(14) && is_user {
+                if idt_try_linux_vsyscall(tf, cr2) {
+                    << tf as u64
+                }
                 if idt_try_user_pf(cr2, (*tf).error_code, true) {
                     << tf as u64
                 }

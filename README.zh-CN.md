@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>基于 Xu 语言编写的无 GC（Zero-GC）独立编译多架构能力微内核操作系统</b><br>
-  <sub>以一套 6 层隔离架构代码库同时覆盖桌面、移动终端、服务器与嵌入式微控制器（x86_64、AArch64、ESP32-P4、RISC-V 32、Cortex-M4）。</sub>
+  <sub>以一套 6 层隔离架构代码库同时覆盖桌面、移动终端、服务器与嵌入式微控制器（x86_64、AArch64、RISC-V 64、ESP32-P4、RISC-V 32、Cortex-M4）。</sub>
 </p>
 
 <p align="center">
@@ -18,14 +18,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Xu_Commercial_1.0-blue.svg" alt="License"></a>
   <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
   <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.19.2%2B-amber" alt="Xu v0.19.2+"></a>
-  <a href="#支持架构与运行形态"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
+  <a href="#支持架构与运行形态"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20RV64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
 </p>
 
 ---
 
-**XUOS**（`xuos`，`v0.65.2`）是使用 **Xu（`Xu v0.19.2+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 261 个 `.xu` 源文件、46 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
+**XUOS**（`xuos`，`v0.74.0`）是使用 **Xu（`Xu v0.19.2+`，`--profile=freestanding`）** 构建的多架构能力微内核操作系统：无垃圾回收器、无外部内核运行时依赖，并在全仓 302 个 `.xu` 源文件、51 个物理包之间由编译器与门禁脚本强制执行分层隔离边界。
 
-内核核心（`@xuos/xkernel`、`@xuos/proc`、`@xuos/hal`、`@xuos/drivers`）负责能力对象治理（`HandleTable`、`Vmo`、`XuChannel`、`WaitSet`、`XuRing` SQPOLL、`DmaFence`、`IommuDomain`）；图形合成、网络协议栈、跨端 XUNP 传输、包管理、音频混音、电源与门户策略则由 **PID-1 `XuHerald`** 监管的 9 个用户态 `.xapp` 系统守护进程隔离承担，彻底迁出 Ring 0 / EL1 特权边界。
+内核核心（`@xuos/xkernel`、`@xuos/proc`、`@xuos/hal`、`@xuos/drivers`）负责能力对象治理（`HandleTable`、三级 `256 MiB` Radix `Vmo`、`XuChannel`、`WaitSet`、`XuRing` SQPOLL、`DmaFence`、`IommuDomain`）；图形合成、网络协议栈、跨端 XUNP 传输、混合签名包管理、密钥链/安全代理、音频混音、电源与门户策略则由 **PID-1 `XuHerald`** 监管的 11 个用户态 `.xapp` 系统守护进程隔离承担，彻底迁出 Ring 0 / EL1 特权边界。
 
 ## 支持架构与运行形态
 
@@ -33,6 +33,7 @@
 | :--- | :--- | :--- | :--- |
 | **`x64-none`** | x86_64 长模式（SMP 双核，`128M`） | 14 MiB 独立内核窗口（`[18M, 32M)`）、SMEP/SMAP/UMIP/PKU/XSAVE、MSI-X、VirtIO 1.0 + e1000e/VMXNET3 + NVMe + AHCI + xHCI、60 子系统 QEMU 全量套件与 Release 裁剪版 | `make verify` / `make verify-release` |
 | **`arm64-none`** | AArch64 EL1/EL0（`virt` SMP 双核，`512M`） | 48-bit 4 KiB MMU、GICv2/GICv3 抢占调度、每核独立 `TTBR0` 与内核栈、SMMUv3 代理、PCIe xHCI/SVGA3/e1000e/VMXNET3、EL0 `.xex`/`.xapp` 及 Linux/macOS/Windows ARM64 客体应用（`desktop` / `mobile` 双形态） | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
+| **`riscv64-none`** | RISC-V 64 Sv39 S-mode/U-mode（`virt` SMP 双核，`256M`） | OpenSBI 引导、FDT 发现、`4 GiB` PMM + 64 位动态内核 Arena、Sv39 `W^X`/`SUM=0`/`RO_LOCKED`/`DMA_PINNED`、HSM 双核 SMP + SBI IPI/RFENCE + PLIC 外部中断 + Hart 1 零系统调用 `XuRing` `SQPOLL`、VirtIO-MMIO Blk/RNG/Net（`XuFS` + WAL + CoW 克隆 + FAT32 + ext2 + SLIRP DHCP/ICMP）、U-mode `ecall` 与 Linux ELF64 客体 | `make verify-riscv64` / `make verify-riscv64-release` |
 | **`esp32p4`** | 双核 RISC-V（`esp32p4` rev 3.x） | CLIC 中断、1 ms `SYSTIMER` 抢占调度、CPU1 SMP 启动，提供 ESP-IDF `xuos_kernel` 与 `freertos` 替换组件 | `make check-esp32p4` / `make esp32p4` |
 | **`rv32-none`** | 32 位 RISC-V（`virt`） | 协作/抢占调度、PMP 硬件域表编译与 `xkernel` 核心自检 | `make verify-embedded` |
 | **`thumb-none`** | ARM Cortex-M4（`mps2-an386`） | MPU 硬件域表编译（`<= 8` 区域）与 `xkernel` 核心自检 | `make verify-embedded` |
@@ -44,24 +45,24 @@
 | 层级 | 目录与物理包 | 核心职责 |
 | :--- | :--- | :--- |
 | **Layer 0：启动与入口** | `main.xu`、`arch/{x86_64,arm64,esp32p4,qemu32,embedded}/` | 各架构裸机启动入口、链接脚本、汇编陷阱向量、AArch64 EL1/EL0 与嵌入式板级运行器 |
-| **Layer 1：HAL 硬件抽象底座** | `hal/{arch.xu,pmm/,x64/}` | `ArchPlatformOps`/`ArchUserOps` 契约、跨架构 2 GiB 物理帧分配器（`pmm`）、x64 IDT/APIC/VMM/XSAVE/PKU/WKdm |
+| **Layer 1：HAL 硬件抽象底座** | `hal/{arch.xu,pmm/,x64/}` | `ArchPlatformOps`/`ArchUserOps` 契约、跨架构 4 GiB 物理帧分配器（`pmm`）、x64 IDT/APIC/VMM/XSAVE/PKU/WKdm |
 | **Layer 2：统一驱动框架（`XuDF`）** | `drivers/`、`libxudf/` | 42 个无堆 freestanding `.xu` 模块（`0` 处 `#hal` 逆向导入）：`DevMgr`、`ClassOps`、`DriverHost` 注册表与 VirtIO 1.0/1.2/1.3、NVMe、AHCI、xHCI、IOMMU/SMMU、CXL、SR-IOV；`libxudf` 冻结 C ABI 支撑 Ring 3 / EL0 驱动宿主 |
-| **Layer 3：微内核与进程执行** | `xkernel/`、`fs/`、`net/`、`xucore/`、`proc/` | 能力原语（`OwnedFrame`、`Vmo`、`HandleTable`、`XuChannel`、`WaitSet`、`XuRing`、`DmaFence`）、`XuFS` CRC32C 文件系统、Socket 抽象、跨架构 `#xuos/xucore` 分发与多核抢占 Ring 3 加载调度 |
+| **Layer 3：微内核与进程执行** | `xkernel/`、`fs/`、`net/`、`xucore/`、`proc/` | 能力原语（`OwnedFrame`、三级 `256 MiB` Radix `Vmo`、`HandleTable`、`XuChannel`、`WaitSet`、`XuRing`、`DmaFence`）、`XuFS` CRC32C/WAL 文件系统（`64 MiB` 文件）、Socket 抽象、跨架构 `#xuos/xucore` 分发与多核抢占 Ring 3 加载调度 |
 | **Layer 4：桥接层与用户态 SDK** | `bridge/{macos,windows}/`、`surfaces/`、`sys/`、`sysd/`、`xdf/`、`compositor/`、`netstack/`、`pkg/`、`audio/`、`xunp/` | Darwin/XNU 与 Windows/NT 兼容桥接、开发期交互契约（`surfaces/` 在 Release 构建中完全剥离）以及各领域用户态运行包 |
-| **Layer 5：守护进程、形态壳与应用** | `services/`、`shells/`、`apps/`、`shell/` | 9 个 `.xapp` 守护进程、`XuMobile` / `XuEmbedded` 形态壳、原生桌面 `.xapp` 应用套件与 Ring 0/EL1 命令行终端 |
+| **Layer 5：守护进程、形态壳与应用** | `services/`、`shells/`、`apps/`、`shell/` | 11 个 `.xapp` 守护进程、`XuMobile` / `XuEmbedded` 形态壳、原生桌面 `.xapp` 应用套件与 Ring 0/EL1 命令行终端 |
 
 ## 用户态服务治理、多端形态与兼容层
 
-### 9 大隔离 `.xapp` 系统守护进程（`services/`）
+### 11 大隔离 `.xapp` 系统守护进程（`services/`）
 
 统一由 **PID-1 `XuHerald`**（`services/herald/`）按依赖拓扑拉起并监管，内置 Service Bus 最小权限 ACL、退避重启策略以及崩溃后的资源与主控权自动回收：
 
-- **`XuDisplayD`**（`services/displayd/`）：独占 Display Master 与 Input Master，经由共享 VMO 与显式 `DmaFence` 完成多进程合成输出，并按 Z 序焦点路由加密签名输入事件。
+- **`XuDisplayD`**（`services/displayd/`）：独占 Display Master 与 Input Master，经由共享 VMO（最高 `32 MiB` / `8192` 页）与显式 `DmaFence` 完成多进程合成输出，并按 Z 序焦点路由 RFC 8439 `ChaCha20-Poly1305` 加密认证输入事件。
 - **`XuNetD`**（`services/netd/`）：独占 Net Master 接管 VirtIO-Net 二层帧面，向用户态提供 ARP、ICMP、DHCPv4 租约与续租、RFC 1035 DNS 缓存及 TCP/UDP Socket 服务。
 - **`XuXunpD`**（`services/xunpd/`）：跨端 XUNP v1 传输守护进程，支持帧级 CRC-16 校验、跨设备输入/存储/网络转发与 ML-KEM-768 + ChaCha20-Poly1305 加密认证隧道。
-- **`XuPkgD`**（`services/pkgd/`）：校验签名 `.xapp` 包清单与 SHA-256 完整性，管理按 AppID 隔离的可写持久化 `/data/apps/<id>/` 目录，并在 `XAPP_CAP_CRASH_ADMIN` 权限下回收崩溃转储。
+- **`XuPkgD`**（`services/pkgd/`）：校验 `Ed25519`（RFC 8032）+ `ML-DSA-65`（NIST FIPS 204）混合签名 `.xapp` 包清单与 SHA-256 完整性，管理按 AppID 隔离的可写持久化 `/data/apps/<id>/` 目录，并在 `XAPP_CAP_CRASH_ADMIN` 权限下回收崩溃转储。
 - **`XuAudioD`**（`services/audiod/`）：独占 Audio Master（`XU_SYS_AUD_CTL`），对只读 VMO PCM 音频流执行 CRC 校验与饱和混音，输出至 AC97 / VirtIO-Snd 硬件。
-- **`XuLifecycleD`、`XuPowerD`、`XuPortalD`**：负责应用内存压力生命周期治理、热限制/OPP 休眠仲裁及会话级存储/设备能力门户代理。
+- **`XuKeychainD`、`XuSecAgentD`、`XuLifecycleD`、`XuPowerD`、`XuPortalD`**：负责密钥链/凭据代理、安全策略校验、应用内存压力生命周期治理、热限制/OPP 休眠仲裁及会话级存储/设备能力门户代理。
 
 ### 原生 `.xapp` 应用与跨生态客体兼容
 
@@ -72,7 +73,7 @@
 
 - **内核与硬件加固**：严格 4 KiB `W^X`（`CR0.WP`）、`CR4.SMEP`、`CR4.SMAP`（`STAC`/`CLAC`）、`CR4.UMIP`、`CR4.PKU`/`PKRU`、`CR4.OSXSAVE`（256-bit AVX/AVX2）、TSS `IST1` 保护页；AArch64 EL1/EL0 48-bit 地址空间隔离及 `RO_LOCKED` / `DMA_PINNED` PTE 不变量守卫。
 - **句柄与并发安全**：原子 `HandleTable` 槽位/代数校验配合阻塞系统调用路径（`WaitSet`、`Proc`、`DrvHost`）全路径 `resolve_and_retain` / `cap_release_object` 强引用计数防 UAF、SMP 中断自旋锁保护以及 ARM64 页表批量销毁边界保护（`l3_batch_64`）。
-- **用户态最小权限**：签名 `.xex` 逐页 SHA-256 校验（`CS_HARD | CS_KILL`）、能力位 VFS 与 Service Bus ACL 审计环、独占式硬件主控权隔离以及基于 `libxudf` + IOMMU/SMMUv3 的用户态驱动宿主隔离。
+- **用户态最小权限与三平台统一转译主干**：签名 `.xex` 逐页 SHA-256 校验（`CS_HARD | CS_KILL`）、能力位 VFS 与 Service Bus ACL 审计环、独占式硬件主控权隔离以及基于 `libxudf` + IOMMU/SMMUv3 的用户态驱动宿主隔离。统一的三平台转译层可运行 Linux ELF64、macOS Mach-O（多 `.dylib`、ObjC Blocks）与 Windows PE32+（多 `.dll`、`DllMain`）应用及常驻 Ring-3 `.ko`/`.dext`/`.sys` 外来驱动，全部收口于 `XuDisplayD`（含 Virgl 3D）、`XuAudioD`、`XuNetD`、`ExecGuard` 与 `PermMgr`。
 
 ## 快速开始
 
@@ -114,23 +115,23 @@ make qemu                    # 无头 UART 命令行 Shell
 
 ```bash
 # x86_64 通用可启动光盘镜像（支持 BIOS 与 UEFI，GRUB 提供图形桌面与串口控制台入口）
-qemu-system-x86_64 -cdrom xuos-v0.65.2-x86_64.iso -m 512M -smp 2 -vga std
+qemu-system-x86_64 -cdrom xuos-v0.74.0-x86_64.iso -m 512M -smp 2 -vga std
 # 也可直接在 VMware / VirtualBox / UTM / Proxmox 中作为 CD/DVD 光驱挂载启动（建议内存 512 MiB，最低 256 MiB）。
 
 # AArch64 UEFI 可启动光盘镜像（自带 BOOTAA64.EFI + 稀疏 XuFS 内存盘 + UEFI GOP / ramfb）
 qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
   -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.2-arm64.iso
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.74.0-arm64.iso
 # 也可直接在 UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 中通过 UEFI 光驱启动。
 
 # 多架构 QEMU 直启镜像包（嵌入式均通过 QEMU 直启）
-tar -xzf xuos-v0.65.2-x86_64-qemu.tar.gz && cd xuos-v0.65.2-x86_64-qemu
+tar -xzf xuos-v0.74.0-x86_64-qemu.tar.gz && cd xuos-v0.74.0-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 
-tar -xzf xuos-v0.65.2-arm64-qemu.tar.gz && cd xuos-v0.65.2-arm64-qemu
+tar -xzf xuos-v0.74.0-arm64-qemu.tar.gz && cd xuos-v0.74.0-arm64-qemu
 ./run-qemu-arm64.sh    # shell | release | mobile | gui
 
-tar -xzf xuos-v0.65.2-embedded-qemu.tar.gz && cd xuos-v0.65.2-embedded-qemu
+tar -xzf xuos-v0.74.0-embedded-qemu.tar.gz && cd xuos-v0.74.0-embedded-qemu
 ./run-qemu-embedded.sh # rv32 | thumb
 ```
 

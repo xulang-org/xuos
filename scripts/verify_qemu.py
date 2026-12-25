@@ -287,6 +287,10 @@ def main() -> int:
     linux_app = os.path.join(build_dir, "linux_app")
     macos_app = os.path.join(build_dir, "macos_app")
     windows_app = os.path.join(build_dir, "windows_app.exe")
+    libxucocoa_elf = os.path.join(build_dir, "libxucocoa.elf")
+    libxuwin32_elf = os.path.join(build_dir, "libxuwin32.elf")
+    cocoa_demo_macos = os.path.join(build_dir, "cocoa_demo_macos")
+    win32_gui_demo = os.path.join(build_dir, "win32_gui_demo.exe")
     desktop_linux = os.path.join(build_dir, "desktop_linux")
     desktop_macos = os.path.join(build_dir, "desktop_macos")
     font_ttf = os.path.join(root_dir, "assets", "font.ttf")
@@ -356,6 +360,10 @@ def main() -> int:
         linux_app,
         macos_app,
         windows_app,
+        libxucocoa_elf,
+        libxuwin32_elf,
+        cocoa_demo_macos,
+        win32_gui_demo,
         desktop_linux,
         desktop_macos,
         font_ttf,
@@ -437,6 +445,10 @@ def main() -> int:
             f"/bin/linux_app={linux_app}",
             f"/bin/macos_app={macos_app}",
             f"/bin/windows_app.exe={windows_app}",
+            f"/lib/libxucocoa.elf={libxucocoa_elf}",
+            f"/lib/libxuwin32.elf={libxuwin32_elf}",
+            f"/bin/cocoa_demo_macos={cocoa_demo_macos}",
+            f"/bin/win32_gui_demo.exe={win32_gui_demo}",
             f"/bin/desktop_linux={desktop_linux}",
             f"/bin/desktop_macos={desktop_macos}",
             f"/etc/font.ttf={font_ttf}",
@@ -516,6 +528,8 @@ def main() -> int:
                 "svcbustest",
                 "comptest",
                 "pkgtest",
+                "p13test",
+                "pid1test",
                 "msixtest",
                 "nettest",
                 "smaptest",
@@ -533,6 +547,7 @@ def main() -> int:
                 "sigtest",
                 "aslrtest",
                 "vgputest",
+                "vgpu3dtest",
                 "xhcitest",
                 "xsavetest",
                 "umippkutest",
@@ -746,7 +761,7 @@ def main() -> int:
                     expected_ints["nvfs"] = 1
                 must_parse_kv(out_ui, ui_tag, f"uitest:{ui_tag}", eq=expected_eq, eq_ints=expected_ints, min_ints={"h1": 1})
             must_parse_kv(out_ui, "DESKTOP-COMP", "uitest:desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
-            must_parse_kv(out_ui, "DISPLAYD", "uitest:displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
+            must_parse_kv(out_ui, "DISPLAYD", "uitest:displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK", "alpha_blend": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
             must_parse_kv(out_ui, "EMBEDDED-HMI", "uitest:embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})
             must_parse_kv(out_ui, "PROFILE-ISO", "uitest:profile_iso", eq={"desktop_deny_mobile": "OK"})
             if not re.search(r"\[UI-WIDGETS\].*Desktop.*OK", out_ui):
@@ -921,6 +936,18 @@ def main() -> int:
                 raise AssertionError(f"[vgputest] Invalid display geometry in:\n{out_vgpu}")
             must_parse_kv(out_vgpu, "VGPU", "vgputest", eq={"res2d": "64x64", "flush": "OK"})
             must_pass(out_vgpu, "VGPU", "vgputest")
+
+            out_vgpu3d = sess.send_cmd("vgpu3dtest")
+            must_parse_kv(
+                out_vgpu3d,
+                "VGPU3D",
+                "vgpu3dtest",
+                eq={"backend": "sw-virgl", "bg": "0xFF102040", "tri": "0xFF7C7361"},
+                eq_ints={"rc": 0},
+                min_ints={"cmds": 4},
+                require_keys=("hash",),
+            )
+            must_pass(out_vgpu3d, "VGPU3D", "vgpu3dtest")
 
             out_xhci = sess.send_cmd("xhcitest")
             must_parse_hex(out_xhci, r"\[XHCI\] ver=0x([0-9a-fA-F]+)", "xhcitest", min_val=0x0100)
@@ -1222,6 +1249,9 @@ def main() -> int:
                     "fence_ro_deny": "OK",
                     "crash_abort": "OK",
                     "master_release": "OK",
+                    "dirty_clip": "OK",
+                    "cursor_plane": "OK",
+                    "alpha_blend": "OK",
                 },
                 eq_ints={"distinct_pids": 3},
                 min_ints={"presents": 4},
@@ -1251,8 +1281,13 @@ def main() -> int:
                     "id": "org.xulang.pkgd",
                     "sha256": "ok",
                     "sig": "ok",
+                    "ed25519": "ok",
+                    "mldsa65": "ok",
+                    "key_rot": "ok",
+                    "app_aead": "ok",
                     "vfs_cap": "ok",
                     "crash_cap": "ok",
+                    "anti_rollback": "ok",
                 },
             )
             must_parse_kv(
@@ -1262,6 +1297,12 @@ def main() -> int:
                 eq={
                     "install": "ok",
                     "tamper_reject": "ok",
+                    "ed25519": "ok",
+                    "mldsa65": "ok",
+                    "key_rot": "ok",
+                    "crl_reject": "ok",
+                    "anti_rollback": "ok",
+                    "app_aead": "ok",
                     "appdata_persist": "ok",
                     "dump_cap_deny": "ok",
                     "remove": "ok",
@@ -1298,6 +1339,10 @@ def main() -> int:
                     "tcp_xunp": "OK",
                     "udp_xunp": "OK",
                     "sec_xunp": "OK",
+                    "ipv6_ndp": "OK",
+                    "tcpv6_xunp": "OK",
+                    "sec_v6": "OK",
+                    "ro_vmo": "OK",
                     "tamper_reject": "OK",
                     "master": "OK",
                 },
@@ -1320,6 +1365,10 @@ def main() -> int:
                     "tcp_xunp": "OK",
                     "udp_xunp": "OK",
                     "sec_xunp": "OK",
+                    "ipv6_ndp": "OK",
+                    "tcpv6_xunp": "OK",
+                    "sec_v6": "OK",
+                    "zc_vmo": "OK",
                     "tamper_reject": "OK",
                     "crash_reclaim": "OK",
                     "restart": "OK",
@@ -1385,6 +1434,8 @@ def main() -> int:
                     "crc_tamper": "OK",
                     "master": "OK",
                     "hw_pcm": "OK",
+                    "stream_ctl": "OK",
+                    "ring_pan": "OK",
                     "release": "OK",
                 },
             )
@@ -1402,6 +1453,8 @@ def main() -> int:
                     "vol_ctl": "OK",
                     "sat_mix": "OK",
                     "hw_hash": "OK",
+                    "stream_ctl": "OK",
+                    "ring_pan": "OK",
                     "master_release": "OK",
                 },
                 eq_ints={"distinct_pids": 3, "rc": 0},
@@ -1416,6 +1469,55 @@ def main() -> int:
                 min_ints={"syscalls": 20},
             )
             must_pass(out_audio, "AUDIOTEST", "audiotest")
+
+            out_p13 = sess.send_cmd("p13test")
+            must_parse_kv(
+                out_p13,
+                "P13-SCALE",
+                "p13test",
+                eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK"},
+                eq_ints={
+                    "hts": 40,
+                    "slots": 48,
+                    "vmo_l1_pages": 3072,
+                    "vmo_l2_pages": 8200,
+                    "xufs_large_bytes": 2621440,
+                    "pmm_max_frames": 1048576,
+                    "smp_max_cpus": 16,
+                    "leak": 0,
+                },
+            )
+            must_pass(out_p13, "P13TEST", "p13test")
+
+            out_pid1 = sess.send_cmd("pid1test", timeout=scaled_timeout(120.0))
+            must_parse_kv(
+                out_pid1,
+                "PID1-FULL",
+                "pid1test:herald",
+                eq={
+                    "ABI": "xuos",
+                    "profile": "desktop",
+                    "comp_client": "OK",
+                    "chacha_input": "OK",
+                    "keychain": "OK",
+                    "secagent": "OK",
+                    "pq_attest": "OK",
+                    "pwr_gov": "OK",
+                    "jetsam_coord": "OK",
+                    "respawn": "OK",
+                    "master_release": "OK",
+                },
+                eq_ints={"daemons": 10, "distinct_pids": 10, "masters": 4, "rc": 0},
+            )
+            must_parse_kv(
+                out_pid1,
+                "PID1TEST",
+                "pid1test",
+                eq={"live": "OK", "reclaim": "OK"},
+                eq_ints={"leak": 0, "rc": 0},
+                min_ints={"syscalls": 40},
+            )
+            must_pass(out_pid1, "PID1TEST", "pid1test")
 
             out_dhost = sess.send_cmd("drvhosttest")
             must_parse_kv(out_dhost, "LIBXUDF-RING3", "drvhosttest", eq={"raw_deny": "OK", "mmio": "OK", "iommu_dma": "OK", "bounce": "OK", "pci": "OK", "atten_ipc": "OK", "irq_bind": "OK"}, eq_ints={"cpl": 3})
@@ -1525,6 +1627,28 @@ def main() -> int:
                 raise AssertionError(f"[wintest] Missing [WINDOWS-APP] OK in:\n{out_win}")
             must_pass(out_win, "WINDOWS", "wintest")
 
+            out_cocoa = sess.send_cmd("cocoatest")
+            must_parse_kv(
+                out_cocoa,
+                "COCOA-MACOS",
+                "cocoatest",
+                eq={"abi": "macos-x64"},
+                eq_ints={"rt": 1, "unresolved": 0, "ro_got": 1, "rc": 0, "leak": 0},
+                min_ints={"binds": 3, "rebases": 1, "fb_presents": 1},
+            )
+            must_pass(out_cocoa, "COCOA", "cocoatest")
+
+            out_w32gui = sess.send_cmd("win32guitest")
+            must_parse_kv(
+                out_w32gui,
+                "WIN32-GUI",
+                "win32guitest",
+                eq={"abi": "windows-x64"},
+                eq_ints={"rt": 1, "ro_iat": 1, "rc": 0, "leak": 0},
+                min_ints={"gui_binds": 1, "fb_presents": 1},
+            )
+            must_pass(out_w32gui, "WIN32-GUI", "win32guitest")
+
             out_dos = sess.send_cmd("dosdev")
             dos_vols = dict(re.findall(r"(?m)^\s*\\+\?\?\\([A-Z]:)\s+->\s+\S+\s+=>\s+(\S+)\s+\[", out_dos))
             for drv, mount_path in (("C:", "/windows/x64/c"), ("D:", "/windows/x64/d"), ("E:", "/windows/x64/e"), ("Z:", "/windows/x64/z")):
@@ -1582,6 +1706,37 @@ def main() -> int:
                 eq={"status": "PASS"},
                 eq_ints={"tests": 12, "passed": 12, "leak": 0},
                 min_ints={"logins": 3, "lockouts": 1, "elevations": 1},
+            )
+            must_parse_kv(
+                out_sec,
+                "SECAGENTD",
+                "sechardentest:secagentd",
+                eq={
+                    "ABI": "xuos",
+                    "cred_stamp": "OK",
+                    "auth_ok": "OK",
+                    "audit_ok": "OK",
+                    "hash_chain": "OK",
+                    "pq_attest": "OK",
+                    "nonce_bind": "OK",
+                },
+                eq_ints={"rc": 0},
+            )
+            must_parse_kv(
+                out_sec,
+                "KEYCHAIND",
+                "sechardentest:keychaind",
+                eq={
+                    "ABI": "xuos",
+                    "enc_mac": "OK",
+                    "iso_app": "OK",
+                    "iso_uid": "OK",
+                    "tamper_reject": "OK",
+                    "persist": "OK",
+                    "hkdf_aead": "OK",
+                    "epoch_rot": "OK",
+                },
+                eq_ints={"rc": 0},
             )
             must_parse_kv(
                 out_sec,

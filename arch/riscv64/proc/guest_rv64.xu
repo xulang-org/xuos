@@ -1,0 +1,1604 @@
+@xuos/arch/riscv64/proc
+$riscv64
+$freestanding
+
+// Real Linux RISC-V 64 ELF64 (EM_RISCV = 243) Static-PIE U-Mode Guest Loader
+// & asm-generic/unistd.h Linux Syscall Bridge:
+// - Strict W^X segment permissions + PT_GNU_RELRO RO_LOCKED + R_RISCV_RELATIVE
+// - Per-launch ASLR slide inside [RV64_USER_PIE_BASE, RV64_USER_PIE_LIMIT)
+// - Isolated container rootfs `/linux/riscv64` with read-only host fallback
+//   for `/etc`, `/bin`, `/usr`, `/lib` (never exposing `/data/apps/*`)
+// - ExecGuard pre-exec quarantine check before ELF loading
+// - Note: linux-riscv64 uses O_DIRECTORY=0x10000 (65536) and renameat2=276
+
+#core/arch
+#core/elf
+#core/mem
+#core/mmu
+#core/task
+#xuos/fs
+#xuos/hal/pmm
+#xuos/xkernel
+#xuos/xucore
+rv64hal #xuos/arch/riscv64/hal
+rv64drv #xuos/arch/riscv64/drivers
+
+const RV64_GUEST_FD_BASE   = 3
+const RV64_GUEST_FD_CAP    = 24
+const RV64_GUEST_STACK_SZ  = 262144
+const RV64_GUEST_OUT_CAP   = 1024
+const RV64_MAX_ELF_BYTES   = 20971520
+
+// Linux RISC-V 64 open(2) flags (host.xu:312)
+const RV64_O_RDONLY    = 0
+const RV64_O_WRONLY    = 1
+const RV64_O_RDWR      = 2
+const RV64_O_ACCMODE   = 3
+const RV64_O_CREAT     = 64
+const RV64_O_TRUNC     = 512
+const RV64_O_APPEND    = 1024
+const RV64_O_DIRECTORY = 65536
+
+const RV64_SEEK_SET = 0
+const RV64_SEEK_CUR = 1
+const RV64_SEEK_END = 2
+
+struct Rv64GuestFd {
+    active u8
+    writable u8
+    is_dir u8
+    append u8
+    path_len int
+    off u64
+    path [256]u8
+}
+
+static $g_rv64_guest_fds [RV64_GUEST_FD_CAP]Rv64GuestFd
+static $g_rv64_guest_syscalls u64 = u64(0)
+static $g_rv64_guest_brk_base u64 = rv64hal.RV64_USER_BRK_BASE
+static $g_rv64_guest_brk_cur u64 = rv64hal.RV64_USER_BRK_BASE
+static $g_rv64_guest_cwd [64]u8
+static $g_rv64_guest_cwd_len int = 1
+static $g_rv64_guest_rng u64 = 0x5855525636345F31u64
+static $g_rv64_aslr_nonce u64 = u64(1)
+static $g_rv64_guest_out [RV64_GUEST_OUT_CAP]u8
+static $g_rv64_guest_out_len int = 0
+static $g_rv64_last_relro_ok bool = false
+static $g_rv64_last_wx_ok bool = false
+static $g_rv64_last_bias u64 = u64(0)
+static $g_rv64_guest_host_fs u8 = u8(0)
+static $g_rv64_guest_exe_path [128]u8
+static $g_rv64_guest_exe_len int = 0
+
+fn rg_rd_u64(p *raw u8, off usize) u64 {
+    unsafe { << *(((p as usize) + off) as *raw u64) }
+}
+
+fn rg_rd_i64(p *raw u8, off usize) i64 {
+    unsafe { << *(((p as usize) + off) as *raw i64) }
+}
+
+fn rg_copy_user_cstr(va u64, dst *raw u8, cap int) int {
+    if va == u64(0) || cap <= 1 { << -1 }
+    $i := 0
+    while i < cap - 1 {
+        $b := u8(0)
+        unsafe {
+            if !rv64_copy_from_user(($&b) as *raw u8, va + u64(i), usize(1)) {
+                << -1
+            }
+            *(((dst as usize) + usize(i)) as *raw u8) = b
+        }
+        if b == u8(0) { << i }
+        i += 1
+    }
+    unsafe { *(((dst as usize) + usize(cap - 1)) as *raw u8) = u8(0) }
+    << -1
+}
+
+fn rg_starts_with(p *raw u8, plen int, prefix string) bool {
+    if plen < prefix.len { << false }
+    unsafe {
+        for i in 0:prefix.len {
+            if *(((p as usize) + usize(i)) as *raw u8) != u8(prefix[i] & 255) { << false }
+        }
+    }
+    << true
+}
+
+fn rg_append_str(dst *raw u8, cur int, cap int, s string) int {
+    $n := cur
+    unsafe {
+        for i in 0:s.len {
+            if n >= cap - 1 { <- }
+            *(((dst as usize) + usize(n)) as *raw u8) = u8(s[i] & 255)
+            n += 1
+        }
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+    }
+    << n
+}
+
+fn rg_append_buf(dst *raw u8, cur int, cap int, src *raw u8, slen int) int {
+    $n := cur
+    unsafe {
+        for i in 0:slen {
+            if n >= cap - 1 { <- }
+            *(((dst as usize) + usize(n)) as *raw u8) = *(((src as usize) + usize(i)) as *raw u8)
+            n += 1
+        }
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+    }
+    << n
+}
+
+fn rg_mkdir_s(d string) {
+    $pbuf := [32]u8{}
+    for i in 0:d.len { pbuf[i] = u8(d[i] & 255) }
+    unsafe {
+        _ := fs.fs_mkdir(($&pbuf[0]) as *raw u8, d.len)
+    }
+}
+
+fn rg_ensure_container_dirs() {
+    rg_mkdir_s("/linux")
+    rg_mkdir_s("/linux/riscv64")
+    rg_mkdir_s("/linux/riscv64/tmp")
+    rg_mkdir_s("/linux/riscv64/etc")
+    rg_mkdir_s("/tmp")
+}
+
+fn rg_is_host_ro_fallback(vpath *raw u8, vlen int) bool {
+    << rg_starts_with(vpath, vlen, "/etc/") ||
+       rg_starts_with(vpath, vlen, "/bin/") ||
+       rg_starts_with(vpath, vlen, "/usr/") ||
+       rg_starts_with(vpath, vlen, "/lib/")
+}
+
+fn rg_writable_path_ok(kp *raw u8, kl int) bool {
+    if rg_starts_with(kp, kl, "/linux/riscv64/") { << true }
+    unsafe {
+        if g_rv64_guest_host_fs != u8(0) && rg_starts_with(kp, kl, "/tmp/") {
+            << true
+        }
+    }
+    << false
+}
+
+fn rg_is_host_fs_direct(vpath *raw u8, vlen int) bool {
+    << rg_starts_with(vpath, vlen, "/tmp/") ||
+       rg_starts_with(vpath, vlen, "/etc/") ||
+       rg_starts_with(vpath, vlen, "/bin/") ||
+       rg_starts_with(vpath, vlen, "/lib/")
+}
+
+fn rg_map_path(path_va u64, want_write bool, out *raw u8, out_len *raw int) int {
+    $vbuf := [224]u8{}
+    vp := ($&vbuf[0]) as *raw u8
+    $vlen := rg_copy_user_cstr(path_va, vp, 220)
+    if vlen <= 0 { << -2 }
+
+    // Reject path traversal segments containing ".."
+    unsafe {
+        $i := 0
+        while i + 1 < vlen {
+            if vbuf[i] == u8(46) && vbuf[i + 1] == u8(46) {
+                prev_ok := i == 0 || vbuf[i - 1] == u8(47)
+                next_ok := i + 2 == vlen || vbuf[i + 2] == u8(47)
+                if prev_ok && next_ok { << -13 }
+            }
+            i += 1
+        }
+    }
+
+    // Resolve relative paths against container cwd
+    $norm := [224]u8{}
+    np := ($&norm[0]) as *raw u8
+    $nlen := 0
+    if vbuf[0] == u8(47) {
+        nlen = rg_append_buf(np, 0, 220, vp, vlen)
+    } else {
+        unsafe {
+            nlen = rg_append_buf(np, 0, 220, ($&g_rv64_guest_cwd[0]) as *raw u8, g_rv64_guest_cwd_len)
+        }
+        if nlen > 0 && norm[nlen - 1] != u8(47) {
+            nlen = rg_append_str(np, nlen, 220, "/")
+        }
+        nlen = rg_append_buf(np, nlen, 220, vp, vlen)
+    }
+
+    // Strip any leading /linux/riscv64 prefix if caller already passed it
+    if rg_starts_with(np, nlen, "/linux/riscv64/") {
+        $l := rg_append_buf(out, 0, 250, np, nlen)
+        unsafe { *out_len = l }
+        << 0
+    }
+
+    // Block container escape into /data/apps or host secrets
+    if rg_starts_with(np, nlen, "/data/") {
+        << -13
+    }
+
+    // Trusted host-fs mode (used by native self-hosting /bin/xu compiler)
+    $host_fs := false
+    unsafe { host_fs = g_rv64_guest_host_fs != u8(0) }
+    if host_fs && rg_is_host_fs_direct(np, nlen) {
+        dl := rg_append_buf(out, 0, 250, np, nlen)
+        unsafe { *out_len = dl }
+        << 0
+    }
+
+    $klen := rg_append_str(out, 0, 250, "/linux/riscv64")
+    if nlen == 1 && norm[0] == u8(47) {
+        unsafe { *out_len = klen }
+        << 0
+    }
+    if norm[0] != u8(47) {
+        klen = rg_append_str(out, klen, 250, "/")
+    }
+    klen = rg_append_buf(out, klen, 250, np, nlen)
+
+    if !want_write {
+        $fsz := u64(0)
+        $fmd := u32(0)
+        $fino := u64(0)
+        unsafe {
+            if xucore.xucore_vfs_stat_core(out, klen, ($&fsz) as *raw u64, ($&fmd) as *raw u32, ($&fino) as *raw u64) {
+                *out_len = klen
+                << 0
+            }
+        }
+        if rg_is_host_ro_fallback(np, nlen) {
+            fl := rg_append_buf(out, 0, 250, np, nlen)
+            unsafe { *out_len = fl }
+            << 0
+        }
+    }
+    unsafe { *out_len = klen }
+    << 0
+}
+
+fn rg_reset_guest_state(brk_base u64) {
+    unsafe {
+        mem.memset((($&g_rv64_guest_fds[0]) as *raw Rv64GuestFd) as *raw u8, u8(0), sizeof([RV64_GUEST_FD_CAP]Rv64GuestFd))
+        g_rv64_guest_syscalls = u64(0)
+        g_rv64_guest_brk_base = brk_base
+        g_rv64_guest_brk_cur = brk_base
+        g_rv64_guest_cwd[0] = u8(47)
+        g_rv64_guest_cwd[1] = u8(0)
+        g_rv64_guest_cwd_len = 1
+        g_rv64_guest_out_len = 0
+        g_rv64_guest_out[0] = u8(0)
+    }
+}
+
+fn rg_fd_path_ptr(slot int) *raw u8 {
+    unsafe { << ($&g_rv64_guest_fds[slot].path[0]) as *raw u8 }
+}
+
+fn rg_record_stdout(src *raw u8, len int) {
+    unsafe {
+        for i in 0:len {
+            if g_rv64_guest_out_len >= RV64_GUEST_OUT_CAP - 1 { <- }
+            g_rv64_guest_out[g_rv64_guest_out_len] = *(((src as usize) + usize(i)) as *raw u8)
+            g_rv64_guest_out_len += 1
+        }
+        g_rv64_guest_out[g_rv64_guest_out_len] = u8(0)
+    }
+}
+
+fn rg_guest_out_contains(needle string) bool {
+    if needle.len <= 0 { << true }
+    unsafe {
+        if g_rv64_guest_out_len < needle.len { << false }
+        lim := g_rv64_guest_out_len - needle.len + 1
+        for i in 0:lim {
+            $ok := true
+            for j in 0:needle.len {
+                if g_rv64_guest_out[i + j] != u8(needle[j] & 255) {
+                    ok = false
+                    <-
+                }
+            }
+            if ok { << true }
+        }
+    }
+    << false
+}
+
+fn rg_write_linux_stat(stat_va u64, sz u64, mode u32, ino u64) bool {
+    $st := [128]u8{}
+    unsafe {
+        sp := ($&st[0]) as *raw u8
+        mem.memset(sp, u8(0), 128)
+        *(((sp as usize) + usize(8)) as *raw u64) = ino
+        *(((sp as usize) + usize(16)) as *raw u32) = mode
+        *(((sp as usize) + usize(20)) as *raw u32) = u32(1)
+        *(((sp as usize) + usize(48)) as *raw u64) = sz
+        *(((sp as usize) + usize(56)) as *raw u32) = u32(4096)
+        *(((sp as usize) + usize(64)) as *raw u64) = (sz + u64(511)) / u64(512)
+        << rv64_copy_to_user(stat_va, sp, usize(128))
+    }
+}
+
+fn rg_fill_timespec(ts_va u64) bool {
+    $rt := u64(0)
+    unsafe { rt = arch.rv64_read_time() }
+    ns := rv64hal.trap_ticks() * u64(10000000) + (rt % u64(10000000))
+    $ts := [16]u8{}
+    unsafe {
+        tp := ($&ts[0]) as *raw u8
+        *(tp as *raw u64) = ns / u64(1000000000)
+        *(((tp as usize) + usize(8)) as *raw u64) = ns % u64(1000000000)
+        << rv64_copy_to_user(ts_va, tp, usize(16))
+    }
+}
+
+fn rg_fd_open(kp *raw u8, kl int, flags int) i64 {
+    if kl <= 0 || kl >= 254 { << i64(-22) }
+    acc := flags & RV64_O_ACCMODE
+    want_w := acc == RV64_O_WRONLY || acc == RV64_O_RDWR
+    want_c := (flags & RV64_O_CREAT) != 0
+    want_t := (flags & RV64_O_TRUNC) != 0
+    want_d := (flags & RV64_O_DIRECTORY) != 0
+
+    $fsz := u64(0)
+    $fmd := u32(0)
+    $fino := u64(0)
+    $exists := false
+    unsafe {
+        exists = xucore.xucore_vfs_stat_core(kp, kl, ($&fsz) as *raw u64, ($&fmd) as *raw u32, ($&fino) as *raw u64)
+    }
+    if exists {
+        is_d := (fmd & u32(0xF000)) == u32(0x4000)
+        if want_d && !is_d { << i64(-20) }
+        if is_d && (want_w || want_t) { << i64(-21) }
+        if want_t && want_w {
+            $z := u8(0)
+            _ := fs.fs_write_at(kp, kl, 0, ($&z) as *raw u8, 0, true)
+            fsz = u64(0)
+        }
+    } else {
+        if !want_c || want_d { << i64(-2) }
+        if !rg_writable_path_ok(kp, kl) { << i64(-13) }
+        $z := u8(0)
+        wrc := fs.fs_write_at(kp, kl, 0, ($&z) as *raw u8, 0, true)
+        if wrc < 0 { << i64(-5) }
+        fsz = u64(0)
+        fmd = u32(0x81A4)
+    }
+
+    $slot := -1
+    unsafe {
+        for i in 0:RV64_GUEST_FD_CAP {
+            if g_rv64_guest_fds[i].active == u8(0) {
+                slot = i
+                <-
+            }
+        }
+        if slot < 0 { << i64(-24) }
+        g_rv64_guest_fds[slot].active = u8(1)
+        $wflag := u8(0)
+        if want_w { wflag = u8(1) }
+        g_rv64_guest_fds[slot].writable = wflag
+        $dflag := u8(0)
+        if exists && (fmd & u32(0xF000)) == u32(0x4000) { dflag = u8(1) }
+        g_rv64_guest_fds[slot].is_dir = dflag
+        $aflag := u8(0)
+        if (flags & RV64_O_APPEND) != 0 { aflag = u8(1) }
+        g_rv64_guest_fds[slot].append = aflag
+        g_rv64_guest_fds[slot].path_len = kl
+        $init_off := u64(0)
+        if (flags & RV64_O_APPEND) != 0 { init_off = fsz }
+        g_rv64_guest_fds[slot].off = init_off
+        for bi in 0:kl {
+            g_rv64_guest_fds[slot].path[bi] = *(((kp as usize) + usize(bi)) as *raw u8)
+        }
+        g_rv64_guest_fds[slot].path[kl] = u8(0)
+    }
+    << i64(RV64_GUEST_FD_BASE + slot)
+}
+
+fn rg_fd_close(fd int) i64 {
+    if fd >= 0 && fd <= 2 { << i64(0) }
+    slot := fd - RV64_GUEST_FD_BASE
+    if slot < 0 || slot >= RV64_GUEST_FD_CAP { << i64(-9) }
+    unsafe {
+        if g_rv64_guest_fds[slot].active == u8(0) { << i64(-9) }
+        g_rv64_guest_fds[slot].active = u8(0)
+    }
+    << i64(0)
+}
+
+fn rg_fd_read(fd int, buf_va u64, count u64) i64 {
+    if fd == 0 { << i64(0) }
+    if count == u64(0) { << i64(0) }
+    slot := fd - RV64_GUEST_FD_BASE
+    if slot < 0 || slot >= RV64_GUEST_FD_CAP { << i64(-9) }
+    unsafe {
+        if g_rv64_guest_fds[slot].active == u8(0) { << i64(-9) }
+        if g_rv64_guest_fds[slot].is_dir != u8(0) { << i64(-21) }
+        pp := rg_fd_path_ptr(slot)
+        pl := g_rv64_guest_fds[slot].path_len
+        $tot := u64(0)
+        $kbuf := [4096]u8{}
+        while tot < count {
+            $want := count - tot
+            if want > u64(4096) { want = u64(4096) }
+            got := xucore.xucore_vfs_read_core(pp, pl, g_rv64_guest_fds[slot].off, ($&kbuf[0]) as *raw u8, int(want))
+            if got <= 0 { <- }
+            if !rv64_copy_to_user(buf_va + tot, ($&kbuf[0]) as *raw u8, usize(got)) {
+                if tot > u64(0) { << i64(tot) }
+                << i64(-14)
+            }
+            g_rv64_guest_fds[slot].off += u64(got)
+            tot += u64(got)
+            if u64(got) < want { <- }
+        }
+        << i64(tot)
+    }
+}
+
+fn rg_fd_write(fd int, buf_va u64, count u64) i64 {
+    if count == u64(0) { << i64(0) }
+    if fd == 1 || fd == 2 {
+        $tot := u64(0)
+        $kbuf := [512]u8{}
+        while tot < count {
+            $want := count - tot
+            if want > u64(512) { want = u64(512) }
+            unsafe {
+                if !rv64_copy_from_user(($&kbuf[0]) as *raw u8, buf_va + tot, usize(want)) {
+                    if tot > u64(0) { << i64(tot) }
+                    << i64(-14)
+                }
+                kp := ($&kbuf[0]) as *raw u8
+                rv64hal.serial_put_buf(kp, int(want))
+                rg_record_stdout(kp, int(want))
+            }
+            tot += want
+        }
+        << i64(tot)
+    }
+    slot := fd - RV64_GUEST_FD_BASE
+    if slot < 0 || slot >= RV64_GUEST_FD_CAP { << i64(-9) }
+    unsafe {
+        if g_rv64_guest_fds[slot].active == u8(0) || g_rv64_guest_fds[slot].writable == u8(0) {
+            << i64(-9)
+        }
+        pp := rg_fd_path_ptr(slot)
+        pl := g_rv64_guest_fds[slot].path_len
+        if !rg_writable_path_ok(pp, pl) { << i64(-13) }
+        $tot := u64(0)
+        $kbuf := [4096]u8{}
+        while tot < count {
+            $want := count - tot
+            if want > u64(4096) { want = u64(4096) }
+            if !rv64_copy_from_user(($&kbuf[0]) as *raw u8, buf_va + tot, usize(want)) {
+                if tot > u64(0) { << i64(tot) }
+                << i64(-14)
+            }
+            w := fs.fs_write_at(pp, pl, int(g_rv64_guest_fds[slot].off), ($&kbuf[0]) as *raw u8, int(want), false)
+            if w <= 0 {
+                if tot > u64(0) { << i64(tot) }
+                << i64(-5)
+            }
+            g_rv64_guest_fds[slot].off += u64(w)
+            tot += u64(w)
+        }
+        << i64(tot)
+    }
+}
+
+fn rg_fd_lseek(fd int, off i64, whence int) i64 {
+    slot := fd - RV64_GUEST_FD_BASE
+    if slot < 0 || slot >= RV64_GUEST_FD_CAP { << i64(-9) }
+    unsafe {
+        if g_rv64_guest_fds[slot].active == u8(0) { << i64(-9) }
+        $fsz := u64(0)
+        $fmd := u32(0)
+        $fino := u64(0)
+        _ := xucore.xucore_vfs_stat_core(rg_fd_path_ptr(slot), g_rv64_guest_fds[slot].path_len, ($&fsz) as *raw u64, ($&fmd) as *raw u32, ($&fino) as *raw u64)
+        $next := i64(0)
+        if whence == RV64_SEEK_SET { next = off }
+        else if whence == RV64_SEEK_CUR { next = i64(g_rv64_guest_fds[slot].off) + off }
+        else if whence == RV64_SEEK_END { next = i64(fsz) + off }
+        else { << i64(-22) }
+        if next < i64(0) { << i64(-22) }
+        g_rv64_guest_fds[slot].off = u64(next)
+        << next
+    }
+}
+
+fn rg_fd_stat(fd int, sz *raw u64, md *raw u32, ino *raw u64) bool {
+    if fd >= 0 && fd <= 2 {
+        unsafe {
+            *sz = u64(0)
+            *md = u32(0x2180) // S_IFCHR | 0600
+            *ino = u64(fd + 1)
+        }
+        << true
+    }
+    slot := fd - RV64_GUEST_FD_BASE
+    if slot < 0 || slot >= RV64_GUEST_FD_CAP { << false }
+    unsafe {
+        if g_rv64_guest_fds[slot].active == u8(0) { << false }
+        << xucore.xucore_vfs_stat_core(rg_fd_path_ptr(slot), g_rv64_guest_fds[slot].path_len, sz, md, ino)
+    }
+}
+
+fn rg_fd_getdents64(fd int, dirp u64, count u64) i64 {
+    slot := fd - RV64_GUEST_FD_BASE
+    if slot < 0 || slot >= RV64_GUEST_FD_CAP { << i64(-9) }
+    if count < u64(24) || count > u64(65536) { << i64(-22) }
+    unsafe {
+        if g_rv64_guest_fds[slot].active == u8(0) { << i64(-9) }
+        if g_rv64_guest_fds[slot].is_dir == u8(0) { << i64(-20) }
+        pp := rg_fd_path_ptr(slot)
+        plen := g_rv64_guest_fds[slot].path_len
+        $lbuf := [2048]u8{}
+        ln := fs.fs_listdir_buf(pp, plen, ($&lbuf[0]) as *raw u8, 2048)
+        if ln <= 0 { << i64(0) }
+        skip := int(g_rv64_guest_fds[slot].off)
+        $idx := 0
+        $pos := 0
+        $out_off := 0
+        $emitted := 0
+        $ent := [160]u8{}
+        ep := ($&ent[0]) as *raw u8
+        while pos < ln {
+            start := pos
+            while pos < ln && lbuf[pos] != u8(10) { pos += 1 }
+            slen := pos - start
+            if pos < ln && lbuf[pos] == u8(10) { pos += 1 }
+            if slen <= 0 || slen > 100 { -> }
+            if idx < skip {
+                idx += 1
+                ->
+            }
+            reclen := ((19 + slen + 1) + 7) & -8
+            if u64(out_off + reclen) > count { <- }
+            mem.memset(ep, u8(0), reclen)
+            *(ep as *raw u64) = u64(1000 + idx)
+            *(((ep as usize) + usize(8)) as *raw i64) = i64(idx + 1)
+            *(((ep as usize) + usize(16)) as *raw u16) = u16(reclen)
+            *(((ep as usize) + usize(18)) as *raw u8) = u8(8)
+            for si in 0:slen { *(((ep as usize) + usize(19 + si)) as *raw u8) = lbuf[start + si] }
+            *(((ep as usize) + usize(19 + slen)) as *raw u8) = u8(0)
+            if !rv64_copy_to_user(dirp + u64(out_off), ep, usize(reclen)) { << i64(-14) }
+            out_off += reclen
+            idx += 1
+            emitted += 1
+        }
+        g_rv64_guest_fds[slot].off += u64(emitted)
+        << i64(out_off)
+    }
+}
+
+fn rg_linux_brk(req u64) u64 {
+    unsafe {
+        if req == u64(0) || req < g_rv64_guest_brk_base || req > rv64hal.RV64_USER_BRK_LIMIT {
+            << g_rv64_guest_brk_cur
+        }
+        root := rv64_active_aspace()
+        if root == u64(0) { << g_rv64_guest_brk_cur }
+        old_end := (g_rv64_guest_brk_cur + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+        new_end := (req + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+        fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+        $va := old_end
+        while va < new_end {
+            if rv64hal.vmm_translate(root, va) == u64(0) {
+                pa := pmm.pmm_alloc_frame()
+                if pa == u64(0) { << g_rv64_guest_brk_cur }
+                mem.memset(usize(pa) as *raw u8, u8(0), 4096)
+                if !rv64hal.vmm_map_page(root, va, pa, fl) {
+                    pmm.pmm_free_frame(pa)
+                    << g_rv64_guest_brk_cur
+                }
+            }
+            va += u64(4096)
+        }
+        g_rv64_guest_brk_cur = req
+        << g_rv64_guest_brk_cur
+    }
+}
+
+fn rv64_linux_syscall_dispatch(tf *raw task.Rv64TrapFrame) {
+    unsafe {
+        g_rv64_guest_syscalls += u64(1)
+        nr := (*tf).x17
+        a0 := (*tf).x10
+        a1 := (*tf).x11
+        a2 := (*tf).x12
+        a3 := (*tf).x13
+        a4 := (*tf).x14
+        _ := a4
+
+        if nr == u64(93) || nr == u64(94) { // exit / exit_group
+            rv64hal.umode_request_exit(tf, a0 & u64(0xFF))
+            <<
+        }
+        if nr == u64(222) { // mmap(addr, len, prot, flags, fd, off)
+            if a1 == u64(0) || a1 > u64(0x04000000) {
+                (*tf).x10 = u64(i64(-22))
+                <<
+            }
+            va := rv64_mmap_anon(a1)
+            if va == 0xFFFFFFFFFFFFFFFFu64 {
+                (*tf).x10 = u64(i64(-12))
+            } else {
+                (*tf).x10 = va
+            }
+            <<
+        }
+        if nr == u64(215) { // munmap
+            _ := rv64_munmap_anon(a0, a1)
+            (*tf).x10 = u64(0)
+            <<
+        }
+        if nr == u64(216) { // mremap
+            (*tf).x10 = rv64_vmar_remap_anon(a0, a1, a2)
+            <<
+        }
+        if nr == u64(214) { // brk
+            (*tf).x10 = rg_linux_brk(a0)
+            <<
+        }
+        if nr == u64(226) { // mprotect (enforce W^X)
+            prot_w := (a2 & u64(2)) != u64(0)
+            prot_x := (a2 & u64(4)) != u64(0)
+            if prot_w && prot_x {
+                (*tf).x10 = u64(i64(-13))
+                <<
+            }
+            root := rv64_active_aspace()
+            $fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+            if prot_w { fl = fl | u64(rv64hal.VMM_PAGE_WRITABLE) }
+            if !prot_x { fl = fl | rv64hal.VMM_NX_FLAG }
+            end := ((a0 + a1 + u64(4095)) & 0xFFFFFFFFFFFFF000u64)
+            $va := a0 & 0xFFFFFFFFFFFFF000u64
+            while va < end {
+                if rv64hal.vmm_translate(root, va) != u64(0) {
+                    _ := rv64hal.vmm_protect_page(root, va, fl)
+                }
+                va += u64(4096)
+            }
+            (*tf).x10 = u64(0)
+            <<
+        }
+        if nr == u64(172) || nr == u64(178) { // getpid / gettid
+            (*tf).x10 = u64(100)
+            <<
+        }
+        if nr == u64(173) { // getppid
+            (*tf).x10 = u64(1)
+            <<
+        }
+        if nr >= u64(174) && nr <= u64(177) { // getuid..getegid
+            (*tf).x10 = u64(1000)
+            <<
+        }
+        if nr == u64(96) { // set_tid_address
+            (*tf).x10 = u64(100)
+            <<
+        }
+        if nr == u64(99) || nr == u64(132) || nr == u64(134) || nr == u64(135) || nr == u64(261) || nr == u64(25) || nr == u64(82) || nr == u64(124) || nr == u64(101) || nr == u64(52) || nr == u64(53) || nr == u64(88) || nr == u64(114) || nr == u64(179) {
+            // set_robust_list, sigaltstack, rt_sigaction, rt_sigprocmask, prlimit64, fcntl, fsync, sched_yield, nanosleep, fchmod, fchmodat, utimensat, clock_getres, sysinfo
+            (*tf).x10 = u64(0)
+            <<
+        }
+        if nr == u64(293) || nr == u64(291) { // rseq / statx -> ENOSYS
+            (*tf).x10 = u64(i64(-38))
+            <<
+        }
+        if nr == u64(29) { // ioctl
+            (*tf).x10 = u64(i64(-25))
+            <<
+        }
+        if nr == u64(113) { // clock_gettime
+            $rv := u64(i64(-14))
+            if rg_fill_timespec(a1) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(160) { // uname
+            $ubuf := [390]u8{}
+            up := ($&ubuf[0]) as *raw u8
+            mem.memset(up, u8(0), 390)
+            s_sys := "Linux"
+            s_node := "xuos"
+            s_rel := "6.1.0"
+            s_ver := "XuOS-RV64"
+            s_mach := "riscv64"
+            for i in 0:s_sys.len { ubuf[0 + i] = u8(s_sys[i]) }
+            for i in 0:s_node.len { ubuf[65 + i] = u8(s_node[i]) }
+            for i in 0:s_rel.len { ubuf[130 + i] = u8(s_rel[i]) }
+            for i in 0:s_ver.len { ubuf[195 + i] = u8(s_ver[i]) }
+            for i in 0:s_mach.len { ubuf[260 + i] = u8(s_mach[i]) }
+            $rv := u64(i64(-14))
+            if rv64_copy_to_user(a0, up, usize(390)) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(278) { // getrandom
+            if a1 == u64(0) {
+                (*tf).x10 = u64(0)
+                <<
+            }
+            $take := int(a1)
+            if take > 256 { take = 256 }
+            $rb := [256]u8{}
+            if !rv64drv.rng_is_ready() || rv64drv.rng_fill_bytes(($&rb[0]) as *raw u8, take) != take {
+                $s := g_rv64_guest_rng ^ arch.rv64_read_time()
+                for ri in 0:take {
+                    s = s + 0x9E3779B97F4A7C15u64
+                    $z := (s ^ (s >> u64(30))) * 0xBF58476D1CE4E5B9u64
+                    z = (z ^ (z >> u64(27))) * 0x94D049BB133111EBu64
+                    rb[ri] = u8((z ^ (z >> u64(31))) & u64(0xFF))
+                }
+                g_rv64_guest_rng = s
+            }
+            $rv := u64(i64(-14))
+            if rv64_copy_to_user(a0, ($&rb[0]) as *raw u8, usize(take)) { rv = u64(take) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(17) { // getcwd
+            n := g_rv64_guest_cwd_len
+            if a1 < u64(n + 1) {
+                (*tf).x10 = u64(i64(-34))
+                <<
+            }
+            $rv := u64(i64(-14))
+            if rv64_copy_to_user(a0, ($&g_rv64_guest_cwd[0]) as *raw u8, usize(n + 1)) { rv = u64(n + 1) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(49) { // chdir
+            $vb := [64]u8{}
+            vl := rg_copy_user_cstr(a0, ($&vb[0]) as *raw u8, 63)
+            if vl <= 0 {
+                (*tf).x10 = u64(i64(-2))
+                <<
+            }
+            for i in 0:vl { g_rv64_guest_cwd[i] = vb[i] }
+            g_rv64_guest_cwd[vl] = u8(0)
+            g_rv64_guest_cwd_len = vl
+            (*tf).x10 = u64(0)
+            <<
+        }
+        if nr == u64(48) { // faccessat
+            $kp := [256]u8{}
+            $kl := 0
+            rc := rg_map_path(a1, false, ($&kp[0]) as *raw u8, ($&kl) as *raw int)
+            if rc < 0 {
+                (*tf).x10 = u64(i64(rc))
+                <<
+            }
+            $fsz := u64(0)
+            $fmd := u32(0)
+            $fino := u64(0)
+            $rv := u64(i64(-2))
+            if xucore.xucore_vfs_stat_core(($&kp[0]) as *raw u8, kl, ($&fsz) as *raw u64, ($&fmd) as *raw u32, ($&fino) as *raw u64) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(46) { // ftruncate
+            slot := int(a0) - RV64_GUEST_FD_BASE
+            if slot < 0 || slot >= RV64_GUEST_FD_CAP || g_rv64_guest_fds[slot].active == u8(0) || g_rv64_guest_fds[slot].writable == u8(0) {
+                (*tf).x10 = u64(i64(-9))
+                <<
+            }
+            if a1 == u64(0) {
+                $z := u8(0)
+                _ := fs.fs_write_at(rg_fd_path_ptr(slot), g_rv64_guest_fds[slot].path_len, 0, ($&z) as *raw u8, 0, true)
+                g_rv64_guest_fds[slot].off = u64(0)
+            }
+            (*tf).x10 = u64(0)
+            <<
+        }
+        if nr == u64(78) { // readlinkat
+            $vb := [64]u8{}
+            vl := rg_copy_user_cstr(a1, ($&vb[0]) as *raw u8, 63)
+            if vl > 0 && rg_starts_with(($&vb[0]) as *raw u8, vl, "/proc/self/exe") {
+                $tb := [128]u8{}
+                $n := 0
+                if g_rv64_guest_exe_len > 0 {
+                    n = g_rv64_guest_exe_len
+                    if n > 127 { n = 127 }
+                    for i in 0:n { tb[i] = g_rv64_guest_exe_path[i] }
+                } else {
+                    bin_s := "/bin/linux_app_rv64"
+                    n = bin_s.len
+                    for i in 0:n { tb[i] = u8(bin_s[i]) }
+                }
+                if int(a3) < n { n = int(a3) }
+                $rv := u64(i64(-14))
+                if rv64_copy_to_user(a2, ($&tb[0]) as *raw u8, usize(n)) { rv = u64(n) }
+                (*tf).x10 = rv
+                <<
+            }
+            (*tf).x10 = u64(i64(-22))
+            <<
+        }
+        if nr == u64(56) { // openat
+            $kp := [256]u8{}
+            $kl := 0
+            fl := int(a2)
+            want_w := (fl & 3) == RV64_O_WRONLY || (fl & 3) == RV64_O_RDWR || (fl & RV64_O_CREAT) != 0 || (fl & RV64_O_TRUNC) != 0
+            rc := rg_map_path(a1, want_w, ($&kp[0]) as *raw u8, ($&kl) as *raw int)
+            if rc < 0 {
+                (*tf).x10 = u64(i64(rc))
+                <<
+            }
+            (*tf).x10 = u64(rg_fd_open(($&kp[0]) as *raw u8, kl, fl))
+            <<
+        }
+        if nr == u64(57) {
+            (*tf).x10 = u64(rg_fd_close(int(a0)))
+            <<
+        }
+        if nr == u64(61) {
+            (*tf).x10 = u64(rg_fd_getdents64(int(a0), a1, a2))
+            <<
+        }
+        if nr == u64(62) {
+            (*tf).x10 = u64(rg_fd_lseek(int(a0), i64(a1), int(a2)))
+            <<
+        }
+        if nr == u64(63) {
+            (*tf).x10 = u64(rg_fd_read(int(a0), a1, a2))
+            <<
+        }
+        if nr == u64(64) {
+            (*tf).x10 = u64(rg_fd_write(int(a0), a1, a2))
+            <<
+        }
+        if nr == u64(65) { // readv
+            cnt := int(a2)
+            if cnt < 0 || cnt > 64 {
+                (*tf).x10 = u64(i64(-22))
+                <<
+            }
+            $tot := i64(0)
+            $iov := [16]u8{}
+            for ii in 0:cnt {
+                if !rv64_copy_from_user(($&iov[0]) as *raw u8, a1 + u64(ii * 16), usize(16)) {
+                    (*tf).x10 = u64(i64(-14))
+                    <<
+                }
+                ip := ($&iov[0]) as *raw u8
+                base := rg_rd_u64(ip, usize(0))
+                ilen := rg_rd_u64(ip, usize(8))
+                rv := rg_fd_read(int(a0), base, ilen)
+                if rv < i64(0) {
+                    $rr := u64(rv)
+                    if tot > i64(0) { rr = u64(tot) }
+                    (*tf).x10 = rr
+                    <<
+                }
+                tot += rv
+                if u64(rv) < ilen { <- }
+            }
+            (*tf).x10 = u64(tot)
+            <<
+        }
+        if nr == u64(66) { // writev
+            cnt := int(a2)
+            if cnt < 0 || cnt > 64 {
+                (*tf).x10 = u64(i64(-22))
+                <<
+            }
+            $tot := i64(0)
+            $iov := [16]u8{}
+            for ii in 0:cnt {
+                if !rv64_copy_from_user(($&iov[0]) as *raw u8, a1 + u64(ii * 16), usize(16)) {
+                    (*tf).x10 = u64(i64(-14))
+                    <<
+                }
+                ip := ($&iov[0]) as *raw u8
+                base := rg_rd_u64(ip, usize(0))
+                ilen := rg_rd_u64(ip, usize(8))
+                w := rg_fd_write(int(a0), base, ilen)
+                if w < i64(0) {
+                    $ww := u64(w)
+                    if tot > i64(0) { ww = u64(tot) }
+                    (*tf).x10 = ww
+                    <<
+                }
+                tot += w
+            }
+            (*tf).x10 = u64(tot)
+            <<
+        }
+        if nr == u64(67) { // pread64
+            slot := int(a0) - RV64_GUEST_FD_BASE
+            if slot < 0 || slot >= RV64_GUEST_FD_CAP || g_rv64_guest_fds[slot].active == u8(0) {
+                (*tf).x10 = u64(i64(-9))
+                <<
+            }
+            saved := g_rv64_guest_fds[slot].off
+            g_rv64_guest_fds[slot].off = a3
+            got := rg_fd_read(int(a0), a1, a2)
+            g_rv64_guest_fds[slot].off = saved
+            (*tf).x10 = u64(got)
+            <<
+        }
+        if nr == u64(79) { // newfstatat
+            $kp := [256]u8{}
+            $kl := 0
+            rc := rg_map_path(a1, false, ($&kp[0]) as *raw u8, ($&kl) as *raw int)
+            if rc < 0 {
+                (*tf).x10 = u64(i64(rc))
+                <<
+            }
+            $fsz := u64(0)
+            $fmd := u32(0)
+            $fino := u64(0)
+            if !xucore.xucore_vfs_stat_core(($&kp[0]) as *raw u8, kl, ($&fsz) as *raw u64, ($&fmd) as *raw u32, ($&fino) as *raw u64) {
+                (*tf).x10 = u64(i64(-2))
+                <<
+            }
+            $rv := u64(i64(-14))
+            if rg_write_linux_stat(a2, fsz, fmd, fino) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(80) { // fstat
+            $fsz := u64(0)
+            $fmd := u32(0)
+            $fino := u64(0)
+            if !rg_fd_stat(int(a0), ($&fsz) as *raw u64, ($&fmd) as *raw u32, ($&fino) as *raw u64) {
+                (*tf).x10 = u64(i64(-9))
+                <<
+            }
+            $rv := u64(i64(-14))
+            if rg_write_linux_stat(a1, fsz, fmd, fino) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(34) { // mkdirat
+            $kp := [256]u8{}
+            $kl := 0
+            rc := rg_map_path(a1, true, ($&kp[0]) as *raw u8, ($&kl) as *raw int)
+            if rc < 0 {
+                (*tf).x10 = u64(i64(rc))
+                <<
+            }
+            $rv := u64(i64(-17))
+            if rg_writable_path_ok(($&kp[0]) as *raw u8, kl) && fs.fs_mkdir(($&kp[0]) as *raw u8, kl) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(35) { // unlinkat
+            $kp := [256]u8{}
+            $kl := 0
+            rc := rg_map_path(a1, true, ($&kp[0]) as *raw u8, ($&kl) as *raw int)
+            if rc < 0 {
+                (*tf).x10 = u64(i64(rc))
+                <<
+            }
+            $rv := u64(i64(-2))
+            if rg_writable_path_ok(($&kp[0]) as *raw u8, kl) && fs.fs_unlink(($&kp[0]) as *raw u8, kl) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        if nr == u64(38) || nr == u64(276) { // renameat / renameat2
+            $op := [256]u8{}
+            $ol := 0
+            $np := [256]u8{}
+            $nl := 0
+            r1 := rg_map_path(a1, true, ($&op[0]) as *raw u8, ($&ol) as *raw int)
+            r2 := rg_map_path(a3, true, ($&np[0]) as *raw u8, ($&nl) as *raw int)
+            if r1 < 0 || r2 < 0 {
+                (*tf).x10 = u64(i64(-2))
+                <<
+            }
+            $rv := u64(i64(-2))
+            if rg_writable_path_ok(($&op[0]) as *raw u8, ol) && rg_writable_path_ok(($&np[0]) as *raw u8, nl) && fs.fs_rename(($&op[0]) as *raw u8, ol, ($&np[0]) as *raw u8, nl) { rv = u64(0) }
+            (*tf).x10 = rv
+            <<
+        }
+        (*tf).x10 = u64(i64(-38)) // ENOSYS
+    }
+}
+
+fn rg_map_seg_rw(user_root u64, file_buf *raw u8, seg_va u64, seg_memsz u64, file_off u64, filesz u64) bool {
+    if seg_memsz == u64(0) { << true }
+    seg_end := seg_va + seg_memsz
+    file_end := seg_va + filesz
+    $page_va := seg_va & 0xFFFFFFFFFFFFF000u64
+    page_end := (seg_end + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+    rw_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    unsafe {
+        while page_va < page_end {
+            $frame := rv64hal.vmm_translate(user_root, page_va)
+            if frame == u64(0) {
+                frame = pmm.pmm_alloc_frame()
+                if frame == u64(0) { << false }
+                mem.memset(usize(frame) as *raw u8, u8(0), 4096)
+                if !rv64hal.vmm_map_page(user_root, page_va, frame, rw_nx_u) {
+                    pmm.pmm_free_frame(frame)
+                    << false
+                }
+            } else {
+                frame = frame & 0xFFFFFFFFFFFFF000u64
+            }
+            if page_va < file_end {
+                $c_start := page_va
+                if seg_va > c_start { c_start = seg_va }
+                $c_end := page_va + u64(4096)
+                if file_end < c_end { c_end = file_end }
+                if c_end > c_start {
+                    src_off := file_off + (c_start - seg_va)
+                    dst_off := c_start - page_va
+                    mem.memcpy(usize(frame + dst_off) as *raw u8, ((file_buf as usize) + usize(src_off)) as *raw u8, int(c_end - c_start))
+                }
+            }
+            page_va += u64(4096)
+        }
+    }
+    << true
+}
+
+fn rg_load_elf64(bin_buf *raw u8, bin_size int, user_root u64, out_entry *raw u64, out_phdr_va *raw u64, out_phent *raw u64, out_phnum *raw u64, out_bias *raw u64, out_brk *raw u64) bool {
+    img := elf.elf64_parse(bin_buf, usize(bin_size))
+    if !img.validate_exec_or_pie(u16(elf.EM_RISCV)) { << false }
+    if img.has_wx_violation() { << false }
+
+    eh := img.ehdr()
+    $is_pie := false
+    $phoff := u64(0)
+    $phent := u64(56)
+    $phnum := u64(0)
+    unsafe {
+        is_pie = (*eh).e_type == u16(elf.ET_DYN)
+        phoff = (*eh).e_phoff
+        phent = u64((*eh).e_phentsize)
+        phnum = u64((*eh).e_phnum)
+    }
+    $entry := img.entry()
+    $load_bias := u64(0)
+    if is_pie {
+        $mix := u64(0)
+        unsafe {
+            g_rv64_aslr_nonce += u64(0x13579BDF)
+            mix = arch.rv64_read_time() ^ (g_rv64_aslr_nonce * u64(0x9E37))
+        }
+        slide := ((mix & u64(0xFFF)) + u64(1)) << u64(16)
+        load_bias = rv64hal.RV64_USER_PIE_BASE + slide
+        entry = load_bias + entry
+        if entry < rv64hal.RV64_USER_PIE_BASE || entry >= rv64hal.RV64_USER_PIE_LIMIT { << false }
+    }
+
+    $has_relro := false
+    $relro_va := u64(0)
+    $relro_sz := u64(0)
+    $dyn_off := u64(0)
+    $dyn_sz := u64(0)
+    $phdr_va := u64(0)
+    $max_end := load_bias
+
+    ph_cnt := img.phdr_count()
+    // Phase 1: map all PT_LOAD segments RW+NX for loading + relocations
+    for pi in 0:ph_cnt {
+        ph := img.phdr_at(pi)
+        unsafe {
+            ptype := (*ph).p_type
+            if ptype == u32(elf.PT_INTERP) { << false }
+            if ptype == u32(elf.PT_LOAD) {
+                if !img.segment_valid(ph) { << false }
+                seg_va := load_bias + (*ph).p_vaddr
+                seg_msz := (*ph).p_memsz
+                if seg_msz == u64(0) { -> }
+                pflags := (*ph).p_flags
+                if (pflags & u32(elf.PF_W)) != u32(0) && (pflags & u32(elf.PF_X)) != u32(0) { << false }
+                if seg_va < rv64hal.RV64_USER_PIE_BASE || seg_va >= rv64hal.RV64_USER_PIE_LIMIT { << false }
+                if seg_va + seg_msz > max_end { max_end = seg_va + seg_msz }
+                if (*ph).p_offset <= phoff && phoff < (*ph).p_offset + (*ph).p_filesz {
+                    phdr_va = seg_va + (phoff - (*ph).p_offset)
+                }
+                if !rg_map_seg_rw(user_root, bin_buf, seg_va, seg_msz, (*ph).p_offset, (*ph).p_filesz) { << false }
+            } else if ptype == u32(elf.PT_DYNAMIC) {
+                dyn_off = (*ph).p_offset
+                dyn_sz = (*ph).p_filesz
+            } else if ptype == u32(elf.PT_GNU_RELRO) {
+                has_relro = true
+                relro_va = load_bias + (*ph).p_vaddr
+                relro_sz = (*ph).p_memsz
+            }
+        }
+    }
+
+    // Phase 2: apply DT_RELA R_RISCV_RELATIVE relocations (if any)
+    if is_pie && dyn_sz >= u64(16) && dyn_off + dyn_sz <= u64(bin_size) {
+        $rela_va := u64(0)
+        $rela_sz := u64(0)
+        $rela_ent := u64(24)
+        $di := u64(0)
+        while di + u64(16) <= dyn_sz {
+            dptr := ((bin_buf as usize) + usize(dyn_off + di)) as *raw u8
+            dtag := rg_rd_i64(dptr, usize(0))
+            dval := rg_rd_u64(dptr, usize(8))
+            if dtag == i64(elf.DT_NULL) { <- }
+            if dtag == i64(elf.DT_RELA) { rela_va = load_bias + dval }
+            else if dtag == i64(elf.DT_RELASZ) { rela_sz = dval }
+            else if dtag == i64(elf.DT_RELAENT) && dval > u64(0) { rela_ent = dval }
+            di += u64(16)
+        }
+        if rela_sz >= u64(24) && rela_ent == u64(24) {
+            $ri := u64(0)
+            while ri + u64(24) <= rela_sz {
+                $rbuf := [24]u8{}
+                rp := ($&rbuf[0]) as *raw u8
+                if !rv64_copy_from_user(rp, rela_va + ri, usize(24)) { << false }
+                r_off := load_bias + rg_rd_u64(rp, usize(0))
+                r_info := rg_rd_u64(rp, usize(8))
+                r_add := rg_rd_i64(rp, usize(16))
+                rtype := r_info & u64(0xFFFFFFFF)
+                if rtype == u64(elf.R_RISCV_RELATIVE) {
+                    $val := u64(i64(load_bias) + r_add)
+                    if !rv64_copy_to_user(r_off, ($&val) as *raw u8, usize(8)) { << false }
+                } else if rtype != u64(0) {
+                    << false
+                }
+                ri += u64(24)
+            }
+        }
+    }
+
+    // Phase 3: enforce strict W^X permissions and lock PT_GNU_RELRO + RO segments
+    $ro_locked_any := false
+    for pi in 0:ph_cnt {
+        ph := img.phdr_at(pi)
+        unsafe {
+            if (*ph).p_type != u32(elf.PT_LOAD) || (*ph).p_memsz == u64(0) { -> }
+            seg_va := load_bias + (*ph).p_vaddr
+            seg_end := seg_va + (*ph).p_memsz
+            pflags := (*ph).p_flags
+            is_w := (pflags & u32(elf.PF_W)) != u32(0)
+            is_x := (pflags & u32(elf.PF_X)) != u32(0)
+            $fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+            if is_x {
+                // R|X, strictly non-writable
+                fl = u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+            } else if is_w {
+                fl = fl | u64(rv64hal.VMM_PAGE_WRITABLE) | rv64hal.VMM_NX_FLAG
+            } else {
+                fl = fl | rv64hal.VMM_NX_FLAG | rv64hal.PTE_RSW_RO_LOCKED
+                ro_locked_any = true
+            }
+            $pva := seg_va & 0xFFFFFFFFFFFFF000u64
+            pend := (seg_end + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+            while pva < pend {
+                _ := rv64hal.vmm_protect_page(user_root, pva, fl)
+                pva += u64(4096)
+            }
+        }
+    }
+    if has_relro && relro_sz > u64(0) {
+        rfl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG | rv64hal.PTE_RSW_RO_LOCKED
+        $rva := relro_va & 0xFFFFFFFFFFFFF000u64
+        rend := (relro_va + relro_sz + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+        while rva < rend {
+            if rv64hal.vmm_translate(user_root, rva) != u64(0) {
+                _ := rv64hal.vmm_protect_page(user_root, rva, rfl)
+                ro_locked_any = true
+            }
+            rva += u64(4096)
+        }
+    }
+
+    // Flush instruction cache across RISC-V harts (`fence.i`)
+    unsafe {
+        asm!(".u32 0x0000100F")
+    }
+    arch.tlb_flush_all_smp()
+
+    $brk_base := rv64hal.RV64_USER_BRK_BASE
+    if max_end >= brk_base {
+        brk_base = (max_end + u64(0xFFFF)) & 0xFFFFFFFFFFFF0000u64
+    }
+    unsafe {
+        g_rv64_last_wx_ok = true
+        g_rv64_last_relro_ok = has_relro || ro_locked_any
+        g_rv64_last_bias = load_bias
+        *out_entry = entry
+        *out_phdr_va = phdr_va
+        *out_phent = phent
+        *out_phnum = phnum
+        *out_bias = load_bias
+        *out_brk = brk_base
+    }
+    << true
+}
+
+fn rg_push_user_cstr(cur_sp u64, src *raw u8, slen int) u64 {
+    if slen < 0 || slen > 240 { << u64(0) }
+    $buf := [244]u8{}
+    unsafe {
+        for i in 0:slen { buf[i] = *(((src as usize) + usize(i)) as *raw u8) }
+        buf[slen] = u8(0)
+        n := u64(slen + 1)
+        next_sp := (cur_sp - n) & 0xFFFFFFFFFFFFFFF8u64
+        if !rv64_copy_to_user(next_sp, ($&buf[0]) as *raw u8, usize(n)) { << u64(0) }
+        << next_sp
+    }
+}
+
+fn rg_push_user_lit(cur_sp u64, s string) u64 {
+    $buf := [64]u8{}
+    if s.len > 62 { << u64(0) }
+    for i in 0:s.len { buf[i] = u8(s[i] & 255) }
+    buf[s.len] = u8(0)
+    unsafe { << rg_push_user_cstr(cur_sp, ($&buf[0]) as *raw u8, s.len) }
+}
+
+fn rg_setup_user_stack(
+    user_root u64,
+    phdr_va u64,
+    phent u64,
+    phnum u64,
+    load_bias u64,
+    entry u64,
+    argc int,
+    arg_pool *raw u8,
+    arg_offs *raw int,
+    arg_lens *raw int
+) u64 {
+    pages := RV64_GUEST_STACK_SZ / 4096
+    stk_base := rv64hal.RV64_USER_STACK_TOP - u64(RV64_GUEST_STACK_SZ)
+    rw_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    for i in 0:pages {
+        pa := pmm.pmm_alloc_frame()
+        if pa == u64(0) { << u64(0) }
+        unsafe { mem.memset(usize(pa) as *raw u8, u8(0), 4096) }
+        if !rv64hal.vmm_map_page(user_root, stk_base + u64(i * 4096), pa, rw_nx_u) {
+            pmm.pmm_free_frame(pa)
+            << u64(0)
+        }
+    }
+
+    $sp := rv64hal.RV64_USER_STACK_TOP - u64(64)
+    $argv_vas := [16]u64{}
+    $eff_argc := argc
+    if eff_argc > 16 { eff_argc = 16 }
+    if eff_argc <= 0 || (arg_pool as usize) == usize(0) || (arg_offs as usize) == usize(0) || (arg_lens as usize) == usize(0) {
+        sp = rg_push_user_lit(sp, "linux_app_rv64")
+        if sp == u64(0) { << u64(0) }
+        argv_vas[0] = sp
+        eff_argc = 1
+    } else {
+        $ai := eff_argc - 1
+        while ai >= 0 {
+            unsafe {
+                aoff := *(((arg_offs as usize) + usize(ai * sizeof(int))) as *raw int)
+                alen := *(((arg_lens as usize) + usize(ai * sizeof(int))) as *raw int)
+                ap := ((arg_pool as usize) + usize(aoff)) as *raw u8
+                sp = rg_push_user_cstr(sp, ap, alen)
+            }
+            if sp == u64(0) { << u64(0) }
+            argv_vas[ai] = sp
+            ai -= 1
+        }
+    }
+
+    $env_vas := [8]u64{}
+    env_vas[0] = rg_push_user_lit(sp, "PATH=/bin")
+    sp = env_vas[0]
+    env_vas[1] = rg_push_user_lit(sp, "HOME=/tmp")
+    sp = env_vas[1]
+    env_vas[2] = rg_push_user_lit(sp, "TMPDIR=/tmp")
+    sp = env_vas[2]
+    env_vas[3] = rg_push_user_lit(sp, "XU_ROOT=/etc/xu")
+    sp = env_vas[3]
+    env_vas[4] = rg_push_user_lit(sp, "XU_STDLIB_ROOT=/etc/xu/src")
+    sp = env_vas[4]
+    env_vas[5] = rg_push_user_lit(sp, "XU_CACHE=/tmp/xu_cache")
+    sp = env_vas[5]
+    env_vas[6] = rg_push_user_lit(sp, "XU_MAXPROCS=1")
+    sp = env_vas[6]
+    env_vas[7] = rg_push_user_lit(sp, "PWD=/tmp")
+    sp = env_vas[7]
+    if sp == u64(0) { << u64(0) }
+
+    $rnd_buf := [16]u8{}
+    $t := u64(0)
+    unsafe { t = arch.rv64_read_time() }
+    for i in 0:16 { rnd_buf[i] = u8(((t >> u64((i & 7) * 8)) ^ u64(i * 37 + 0xA5)) & u64(0xFF)) }
+    sp -= u64(16)
+    rnd_va := sp
+    unsafe {
+        if !rv64_copy_to_user(rnd_va, ($&rnd_buf[0]) as *raw u8, usize(16)) { << u64(0) }
+    }
+
+    // Build System V RISC-V stack frame: argc, argv[0..eff_argc-1], NULL, envp[0..7], NULL, auxv[]
+    $frame := [50]u64{}
+    $w := 0
+    frame[w] = u64(eff_argc)
+    w += 1
+    for i in 0:eff_argc {
+        frame[w] = argv_vas[i]
+        w += 1
+    }
+    frame[w] = u64(0)
+    w += 1
+    for ei in 0:8 {
+        frame[w] = env_vas[ei]
+        w += 1
+    }
+    frame[w] = u64(0)
+    w += 1
+    frame[w] = u64(elf.AT_PHDR)
+    frame[w + 1] = phdr_va
+    frame[w + 2] = u64(elf.AT_PHENT)
+    frame[w + 3] = phent
+    frame[w + 4] = u64(elf.AT_PHNUM)
+    frame[w + 5] = phnum
+    frame[w + 6] = u64(elf.AT_PAGESZ)
+    frame[w + 7] = u64(4096)
+    frame[w + 8] = u64(elf.AT_BASE)
+    frame[w + 9] = load_bias
+    frame[w + 10] = u64(elf.AT_ENTRY)
+    frame[w + 11] = entry
+    frame[w + 12] = u64(elf.AT_UID)
+    frame[w + 13] = u64(1000)
+    frame[w + 14] = u64(elf.AT_EUID)
+    frame[w + 15] = u64(1000)
+    frame[w + 16] = u64(elf.AT_GID)
+    frame[w + 17] = u64(1000)
+    frame[w + 18] = u64(elf.AT_RANDOM)
+    frame[w + 19] = rnd_va
+    frame[w + 20] = u64(elf.AT_NULL)
+    frame[w + 21] = u64(0)
+    w += 22
+    if (w & 1) != 0 {
+        frame[w] = u64(0)
+        w += 1
+    }
+
+    frame_bytes := u64(w * 8)
+    sp = (sp - frame_bytes) & 0xFFFFFFFFFFFFFFF0u64
+    unsafe {
+        if !rv64_copy_to_user(sp, (($&frame[0]) as *raw u64) as *raw u8, usize(frame_bytes)) {
+            << u64(0)
+        }
+    }
+    << sp
+}
+
+pub fn rv64_exec_linux_elf_argv(
+    path_ptr *raw u8,
+    path_len int,
+    argc int,
+    arg_pool *raw u8,
+    arg_offs *raw int,
+    arg_lens *raw int,
+    host_fs bool,
+    out_exit *raw u64,
+    out_bias *raw u64,
+    out_syscalls *raw u64
+) int {
+    if (path_ptr as usize) == usize(0) || path_len <= 0 { << xkernel.KERR_INVALID_ARG }
+
+    // 1. ExecGuard pre-exec quarantine gate
+    eg_rc := xucore.xucore_exec_guard_check_file(path_ptr, path_len)
+    if eg_rc < 0 {
+        << eg_rc
+    }
+
+    // 2. Read ELF64 image from XuFS into temporary contiguous PMM buffer
+    fsize := fs.fs_file_size(path_ptr, path_len)
+    if fsize < 64 || fsize > RV64_MAX_ELF_BYTES {
+        << xkernel.KERR_NOT_FOUND
+    }
+    img_pages := (fsize + 4095) / 4096
+    img_pa := pmm.pmm_alloc_contiguous(img_pages)
+    if img_pa == u64(0) { << xkernel.KERR_NO_MEM }
+    got := fs.fs_read_at(path_ptr, path_len, 0, usize(img_pa) as *raw u8, fsize)
+    if got != fsize {
+        pmm.pmm_free_contiguous(img_pa, img_pages)
+        << xkernel.KERR_IO_ERROR
+    }
+
+    rg_ensure_container_dirs()
+
+    user_root := rv64hal.vmm_create_user_root()
+    if user_root == u64(0) {
+        pmm.pmm_free_contiguous(img_pa, img_pages)
+        << xkernel.KERR_NO_MEM
+    }
+    rv64_set_active_user_root(user_root, rv64hal.RV64_USER_MMAP_BASE)
+
+    $entry := u64(0)
+    $phdr_va := u64(0)
+    $phent := u64(56)
+    $phnum := u64(0)
+    $bias := u64(0)
+    $brk_base := rv64hal.RV64_USER_BRK_BASE
+    $loaded := false
+    unsafe {
+        loaded = rg_load_elf64(
+            usize(img_pa) as *raw u8, fsize, user_root,
+            ($&entry) as *raw u64, ($&phdr_va) as *raw u64,
+            ($&phent) as *raw u64, ($&phnum) as *raw u64,
+            ($&bias) as *raw u64, ($&brk_base) as *raw u64
+        )
+    }
+    pmm.pmm_free_contiguous(img_pa, img_pages)
+    if !loaded {
+        rv64_set_active_user_root(u64(0), rv64hal.RV64_USER_MMAP_BASE)
+        rv64hal.vmm_destroy_user_root(user_root)
+        << xkernel.KERR_INVALID_ARG
+    }
+
+    user_sp := rg_setup_user_stack(user_root, phdr_va, phent, phnum, bias, entry, argc, arg_pool, arg_offs, arg_lens)
+    if user_sp == u64(0) {
+        rv64_set_active_user_root(u64(0), rv64hal.RV64_USER_MMAP_BASE)
+        rv64hal.vmm_destroy_user_root(user_root)
+        << xkernel.KERR_NO_MEM
+    }
+
+    rg_reset_guest_state(brk_base)
+    unsafe {
+        if host_fs { g_rv64_guest_host_fs = u8(1) } else { g_rv64_guest_host_fs = u8(0) }
+        $el := path_len
+        if el > 127 { el = 127 }
+        for ei in 0:el { g_rv64_guest_exe_path[ei] = *(((path_ptr as usize) + usize(ei)) as *raw u8) }
+        g_rv64_guest_exe_path[el] = u8(0)
+        g_rv64_guest_exe_len = el
+    }
+    rv64_set_guest_linux_mode(1)
+    xkernel.exec_guard_push_user_ctx(false, u32(0xFFFFFFFF), u32(0), path_ptr, path_len)
+    exit_raw := rv64hal.rv64_umode_call(user_root, entry, user_sp, u64(0))
+    xkernel.exec_guard_pop_user_ctx()
+    rv64_set_guest_linux_mode(0)
+    unsafe {
+        g_rv64_guest_host_fs = u8(0)
+        g_rv64_guest_exe_len = 0
+        g_rv64_guest_exe_path[0] = u8(0)
+    }
+    rv64_set_active_user_root(u64(0), rv64hal.RV64_USER_MMAP_BASE)
+    rv64hal.vmm_destroy_user_root(user_root)
+
+    unsafe {
+        if (out_exit as usize) != usize(0) { *out_exit = exit_raw }
+        if (out_bias as usize) != usize(0) { *out_bias = bias }
+        if (out_syscalls as usize) != usize(0) { *out_syscalls = g_rv64_guest_syscalls }
+    }
+    << xkernel.KERR_OK
+}
+
+pub fn rv64_exec_linux_elf(path_ptr *raw u8, path_len int, out_exit *raw u64, out_bias *raw u64, out_syscalls *raw u64) int {
+    << rv64_exec_linux_elf_argv(
+        path_ptr, path_len,
+        0, 0 as *raw u8, 0 as *raw int, 0 as *raw int,
+        false,
+        out_exit, out_bias, out_syscalls
+    )
+}
+
+pub fn rv64_shell_exec_elf(path_ptr *raw u8, path_len int) {
+    $ec := u64(0)
+    $bias := u64(0)
+    $sc := u64(0)
+    $rc := 0
+    unsafe {
+        rc = rv64_exec_linux_elf(path_ptr, path_len, ($&ec) as *raw u64, ($&bias) as *raw u64, ($&sc) as *raw u64)
+    }
+    if rc < 0 {
+        rv64hal.serial_puts("exec failed rc=")
+        rv64hal.serial_put_dec(rc)
+        rv64hal.serial_puts("\n")
+        <<
+    }
+    rv64hal.serial_puts("exit=")
+    rv64hal.serial_put_u64(ec)
+    rv64hal.serial_puts(" syscalls=")
+    rv64hal.serial_put_u64(sc)
+    rv64hal.serial_puts("\n")
+}
+
+pub fn rv64_linux_guest_self_test(
+    out_aslr_ok *raw bool,
+    out_relro_ok *raw bool,
+    out_wx_ok *raw bool,
+    out_container_ok *raw bool,
+    out_exec_guard_ok *raw bool,
+    out_syscalls *raw u64,
+    out_exit *raw u64,
+    out_leak *raw int
+) bool {
+    free0 := pmm.pmm_free_frames()
+    bin_p := "/bin/linux_app_rv64"
+    $bp := [32]u8{}
+    for i in 0:bin_p.len { bp[i] = u8(bin_p[i]) }
+
+    $ec1 := u64(99)
+    $bias1 := u64(0)
+    $sc1 := u64(0)
+    $ec2 := u64(99)
+    $bias2 := u64(0)
+    $sc2 := u64(0)
+    $rc1 := -1
+    $rc2 := -1
+    $out1_ok := false
+    unsafe {
+        rc1 = rv64_exec_linux_elf(($&bp[0]) as *raw u8, bin_p.len, ($&ec1) as *raw u64, ($&bias1) as *raw u64, ($&sc1) as *raw u64)
+        out1_ok = rg_guest_out_contains("[GUEST-LINUX] fs_rw=OK container=/linux/riscv64") && rg_guest_out_contains("OK")
+        rc2 = rv64_exec_linux_elf(($&bp[0]) as *raw u8, bin_p.len, ($&ec2) as *raw u64, ($&bias2) as *raw u64, ($&sc2) as *raw u64)
+    }
+
+    aslr_ok := rc1 == 0 && rc2 == 0 &&
+               bias1 >= rv64hal.RV64_USER_PIE_BASE &&
+               bias2 >= rv64hal.RV64_USER_PIE_BASE &&
+               bias1 != bias2
+    $relro_ok := false
+    $wx_ok := false
+    unsafe {
+        relro_ok = g_rv64_last_relro_ok
+        wx_ok = g_rv64_last_wx_ok
+    }
+
+    // Verify container RW file lives at /linux/riscv64/tmp/lnx_rw.txt and NOT host /etc/lnx_cfg.txt
+    c_file := "/linux/riscv64/tmp/lnx_rw.txt"
+    h_leak := "/etc/lnx_cfg.txt"
+    $cp := [40]u8{}
+    $hp := [24]u8{}
+    $rb := [32]u8{}
+    for i in 0:c_file.len { cp[i] = u8(c_file[i]) }
+    for i in 0:h_leak.len { hp[i] = u8(h_leak[i]) }
+    $container_ok := false
+    unsafe {
+        rn := fs.fs_read(($&cp[0]) as *raw u8, c_file.len, ($&rb[0]) as *raw u8, 31)
+        h_sz := fs.fs_file_size(($&hp[0]) as *raw u8, h_leak.len)
+        want := "XUOS-LINUX-RV64-RW-OK"
+        $eq := rn == want.len
+        if eq {
+            for i in 0:want.len {
+                if rb[i] != u8(want[i]) {
+                    eq = false
+                    <-
+                }
+            }
+        }
+        container_ok = eq && h_sz <= 0 && out1_ok
+        _ := fs.fs_unlink(($&cp[0]) as *raw u8, c_file.len)
+    }
+
+    // Verify ExecGuard rejects quarantined binary before loading
+    qp := "/tmp/_rv64_q_deny.elf"
+    $qbuf := [32]u8{}
+    $dummy := [64]u8{}
+    for i in 0:qp.len { qbuf[i] = u8(qp[i]) }
+    dummy[0] = u8(0x7F)
+    dummy[1] = u8(69)
+    dummy[2] = u8(76)
+    dummy[3] = u8(70)
+    $eg_ok := false
+    $qec := u64(0)
+    $qbias := u64(0)
+    $qsc := u64(0)
+    unsafe {
+        if fs.fs_write_at(($&qbuf[0]) as *raw u8, qp.len, 0, ($&dummy[0]) as *raw u8, 64, true) == 64 {
+            _ := fs.fs_set_quarantine(($&qbuf[0]) as *raw u8, qp.len, true)
+            qrc := rv64_exec_linux_elf(($&qbuf[0]) as *raw u8, qp.len, ($&qec) as *raw u64, ($&qbias) as *raw u64, ($&qsc) as *raw u64)
+            eg_ok = qrc == xkernel.KERR_EXEC_QUARANTINED || qrc == xkernel.KERR_ACCESS_DENIED
+            _ := fs.fs_unlink(($&qbuf[0]) as *raw u8, qp.len)
+        }
+    }
+
+    leak := int(free0) - int(pmm.pmm_free_frames())
+    unsafe {
+        *out_aslr_ok = aslr_ok
+        *out_relro_ok = relro_ok
+        *out_wx_ok = wx_ok
+        *out_container_ok = container_ok
+        *out_exec_guard_ok = eg_ok
+        *out_syscalls = sc1
+        *out_exit = ec1
+        *out_leak = leak
+    }
+    << rc1 == 0 && rc2 == 0 && ec1 == u64(0) && ec2 == u64(0) &&
+       aslr_ok && relro_ok && wx_ok && container_ok && eg_ok && leak == 0
+}

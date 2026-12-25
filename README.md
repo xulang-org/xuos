@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Freestanding Zero-GC Capability Microkernel Operating System Written in Xu</b><br>
-  <sub>One 6-layer codebase targeting Desktop, Mobile, Server, and Embedded hardware — x86_64, AArch64, ESP32-P4, RISC-V 32, and Cortex-M4.</sub>
+  <sub>One 6-layer codebase targeting Desktop, Mobile, Server, and Embedded hardware — x86_64, AArch64, RISC-V 64, ESP32-P4, RISC-V 32, and Cortex-M4.</sub>
 </p>
 
 <p align="center">
@@ -18,14 +18,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Xu_Commercial_1.0-blue.svg" alt="License"></a>
   <a href="https://os.xulang.org"><img src="https://img.shields.io/badge/Homepage-os.xulang.org-rose" alt="Homepage"></a>
   <a href="https://github.com/xulang-org/xu"><img src="https://img.shields.io/badge/Toolchain-Xu%20v0.19.2%2B-amber" alt="Xu v0.19.2+"></a>
-  <a href="#supported-targets--profiles"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
+  <a href="#supported-targets--profiles"><img src="https://img.shields.io/badge/Targets-x86__64%20%C2%B7%20AArch64%20%C2%B7%20RV64%20%C2%B7%20ESP32--P4%20%C2%B7%20RV32%20%C2%B7%20Cortex--M4-6366f1" alt="Targets"></a>
 </p>
 
 ---
 
-**XUOS** (`xuos`, `v0.65.2`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.19.2+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 261 `.xu` source files and 46 physical packages.
+**XUOS** (`xuos`, `v0.74.0`) is a multi-architecture capability microkernel operating system built in **Xu (`Xu v0.19.2+`, `--profile=freestanding`)** with no garbage collector, no external kernel runtime dependencies, and strict compiler-enforced package boundaries across 302 `.xu` source files and 51 physical packages.
 
-The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provides capability-scoped objects (`HandleTable`, `Vmo`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `DmaFence`, `IommuDomain`), while 9 isolated userspace `.xapp` system daemons governed by **PID-1 `XuHerald`** host compositing, networking, cross-device XUNP transport, package lifecycle, audio mixing, power, and portal policy enforcement outside Ring 0 / EL1.
+The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provides capability-scoped objects (`HandleTable`, 3-tier `256 MiB` Radix `Vmo`, `XuChannel`, `WaitSet`, `XuRing` SQPOLL, `DmaFence`, `IommuDomain`), while 11 isolated userspace `.xapp` system daemons governed by **PID-1 `XuHerald`** host compositing, networking, cross-device XUNP transport, hybrid-signed package lifecycle, keychain/security agent services, audio mixing, power, and portal policy enforcement outside Ring 0 / EL1.
 
 ## Supported Targets & Profiles
 
@@ -33,6 +33,7 @@ The kernel (`@xuos/xkernel`, `@xuos/proc`, `@xuos/hal`, `@xuos/drivers`) provide
 | :--- | :--- | :--- | :--- |
 | **`x64-none`** | x86_64 Long Mode (SMP 2, `128M`) | 14 MiB kernel window (`[18M, 32M)`), SMEP/SMAP/UMIP/PKU/XSAVE, MSI-X, VirtIO 1.0 + e1000e/VMXNET3 + NVMe + AHCI + xHCI, 60-subsystem QEMU suite + release build | `make verify` / `make verify-release` |
 | **`arm64-none`** | AArch64 EL1/EL0 (`virt`, SMP 2, `512M`) | 48-bit 4 KiB MMU, GICv2/GICv3 preemption, per-CPU `TTBR0` & kernel stack, SMMUv3 proxy, PCIe xHCI/SVGA3/e1000e/VMXNET3, EL0 `.xex`/`.xapp` + Linux/macOS/Windows ARM64 guests (`desktop` & `mobile` profiles) | `make verify-arm64` / `make verify-arm64-release` / `make verify-arm64-mobile` |
+| **`riscv64-none`** | RISC-V 64 Sv39 S-mode/U-mode (`virt`, SMP 2, `256M`) | OpenSBI boot, FDT discovery, `4 GiB` PMM + 64-bit dynamic arenas, Sv39 `W^X`/`SUM=0`/`RO_LOCKED`/`DMA_PINNED`, HSM Dual-Hart SMP + SBI IPI/RFENCE + PLIC external IRQs + Hart 1 0-syscall `XuRing` `SQPOLL`, VirtIO-MMIO Blk/RNG/Net (`XuFS` + WAL + CoW clones + FAT32 + ext2 + SLIRP DHCP/ICMP), U-mode `ecall` & Linux ELF64 guest | `make verify-riscv64` / `make verify-riscv64-release` |
 | **`esp32p4`** | Dual-Core RISC-V (`esp32p4`, rev 3.x) | CLIC interrupts, 1 ms `SYSTIMER` preemption, CPU1 SMP wakeup, optional ESP-IDF `xuos_kernel` + `freertos` replacement components | `make check-esp32p4` / `make esp32p4` |
 | **`rv32-none`** | 32-bit RISC-V (`virt`) | Cooperative & preemptive scheduler, PMP hardware domain table compilation, `xkernel` core self-tests | `make verify-embedded` |
 | **`thumb-none`** | ARM Cortex-M4 (`mps2-an386`) | MPU domain compilation (`<= 8` regions), `xkernel` core self-tests | `make verify-embedded` |
@@ -44,24 +45,24 @@ Dependency direction flows strictly top-down (`Layer 5 -> Layer 0`) and is enfor
 | Layer | Paths & Packages | Responsibilities |
 | :--- | :--- | :--- |
 | **Layer 0: Boot & Entry** | `main.xu`, `arch/{x86_64,arm64,esp32p4,qemu32,embedded}/` | Architecture boot glue, linker scripts, assembly traps, AArch64 EL1/EL0 & embedded board runners |
-| **Layer 1: HAL Substrate** | `hal/{arch.xu,pmm/,x64/}` | `ArchPlatformOps`/`ArchUserOps` contract, shared 2 GiB frame allocator (`pmm`), x64 IDT/APIC/VMM/XSAVE/PKU/WKdm |
+| **Layer 1: HAL Substrate** | `hal/{arch.xu,pmm/,x64/}` | `ArchPlatformOps`/`ArchUserOps` contract, shared 4 GiB frame allocator (`pmm`), x64 IDT/APIC/VMM/XSAVE/PKU/WKdm |
 | **Layer 2: Unified Drivers (`XuDF`)** | `drivers/`, `libxudf/` | 42 freestanding zero-heap modules (`0` `#hal` imports): `DevMgr`, `ClassOps`, `DriverHost` registry, VirtIO 1.0/1.2/1.3, NVMe, AHCI, xHCI, IOMMU/SMMU, CXL, SR-IOV; C ABI `libxudf` for Ring 3 / EL0 DriverHosts |
-| **Layer 3: Microkernel & Process** | `xkernel/`, `fs/`, `net/`, `xucore/`, `proc/` | Capability objects (`OwnedFrame`, `Vmo`, `HandleTable`, `XuChannel`, `WaitSet`, `XuRing`, `DmaFence`), `XuFS` CRC32C FS, sockets, cross-arch syscall dispatch (`#xuos/xucore`), SMP Ring 3 scheduler & loaders |
+| **Layer 3: Microkernel & Process** | `xkernel/`, `fs/`, `net/`, `xucore/`, `proc/` | Capability objects (`OwnedFrame`, 3-tier `256 MiB` Radix `Vmo`, `HandleTable`, `XuChannel`, `WaitSet`, `XuRing`, `DmaFence`), `XuFS` CRC32C/WAL FS (`64 MiB` files), sockets, cross-arch syscall dispatch (`#xuos/xucore`), SMP Ring 3 scheduler & loaders |
 | **Layer 4: Bridges & Userspace SDKs** | `bridge/{macos,windows}/`, `surfaces/`, `sys/`, `sysd/`, `xdf/`, `compositor/`, `netstack/`, `pkg/`, `audio/`, `xunp/` | Darwin/XNU & Windows/NT execution bridges, test/negotiation surface contract (`surfaces/` stripped in release builds), and domain userspace packages (`#xuos/sys`, `#xuos/xdf`, `#xuos/netstack`, `#xuos/xunp`, etc.) |
-| **Layer 5: Daemons, Shells & Apps** | `services/`, `shells/`, `apps/`, `shell/` | 9 `.xapp` system daemons, `XuMobile` & `XuEmbedded` form-factor shells, native desktop `.xapp` studio apps, and Ring 0/EL1 diagnostic shell (`shell/diag_cmds.xu` stripped in release builds) |
+| **Layer 5: Daemons, Shells & Apps** | `services/`, `shells/`, `apps/`, `shell/` | 11 `.xapp` system daemons, `XuMobile` & `XuEmbedded` form-factor shells, native desktop `.xapp` studio apps, and Ring 0/EL1 diagnostic shell (`shell/diag_cmds.xu` stripped in release builds) |
 
 ## Userspace Services, Shells & Compatibility
 
-### 9 Isolated `.xapp` Daemons (`services/`)
+### 11 Isolated `.xapp` Daemons (`services/`)
 
 Supervised by **PID-1 `XuHerald`** (`services/herald/`) with ACL-enforced Service Bus lookups, backoff restart supervision, and automatic resource/mastership reclamation on crash:
 
-- **`XuDisplayD`** (`services/displayd/`): Holds the exclusive Display Master and exclusive Input Master, composites multi-client VMO surfaces synchronized via `DmaFence`, and routes encrypted/MAC-authenticated keyboard, mouse, and touch events by visible Z-order focus.
+- **`XuDisplayD`** (`services/displayd/`): Holds the exclusive Display Master and exclusive Input Master, composites multi-client VMO surfaces (up to `32 MiB` / `8192` pages) synchronized via `DmaFence`, and routes RFC 8439 `ChaCha20-Poly1305` authenticated keyboard, mouse, and touch events by visible Z-order focus.
 - **`XuNetD`** (`services/netd/`): Holds the exclusive Net Master over raw VirtIO-Net frames, providing ARP, ICMP, DHCPv4 lease/renewal, RFC 1035 DNS caching, TCPv4, and UDPv4 sockets for userspace clients.
 - **`XuXunpD`** (`services/xunpd/`): Cross-device XUNP v1 transport daemon supporting frame CRC-16 validation, device capability routing, and authenticated/encrypted tunnels (ML-KEM-768 + ChaCha20-Poly1305 AEAD).
-- **`XuPkgD`** (`services/pkgd/`): Verifies signed `.xapp` bundles (`manifest.xun` + SHA-256), manages AppID-isolated persistent `/data/apps/<id>/` storage, and collects hardware crash dumps under `XAPP_CAP_CRASH_ADMIN`.
+- **`XuPkgD`** (`services/pkgd/`): Verifies hybrid `Ed25519` (RFC 8032) + `ML-DSA-65` (NIST FIPS 204) signed `.xapp` bundles (`manifest.xun` + SHA-256), manages AppID-isolated persistent `/data/apps/<id>/` storage, and collects hardware crash dumps under `XAPP_CAP_CRASH_ADMIN`.
 - **`XuAudioD`** (`services/audiod/`): Holds the exclusive Audio Master (`XU_SYS_AUD_CTL`), mixes per-client Read-Only VMO PCM streams with CRC verification, and drives AC97 / VirtIO-Snd hardware output.
-- **`XuLifecycleD`**, **`XuPowerD`**, **`XuPortalD`**: Advisory memory/pressure lifecycle governance, thermal/OPP sleep state arbitration, and session-scoped storage/hardware capability portal brokerage.
+- **`XuKeychainD`**, **`XuSecAgentD`**, **`XuLifecycleD`**, **`XuPowerD`**, **`XuPortalD`**: Keychain/credential brokerage, security-agent policy attestation, advisory memory/pressure lifecycle governance, thermal/OPP sleep state arbitration, and session-scoped storage/hardware capability portal brokerage.
 
 ### Native `.xapp` Applications & Guest Personalities
 
@@ -72,7 +73,7 @@ Supervised by **PID-1 `XuHerald`** (`services/herald/`) with ACL-enforced Servic
 
 - **Kernel & Hardware Hardening**: Strict 4 KiB `W^X` (`CR0.WP`), `CR4.SMEP`, `CR4.SMAP` (`STAC`/`CLAC`), `CR4.UMIP`, `CR4.PKU`/`PKRU`, `CR4.OSXSAVE` (256-bit AVX/AVX2), TSS `IST1` guard pages, and AArch64 EL1/EL0 48-bit page table separation with `RO_LOCKED` and `DMA_PINNED` PTE invariants.
 - **Atomic Handle & Concurrency Safety**: Lock-protected `HandleTable` slot/generation validation paired with atomic `resolve_and_retain` / `cap_release_object` object lifetime retention across blocking syscalls (`WaitSet`, `Proc`, `DrvHost`), IRQ-safe spinlocks across SMP cores, and batched page-table teardown bounds guards (`l3_batch_64`).
-- **Userspace Least Privilege**: Signed `.xex` per-page SHA-256 integrity (`CS_HARD | CS_KILL`), capability-bit VFS & Service Bus ACLs with audit ring logging, exclusive mastership objects (`Display`/`Net`/`Input`/`Audio`), and isolated Ring 3 / EL0 DriverHosts via `libxudf` + IOMMU/SMMUv3 boundaries.
+- **Userspace Least Privilege & Tri-OS Translation Spine**: Signed `.xex` per-page SHA-256 integrity (`CS_HARD | CS_KILL`), capability-bit VFS & Service Bus ACLs with audit ring logging, exclusive mastership objects (`Display`/`Net`/`Input`/`Audio`), and isolated Ring 3 / EL0 DriverHosts via `libxudf` + IOMMU/SMMUv3 boundaries. A unified Tri-OS translation spine runs Linux ELF64, macOS Mach-O (multi-`.dylib`, ObjC Blocks), and Windows PE32+ (multi-`.dll`, `DllMain`) applications alongside resident Ring-3 `.ko`/`.dext`/`.sys` foreign drivers over shared `XuDisplayD` (incl. Virgl 3D), `XuAudioD`, `XuNetD`, `ExecGuard`, and `PermMgr` enforcement.
 
 ## Quick Start
 
@@ -114,23 +115,23 @@ Every tagged release publishes verified bootable live ISOs (`xuos-<tag>-x86_64.i
 
 ```bash
 # x86_64 Bootable Live ISO (BIOS + UEFI, Desktop GUI & Serial Console GRUB menu)
-qemu-system-x86_64 -cdrom xuos-v0.65.2-x86_64.iso -m 512M -smp 2 -vga std
-# Or attach xuos-v0.65.2-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
+qemu-system-x86_64 -cdrom xuos-v0.74.0-x86_64.iso -m 512M -smp 2 -vga std
+# Or attach xuos-v0.74.0-x86_64.iso directly as CD/DVD in VMware / VirtualBox / UTM / Proxmox (>= 256 MiB RAM, 512 MiB recommended).
 
 # AArch64 UEFI Bootable Live ISO (BOOTAA64.EFI + sparse XuFS RAM-disk + UEFI GOP / ramfb)
 qemu-system-aarch64 -M virt -cpu max -m 512M -smp 2 -bios AAVMF_CODE.fd \
   -device ramfb -device virtio-scsi-pci -device scsi-cd,drive=cd0 \
-  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.65.2-arm64.iso
-# Or attach xuos-v0.65.2-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
+  -drive if=none,id=cd0,media=cdrom,readonly=on,file=xuos-v0.74.0-arm64.iso
+# Or attach xuos-v0.74.0-arm64.iso directly in UTM / VMware Fusion ARM / Parallels / Proxmox ARM64 (UEFI boot).
 
 # Direct QEMU multi-arch bundles (kernel + XuFS/NVMe/AHCI/9P images)
-tar -xzf xuos-v0.65.2-x86_64-qemu.tar.gz && cd xuos-v0.65.2-x86_64-qemu
+tar -xzf xuos-v0.74.0-x86_64-qemu.tar.gz && cd xuos-v0.74.0-x86_64-qemu
 ./run-qemu.sh          # shell | release | gui
 
-tar -xzf xuos-v0.65.2-arm64-qemu.tar.gz && cd xuos-v0.65.2-arm64-qemu
+tar -xzf xuos-v0.74.0-arm64-qemu.tar.gz && cd xuos-v0.74.0-arm64-qemu
 ./run-qemu-arm64.sh    # shell | release | mobile | gui
 
-tar -xzf xuos-v0.65.2-embedded-qemu.tar.gz && cd xuos-v0.65.2-embedded-qemu
+tar -xzf xuos-v0.74.0-embedded-qemu.tar.gz && cd xuos-v0.74.0-embedded-qemu
 ./run-qemu-embedded.sh # rv32 | thumb
 ```
 

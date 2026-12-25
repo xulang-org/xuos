@@ -1,0 +1,227 @@
+@xuos/arch/riscv64/hal
+$riscv64
+$freestanding
+
+// RISC-V 64 OpenSBI HSM SMP Bring-Up, Atomic Barrier, IPI, Remote SFENCE.VMA & Coop Switch.
+
+#core/arch
+#core/task
+#xuos/xkernel
+
+static $g_ap_hart u64 = u64(0)
+static $g_ap_online u32 = u32(0)
+static $g_ap_stack [16384]u8
+static $g_ap_desc arch.SmpBootDesc
+static $g_barrier_phase u32 = u32(0)
+static $g_barrier_arrived u32 = u32(0)
+static $g_barrier_sum u64 = u64(0)
+static $g_ap_done u32 = u32(0)
+static $g_ap_go u32 = u32(0)
+static $g_ap_sqpoll_enable u32 = u32(0)
+static $g_ap_idle_hook fn()
+static $g_ap_idle_hook_set u32 = u32(0)
+
+pub fn rv64_set_ap_sqpoll(enable bool) {
+    unsafe {
+        $v := u32(0)
+        if enable { v = u32(1) }
+        arch.atomic_store_seqcst_u32(($&g_ap_sqpoll_enable) as *raw u32, v)
+    }
+}
+
+pub fn smp_register_ap_idle_hook(h fn()) {
+    unsafe {
+        g_ap_idle_hook = h
+        arch.fence()
+        arch.atomic_store_u32(($&g_ap_idle_hook_set) as *raw u32, u32(1))
+    }
+}
+
+static $g_coop_main_ctx task.TaskContext
+static $g_coop_a_ctx task.TaskContext
+static $g_coop_b_ctx task.TaskContext
+static $g_coop_a_stack [8192]u8
+static $g_coop_b_stack [8192]u8
+static $g_coop_step int = 0
+
+pub fn smp_ap_is_online() bool {
+    unsafe { << arch.atomic_load_u32(($&g_ap_online) as *raw u32) != u32(0) }
+}
+
+pub fn smp_ap_hart() u64 {
+    unsafe { << g_ap_hart }
+}
+
+fn smp_barrier_round(round u32) {
+    unsafe {
+        my_phase := round
+        got := arch.atomic_fetch_add_u32(($&g_barrier_arrived) as *raw u32, u32(1)) + u32(1)
+        if got == u32(2) {
+            arch.atomic_store_u32(($&g_barrier_arrived) as *raw u32, u32(0))
+            arch.atomic_store_u32(($&g_barrier_phase) as *raw u32, my_phase + u32(1))
+        } else {
+            $sp := 0
+            while arch.atomic_load_u32(($&g_barrier_phase) as *raw u32) == my_phase && sp < 5000000 {
+                arch.cpu_relax()
+                sp += 1
+            }
+        }
+    }
+}
+
+fn ap_hart_entry(arg u64) {
+    _ := arg
+    unsafe {
+        arch.rv64_write_tp(u64(1))
+        rv64_mmu_enable_hart()
+        rv64_trap_init_hart(1)
+        rv64_enable_irqs()
+        arch.atomic_store_u32(($&g_ap_online) as *raw u32, u32(1))
+
+        $sp := 0
+        while arch.atomic_load_u32(($&g_ap_go) as *raw u32) == u32(0) && sp < 20000000 {
+            arch.cpu_relax()
+            sp += 1
+        }
+        if arch.atomic_load_u32(($&g_ap_go) as *raw u32) != u32(0) {
+            for r in 0:1000 {
+                _ := arch.atomic_fetch_add_u64(($&g_barrier_sum) as *raw u64, u64(1))
+                smp_barrier_round(u32(r))
+            }
+            arch.atomic_store_u32(($&g_ap_done) as *raw u32, u32(1))
+        }
+    }
+    while true {
+        unsafe {
+            $did_work := false
+            if arch.atomic_load_u32(($&g_ap_idle_hook_set) as *raw u32) != u32(0) {
+                h := g_ap_idle_hook
+                h()
+            }
+            if arch.atomic_load_u32(($&g_ap_sqpoll_enable) as *raw u32) != u32(0) {
+                if xkernel.xuring_poll_sqpoll_once() != 0 {
+                    did_work = true
+                }
+                if !did_work {
+                    arch.pause()
+                }
+            } else {
+                arch.wfi()
+            }
+        }
+    }
+}
+
+pub fn smp_bring_up_ap() bool {
+    bsp := rv64_bsp_hart()
+    $target := u64(0xFFFFFFFF)
+    $h := u64(0)
+    while h < u64(4) {
+        if h != bsp {
+            st := arch.sbi_hart_get_status(h)
+            if st == i64(1) { // STOPPED
+                target = h
+                <-
+            }
+        }
+        h += u64(1)
+    }
+    if target == u64(0xFFFFFFFF) {
+        << false
+    }
+    unsafe {
+        g_ap_hart = target
+        stop := ((($&g_ap_stack[0]) as *raw u8) as u64) + u64(16384)
+        aligned_sp := stop - (stop & u64(15))
+        g_ap_desc = arch.SmpBootDesc{
+            stack_top: aligned_sp,
+            entry_fn: ap_hart_entry as u64,
+            arg: u64(1)
+        }
+        rc := arch.sbi_hart_start_desc(target, ($&g_ap_desc) as *raw arch.SmpBootDesc)
+        if rc != i64(0) {
+            << false
+        }
+        $sp := 0
+        while arch.atomic_load_u32(($&g_ap_online) as *raw u32) == u32(0) && sp < 10000000 {
+            arch.cpu_relax()
+            sp += 1
+        }
+    }
+    << smp_ap_is_online()
+}
+
+pub fn smp_verify_barrier_ipi_tlb(out_sum *raw u64, out_ipi_ok *raw bool, out_tlb_ok *raw bool) bool {
+    unsafe {
+        *out_sum = u64(0)
+        *out_ipi_ok = false
+        *out_tlb_ok = false
+        if !smp_ap_is_online() { << false }
+        g_barrier_phase = u32(0)
+        g_barrier_arrived = u32(0)
+        g_barrier_sum = u64(0)
+        g_ap_done = u32(0)
+        arch.atomic_store_u32(($&g_ap_go) as *raw u32, u32(1))
+
+        for r in 0:1000 {
+            _ := arch.atomic_fetch_add_u64(($&g_barrier_sum) as *raw u64, u64(1))
+            smp_barrier_round(u32(r))
+        }
+        $sp := 0
+        while arch.atomic_load_u32(($&g_ap_done) as *raw u32) == u32(0) && sp < 5000000 {
+            arch.cpu_relax()
+            sp += 1
+        }
+        sum := arch.atomic_load_u64(($&g_barrier_sum) as *raw u64)
+        *out_sum = sum
+
+        // Send SBI software IPI to AP hart and wait for AP trap handler to increment count
+        before := hart_ipi_count(1)
+        ipi_rc := arch.sbi_send_ipi(u64(1), g_ap_hart)
+        if ipi_rc == i64(0) {
+            $isp := 0
+            while hart_ipi_count(1) == before && isp < 5000000 {
+                arch.cpu_relax()
+                isp += 1
+            }
+            *out_ipi_ok = hart_ipi_count(1) > before
+        }
+
+        // Issue remote SFENCE.VMA TLB shootdown across both harts
+        tlb_rc := arch.sbi_remote_sfence_vma((u64(1) << g_ap_hart), u64(0), u64(0), u64(0) - u64(1))
+        *out_tlb_ok = tlb_rc == i64(0)
+
+        << sum == u64(2000) && (*out_ipi_ok) && (*out_tlb_ok)
+    }
+}
+
+fn coop_worker_a() {
+    unsafe {
+        g_coop_step += 1
+        task.switch_context(($&g_coop_a_ctx) as *raw task.TaskContext, ($&g_coop_b_ctx) as *raw task.TaskContext)
+        g_coop_step += 10
+        task.switch_context(($&g_coop_a_ctx) as *raw task.TaskContext, ($&g_coop_main_ctx) as *raw task.TaskContext)
+    }
+}
+
+fn coop_worker_b() {
+    unsafe {
+        g_coop_step += 100
+        task.switch_context(($&g_coop_b_ctx) as *raw task.TaskContext, ($&g_coop_a_ctx) as *raw task.TaskContext)
+    }
+}
+
+pub fn coop_switch_self_test() bool {
+    unsafe {
+        g_coop_step = 0
+        g_coop_main_ctx = task.task_context_new()
+        g_coop_a_ctx = task.task_context_new()
+        g_coop_b_ctx = task.task_context_new()
+        a_top := ((($&g_coop_a_stack[0]) as *raw u8) as u64) + u64(8192)
+        b_top := ((($&g_coop_b_stack[0]) as *raw u8) as u64) + u64(8192)
+        g_coop_a_ctx.init(coop_worker_a as u64, a_top)
+        g_coop_b_ctx.init(coop_worker_b as u64, b_top)
+        task.switch_context(($&g_coop_main_ctx) as *raw task.TaskContext, ($&g_coop_a_ctx) as *raw task.TaskContext)
+        << g_coop_step == 111
+    }
+}

@@ -17,6 +17,7 @@ LAYERS = {
     "xuos/embedded": 2,
     "xuos/hal/x64": 2,
     "xuos/arch/arm64/hal": 2,
+    "xuos/arch/riscv64/hal": 2,
     "xuos/arch/esp32p4/hal": 2,
     "xuos/drivers/net": 3,
     "xuos/drivers/bus": 3,
@@ -34,13 +35,16 @@ LAYERS = {
     "xuos/arch/esp32p4/xunp": 4,
     "xuos/drivers/board_x64": 5,
     "xuos/arch/arm64/drivers": 5,
+    "xuos/arch/riscv64/drivers": 5,
     "xuos/arch/esp32p4/usb": 5,
     "xuos/fs": 6,
     "xuos/net": 6,
     "xuos/xucore": 7,
     "xuos/proc": 8,
     "xuos/arch/arm64/proc": 8,
+    "xuos/arch/riscv64/proc": 8,
     "xuos/arch/qemu32/xex": 8,
+    "xuos/bridge/linux": 9,
     "xuos/bridge/macos": 9,
     "xuos/bridge/windows": 9,
     "xuos/arch/esp32p4/bridge": 9,
@@ -52,6 +56,7 @@ LAYERS = {
     "xuos/arch/esp32p4/legacy": 10,
     "xuos/shell": 11,
     "xuos/arch/arm64/shell": 11,
+    "xuos/arch/riscv64/shell": 11,
     "xuos/arch/esp32p4/diag": 11,
     "main": 12,
 }
@@ -87,6 +92,7 @@ X64_ONLY_PKGS = {
     "xuos/drivers/fs",
     "xuos/drivers/board_x64",
     "xuos/proc",
+    "xuos/bridge/linux",
     "xuos/bridge/macos",
     "xuos/bridge/windows",
     "xuos/shell",
@@ -97,6 +103,13 @@ ARM64_ONLY_PKGS = {
     "xuos/arch/arm64/drivers",
     "xuos/arch/arm64/proc",
     "xuos/arch/arm64/shell",
+}
+
+RISCV64_ONLY_PKGS = {
+    "xuos/arch/riscv64/hal",
+    "xuos/arch/riscv64/drivers",
+    "xuos/arch/riscv64/proc",
+    "xuos/arch/riscv64/shell",
 }
 
 QEMU32_ONLY_PKGS = {
@@ -117,7 +130,7 @@ ESP32P4_ONLY_PKGS = {
     "xuos/arch/esp32p4/diag",
 }
 
-ALL_ARCH_SPECIFIC_PKGS = X64_ONLY_PKGS | ARM64_ONLY_PKGS | QEMU32_ONLY_PKGS | ESP32P4_ONLY_PKGS
+ALL_ARCH_SPECIFIC_PKGS = X64_ONLY_PKGS | ARM64_ONLY_PKGS | RISCV64_ONLY_PKGS | QEMU32_ONLY_PKGS | ESP32P4_ONLY_PKGS
 
 def arch_group_of(pkg: str, path: str) -> str:
     if pkg == "main":
@@ -125,6 +138,8 @@ def arch_group_of(pkg: str, path: str) -> str:
             return "x64"
         if path == "arch/arm64/main.xu":
             return "arm64"
+        if path == "arch/riscv64/main.xu":
+            return "riscv64"
         if path == "arch/qemu32/main.xu":
             return "qemu32"
         if path == "arch/esp32p4/main.xu":
@@ -133,6 +148,8 @@ def arch_group_of(pkg: str, path: str) -> str:
         return "x64"
     if pkg in ARM64_ONLY_PKGS:
         return "arm64"
+    if pkg in RISCV64_ONLY_PKGS:
+        return "riscv64"
     if pkg in QEMU32_ONLY_PKGS:
         return "qemu32"
     if pkg in ESP32P4_ONLY_PKGS:
@@ -173,6 +190,7 @@ RELEASE_EXCLUDED_DIAG_FILES = {
     "shell/sim_fixture.xu",
     "arch/arm64/shell/diag_arm64.xu",
     "arch/arm64/shell/xex_arm64.xu",
+    "arch/riscv64/shell/diag_rv64.xu",
     "arch/esp32p4/diag/diag_p4.xu",
 }
 
@@ -181,12 +199,13 @@ RELEASE_ONLY_STUB_FILES = {
     "drivers/z_sim_hooks_off.xu",
     "shell/diag_stub.xu",
     "arch/arm64/shell/diag_stub_arm64.xu",
+    "arch/riscv64/shell/diag_stub_rv64.xu",
     "arch/esp32p4/diag/diag_stub_p4.xu",
 }
 
 
 def expected_pkg_of(path: str) -> str | None:
-    if path in ("main.xu", "arch/arm64/main.xu", "arch/qemu32/main.xu", "arch/esp32p4/main.xu"):
+    if path in ("main.xu", "arch/arm64/main.xu", "arch/riscv64/main.xu", "arch/qemu32/main.xu", "arch/esp32p4/main.xu"):
         return "main"
     if path == "hal/arch.xu":
         return "xuos/hal"
@@ -215,6 +234,7 @@ def expected_pkg_of(path: str) -> str | None:
         "net/",
         "xucore/",
         "proc/",
+        "bridge/linux/",
         "bridge/macos/",
         "bridge/windows/",
         "shell/",
@@ -226,6 +246,10 @@ def expected_pkg_of(path: str) -> str | None:
         "arch/arm64/drivers/",
         "arch/arm64/proc/",
         "arch/arm64/shell/",
+        "arch/riscv64/hal/",
+        "arch/riscv64/drivers/",
+        "arch/riscv64/proc/",
+        "arch/riscv64/shell/",
         "arch/qemu32/xex/",
         "arch/esp32p4/hal/",
         "arch/esp32p4/bus/",
@@ -424,7 +448,7 @@ def main() -> int:
                 allowed_surface_consumer = (
                     pkg_decl == "xuos/surfaces"
                     or pkg_decl.startswith("xuos/surfaces/")
-                    or (pkg_decl in ("xuos/shell", "xuos/arch/arm64/shell", "xuos/arch/esp32p4/diag") and "!cfg(release)" in tags)
+                    or (pkg_decl in ("xuos/shell", "xuos/arch/arm64/shell", "xuos/arch/riscv64/shell", "xuos/arch/esp32p4/diag") and "!cfg(release)" in tags)
                     or (pkg_decl == "main" and src_arch == "qemu32")
                 )
                 if not allowed_surface_consumer:
@@ -457,9 +481,9 @@ def main() -> int:
                 if src_arch == "x64":
                     cross_arch_leaks += 1
                     errors.append(f"cross-arch leak: x64 {path} imports #xuos/embedded")
-                elif src_arch == "arm64" and "!cfg(release)" not in tags:
+                elif src_arch in ("arm64", "riscv64") and "!cfg(release)" not in tags:
                     surface_leaks += 1
-                    errors.append(f"forbidden #xuos/embedded import in non-diag ARM64 {path}")
+                    errors.append(f"forbidden #xuos/embedded import in non-diag {src_arch} {path}")
 
             # Strict topological layering
             src_layer = LAYERS[pkg_decl]
@@ -475,7 +499,7 @@ def main() -> int:
                     f"unapproved same-layer edge @{pkg_decl}(L{src_layer}) -> #{imp} in {path}"
                 )
 
-    expected_mains = ["arch/arm64/main.xu", "arch/esp32p4/main.xu", "arch/qemu32/main.xu", "main.xu"]
+    expected_mains = ["arch/arm64/main.xu", "arch/esp32p4/main.xu", "arch/qemu32/main.xu", "arch/riscv64/main.xu", "main.xu"]
     if sorted(main_files) != expected_mains:
         errors.append(f"expected sole per-arch @main files {expected_mains}, found {sorted(main_files)}")
 
@@ -578,6 +602,22 @@ def main() -> int:
         if forbidden_p4 in p4_rel_deps:
             errors.append(f"ESP32-P4 release build unexpectedly includes {forbidden_p4}")
 
+    rv64_rel_cli = set(expand_make_var(mk_vars, "RISCV64_RELEASE_XU_SRCS").split())
+    if rv64_rel_cli != {"arch/riscv64/main.xu"}:
+        errors.append(f"RISCV64_RELEASE_XU_SRCS must be {{'arch/riscv64/main.xu'}}, got {sorted(rv64_rel_cli)}")
+
+    rv64_rel_deps = (
+        set(expand_make_var(mk_vars, "RISCV64_RELEASE_DEPS").split())
+        | set(expand_make_var(mk_vars, "RISCV64_PKG_CORE_SRCS").split())
+        | set(expand_make_var(mk_vars, "RISCV64_PKG_STUB_SRCS").split())
+    )
+    for req_shared in ("hal/arch.xu", "hal/pmm/pmm.xu", "xucore/xucore_vfs.xu", "xucore/xucore_sys.xu"):
+        if req_shared not in rv64_rel_deps:
+            errors.append(f"RISCV64_RELEASE_DEPS missing shared {req_shared}")
+    for forbidden_rv64 in (*rel_diag_forbidden, "arch/riscv64/shell/diag_rv64.xu", "arch/embedded/hal.xu", "surfaces/mod.xu", "surfaces/perception_ring.xu"):
+        if forbidden_rv64 in rv64_rel_deps:
+            errors.append(f"RISCV64 release deps unexpectedly include {forbidden_rv64}")
+
     # 5. Enforce userland compositor/sysd, service, and cross-shell isolation (0 kernel imports, 0 cross-shell/service leaks)
     shell_leaks = 0
     for kpath in sorted(glob.glob("**/*.xu", recursive=True)):
@@ -596,15 +636,17 @@ def main() -> int:
         ("pkg", "xuos/pkg", None),
         ("netstack", "xuos/netstack", None),
         ("audio", "xuos/audio", None),
-        ("services/displayd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod"}),
-        ("services/herald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod"}),
-        ("services/lifecycled", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod"}),
-        ("services/powerd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod"}),
-        ("services/portald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod"}),
-        ("services/xunpd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/pkgd", "services/netd", "services/audiod"}),
-        ("services/pkgd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/netd", "services/audiod"}),
-        ("services/netd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/audiod"}),
-        ("services/audiod", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd"}),
+        ("services/displayd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/herald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/lifecycled", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/powerd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/portald", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/xunpd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/pkgd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/netd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/netd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/audiod", "services/keychaind", "services/secagentd"}),
+        ("services/audiod", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/keychaind", "services/secagentd"}),
+        ("services/keychaind", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/secagentd"}),
+        ("services/secagentd", None, {"shells/mobile", "shells/embedded", "apps/desktop", "services/herald", "services/lifecycled", "services/powerd", "services/portald", "services/displayd", "services/xunpd", "services/pkgd", "services/netd", "services/audiod", "services/keychaind"}),
         ("apps/desktop", None, {"shells/mobile", "shells/embedded", "desktop", "mobile", "embedded"}),
         ("shells/mobile", None, {"apps/desktop", "shells/embedded", "desktop", "mobile", "embedded"}),
         ("shells/embedded", None, {"apps/desktop", "shells/mobile", "desktop", "mobile", "embedded"}),

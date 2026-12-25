@@ -1,9 +1,11 @@
 @xuos/netstack
 
-// FIPS 203 ML-KEM-768 Key Exchange + RFC 8439 ChaCha20-Poly1305 AEAD XUNP Tunnel (`#xuos/netstack`).
+// FIPS 203 ML-KEM-768 Key Exchange + RFC 5869 HKDF-SHA256 Key Schedule/Ratchet
+// + RFC 6479 64-Packet Sliding Anti-Replay Window + RFC 8439 ChaCha20-Poly1305 AEAD (`#xuos/netstack`).
 
-#crypto/mlkem
 #crypto/chacha20poly1305
+#crypto/hkdf
+#crypto/mlkem
 #crypto/sha256
 
 pub const XUNP_SEC_MAGIC     = u32(0x58534543) // "XSEC"
@@ -14,20 +16,43 @@ pub const XUNP_SEC_MAX_PLAIN = 88
 pub struct XunpSecSession {
     pub active bool
     pub kem_ok bool
+    pub epoch u16
     pub key [32]u8
+    pub traffic_secret [32]u8
     pub session_id u32
     pub tx_seq u32
     pub rx_seq u32
+    pub rx_max_seq u32
+    pub rx_window_mask u64
 }
 
 pub fn xunp_sec_session_empty() XunpSecSession {
     << XunpSecSession{
         active: false,
         kem_ok: false,
+        epoch: u16(0),
         key: [32]u8{},
+        traffic_secret: [32]u8{},
         session_id: u32(0),
         tx_seq: u32(0),
-        rx_seq: u32(0)
+        rx_seq: u32(0),
+        rx_max_seq: u32(0),
+        rx_window_mask: u64(0)
+    }
+}
+
+pub fn xunp_sec_clone_peer(src &XunpSecSession) XunpSecSession {
+    << XunpSecSession{
+        active: src.active,
+        kem_ok: src.kem_ok,
+        epoch: src.epoch,
+        key: src.key,
+        traffic_secret: src.traffic_secret,
+        session_id: src.session_id,
+        tx_seq: u32(0),
+        rx_seq: u32(0),
+        rx_max_seq: u32(0),
+        rx_window_mask: u64(0)
     }
 }
 
@@ -38,6 +63,15 @@ fn sec_splitmix64(x u64) u64 {
     << z ^ (z >> u64(31))
 }
 
+fn sec_be32_str(v u32) string {
+    $s := make_string(4)
+    s[0] = int((v >> u32(24)) & u32(0xFF))
+    s[1] = int((v >> u32(16)) & u32(0xFF))
+    s[2] = int((v >> u32(8)) & u32(0xFF))
+    s[3] = int(v & u32(0xFF))
+    << s
+}
+
 fn sec_make_seed(len int, salt u64) string {
     $s := make_string(len)
     $st := salt ^ 0x585345434B454D31u64
@@ -46,6 +80,20 @@ fn sec_make_seed(len int, salt u64) string {
         s[i] = int(st & u64(0xFF))
     }
     << s
+}
+
+fn sec_hkdf_key(secret &string, salt &string, info &string) string {
+    << hkdf.key(secret, salt, info, 32) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn sec_hkdf_expand(prk &string, info &string) string {
+    << hkdf.expand(prk, info, 32) >>> (err) {
+        _ := err
+        << ""
+    }
 }
 
 fn verify_kem_exchange(dk &mlkem.DecapsulationKey768, ct &string, ss_cli &string, out_ss $&string) bool {
@@ -127,11 +175,15 @@ fn try_chacha_open(key &string, nonce &string, ct_tag &string, aad &string, out_
 pub fn xunp_sec_handshake(salt u32, out $&XunpSecSession) bool {
     out.active = false
     out.kem_ok = false
+    out.epoch = u16(0)
     out.session_id = u32(0)
     out.tx_seq = u32(0)
     out.rx_seq = u32(0)
+    out.rx_max_seq = u32(0)
+    out.rx_window_mask = u64(0)
     for zi in 0:32 {
         out.key[zi] = u8(0)
+        out.traffic_secret[zi] = u8(0)
     }
 
     $ss := ""
@@ -145,16 +197,46 @@ pub fn xunp_sec_handshake(salt u32, out $&XunpSecSession) bool {
         << false
     }
 
-    kbytes := sha256.sum256_bytes(ss + "xuos-xunp-sec-v1")
-    if kbytes.len != 32 {
-        << false
-    }
+    salt_b := sec_be32_str(salt)
+    info_ts := "xuos-xunp-sec-traffic-v2"
+    info_k := "xuos-xunp-sec-key-v2"
+    tsec := sec_hkdf_key(&ss, &salt_b, &info_ts)
+    if tsec.len != 32 { << false }
+    kbytes := sec_hkdf_expand(&tsec, &info_k)
+    if kbytes.len != 32 { << false }
+
     for i in 0:32 {
+        out.traffic_secret[i] = u8(tsec[i] & 255)
         out.key[i] = u8(kbytes[i] & 255)
     }
     out.session_id = ((u32(kbytes[0] & 255) << u32(24)) | (u32(kbytes[1] & 255) << u32(16)) | (u32(kbytes[2] & 255) << u32(8)) | u32(kbytes[3] & 255)) ^ (salt | u32(1))
     out.active = true
     out.kem_ok = true
+    << true
+}
+
+// RFC 8446 §4.6.3 forward-secret KeyUpdate ratchet (overwrites prior epoch secret & key in-place)
+pub fn xunp_sec_rekey(sess $&XunpSecSession) bool {
+    if !sess.active { << false }
+    $cur_sec := make_string(32)
+    for i in 0:32 {
+        cur_sec[i] = int(sess.traffic_secret[i])
+    }
+    info_up := "xuos-xunp-key-update-v2"
+    info_k := "xuos-xunp-sec-key-v2"
+    next_sec := sec_hkdf_expand(&cur_sec, &info_up)
+    if next_sec.len != 32 { << false }
+    next_key := sec_hkdf_expand(&next_sec, &info_k)
+    if next_key.len != 32 { << false }
+    for i in 0:32 {
+        sess.traffic_secret[i] = u8(next_sec[i] & 255)
+        sess.key[i] = u8(next_key[i] & 255)
+    }
+    sess.epoch += u16(1)
+    sess.tx_seq = u32(0)
+    sess.rx_seq = u32(0)
+    sess.rx_max_seq = u32(0)
+    sess.rx_window_mask = u64(0)
     << true
 }
 
@@ -183,7 +265,7 @@ pub fn xunp_sec_seal(sess $&XunpSecSession, plain_ptr u64, plain_len int, out_pt
     wire_wr_be32(out_ptr, 0, XUNP_SEC_MAGIC)
     wire_wr_be32(out_ptr, 4, sess.session_id)
     wire_wr_be32(out_ptr, 8, seq)
-    $nv := sec_splitmix64((u64(sess.session_id) << u64(32)) ^ u64(seq) ^ 0x4E4F4E43455F3031u64)
+    $nv := sec_splitmix64((u64(sess.session_id) << u64(32)) ^ u64(seq) ^ (u64(sess.epoch) << u64(16)) ^ 0x4E4F4E43455F3032u64)
     for ni in 0:12 {
         b := u8((nv ^ u64(ni * 29 + 7)) & u64(0xFF))
         nv = sec_splitmix64(nv ^ u64(b))
@@ -204,6 +286,8 @@ pub fn xunp_sec_seal(sess $&XunpSecSession, plain_ptr u64, plain_len int, out_pt
     << need
 }
 
+// Opens AEAD packet using an RFC 6479 64-packet sliding anti-replay window.
+// Window state is ONLY updated after Poly1305 authentication succeeds.
 pub fn xunp_sec_open(sess $&XunpSecSession, pkt_ptr u64, pkt_len int, out_ptr u64, out_cap int) int {
     if !sess.active || pkt_ptr == u64(0) || out_ptr == u64(0) || pkt_len < XUNP_SEC_HDR_BYTES + XUNP_SEC_TAG_BYTES + 1 {
         << -1
@@ -211,7 +295,14 @@ pub fn xunp_sec_open(sess $&XunpSecSession, pkt_ptr u64, pkt_len int, out_ptr u6
     if wire_rd_be32(pkt_ptr, 0) != XUNP_SEC_MAGIC { << -1 }
     if wire_rd_be32(pkt_ptr, 4) != sess.session_id { << -1 }
     seq := wire_rd_be32(pkt_ptr, 8)
-    if seq <= sess.rx_seq { << -1 }
+    if seq == u32(0) { << -1 }
+
+    // Pre-check RFC 6479 64-packet window before decrypting (no state mutation!)
+    if sess.rx_max_seq != u32(0) && seq <= sess.rx_max_seq {
+        back := sess.rx_max_seq - seq
+        if back >= u32(64) { << -1 }
+        if (sess.rx_window_mask & (u64(1) << u64(back))) != u64(0) { << -1 }
+    }
 
     ct_len := pkt_len - XUNP_SEC_HDR_BYTES
     plain_len := ct_len - XUNP_SEC_TAG_BYTES
@@ -232,6 +323,24 @@ pub fn xunp_sec_open(sess $&XunpSecSession, pkt_ptr u64, pkt_len int, out_ptr u6
     for pi in 0:plain_len {
         wire_wr8(out_ptr, pi, u8(pt[pi] & 255))
     }
-    sess.rx_seq = seq
+
+    // Commit RFC 6479 sliding window state AFTER AEAD verification succeeded
+    if sess.rx_max_seq == u32(0) {
+        sess.rx_max_seq = seq
+        sess.rx_window_mask = u64(1)
+        sess.rx_seq = seq
+    } else if seq > sess.rx_max_seq {
+        fwd := seq - sess.rx_max_seq
+        if fwd >= u32(64) {
+            sess.rx_window_mask = u64(1)
+        } else {
+            sess.rx_window_mask = (sess.rx_window_mask << u64(fwd)) | u64(1)
+        }
+        sess.rx_max_seq = seq
+        sess.rx_seq = seq
+    } else {
+        back2 := sess.rx_max_seq - seq
+        sess.rx_window_mask = sess.rx_window_mask | (u64(1) << u64(back2))
+    }
     << plain_len
 }

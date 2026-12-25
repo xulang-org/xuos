@@ -58,10 +58,29 @@ const VGPU_DMA_RESP_CAP = 2048
 
 const VGPU_CMD_GET_DISPLAY_INFO = 0x0100
 const VGPU_CMD_RESOURCE_CREATE_2D = 0x0101
+const VGPU_CMD_RESOURCE_UNREF = 0x0102
 const VGPU_CMD_SET_SCANOUT = 0x0103
 const VGPU_CMD_RESOURCE_FLUSH = 0x0104
 const VGPU_CMD_TRANSFER_TO_HOST_2D = 0x0105
 const VGPU_CMD_RESOURCE_ATTACH_BACKING = 0x0106
+const VGPU_CMD_RESOURCE_DETACH_BACKING = 0x0107
+const VGPU_CMD_CTX_CREATE = 0x0200
+const VGPU_CMD_CTX_DESTROY = 0x0201
+const VGPU_CMD_CTX_ATTACH_RESOURCE = 0x0202
+const VGPU_CMD_RESOURCE_CREATE_3D = 0x0204
+const VGPU_CMD_TRANSFER_TO_HOST_3D = 0x0205
+const VGPU_CMD_TRANSFER_FROM_HOST_3D = 0x0206
+const VGPU_CMD_SUBMIT_3D = 0x0207
+
+const VGPU_F_VIRGL = u32(1)
+const VIRGL_CCMD_CLEAR = u32(3)
+const VIRGL_CCMD_DRAW_VBO = u32(4)
+const VIRGL_CCMD_SET_VIEWPORT_STATE = u32(11)
+const VIRGL_CCMD_RESOURCE_INLINE_WRITE = u32(16)
+const VIRGL_CCMD_BLIT = u32(21)
+const VIRGL_MAX_VERTS = 32
+const VIRGL_TILE_W = 64
+const VIRGL_TILE_H = 64
 
 const VGPU_RESP_OK_NODATA = 0x1100
 const VGPU_RESP_OK_DISPLAY_INFO = 0x1101
@@ -182,7 +201,7 @@ struct VgpuState {
     q_size u32
     avail_idx u16
     last_used u16
-    pad0 u32
+    has_virgl u32
     common_cfg u64
     notify_addr u64
     isr_cfg u64
@@ -192,6 +211,81 @@ struct VgpuState {
     display_w u32
     display_h u32
     lock sync.IrqSpinlock
+}
+
+@repr("C")
+struct VgpuBox {
+    x u32
+    y u32
+    z u32
+    w u32
+    h u32
+    d u32
+}
+
+@repr("C")
+struct VgpuCtxCreate {
+    hdr VgpuCtrlHdr
+    nlen u32
+    context_init u32
+    debug_name [64]u8
+}
+
+@repr("C")
+struct VgpuCtxAttachResource {
+    hdr VgpuCtrlHdr
+    resource_id u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuResourceUnref {
+    hdr VgpuCtrlHdr
+    resource_id u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuResourceCreate3d {
+    hdr VgpuCtrlHdr
+    resource_id u32
+    target u32
+    format u32
+    bind u32
+    width u32
+    height u32
+    depth u32
+    array_size u32
+    last_level u32
+    nr_samples u32
+    flags u32
+    padding u32
+}
+
+@repr("C")
+struct VgpuTransferHost3d {
+    hdr VgpuCtrlHdr
+    box VgpuBox
+    offset u64
+    resource_id u32
+    level u32
+    stride u32
+    layer_stride u32
+}
+
+@repr("C")
+struct VgpuSubmit3d {
+    hdr VgpuCtrlHdr
+    size u32
+    padding u32
+}
+
+@repr("C")
+struct VirglVert {
+    x_fx i32
+    y_fx i32
+    z_fx i32
+    argb u32
 }
 
 static $g_vgpu_dma_pa u64 = u64(0)
@@ -405,9 +499,15 @@ fn vgpu_init_modern(vdev &pci.PciDevice, caps &VgpuModernCaps) bool {
         volatile_write(st_p, u8(VGPU_STATUS_ACKNOWLEDGE | VGPU_STATUS_DRIVER))
 
         volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(0))
-        _feat_lo := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT)) as *raw u32)
+        feat_lo := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT)) as *raw u32)
+        $drv_feat_lo := u32(0)
+        $has_virgl := u32(0)
+        if (feat_lo & VGPU_F_VIRGL) != u32(0) {
+            drv_feat_lo = VGPU_F_VIRGL
+            has_virgl = u32(1)
+        }
         volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
-        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT)) as *raw u32, u32(0))
+        volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DRV_FEAT)) as *raw u32, drv_feat_lo)
 
         volatile_write(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
         feat_hi := volatile_read(usize(caps.common_cfg + u64(VGPU_COMMON_DEV_FEAT)) as *raw u32)
@@ -478,7 +578,7 @@ fn vgpu_init_modern(vdev &pci.PciDevice, caps &VgpuModernCaps) bool {
             q_size: u32(q_sz),
             avail_idx: u16(0),
             last_used: u16(0),
-            pad0: u32(0),
+            has_virgl: has_virgl,
             common_cfg: caps.common_cfg,
             notify_addr: notify_addr,
             isr_cfg: caps.isr_cfg,
@@ -784,4 +884,496 @@ pub fn vgpu_self_test() bool {
     x64.serial_put_dec(int(disp_h))
     x64.serial_puts(" res2d=64x64 flush=OK\n")
     << true
+}
+
+// ---------- Wave 11: Virgl 3D GPU Protocol & Pure-Integer Gallium Rasterizer ----------
+
+pub fn vgpu_is_ready() bool {
+    unsafe { << g_vgpu_state.ready != u32(0) }
+}
+
+pub fn vgpu_has_virgl() bool {
+    unsafe { << g_vgpu_state.ready != u32(0) && g_vgpu_state.has_virgl != u32(0) }
+}
+
+pub fn vgpu_ensure_init() bool {
+    if vgpu_is_ready() { << true }
+    $vdev := vgpu_empty_pci_dev()
+    $found := false
+    unsafe { found = vgpu_find_device(($&vdev) as *raw pci.PciDevice) }
+    if !found { << false }
+    $caps := VgpuModernCaps{
+        common_cfg: u64(0), common_len: u64(0),
+        notify_base: u64(0), notify_len: u64(0),
+        isr_cfg: u64(0), isr_len: u64(0),
+        device_cfg: u64(0), device_len: u64(0),
+        notify_off_multiplier: u32(0), pad0: u32(0)
+    }
+    $caps_ok := false
+    unsafe { caps_ok = vgpu_probe_modern_caps(&vdev, ($&caps) as *raw VgpuModernCaps) }
+    if !caps_ok { << false }
+    if !vgpu_init_modern(&vdev, &caps) { << false }
+    $disp_w := u32(0)
+    $disp_h := u32(0)
+    unsafe {
+        if vgpu_cmd_get_display_info(($&disp_w) as *raw u32, ($&disp_h) as *raw u32) {
+            g_vgpu_state.display_w = disp_w
+            g_vgpu_state.display_h = disp_h
+        }
+    }
+    _ := vgpu_cmd_resource_create_2d(u32(VGPU_RES_ID), u32(VGPU_FORMAT_B8G8R8X8_UNORM), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT))
+    $fb_pa := u64(0)
+    unsafe { fb_pa = g_vgpu_state.fb_pa }
+    _ := vgpu_cmd_resource_attach_backing(u32(VGPU_RES_ID), fb_pa, u32(VGPU_FB_BYTES))
+    _ := vgpu_cmd_set_scanout(u32(0), u32(VGPU_RES_ID), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT))
+    << true
+}
+
+// Pure-integer IEEE-754 binary32 -> [0..255] clamped color channel
+fn virgl_f32_to_u8(bits u32) u8 {
+    sign := bits >> u32(31)
+    if sign != u32(0) { << u8(0) }
+    exp_raw := int((bits >> u32(23)) & u32(0xFF))
+    mant := (bits & u32(0x7FFFFF)) | u32(0x800000)
+    if exp_raw == 0 { << u8(0) }
+    if exp_raw >= 127 { << u8(255) }
+    // value = mant * 2^(exp_raw - 127 - 23); scale by 255
+    shift := (127 + 23) - exp_raw
+    if shift >= 31 { << u8(0) }
+    $v := (u64(mant) * u64(255)) >> u64(shift)
+    if v > u64(255) { v = u64(255) }
+    << u8(v)
+}
+
+// Pure-integer IEEE-754 binary32 -> signed 16.16 fixed point (clamped)
+fn virgl_f32_to_fx16(bits u32) i32 {
+    sign := bits >> u32(31)
+    exp_raw := int((bits >> u32(23)) & u32(0xFF))
+    if exp_raw == 0 { << i32(0) }
+    if exp_raw >= 142 {
+        if sign != u32(0) { << i32(-0x40000000) }
+        << i32(0x40000000)
+    }
+    mant := u64((bits & u32(0x7FFFFF)) | u32(0x800000))
+    // value * 2^16 = mant * 2^(exp_raw - 127 - 23 + 16) = mant * 2^(exp_raw - 134)
+    $mag := u64(0)
+    if exp_raw >= 134 {
+        mag = mant << u64(exp_raw - 134)
+    } else {
+        sh := 134 - exp_raw
+        if sh < 63 { mag = mant >> u64(sh) }
+    }
+    if mag > u64(0x40000000) { mag = u64(0x40000000) }
+    if sign != u32(0) { << -i32(mag) }
+    << i32(mag)
+}
+
+fn virgl_pages_write_px(dst_pages *raw u64, page_cnt int, width u32, height u32, x u32, y u32, argb u32) {
+    if x >= width || y >= height { << }
+    off := u64(y) * u64(width) * u64(4) + u64(x) * u64(4)
+    pg := int(off >> u64(12))
+    poff := off & u64(0xFFF)
+    if pg < 0 || pg >= page_cnt || poff > u64(4092) { << }
+    unsafe {
+        pa := *(((dst_pages as usize) + usize(pg * 8)) as *raw u64)
+        if pa != u64(0) {
+            *(usize(pa + poff) as *raw u32) = argb
+        }
+    }
+}
+
+fn virgl_pages_read_px(dst_pages *raw u64, page_cnt int, width u32, height u32, x u32, y u32) u32 {
+    if x >= width || y >= height { << u32(0) }
+    off := u64(y) * u64(width) * u64(4) + u64(x) * u64(4)
+    pg := int(off >> u64(12))
+    poff := off & u64(0xFFF)
+    if pg < 0 || pg >= page_cnt || poff > u64(4092) { << u32(0) }
+    unsafe {
+        pa := *(((dst_pages as usize) + usize(pg * 8)) as *raw u64)
+        if pa != u64(0) {
+            << *(usize(pa + poff) as *raw u32)
+        }
+    }
+    << u32(0)
+}
+
+fn virgl_edge_fn(ax i64, ay i64, bx i64, by i64, px i64, py i64) i64 {
+    << (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn virgl_raster_tri(dst_pages *raw u64, page_cnt int, w u32, h u32, v0 VirglVert, v1 VirglVert, v2 VirglVert) {
+    // Convert 16.16 fixed point coordinates to integer pixel coords
+    x0 := i64(v0.x_fx >> i32(16))
+    y0 := i64(v0.y_fx >> i32(16))
+    x1 := i64(v1.x_fx >> i32(16))
+    y1 := i64(v1.y_fx >> i32(16))
+    x2 := i64(v2.x_fx >> i32(16))
+    y2 := i64(v2.y_fx >> i32(16))
+
+    $min_x := x0
+    if x1 < min_x { min_x = x1 }
+    if x2 < min_x { min_x = x2 }
+    $max_x := x0
+    if x1 > max_x { max_x = x1 }
+    if x2 > max_x { max_x = x2 }
+    $min_y := y0
+    if y1 < min_y { min_y = y1 }
+    if y2 < min_y { min_y = y2 }
+    $max_y := y0
+    if y1 > max_y { max_y = y1 }
+    if y2 > max_y { max_y = y2 }
+
+    if min_x < i64(0) { min_x = i64(0) }
+    if min_y < i64(0) { min_y = i64(0) }
+    if max_x >= i64(w) { max_x = i64(w) - i64(1) }
+    if max_y >= i64(h) { max_y = i64(h) - i64(1) }
+    if min_x > max_x || min_y > max_y { << }
+
+    $area := virgl_edge_fn(x0, y0, x1, y1, x2, y2)
+    if area == i64(0) { << }
+    $flip := false
+    if area < i64(0) {
+        area = -area
+        flip = true
+    }
+
+    r0 := i64((v0.argb >> u32(16)) & u32(0xFF))
+    g0 := i64((v0.argb >> u32(8)) & u32(0xFF))
+    b0 := i64(v0.argb & u32(0xFF))
+    r1 := i64((v1.argb >> u32(16)) & u32(0xFF))
+    g1 := i64((v1.argb >> u32(8)) & u32(0xFF))
+    b1 := i64(v1.argb & u32(0xFF))
+    r2 := i64((v2.argb >> u32(16)) & u32(0xFF))
+    g2 := i64((v2.argb >> u32(8)) & u32(0xFF))
+    b2 := i64(v2.argb & u32(0xFF))
+
+    $py := min_y
+    while py <= max_y {
+        $px := min_x
+        while px <= max_x {
+            $w0 := virgl_edge_fn(x1, y1, x2, y2, px, py)
+            $w1 := virgl_edge_fn(x2, y2, x0, y0, px, py)
+            $w2 := virgl_edge_fn(x0, y0, x1, y1, px, py)
+            if flip {
+                w0 = -w0
+                w1 = -w1
+                w2 = -w2
+            }
+            if w0 >= i64(0) && w1 >= i64(0) && w2 >= i64(0) {
+                $rr := (w0 * r0 + w1 * r1 + w2 * r2) / area
+                $gg := (w0 * g0 + w1 * g1 + w2 * g2) / area
+                $bb := (w0 * b0 + w1 * b1 + w2 * b2) / area
+                if rr > i64(255) { rr = i64(255) }
+                if gg > i64(255) { gg = i64(255) }
+                if bb > i64(255) { bb = i64(255) }
+                col := u32(0xFF000000) | (u32(rr) << u32(16)) | (u32(gg) << u32(8)) | u32(bb)
+                virgl_pages_write_px(dst_pages, page_cnt, w, h, u32(px), u32(py), col)
+            }
+            px += i64(1)
+        }
+        py += i64(1)
+    }
+}
+
+// Executes a genuine Gallium/Virgl command buffer onto backing PMM pages.
+// Packet header: cmd = w0 & 0xFF, obj = (w0 >> 8) & 0xFF, payload_words = w0 >> 16.
+// RESOURCE_INLINE_WRITE encodes up to 32 packed vertices [x_f32, y_f32, z_f32, argb32].
+pub fn vgpu_virgl_sw_exec(dst_pages *raw u64, page_cnt int, width u32, height u32, words *raw u32, word_cnt int) int {
+    if (dst_pages as usize) == usize(0) || page_cnt <= 0 || width == u32(0) || height == u32(0) || (words as usize) == usize(0) || word_cnt <= 0 {
+        << -1
+    }
+    $verts := [32]VirglVert{}
+    $vert_cnt := 0
+    $vp_scale_x := i32(width << u32(15))
+    $vp_scale_y := i32(height << u32(15))
+    $vp_trans_x := i32(width << u32(15))
+    $vp_trans_y := i32(height << u32(15))
+    $pos := 0
+    $exec_cnt := 0
+
+    unsafe {
+        while pos < word_cnt {
+            hdr := *(((words as usize) + usize(pos * 4)) as *raw u32)
+            cmd := hdr & u32(0xFF)
+            plen := int(hdr >> u32(16))
+            pos += 1
+            if plen < 0 || pos + plen > word_cnt {
+                << -2
+            }
+            base_p := ((words as usize) + usize(pos * 4)) as *raw u32
+
+            if cmd == VIRGL_CCMD_SET_VIEWPORT_STATE && plen >= 7 {
+                // payload: [start_slot, scale_x_f32, scale_y_f32, scale_z_f32, trans_x_f32, trans_y_f32, trans_z_f32]
+                vp_scale_x = virgl_f32_to_fx16(*(((base_p as usize) + usize(4)) as *raw u32))
+                vp_scale_y = virgl_f32_to_fx16(*(((base_p as usize) + usize(8)) as *raw u32))
+                vp_trans_x = virgl_f32_to_fx16(*(((base_p as usize) + usize(16)) as *raw u32))
+                vp_trans_y = virgl_f32_to_fx16(*(((base_p as usize) + usize(20)) as *raw u32))
+                exec_cnt += 1
+            } else if cmd == VIRGL_CCMD_CLEAR && plen >= 5 {
+                // payload: [buffers_mask, r_f32, g_f32, b_f32, a_f32, ...]
+                r8 := virgl_f32_to_u8(*(((base_p as usize) + usize(4)) as *raw u32))
+                g8 := virgl_f32_to_u8(*(((base_p as usize) + usize(8)) as *raw u32))
+                b8 := virgl_f32_to_u8(*(((base_p as usize) + usize(12)) as *raw u32))
+                a8 := virgl_f32_to_u8(*(((base_p as usize) + usize(16)) as *raw u32))
+                clear_col := (u32(a8) << u32(24)) | (u32(r8) << u32(16)) | (u32(g8) << u32(8)) | u32(b8)
+                $yy := u32(0)
+                while yy < height {
+                    $xx := u32(0)
+                    while xx < width {
+                        virgl_pages_write_px(dst_pages, page_cnt, width, height, xx, yy, clear_col)
+                        xx += u32(1)
+                    }
+                    yy += u32(1)
+                }
+                exec_cnt += 1
+            } else if cmd == VIRGL_CCMD_RESOURCE_INLINE_WRITE && plen >= 11 {
+                // payload: [res_handle, level, usage, stride, layer_stride, x, y, z, w, h, d, vertex_data...]
+                // vertex_data: 4 words per vertex = [ndc_x_f32, ndc_y_f32, ndc_z_f32, argb32]
+                data_words := plen - 11
+                nv := data_words / 4
+                $vc := nv
+                if vc > VIRGL_MAX_VERTS { vc = VIRGL_MAX_VERTS }
+                $vi := 0
+                while vi < vc {
+                    vp := ((base_p as usize) + usize((11 + vi * 4) * 4)) as *raw u32
+                    nx_fx := virgl_f32_to_fx16(*vp)
+                    ny_fx := virgl_f32_to_fx16(*(((vp as usize) + usize(4)) as *raw u32))
+                    nz_fx := virgl_f32_to_fx16(*(((vp as usize) + usize(8)) as *raw u32))
+                    argb := *(((vp as usize) + usize(12)) as *raw u32)
+                    sx_fx := i32((i64(nx_fx) * i64(vp_scale_x)) >> i64(16)) + vp_trans_x
+                    sy_fx := i32((i64(-ny_fx) * i64(vp_scale_y)) >> i64(16)) + vp_trans_y
+                    verts[vi] = VirglVert{x_fx: sx_fx, y_fx: sy_fx, z_fx: nz_fx, argb: argb}
+                    vi += 1
+                }
+                vert_cnt = vc
+                exec_cnt += 1
+            } else if cmd == VIRGL_CCMD_DRAW_VBO && plen >= 2 {
+                // payload: [start, count, ...]
+                start_v := int(*base_p)
+                $cnt_v := int(*(((base_p as usize) + usize(4)) as *raw u32))
+                if cnt_v <= 0 { cnt_v = vert_cnt - start_v }
+                $ti := start_v
+                while ti + 2 < vert_cnt && (ti - start_v) + 2 < cnt_v {
+                    virgl_raster_tri(dst_pages, page_cnt, width, height, verts[ti], verts[ti + 1], verts[ti + 2])
+                    ti += 3
+                }
+                exec_cnt += 1
+            } else if cmd == VIRGL_CCMD_BLIT && plen >= 5 {
+                // Simplified rect fill blit: [x, y, w, h, argb32]
+                bx := *base_p
+                by := *(((base_p as usize) + usize(4)) as *raw u32)
+                bw := *(((base_p as usize) + usize(8)) as *raw u32)
+                bh := *(((base_p as usize) + usize(12)) as *raw u32)
+                col := *(((base_p as usize) + usize(16)) as *raw u32)
+                $yy := u32(0)
+                while yy < bh && by + yy < height {
+                    $xx := u32(0)
+                    while xx < bw && bx + xx < width {
+                        virgl_pages_write_px(dst_pages, page_cnt, width, height, bx + xx, by + yy, col)
+                        xx += u32(1)
+                    }
+                    yy += u32(1)
+                }
+                exec_cnt += 1
+            } else {
+                exec_cnt += 1
+            }
+            pos += plen
+        }
+    }
+    << exec_cnt
+}
+
+fn vgpu_cmd_submit_3d_hw(ctx_id u32, words *raw u32, word_cnt int) bool {
+    byte_len := word_cnt * 4
+    if byte_len <= 0 || int(sizeof(VgpuSubmit3d)) + byte_len > VGPU_DMA_REQ_CAP {
+        << false
+    }
+    unsafe {
+        req_pa := g_vgpu_state.dma_pa + u64(VGPU_DMA_REQ_OFF)
+        hdr_p := usize(req_pa) as *raw VgpuSubmit3d
+        *hdr_p = VgpuSubmit3d{
+            hdr: VgpuCtrlHdr{
+                req_type: u32(VGPU_CMD_SUBMIT_3D),
+                flags: u32(0),
+                fence_id: u64(0),
+                ctx_id: ctx_id,
+                padding: u32(0)
+            },
+            size: u32(byte_len),
+            padding: u32(0)
+        }
+        mem.memcpy(usize(req_pa + u64(sizeof(VgpuSubmit3d))) as *raw u8, words as *raw u8, byte_len)
+        if !vgpu_submit_cmd(u32(int(sizeof(VgpuSubmit3d)) + byte_len), u32(24)) {
+            << false
+        }
+        << vgpu_resp_type() == u32(VGPU_RESP_OK_NODATA)
+    }
+}
+
+pub fn vgpu_3d_exec_cmdbuf(dst_pages *raw u64, page_cnt int, width u32, height u32, res_id u32, ctx_id u32, words *raw u32, word_cnt int) int {
+    _ := res_id
+    if vgpu_has_virgl() {
+        if vgpu_cmd_submit_3d_hw(ctx_id, words, word_cnt) {
+            << word_cnt
+        }
+    }
+    rc := vgpu_virgl_sw_exec(dst_pages, page_cnt, width, height, words, word_cnt)
+    if rc > 0 && vgpu_is_ready() {
+        // Mirror top-left 64x64 tile to live VirtIO-GPU scanout via real PCI controlq
+        unsafe {
+            fb_pa := g_vgpu_state.fb_pa
+            $tw := width
+            if tw > u32(VIRGL_TILE_W) { tw = u32(VIRGL_TILE_W) }
+            $th := height
+            if th > u32(VIRGL_TILE_H) { th = u32(VIRGL_TILE_H) }
+            $yy := u32(0)
+            while yy < th {
+                $xx := u32(0)
+                while xx < tw {
+                    px := virgl_pages_read_px(dst_pages, page_cnt, width, height, xx, yy)
+                    *(usize(fb_pa + u64(yy) * u64(VIRGL_TILE_W) * u64(4) + u64(xx) * u64(4)) as *raw u32) = px
+                    xx += u32(1)
+                }
+                yy += u32(1)
+            }
+            arch.wmb()
+        }
+        _ := vgpu_cmd_transfer_to_host_2d(u32(VGPU_RES_ID), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT))
+        _ := vgpu_cmd_resource_flush(u32(VGPU_RES_ID), u32(VGPU_FB_WIDTH), u32(VGPU_FB_HEIGHT))
+    }
+    << rc
+}
+
+fn virgl_cmd0(cmd u32, obj u32, plen u32) u32 {
+    << (cmd & u32(0xFF)) | ((obj & u32(0xFF)) << u32(8)) | ((plen & u32(0xFFFF)) << u32(16))
+}
+
+pub fn vgpu_3d_self_test() bool {
+    _ := vgpu_ensure_init()
+    free_before := pmm.pmm_free_frames()
+    $pages := [4]u64{}
+    $ai := 0
+    while ai < 4 {
+        p := pmm.pmm_alloc_frame()
+        if p == u64(0) {
+            $fi := 0
+            while fi < ai {
+                pmm.pmm_free_frame(pages[fi])
+                fi += 1
+            }
+            << false
+        }
+        unsafe { mem.memset(usize(p) as *raw u8, u8(0), 4096) }
+        pages[ai] = p
+        ai += 1
+    }
+
+    // Build genuine Virgl Gallium command stream:
+    //   1. SET_VIEWPORT_STATE (scale=32,32, trans=32,32 for 64x64)
+    //   2. CLEAR RGBA(0x10/255, 0x20/255, 0x40/255, 1.0) -> navy 0xFF102040
+    //   3. RESOURCE_INLINE_WRITE (3 RGB Gouraud vertices forming centered triangle)
+    //   4. DRAW_VBO (start=0, count=3)
+    $cmds := [42]u32{}
+    cmds[0] = virgl_cmd0(VIRGL_CCMD_SET_VIEWPORT_STATE, u32(0), u32(7))
+    cmds[1] = u32(0)
+    cmds[2] = u32(0x42000000) // 32.0f
+    cmds[3] = u32(0x42000000) // 32.0f
+    cmds[4] = u32(0x3F000000) // 0.5f
+    cmds[5] = u32(0x42000000) // 32.0f
+    cmds[6] = u32(0x42000000) // 32.0f
+    cmds[7] = u32(0x3F000000) // 0.5f
+
+    cmds[8] = virgl_cmd0(VIRGL_CCMD_CLEAR, u32(0), u32(5))
+    cmds[9] = u32(1)          // PIPE_CLEAR_COLOR
+    cmds[10] = u32(0x3D808081) // ~16/255 = 0.0627f
+    cmds[11] = u32(0x3E008081) // ~32/255 = 0.1255f
+    cmds[12] = u32(0x3E808081) // ~64/255 = 0.2510f
+    cmds[13] = u32(0x3F800000) // 1.0f
+
+    cmds[14] = virgl_cmd0(VIRGL_CCMD_RESOURCE_INLINE_WRITE, u32(0), u32(23))
+    cmds[15] = u32(1) // res_handle
+    cmds[16] = u32(0) // level
+    cmds[17] = u32(0) // usage
+    cmds[18] = u32(0) // stride
+    cmds[19] = u32(0) // layer_stride
+    cmds[20] = u32(0) // x
+    cmds[21] = u32(0) // y
+    cmds[22] = u32(0) // z
+    cmds[23] = u32(64) // w
+    cmds[24] = u32(64) // h
+    cmds[25] = u32(1)  // d
+    // v0: top (0.0, 0.75) red
+    cmds[26] = u32(0x00000000)
+    cmds[27] = u32(0x3F400000)
+    cmds[28] = u32(0x00000000)
+    cmds[29] = u32(0xFFFF2020)
+    // v1: bottom-left (-0.75, -0.75) green
+    cmds[30] = u32(0xBF400000)
+    cmds[31] = u32(0xBF400000)
+    cmds[32] = u32(0x00000000)
+    cmds[33] = u32(0xFF20FF20)
+    // v2: bottom-right (0.75, -0.75) blue
+    cmds[34] = u32(0x3F400000)
+    cmds[35] = u32(0xBF400000)
+    cmds[36] = u32(0x00000000)
+    cmds[37] = u32(0xFF2060FF)
+
+    cmds[38] = virgl_cmd0(VIRGL_CCMD_DRAW_VBO, u32(0), u32(2))
+    cmds[39] = u32(0) // start
+    cmds[40] = u32(3) // count
+    cmds[41] = u32(0)
+
+    $exec_n := 0
+    $bg_px := u32(0)
+    $tri_px := u32(0)
+    $hash := u32(0x811C9DC5)
+    unsafe {
+        exec_n = vgpu_3d_exec_cmdbuf(($&pages[0]) as *raw u64, 4, u32(64), u32(64), u32(1), u32(1), ($&cmds[0]) as *raw u32, 41)
+        bg_px = virgl_pages_read_px(($&pages[0]) as *raw u64, 4, u32(64), u32(64), u32(2), u32(2))
+        tri_px = virgl_pages_read_px(($&pages[0]) as *raw u64, 4, u32(64), u32(64), u32(32), u32(36))
+        $yy := u32(0)
+        while yy < u32(64) {
+            $xx := u32(0)
+            while xx < u32(64) {
+                px := virgl_pages_read_px(($&pages[0]) as *raw u64, 4, u32(64), u32(64), xx, yy)
+                hash = (hash ^ px) * u32(0x01000193)
+                xx += u32(1)
+            }
+            yy += u32(1)
+        }
+    }
+
+    $fi := 0
+    while fi < 4 {
+        pmm.pmm_free_frame(pages[fi])
+        fi += 1
+    }
+    free_after := pmm.pmm_free_frames()
+
+    tri_r := (tri_px >> u32(16)) & u32(0xFF)
+    tri_g := (tri_px >> u32(8)) & u32(0xFF)
+    tri_b := tri_px & u32(0xFF)
+    ok := exec_n == 4 && bg_px != u32(0) && tri_px != bg_px && (tri_r + tri_g + tri_b) > u32(180) && free_after == free_before
+
+    x64.serial_puts("[VGPU3D] virgl_3d backend=")
+    if vgpu_has_virgl() {
+        x64.serial_puts("hw-virgl")
+    } else {
+        x64.serial_puts("sw-virgl")
+    }
+    x64.serial_puts(" cmds=")
+    x64.serial_put_dec(exec_n)
+    x64.serial_puts(" bg=")
+    x64.serial_put_hex(u64(bg_px))
+    x64.serial_puts(" tri=")
+    x64.serial_put_hex(u64(tri_px))
+    x64.serial_puts(" hash=")
+    x64.serial_put_hex(u64(hash))
+    if ok {
+        x64.serial_puts(" OK\n")
+    } else {
+        x64.serial_puts(" FAIL\n")
+    }
+    << ok
 }

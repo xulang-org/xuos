@@ -1,0 +1,490 @@
+@xuos/hal/x64
+$freestanding
+$x64
+
+#core/acpi
+#core/arch
+#core/mem
+#core/sync
+#xuos/hal/pmm
+
+// Real Hardware Intel VT-d (DMA Remapping) Driver for x86_64.
+// Supports ACPI DMAR discovery, legacy Root/Context tables with Pass-Through
+// defaults for unmanaged Bus 0 devices, 3-level (39-bit) / 4-level (48-bit)
+// Second-Level Page Tables (SLPT), Context-Cache & IOTLB invalidation, and
+// FRCD hardware fault polling.
+
+const VTD_REG_VER      = u64(0x00)
+const VTD_REG_CAP      = u64(0x08)
+const VTD_REG_ECAP     = u64(0x10)
+const VTD_REG_GCMD     = u64(0x18)
+const VTD_REG_GSTS     = u64(0x1C)
+const VTD_REG_RTADDR   = u64(0x20)
+const VTD_REG_CCMD     = u64(0x28)
+const VTD_REG_FSTS     = u64(0x34)
+const VTD_REG_FECTL    = u64(0x38)
+
+const VTD_GCMD_TE      = u32(0x80000000)
+const VTD_GCMD_SRTP    = u32(0x40000000)
+const VTD_GSTS_MASK    = u32(0x96FFFFFF)
+
+const VTD_CCMD_ICC     = 0x8000000000000000u64
+const VTD_CCMD_GLOBAL  = 0x2000000000000000u64
+
+const VTD_IOTLB_IVT    = 0x8000000000000000u64
+const VTD_IOTLB_GLOBAL = 0x1000000000000000u64
+const VTD_IOTLB_DR     = 0x0002000000000000u64
+const VTD_IOTLB_DW     = 0x0001000000000000u64
+
+const VTD_MAX_DOMAINS  = 8
+
+@repr("C")
+struct VtdDomain {
+    pub active u8
+    pub bus u8
+    pub dev u8
+    pub func u8
+    pub did u16
+    pub pad0 u16
+    pub slpt_pa u64
+}
+
+static $g_vtd_lock sync.IrqSpinlock
+static $g_vtd_avail bool = false
+static $g_vtd_active bool = false
+static $g_vtd_drhd_pa u64 = u64(0)
+static $g_vtd_cap u64 = u64(0)
+static $g_vtd_ecap u64 = u64(0)
+static $g_vtd_ver u32 = u32(0)
+static $g_vtd_fro u64 = u64(0)
+static $g_vtd_nfr u32 = u32(0)
+static $g_vtd_iro u64 = u64(0)
+static $g_vtd_levels int = 3
+static $g_vtd_aw_code u64 = u64(1)
+static $g_vtd_aw_bits u32 = u32(39)
+static $g_vtd_has_pt bool = false
+static $g_vtd_root_pa u64 = u64(0)
+static $g_vtd_ctx0_pa u64 = u64(0)
+static $g_vtd_domains [VTD_MAX_DOMAINS]VtdDomain
+
+fn vtd_r32(off u64) u32 {
+    unsafe { << volatile_read(usize(g_vtd_drhd_pa + off) as *raw u32) }
+}
+
+fn vtd_w32(off u64, val u32) {
+    unsafe { volatile_write(usize(g_vtd_drhd_pa + off) as *raw u32, val) }
+}
+
+fn vtd_r64(off u64) u64 {
+    unsafe { << volatile_read(usize(g_vtd_drhd_pa + off) as *raw u64) }
+}
+
+fn vtd_w64(off u64, val u64) {
+    unsafe { volatile_write(usize(g_vtd_drhd_pa + off) as *raw u64, val) }
+}
+
+fn vtd_wait_gsts(bit u32, want_set bool) bool {
+    $i := 0
+    while i < 1000000 {
+        st := vtd_r32(VTD_REG_GSTS)
+        is_set := (st & bit) != u32(0)
+        if is_set == want_set { << true }
+        arch.pause()
+        i += 1
+    }
+    << false
+}
+
+fn vtd_flush_context_global() {
+    unsafe {
+        if g_vtd_drhd_pa == u64(0) { << }
+    }
+    vtd_w64(VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_GLOBAL)
+    $i := 0
+    while i < 1000000 {
+        if (vtd_r64(VTD_REG_CCMD) & VTD_CCMD_ICC) == u64(0) { <- }
+        arch.pause()
+        i += 1
+    }
+}
+
+fn vtd_flush_iotlb_global() {
+    $iotlb_off := u64(0)
+    unsafe {
+        if g_vtd_drhd_pa == u64(0) { << }
+        iotlb_off = g_vtd_iro + u64(8)
+    }
+    vtd_w64(iotlb_off, VTD_IOTLB_IVT | VTD_IOTLB_GLOBAL | VTD_IOTLB_DR | VTD_IOTLB_DW)
+    $i := 0
+    while i < 1000000 {
+        if (vtd_r64(iotlb_off) & VTD_IOTLB_IVT) == u64(0) { <- }
+        arch.pause()
+        i += 1
+    }
+}
+
+fn vtd_set_ctx_pt(devfn int) {
+    unsafe {
+        p := usize(g_vtd_ctx0_pa + u64(devfn * 16)) as *raw u64
+        if g_vtd_has_pt {
+            *p = (u64(2) << u64(2)) | u64(1) // TT=10b (pass-through), P=1
+            *(((p as usize) + usize(8)) as *raw u64) = g_vtd_aw_code | (u64(1) << u64(8)) // DID=1
+        } else {
+            *p = u64(0)
+            *(((p as usize) + usize(8)) as *raw u64) = u64(0)
+        }
+    }
+}
+
+fn vtd_find_dmar_drhd() u64 {
+    rsdp := acpi.find_rsdp()
+    if rsdp == u64(0) { << u64(0) }
+    // "DMAR" = 68, 77, 65, 82
+    dmar := acpi.find_table(rsdp, u8(68), u8(77), u8(65), u8(82))
+    if dmar == u64(0) { << u64(0) }
+    unsafe {
+        tlen := *(usize(dmar + u64(4)) as *raw u32)
+        if tlen < u32(48) || tlen > u32(65536) { << u64(0) }
+        $off := u32(48)
+        while off + u32(4) <= tlen {
+            ep := dmar + u64(off)
+            etype := *(usize(ep) as *raw u16)
+            elen := *(usize(ep + u64(2)) as *raw u16)
+            if elen < u16(4) || off + u32(elen) > tlen { <- }
+            if etype == u16(0) && elen >= u16(16) { // DRHD
+                base := *(usize(ep + u64(8)) as *raw u64)
+                if base != u64(0) && (base & u64(0xFFF)) == u64(0) {
+                    << base
+                }
+            }
+            off += u32(elen)
+        }
+    }
+    << u64(0)
+}
+
+pub fn vtd_is_available() bool {
+    unsafe { << g_vtd_avail && g_vtd_active }
+}
+
+pub fn vtd_drhd_base() u64 {
+    unsafe { << g_vtd_drhd_pa }
+}
+
+pub fn vtd_aw_bits() u32 {
+    unsafe { << g_vtd_aw_bits }
+}
+
+pub fn vtd_version() u32 {
+    unsafe { << g_vtd_ver }
+}
+
+pub fn vtd_has_pass_through() bool {
+    unsafe { << g_vtd_has_pt }
+}
+
+pub fn vtd_init() bool {
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if g_vtd_active { << true }
+        $drhd := g_vtd_drhd_pa
+        if drhd == u64(0) {
+            drhd = vtd_find_dmar_drhd()
+            if drhd == u64(0) {
+                g_vtd_avail = false
+                << false
+            }
+            pml4 := vmm_kernel_pml4()
+            mmio_flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
+            if !vmm_map_page(pml4, drhd, drhd, mmio_flags) {
+                g_vtd_avail = false
+                << false
+            }
+            g_vtd_drhd_pa = drhd
+        }
+        g_vtd_ver = vtd_r32(VTD_REG_VER)
+        g_vtd_cap = vtd_r64(VTD_REG_CAP)
+        g_vtd_ecap = vtd_r64(VTD_REG_ECAP)
+        sagaw := (g_vtd_cap >> u64(8)) & u64(0x1F)
+        if (sagaw & u64(2)) != u64(0) {
+            g_vtd_levels = 3
+            g_vtd_aw_code = u64(1)
+            g_vtd_aw_bits = u32(39)
+        } else if (sagaw & u64(4)) != u64(0) {
+            g_vtd_levels = 4
+            g_vtd_aw_code = u64(2)
+            g_vtd_aw_bits = u32(48)
+        } else {
+            g_vtd_avail = false
+            << false
+        }
+        g_vtd_fro = ((g_vtd_cap >> u64(24)) & u64(0x3FF)) * u64(16)
+        g_vtd_nfr = u32((g_vtd_cap >> u64(40)) & u64(0xFF)) + u32(1)
+        g_vtd_iro = ((g_vtd_ecap >> u64(8)) & u64(0x3FF)) * u64(16)
+        g_vtd_has_pt = (g_vtd_ecap & (u64(1) << u64(6))) != u64(0)
+        g_vtd_avail = true
+
+        root_pa := pmm.pmm_alloc_frame()
+        if root_pa == u64(0) { << false }
+        ctx0_pa := pmm.pmm_alloc_frame()
+        if ctx0_pa == u64(0) {
+            pmm.pmm_free_frame(root_pa)
+            << false
+        }
+        mem.memset(usize(root_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(ctx0_pa) as *raw u8, u8(0), 4096)
+        g_vtd_root_pa = root_pa
+        g_vtd_ctx0_pa = ctx0_pa
+
+        // RootEntry[0] -> Bus 0 Context Table
+        rp := usize(root_pa) as *raw u64
+        *rp = (ctx0_pa & 0xFFFFFFFFFFFFF000u64) | u64(1)
+        *(((rp as usize) + usize(8)) as *raw u64) = u64(0)
+
+        // Default all Bus 0 devices to pass-through so unmanaged DMA stays alive
+        $di := 0
+        while di < 256 {
+            vtd_set_ctx_pt(di)
+            di += 1
+        }
+        arch.fence()
+
+        // Ensure TE is off before programming RTADDR
+        if (vtd_r32(VTD_REG_GSTS) & VTD_GCMD_TE) != u32(0) {
+            cur := vtd_r32(VTD_REG_GSTS) & VTD_GSTS_MASK
+            vtd_w32(VTD_REG_GCMD, cur & (u32(0xFFFFFFFF) ^ VTD_GCMD_TE))
+            _ := vtd_wait_gsts(VTD_GCMD_TE, false)
+        }
+
+        // Program Root Table Address & latch SRTP
+        vtd_w64(VTD_REG_RTADDR, root_pa & 0xFFFFFFFFFFFFF000u64)
+        cur_srtp := vtd_r32(VTD_REG_GSTS) & VTD_GSTS_MASK
+        vtd_w32(VTD_REG_GCMD, cur_srtp | VTD_GCMD_SRTP)
+        if !vtd_wait_gsts(VTD_GCMD_SRTP, true) {
+            pmm.pmm_free_frame(ctx0_pa)
+            pmm.pmm_free_frame(root_pa)
+            g_vtd_ctx0_pa = u64(0)
+            g_vtd_root_pa = u64(0)
+            << false
+        }
+
+        // Clear fault mask & flush caches before enabling translation
+        vtd_w32(VTD_REG_FECTL, u32(0))
+        vtd_w32(VTD_REG_FSTS, u32(0x7D))
+        vtd_flush_context_global()
+        vtd_flush_iotlb_global()
+
+        // Enable Translation (TE)
+        cur_te := vtd_r32(VTD_REG_GSTS) & VTD_GSTS_MASK
+        vtd_w32(VTD_REG_GCMD, cur_te | VTD_GCMD_TE)
+        if !vtd_wait_gsts(VTD_GCMD_TE, true) {
+            pmm.pmm_free_frame(ctx0_pa)
+            pmm.pmm_free_frame(root_pa)
+            g_vtd_ctx0_pa = u64(0)
+            g_vtd_root_pa = u64(0)
+            << false
+        }
+        g_vtd_active = true
+        << true
+    }
+}
+
+pub fn vtd_domain_create(bus u8, dev u8, func u8) int {
+    if bus != u8(0) || dev >= u8(32) || func >= u8(8) { << -1 }
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if !g_vtd_active { << -1 }
+        $slot := -1
+        for i in 0:VTD_MAX_DOMAINS {
+            if g_vtd_domains[i].active == u8(0) {
+                slot = i
+                <-
+            }
+        }
+        if slot < 0 { << -1 }
+        slpt_pa := pmm.pmm_alloc_frame()
+        if slpt_pa == u64(0) { << -1 }
+        mem.memset(usize(slpt_pa) as *raw u8, u8(0), 4096)
+        did := u16(slot + 2)
+        g_vtd_domains[slot].active = u8(1)
+        g_vtd_domains[slot].bus = bus
+        g_vtd_domains[slot].dev = dev
+        g_vtd_domains[slot].func = func
+        g_vtd_domains[slot].did = did
+        g_vtd_domains[slot].slpt_pa = slpt_pa
+
+        devfn := (int(dev) << 3) | int(func)
+        cp := usize(g_vtd_ctx0_pa + u64(devfn * 16)) as *raw u64
+        *cp = (slpt_pa & 0xFFFFFFFFFFFFF000u64) | u64(1) // TT=00b (SLPT), P=1
+        *(((cp as usize) + usize(8)) as *raw u64) = g_vtd_aw_code | (u64(did) << u64(8))
+        arch.fence()
+        vtd_flush_context_global()
+        vtd_flush_iotlb_global()
+        << slot
+    }
+}
+
+fn vtd_free_slpt_level(tbl_pa u64, level int) {
+    if tbl_pa == u64(0) { << }
+    if level > 1 {
+        unsafe {
+            ent := usize(tbl_pa) as *raw u64
+            for i in 0:512 {
+                v := *(((ent as usize) + usize(i * 8)) as *raw u64)
+                if (v & u64(3)) != u64(0) {
+                    next_pa := v & 0x000FFFFFFFFFF000u64
+                    if next_pa != u64(0) {
+                        vtd_free_slpt_level(next_pa, level - 1)
+                    }
+                }
+            }
+        }
+    }
+    pmm.pmm_free_frame(tbl_pa)
+}
+
+pub fn vtd_domain_map_4k(dom int, iova u64, pa u64, writable bool) bool {
+    if dom < 0 || dom >= VTD_MAX_DOMAINS { << false }
+    if (iova & u64(0xFFF)) != u64(0) || (pa & u64(0xFFF)) != u64(0) { << false }
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if !g_vtd_active || g_vtd_domains[dom].active == u8(0) { << false }
+        $tbl := g_vtd_domains[dom].slpt_pa
+        $lvl := g_vtd_levels
+        while lvl > 1 {
+            shift := u64(12 + (lvl - 1) * 9)
+            idx := int((iova >> shift) & u64(0x1FF))
+            ep := usize(tbl + u64(idx * 8)) as *raw u64
+            $v := *ep
+            if (v & u64(3)) == u64(0) {
+                np := pmm.pmm_alloc_frame()
+                if np == u64(0) { << false }
+                mem.memset(usize(np) as *raw u8, u8(0), 4096)
+                v = (np & 0x000FFFFFFFFFF000u64) | u64(3) // R|W intermediate
+                *ep = v
+                arch.fence()
+            }
+            tbl = v & 0x000FFFFFFFFFF000u64
+            lvl -= 1
+        }
+        l1_idx := int((iova >> u64(12)) & u64(0x1FF))
+        leaf_p := usize(tbl + u64(l1_idx * 8)) as *raw u64
+        $perm := u64(1) // R=1
+        if writable { perm = u64(3) } // R=1, W=1
+        *leaf_p = (pa & 0x000FFFFFFFFFF000u64) | perm
+        arch.fence()
+        vtd_flush_iotlb_global()
+        << true
+    }
+}
+
+pub fn vtd_domain_unmap_4k(dom int, iova u64) bool {
+    if dom < 0 || dom >= VTD_MAX_DOMAINS { << false }
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if !g_vtd_active || g_vtd_domains[dom].active == u8(0) { << false }
+        $tbl := g_vtd_domains[dom].slpt_pa
+        $lvl := g_vtd_levels
+        while lvl > 1 {
+            shift := u64(12 + (lvl - 1) * 9)
+            idx := int((iova >> shift) & u64(0x1FF))
+            v := *(usize(tbl + u64(idx * 8)) as *raw u64)
+            if (v & u64(3)) == u64(0) { << false }
+            tbl = v & 0x000FFFFFFFFFF000u64
+            lvl -= 1
+        }
+        l1_idx := int((iova >> u64(12)) & u64(0x1FF))
+        leaf_p := usize(tbl + u64(l1_idx * 8)) as *raw u64
+        *leaf_p = u64(0)
+        arch.fence()
+        vtd_flush_iotlb_global()
+        << true
+    }
+}
+
+pub fn vtd_domain_destroy(dom int) {
+    if dom < 0 || dom >= VTD_MAX_DOMAINS { << }
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if g_vtd_domains[dom].active == u8(0) { << }
+        devfn := (int(g_vtd_domains[dom].dev) << 3) | int(g_vtd_domains[dom].func)
+        slpt_pa := g_vtd_domains[dom].slpt_pa
+        g_vtd_domains[dom].active = u8(0)
+        g_vtd_domains[dom].slpt_pa = u64(0)
+        if g_vtd_ctx0_pa != u64(0) {
+            vtd_set_ctx_pt(devfn)
+            arch.fence()
+            if g_vtd_active {
+                vtd_flush_context_global()
+                vtd_flush_iotlb_global()
+            }
+        }
+        vtd_free_slpt_level(slpt_pa, g_vtd_levels)
+    }
+}
+
+pub fn vtd_clear_faults() {
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if g_vtd_drhd_pa == u64(0) { << }
+        $i := u32(0)
+        while i < g_vtd_nfr && i < u32(16) {
+            hi_off := g_vtd_fro + u64(i) * u64(16) + u64(8)
+            hi := vtd_r64(hi_off)
+            if (hi & (u64(1) << u64(63))) != u64(0) {
+                vtd_w64(hi_off, u64(1) << u64(63))
+            }
+            i += u32(1)
+        }
+        vtd_w32(VTD_REG_FSTS, u32(0x7D))
+    }
+}
+
+pub fn vtd_poll_fault(out_sid *raw u16, out_iova *raw u64, out_reason *raw u8, out_is_read *raw bool) bool {
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if g_vtd_drhd_pa == u64(0) { << false }
+        $i := u32(0)
+        while i < g_vtd_nfr && i < u32(16) {
+            lo_off := g_vtd_fro + u64(i) * u64(16)
+            hi_off := lo_off + u64(8)
+            hi := vtd_r64(hi_off)
+            if (hi & (u64(1) << u64(63))) != u64(0) {
+                lo := vtd_r64(lo_off)
+                if (out_iova as usize) != usize(0) { *out_iova = lo & 0xFFFFFFFFFFFFF000u64 }
+                if (out_sid as usize) != usize(0) { *out_sid = u16(hi & u64(0xFFFF)) }
+                if (out_reason as usize) != usize(0) { *out_reason = u8((hi >> u64(32)) & u64(0xFF)) }
+                if (out_is_read as usize) != usize(0) { *out_is_read = (hi & (u64(1) << u64(62))) != u64(0) }
+                // Write-1-to-clear F bit and clear FSTS overflow/fault status
+                vtd_w64(hi_off, u64(1) << u64(63))
+                vtd_w32(VTD_REG_FSTS, u32(0x7D))
+                << true
+            }
+            i += u32(1)
+        }
+        << false
+    }
+}
+
+pub fn vtd_shutdown_for_test() bool {
+    unsafe {
+        _g := g_vtd_lock.acquire()
+        if !g_vtd_active { << true }
+        for i in 0:VTD_MAX_DOMAINS {
+            if g_vtd_domains[i].active != u8(0) { << false }
+        }
+        cur := vtd_r32(VTD_REG_GSTS) & VTD_GSTS_MASK
+        vtd_w32(VTD_REG_GCMD, cur & (u32(0xFFFFFFFF) ^ VTD_GCMD_TE))
+        _ := vtd_wait_gsts(VTD_GCMD_TE, false)
+        if g_vtd_ctx0_pa != u64(0) {
+            pmm.pmm_free_frame(g_vtd_ctx0_pa)
+            g_vtd_ctx0_pa = u64(0)
+        }
+        if g_vtd_root_pa != u64(0) {
+            pmm.pmm_free_frame(g_vtd_root_pa)
+            g_vtd_root_pa = u64(0)
+        }
+        g_vtd_active = false
+        << true
+    }
+}

@@ -6,13 +6,61 @@ $x64
 #core/elf
 #core/fmt
 #core/mem
+#core/sync
 #xuos/xkernel
+#xuos/fs
 #xuos/hal/pmm
 #xuos/xucore
 #xuos/hal/x64
+const LC_DYLD_CHAINED_FIXUPS = u32(0x80000034)
+const DYLD_CHAINED_IMPORT = u32(1)
+const DYLD_CHAINED_IMPORT_ADDEND = u32(2)
+const DYLD_CHAINED_IMPORT_ADDEND64 = u32(3)
+const DYLD_CHAINED_PTR_64 = u16(2)
+const DYLD_CHAINED_PTR_64_OFFSET = u16(6)
+const DYLD_CHAINED_PTR_START_NONE = u16(0xFFFF)
+const DYLD_CHAINED_PTR_START_MULTI = u16(0x8000)
+const XUCOCOA_MAGIC = 0x31414F434F435558u64
+const MACHO_MOD_MAX = 16
+const MACHO_EXP_TRIE_CAP = 4096
+const MACHO_INIT_MAX = 16
+const MACHO_MAX_DEPTH = 8
+const MACHO_DYLIB_MAX_BYTES = 8388608
+
+@repr("C")
+struct MachoLoadedMod {
+    used u8
+    pad0 u8
+    refs u16
+    exp_len u32
+    pml4 u64
+    base u64
+    span u64
+    name_len u16
+    pad1 u16
+    pad2 u32
+    name [64]u8
+    exp_trie [4096]u8
+}
+
+static $g_macho_mod_lock sync.IrqSpinlock
+static $g_macho_mods [16]MachoLoadedMod
+
+fn rd_u16(p *raw u8, off usize) u16 {
+    unsafe {
+        << *(((p as usize) + off) as *raw u16)
+    }
+}
+
 fn rd_u32(p *raw u8, off usize) u32 {
     unsafe {
         << *(((p as usize) + off) as *raw u32)
+    }
+}
+
+fn rd_i32(p *raw u8, off usize) i32 {
+    unsafe {
+        << *(((p as usize) + off) as *raw i32)
     }
 }
 
@@ -330,8 +378,10 @@ pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
         }
     }
 
-    // Lock PT_GNU_RELRO pages strictly Read-Only + NX
-    if has_relro {
+    // Lock PT_GNU_RELRO pages strictly Read-Only + NX for Static-PIE binaries.
+    // Non-PIE static glibc ET_EXEC binaries write __libc_stack_end inside RELRO
+    // before self-protecting via mprotect(..., PROT_READ).
+    if has_relro && is_pie {
         ro_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
         $rva := relro_va - (relro_va & u64(0xFFF))
         rend := ((relro_va + relro_memsz + u64(4095)) / u64(4096)) * u64(4096)
@@ -372,7 +422,1083 @@ pub fn load_elf_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
     << true
 }
 
-fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64) bool {
+fn cstr_eq_lit(p *raw u8, max_len int, name &string) bool {
+    unsafe {
+        $i := 0
+        while i < name.len {
+            if i >= max_len { << false }
+            b := *(((p as usize) + usize(i)) as *raw u8)
+            if int(b) != (name[i] & 255) { << false }
+            i += 1
+        }
+        if i >= max_len { << false }
+        << *(((p as usize) + usize(i)) as *raw u8) == u8(0)
+    }
+}
+
+fn user_read_u64_safe(user_pml4 u64, va u64, out_val *raw u64) bool {
+    if (va & u64(0xFFF)) > u64(4088) {
+        << false
+    }
+    pa := x64.vmm_translate(user_pml4, va)
+    if pa == u64(0) {
+        << false
+    }
+    unsafe {
+        *out_val = *(pa as *raw u64)
+    }
+    << true
+}
+
+fn user_cstr_eq_host(user_pml4 u64, user_va u64, host_cstr *raw u8, max_len int) bool {
+    $i := 0
+    while i < max_len {
+        pa := x64.vmm_translate(user_pml4, user_va + u64(i))
+        if pa == u64(0) { << false }
+        unsafe {
+            ub := *(pa as *raw u8)
+            hb := *(((host_cstr as usize) + usize(i)) as *raw u8)
+            if ub != hb { << false }
+            if ub == u8(0) { << true }
+        }
+        i += 1
+    }
+    << false
+}
+
+pub fn load_user_rt_elf(user_pml4 u64, rt_path &string) bool {
+    $existing_magic := u64(0)
+    unsafe {
+        if user_read_u64_safe(user_pml4, USER_MACHO_RT_BASE, ($&existing_magic) as *raw u64) && existing_magic == XUCOCOA_MAGIC {
+            << true
+        }
+    }
+    $pbuf := [64]u8{}
+    if rt_path.len <= 0 || rt_path.len >= 63 {
+        << false
+    }
+    for pi in 0:rt_path.len { pbuf[pi] = u8(rt_path[pi] & 255) }
+    $fsize_u := u64(0)
+    $fmode := u32(0)
+    $fino := u64(0)
+    unsafe {
+        if !vfs_stat_any(($&pbuf[0]) as *raw u8, rt_path.len, ($&fsize_u) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
+            << false
+        }
+    }
+    if fsize_u < u64(64) || fsize_u > u64(4194304) || (fmode & u32(0xF000)) == u32(0x4000) {
+        << false
+    }
+    fsize := int(fsize_u)
+    pages := (fsize + 4095) / 4096
+    bin_phys := pmm.pmm_alloc_contiguous(pages)
+    if bin_phys == u64(0) {
+        << false
+    }
+    $ok := false
+    unsafe {
+        got := vfs_read_any_at(($&pbuf[0]) as *raw u8, rt_path.len, u64(0), bin_phys as *raw u8, fsize)
+        if got == fsize && validate_elf64_any(bin_phys as *raw u8, fsize) {
+            img := elf.elf64_parse(bin_phys as *raw u8, usize(fsize))
+            eh := img.ehdr()
+            phnum := int((*eh).e_phnum)
+            $load_ok := true
+            $hi := 0
+            while hi < phnum {
+                ph := img.phdr_at(hi)
+                if (*ph).p_type == u32(elf.PT_LOAD) && (*ph).p_memsz > u64(0) {
+                    va := (*ph).p_vaddr
+                    memsz := (*ph).p_memsz
+                    foff := (*ph).p_offset
+                    filesz := (*ph).p_filesz
+                    pflags := (*ph).p_flags
+                    if va < USER_MACHO_RT_BASE || va >= USER_MACHO_RT_LIMIT || memsz > (USER_MACHO_RT_LIMIT - va) {
+                        load_ok = false
+                        <-
+                    }
+                    if filesz_bad(foff, filesz, u64(fsize)) {
+                        load_ok = false
+                        <-
+                    }
+                    is_w := (pflags & u32(elf.PF_W)) != u32(0)
+                    is_x := (pflags & u32(elf.PF_X)) != u32(0)
+                    if is_w && is_x {
+                        load_ok = false
+                        <-
+                    }
+                    $pte := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+                    if is_w { pte = pte | u64(x64.VMM_PAGE_WRITABLE) }
+                    if !is_x { pte = pte | x64.vmm_nx_bit() }
+                    if !map_seg_pages(user_pml4, bin_phys as *raw u8, va, memsz, foff, filesz, pte) {
+                        load_ok = false
+                        <-
+                    }
+                }
+                hi += 1
+            }
+            if load_ok {
+                $magic := u64(0)
+                if user_read_u64_safe(user_pml4, USER_MACHO_RT_BASE, ($&magic) as *raw u64) && magic == XUCOCOA_MAGIC {
+                    ok = true
+                }
+            }
+        }
+    }
+    pmm.pmm_free_contiguous(bin_phys, pages)
+    << ok
+}
+
+pub fn lookup_user_rt_export(user_pml4 u64, sym_cstr *raw u8) u64 {
+    $magic := u64(0)
+    $count := u64(0)
+    $entries_va := u64(0)
+    unsafe {
+        if !user_read_u64_safe(user_pml4, USER_MACHO_RT_BASE, ($&magic) as *raw u64) || magic != XUCOCOA_MAGIC {
+            << u64(0)
+        }
+        if !user_read_u64_safe(user_pml4, USER_MACHO_RT_BASE + u64(8), ($&count) as *raw u64) {
+            << u64(0)
+        }
+        if !user_read_u64_safe(user_pml4, USER_MACHO_RT_BASE + u64(16), ($&entries_va) as *raw u64) {
+            << u64(0)
+        }
+    }
+    if count == u64(0) || count > u64(1024) || entries_va < USER_MACHO_RT_BASE || entries_va >= USER_MACHO_RT_LIMIT {
+        << u64(0)
+    }
+    $i := u64(0)
+    while i < count {
+        eva := entries_va + i * u64(16)
+        $name_va := u64(0)
+        $addr := u64(0)
+        unsafe {
+            if !user_read_u64_safe(user_pml4, eva, ($&name_va) as *raw u64) { << u64(0) }
+            if !user_read_u64_safe(user_pml4, eva + u64(8), ($&addr) as *raw u64) { << u64(0) }
+        }
+        if name_va >= USER_MACHO_RT_BASE && name_va < USER_MACHO_RT_LIMIT {
+            if user_cstr_eq_host(user_pml4, name_va, sym_cstr, 160) {
+                << addr
+            }
+        }
+        i += u64(1)
+    }
+    << u64(0)
+}
+
+fn macho_import_sym(cf *raw u8, cf_size u64, imp_off u32, sym_off u32, imp_cnt u32, imp_fmt u32, ord u64, out_addend *raw i64) *raw u8 {
+    if ord >= u64(imp_cnt) {
+        << 0 as *raw u8
+    }
+    $stride := u64(4)
+    if imp_fmt == DYLD_CHAINED_IMPORT_ADDEND {
+        stride = u64(8)
+    } else if imp_fmt == DYLD_CHAINED_IMPORT_ADDEND64 {
+        stride = u64(16)
+    } else if imp_fmt != DYLD_CHAINED_IMPORT {
+        << 0 as *raw u8
+    }
+    entry_off := u64(imp_off) + ord * stride
+    if entry_off > cf_size || stride > cf_size - entry_off {
+        << 0 as *raw u8
+    }
+    ep := ((cf as usize) + usize(entry_off)) as *raw u8
+    $name_off := u64(0)
+    $addend := i64(0)
+    if imp_fmt == DYLD_CHAINED_IMPORT {
+        w := rd_u32(ep, usize(0))
+        name_off = u64(w >> u32(9))
+    } else if imp_fmt == DYLD_CHAINED_IMPORT_ADDEND {
+        w := rd_u32(ep, usize(0))
+        name_off = u64(w >> u32(9))
+        addend = i64(rd_i32(ep, usize(4)))
+    } else {
+        w0 := rd_u64(ep, usize(0))
+        name_off = (w0 >> u64(32)) & u64(0xFFFFFFFF)
+        addend = rd_i64(ep, usize(8))
+    }
+    sym_rel := u64(sym_off) + name_off
+    if sym_rel >= cf_size {
+        << 0 as *raw u8
+    }
+    unsafe {
+        if (out_addend as usize) != usize(0) {
+            *out_addend = addend
+        }
+    }
+    << ((cf as usize) + usize(sym_rel)) as *raw u8
+}
+
+pub fn macho_mod_cleanup_pml4(pml4 u64) {
+    if pml4 == u64(0) { << }
+    unsafe {
+        _g := g_macho_mod_lock.acquire()
+        $i := 0
+        while i < MACHO_MOD_MAX {
+            if g_macho_mods[i].used != u8(0) && g_macho_mods[i].pml4 == pml4 {
+                g_macho_mods[i].used = u8(0)
+                g_macho_mods[i].refs = u16(0)
+                g_macho_mods[i].exp_len = u32(0)
+                g_macho_mods[i].pml4 = u64(0)
+                g_macho_mods[i].base = u64(0)
+                g_macho_mods[i].span = u64(0)
+                g_macho_mods[i].name_len = u16(0)
+            }
+            i += 1
+        }
+    }
+}
+
+fn macho_cstr_len(p *raw u8, max_len int) int {
+    if (p as usize) == usize(0) || max_len <= 0 { << 0 }
+    $n := 0
+    unsafe {
+        while n < max_len {
+            if *(((p as usize) + usize(n)) as *raw u8) == u8(0) { <- }
+            n += 1
+        }
+    }
+    << n
+}
+
+fn macho_prefix_eq(p *raw u8, plen int, lit &string) bool {
+    if (p as usize) == usize(0) || plen < lit.len { << false }
+    unsafe {
+        $i := 0
+        while i < lit.len {
+            if *(((p as usize) + usize(i)) as *raw u8) != u8(lit[i] & 255) { << false }
+            i += 1
+        }
+    }
+    << true
+}
+
+fn macho_basename(p *raw u8, plen int, out_len *raw int) *raw u8 {
+    $start := 0
+    $i := 0
+    unsafe {
+        while i < plen {
+            if *(((p as usize) + usize(i)) as *raw u8) == u8(47) {
+                start = i + 1
+            }
+            i += 1
+        }
+        if (out_len as usize) != usize(0) { *out_len = plen - start }
+        << ((p as usize) + usize(start)) as *raw u8
+    }
+}
+
+fn macho_is_system_dylib(p *raw u8, plen int) bool {
+    if plen <= 0 { << true }
+    p_usr := "/usr/lib/"
+    p_sys := "/System/Library/"
+    if macho_prefix_eq(p, plen, &p_usr) || macho_prefix_eq(p, plen, &p_sys) {
+        << true
+    }
+    $blen := 0
+    $bptr := 0 as *raw u8
+    unsafe { bptr = macho_basename(p, plen, ($&blen) as *raw int) }
+    s_lsys := "libSystem"
+    s_lobjc := "libobjc"
+    s_lcpp := "libc++"
+    s_lcrt := "libclang_rt"
+    s_lmath := "libm."
+    if macho_prefix_eq(bptr, blen, &s_lsys) || macho_prefix_eq(bptr, blen, &s_lobjc) ||
+       macho_prefix_eq(bptr, blen, &s_lcpp) || macho_prefix_eq(bptr, blen, &s_lcrt) ||
+       macho_prefix_eq(bptr, blen, &s_lmath) {
+        << true
+    }
+    << false
+}
+
+fn macho_mod_find_name(pml4 u64, bptr *raw u8, blen int) int {
+    if pml4 == u64(0) || blen <= 0 || blen > 63 { << -1 }
+    unsafe {
+        _g := g_macho_mod_lock.acquire()
+        $i := 0
+        while i < MACHO_MOD_MAX {
+            if g_macho_mods[i].used != u8(0) && g_macho_mods[i].pml4 == pml4 && int(g_macho_mods[i].name_len) == blen {
+                $same := true
+                $k := 0
+                while k < blen {
+                    if g_macho_mods[i].name[k] != *(((bptr as usize) + usize(k)) as *raw u8) {
+                        same = false
+                        <-
+                    }
+                    k += 1
+                }
+                if same { << i }
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn macho_mod_find_base(pml4 u64, base u64) int {
+    if pml4 == u64(0) || base == u64(0) { << -1 }
+    unsafe {
+        _g := g_macho_mod_lock.acquire()
+        $i := 0
+        while i < MACHO_MOD_MAX {
+            if g_macho_mods[i].used != u8(0) && g_macho_mods[i].pml4 == pml4 && g_macho_mods[i].base == base {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn macho_mod_alloc_va(pml4 u64, img_span u64) u64 {
+    if img_span == u64(0) || img_span > (USER_MACHO_LIMIT - MACHO_DYLIB_VA_BASE) {
+        << u64(0)
+    }
+    $cand := MACHO_DYLIB_VA_BASE
+    while cand + img_span <= USER_MACHO_LIMIT {
+        $conflict := false
+        unsafe {
+            _g := g_macho_mod_lock.acquire()
+            $i := 0
+            while i < MACHO_MOD_MAX {
+                if g_macho_mods[i].used != u8(0) && g_macho_mods[i].pml4 == pml4 {
+                    mb := g_macho_mods[i].base
+                    me := mb + g_macho_mods[i].span
+                    if cand < me && cand + img_span > mb {
+                        conflict = true
+                        <-
+                    }
+                }
+                i += 1
+            }
+        }
+        if !conflict {
+            $va := cand
+            $mapped := false
+            while va < cand + img_span {
+                if x64.vmm_translate(pml4, va) != u64(0) {
+                    mapped = true
+                    <-
+                }
+                va += u64(4096)
+            }
+            if !mapped { << cand }
+        }
+        cand += u64(0x10000)
+    }
+    << u64(0)
+}
+
+fn macho_mod_register(pml4 u64, base u64, span u64, name_ptr *raw u8, name_len int, trie_ptr *raw u8, trie_len int) int {
+    $nlen := name_len
+    if nlen > 63 { nlen = 63 }
+    $tlen := trie_len
+    if tlen < 0 { tlen = 0 }
+    if tlen > MACHO_EXP_TRIE_CAP { tlen = MACHO_EXP_TRIE_CAP }
+    unsafe {
+        _g := g_macho_mod_lock.acquire()
+        $i := 0
+        while i < MACHO_MOD_MAX {
+            if g_macho_mods[i].used == u8(0) {
+                g_macho_mods[i].used = u8(1)
+                g_macho_mods[i].refs = u16(1)
+                g_macho_mods[i].exp_len = u32(tlen)
+                g_macho_mods[i].pml4 = pml4
+                g_macho_mods[i].base = base
+                g_macho_mods[i].span = span
+                g_macho_mods[i].name_len = u16(nlen)
+                $k := 0
+                while k < nlen {
+                    g_macho_mods[i].name[k] = *(((name_ptr as usize) + usize(k)) as *raw u8)
+                    k += 1
+                }
+                g_macho_mods[i].name[nlen] = u8(0)
+                if tlen > 0 && (trie_ptr as usize) != usize(0) {
+                    mem.memcpy(($&g_macho_mods[i].exp_trie[0]) as *raw u8, trie_ptr, tlen)
+                }
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn macho_read_uleb128(buf *raw u8, limit int, pos *raw int) u64 {
+    $res := u64(0)
+    $shift := u64(0)
+    unsafe {
+        $p := *pos
+        while p < limit && shift < u64(64) {
+            b := *(((buf as usize) + usize(p)) as *raw u8)
+            p += 1
+            res = res | (u64(b & u8(0x7F)) << shift)
+            if (b & u8(0x80)) == u8(0) { <- }
+            shift += u64(7)
+        }
+        *pos = p
+    }
+    << res
+}
+
+fn macho_trie_lookup(trie *raw u8, trie_len int, base u64, sym *raw u8) u64 {
+    if (trie as usize) == usize(0) || trie_len <= 0 || (sym as usize) == usize(0) {
+        << u64(0)
+    }
+    $node := 0
+    $spos := 0
+    $steps := 0
+    unsafe {
+        while steps < 256 && node < trie_len {
+            $p := node
+            term_sz := macho_read_uleb128(trie, trie_len, ($&p) as *raw int)
+            cur_ch := *(((sym as usize) + usize(spos)) as *raw u8)
+            if cur_ch == u8(0) {
+                if term_sz > u64(0) && p < trie_len {
+                    flags := macho_read_uleb128(trie, trie_len, ($&p) as *raw int)
+                    // Skip re-export (0x08) and stub/resolver (0x10) special forms
+                    if (flags & u64(0x03)) == u64(0) && (flags & u64(0x18)) == u64(0) {
+                        off := macho_read_uleb128(trie, trie_len, ($&p) as *raw int)
+                        << base + off
+                    }
+                }
+                << u64(0)
+            }
+            $ep := p + int(term_sz)
+            if ep >= trie_len { << u64(0) }
+            edge_cnt := int(*(((trie as usize) + usize(ep)) as *raw u8))
+            ep += 1
+            $found_edge := false
+            $ei := 0
+            while ei < edge_cnt && ep < trie_len {
+                $edge_ok := true
+                $k := 0
+                while ep < trie_len {
+                    eb := *(((trie as usize) + usize(ep)) as *raw u8)
+                    ep += 1
+                    if eb == u8(0) { <- }
+                    sb := *(((sym as usize) + usize(spos + k)) as *raw u8)
+                    if eb != sb { edge_ok = false }
+                    k += 1
+                }
+                next_off := int(macho_read_uleb128(trie, trie_len, ($&ep) as *raw int))
+                if edge_ok && k > 0 {
+                    node = next_off
+                    spos += k
+                    found_edge = true
+                    <-
+                }
+                ei += 1
+            }
+            if !found_edge { << u64(0) }
+            steps += 1
+        }
+    }
+    << u64(0)
+}
+
+fn macho_mod_lookup_sym(user_pml4 u64, handle u64, sym *raw u8) u64 {
+    if user_pml4 == u64(0) || (sym as usize) == usize(0) { << u64(0) }
+    $usym := [164]u8{}
+    $has_usym := false
+    unsafe {
+        if *sym != u8(95) {
+            usym[0] = u8(95)
+            $k := 0
+            while k < 160 {
+                ch := *(((sym as usize) + usize(k)) as *raw u8)
+                usym[k + 1] = ch
+                if ch == u8(0) { <- }
+                k += 1
+            }
+            usym[162] = u8(0)
+            has_usym = true
+        }
+    }
+    search_all := (handle == u64(0) || handle == u64(1) || handle == 0xFFFFFFFFFFFFFFFEu64)
+    unsafe {
+        _g := g_macho_mod_lock.acquire()
+        $i := 0
+        while i < MACHO_MOD_MAX {
+            if g_macho_mods[i].used != u8(0) && g_macho_mods[i].pml4 == user_pml4 && g_macho_mods[i].exp_len > u32(0) {
+                if search_all || g_macho_mods[i].base == handle {
+                    $r := macho_trie_lookup(($&g_macho_mods[i].exp_trie[0]) as *raw u8, int(g_macho_mods[i].exp_len), g_macho_mods[i].base, sym)
+                    if r != u64(0) { << r }
+                    if has_usym {
+                        r = macho_trie_lookup(($&g_macho_mods[i].exp_trie[0]) as *raw u8, int(g_macho_mods[i].exp_len), g_macho_mods[i].base, ($&usym[0]) as *raw u8)
+                        if r != u64(0) { << r }
+                    }
+                    if !search_all { << u64(0) }
+                }
+            }
+            i += 1
+        }
+    }
+    << u64(0)
+}
+
+fn macho_try_read_vfs_path(path *raw u8, plen int, out_pa *raw u64, out_pages *raw int, out_size *raw int) bool {
+    if plen <= 0 || plen >= 192 { << false }
+    if !user_vfs_check_ro(path, plen) {
+        xkernel.audit_record(xkernel.AUDIT_EV_VFS_DENY, xkernel.XAPP_CAP_VFS_RO, path, plen)
+        << false
+    }
+    if xucore.xucore_exec_guard_check_file(path, plen) != xkernel.KERR_OK {
+        << false
+    }
+    $fsize_u := u64(0)
+    $fmode := u32(0)
+    $fino := u64(0)
+    unsafe {
+        if !vfs_stat_any(path, plen, ($&fsize_u) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
+            << false
+        }
+    }
+    if fsize_u < u64(64) || fsize_u > u64(MACHO_DYLIB_MAX_BYTES) || (fmode & u32(0xF000)) == u32(0x4000) {
+        << false
+    }
+    fsize := int(fsize_u)
+    pages := (fsize + 4095) / 4096
+    pa := pmm.pmm_alloc_contiguous(pages)
+    if pa == u64(0) { << false }
+    got := vfs_read_any_at(path, plen, u64(0), pa as *raw u8, fsize)
+    if got != fsize {
+        pmm.pmm_free_contiguous(pa, pages)
+        << false
+    }
+    unsafe {
+        *out_pa = pa
+        *out_pages = pages
+        *out_size = fsize
+    }
+    << true
+}
+
+fn macho_try_prefixed_dylib(prefix &string, bptr *raw u8, blen int, out_pa *raw u64, out_pages *raw int, out_size *raw int) bool {
+    if prefix.len + blen >= 191 { << false }
+    $pbuf := [192]u8{}
+    $k := 0
+    while k < prefix.len {
+        pbuf[k] = u8(prefix[k] & 255)
+        k += 1
+    }
+    $j := 0
+    unsafe {
+        while j < blen {
+            pbuf[k + j] = *(((bptr as usize) + usize(j)) as *raw u8)
+            j += 1
+        }
+    }
+    pbuf[k + blen] = u8(0)
+    unsafe { << macho_try_read_vfs_path(($&pbuf[0]) as *raw u8, k + blen, out_pa, out_pages, out_size) }
+}
+
+fn macho_open_dylib_vfs(raw_name *raw u8, raw_len int, out_pa *raw u64, out_pages *raw int, out_size *raw int) bool {
+    if (raw_name as usize) == usize(0) || raw_len <= 0 || raw_len >= 191 { << false }
+    unsafe {
+        if *raw_name == u8(47) {
+            << macho_try_read_vfs_path(raw_name, raw_len, out_pa, out_pages, out_size)
+        }
+    }
+    $blen := 0
+    $bptr := 0 as *raw u8
+    unsafe { bptr = macho_basename(raw_name, raw_len, ($&blen) as *raw int) }
+    if blen <= 0 || blen > 63 { << false }
+    p_lib := "/lib/"
+    p_bin := "/bin/"
+    p_mlib := "/macos/x64/usr/local/lib/"
+    p_mlib2 := "/macos/x64/lib/"
+    if macho_try_prefixed_dylib(&p_lib, bptr, blen, out_pa, out_pages, out_size) { << true }
+    if macho_try_prefixed_dylib(&p_bin, bptr, blen, out_pa, out_pages, out_size) { << true }
+    if macho_try_prefixed_dylib(&p_mlib, bptr, blen, out_pa, out_pages, out_size) { << true }
+    if macho_try_prefixed_dylib(&p_mlib2, bptr, blen, out_pa, out_pages, out_size) { << true }
+    << false
+}
+
+fn macho_emit_u8(dst *raw u8, pos *raw int, v u8) {
+    unsafe {
+        p := *pos
+        *(((dst as usize) + usize(p)) as *raw u8) = v
+        *pos = p + 1
+    }
+}
+
+fn macho_emit_u64(dst *raw u8, pos *raw int, v u64) {
+    unsafe {
+        p := *pos
+        *(((dst as usize) + usize(p)) as *raw u64) = v
+        *pos = p + 8
+    }
+}
+
+fn macho_write_init_stub(user_pml4 u64, main_entry u64, init_fns *raw u64, init_cnt int) bool {
+    tr_pa := x64.vmm_translate(user_pml4, USER_MACHO_TRAMP_VA)
+    if tr_pa == u64(0) { << false }
+    dst := (tr_pa + u64(0x100)) as *raw u8
+    $pos := 0
+    unsafe {
+        // push rdi; push rsi; push rdx
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x57))
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x56))
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x52))
+        $k := 0
+        while k < init_cnt && pos + 20 < 0xEC0 {
+            f := *(((init_fns as usize) + usize(k * 8)) as *raw u64)
+            if f != u64(0) {
+                // mov rax, f; call rax
+                macho_emit_u8(dst, ($&pos) as *raw int, u8(0x48))
+                macho_emit_u8(dst, ($&pos) as *raw int, u8(0xB8))
+                macho_emit_u64(dst, ($&pos) as *raw int, f)
+                macho_emit_u8(dst, ($&pos) as *raw int, u8(0xFF))
+                macho_emit_u8(dst, ($&pos) as *raw int, u8(0xD0))
+            }
+            k += 1
+        }
+        // pop rdx; pop rsi; pop rdi
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x5A))
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x5E))
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x5F))
+        // mov rax, main_entry; jmp rax
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0x48))
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0xB8))
+        macho_emit_u64(dst, ($&pos) as *raw int, main_entry)
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0xFF))
+        macho_emit_u8(dst, ($&pos) as *raw int, u8(0xE0))
+    }
+    << true
+}
+
+fn macho_collect_init_sections(cmd_ptr *raw u8, cmdsize int, slide u64, text_vmaddr u64, user_pml4 u64, init_fns *raw u64, init_cnt *raw int) {
+    if cmdsize < 72 { << }
+    nsects := int(rd_u32(cmd_ptr, usize(64)))
+    if 72 + nsects * 80 > cmdsize { << }
+    $si := 0
+    while si < nsects {
+        sp := ((cmd_ptr as usize) + usize(72 + si * 80)) as *raw u8
+        s_addr := rd_u64(sp, usize(32)) + slide
+        s_size := rd_u64(sp, usize(40))
+        s_flags := rd_u32(sp, usize(64))
+        s_type := s_flags & u32(0xFF)
+        if s_type == u32(9) && s_size >= u64(8) {
+            // S_MOD_INIT_FUNC_POINTERS
+            $cnt := int(s_size / u64(8))
+            if cnt > 16 { cnt = 16 }
+            $k := 0
+            while k < cnt {
+                $fn_va := u64(0)
+                unsafe {
+                    if user_read_u64_safe(user_pml4, s_addr + u64(k * 8), ($&fn_va) as *raw u64) && fn_va != u64(0) {
+                        ic := *init_cnt
+                        if ic < MACHO_INIT_MAX {
+                            *(((init_fns as usize) + usize(ic * 8)) as *raw u64) = fn_va
+                            *init_cnt = ic + 1
+                        }
+                    }
+                }
+                k += 1
+            }
+        } else if s_type == u32(22) && s_size >= u64(4) {
+            // S_INIT_FUNC_OFFSETS (u32 offsets relative to __TEXT)
+            $cnt := int(s_size / u64(4))
+            if cnt > 16 { cnt = 16 }
+            $k := 0
+            while k < cnt {
+                pa := x64.vmm_translate(user_pml4, s_addr + u64(k * 4))
+                if pa != u64(0) {
+                    unsafe {
+                        off32 := *(pa as *raw u32)
+                        ic := *init_cnt
+                        if off32 != u32(0) && ic < MACHO_INIT_MAX {
+                            *(((init_fns as usize) + usize(ic * 8)) as *raw u64) = text_vmaddr + u64(off32)
+                            *init_cnt = ic + 1
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+        si += 1
+    }
+}
+
+fn apply_macho_chained_fixups(bin_buf *raw u8, bin_size int, user_pml4 u64, text_vmaddr u64, slide u64, cf_dataoff u32, cf_datasize u32, drv_resolve_raw *raw u8) bool {
+    if cf_datasize < u32(28) || filesz_bad(u64(cf_dataoff), u64(cf_datasize), u64(bin_size)) {
+        << false
+    }
+    cf := ((bin_buf as usize) + usize(cf_dataoff)) as *raw u8
+    cf_size := u64(cf_datasize)
+    starts_off := rd_u32(cf, usize(4))
+    imp_off := rd_u32(cf, usize(8))
+    sym_off := rd_u32(cf, usize(12))
+    imp_cnt := rd_u32(cf, usize(16))
+    imp_fmt := rd_u32(cf, usize(20))
+    if u64(starts_off) + u64(4) > cf_size || u64(sym_off) > cf_size {
+        << false
+    }
+
+    s_clk := "_clock_gettime"
+    s_chkstk := "___chkstk_darwin"
+
+    $need_rt := false
+    $oi := u64(0)
+    while oi < u64(imp_cnt) {
+        sp := macho_import_sym(cf, cf_size, imp_off, sym_off, imp_cnt, imp_fmt, oi, 0 as *raw i64)
+        if (sp as usize) != usize(0) {
+            if !cstr_eq_lit(sp, 64, &s_clk) && !cstr_eq_lit(sp, 64, &s_chkstk) {
+                need_rt = true
+                <-
+            }
+        }
+        oi += u64(1)
+    }
+
+    $rt_loaded := false
+    if need_rt && (drv_resolve_raw as usize) == usize(0) {
+        s_cocoa_rt := "/lib/libxucocoa.elf"
+        rt_loaded = load_user_rt_elf(user_pml4, &s_cocoa_rt)
+        if rt_loaded {
+            unsafe { g_last_macho_rt_loaded = u64(1) }
+        }
+    }
+
+    starts := ((cf as usize) + usize(starts_off)) as *raw u8
+    seg_cnt := rd_u32(starts, usize(0))
+    if u64(starts_off) + u64(4) + u64(seg_cnt) * u64(4) > cf_size {
+        << false
+    }
+
+    $binds := u64(0)
+    $rebases := u64(0)
+    $unresolved := u64(0)
+
+    $si := u32(0)
+    while si < seg_cnt {
+        sio := rd_u32(starts, usize(u32(4) + si * u32(4)))
+        if sio != u32(0) {
+            si_rel := u64(starts_off) + u64(sio)
+            if si_rel + u64(22) > cf_size { << false }
+            si_ptr := ((starts as usize) + usize(sio)) as *raw u8
+            $page_size := u64(rd_u16(si_ptr, usize(4)))
+            ptr_fmt := rd_u16(si_ptr, usize(6))
+            seg_off := rd_u64(si_ptr, usize(8))
+            page_cnt := int(rd_u16(si_ptr, usize(20)))
+            if page_size == u64(0) { page_size = u64(4096) }
+            if ptr_fmt != DYLD_CHAINED_PTR_64 && ptr_fmt != DYLD_CHAINED_PTR_64_OFFSET {
+                << false
+            }
+            if si_rel + u64(22) + u64(page_cnt) * u64(2) > cf_size { << false }
+
+            chain_starts_base := ((si_ptr as usize) + usize(22 + page_cnt * 2)) as *raw u8
+            $pi := 0
+            while pi < page_cnt {
+                pstart := rd_u16(si_ptr, usize(22 + pi * 2))
+                if pstart != DYLD_CHAINED_PTR_START_NONE {
+                    $sub_cnt := 1
+                    $sub_idx := 0
+                    $multi_base := 0
+                    if (pstart & DYLD_CHAINED_PTR_START_MULTI) != u16(0) {
+                        multi_base = int(pstart & u16(0x7FFF))
+                        sub_cnt = 16
+                    }
+                    while sub_idx < sub_cnt {
+                        $off_in_page := u64(pstart)
+                        $is_last_sub := true
+                        if (pstart & DYLD_CHAINED_PTR_START_MULTI) != u16(0) {
+                            cs_rel := si_rel + u64(22 + page_cnt * 2) + u64((multi_base + sub_idx) * 2)
+                            if cs_rel + u64(2) > cf_size { <- }
+                            cw := rd_u16(chain_starts_base, usize((multi_base + sub_idx) * 2))
+                            off_in_page = u64(cw & u16(0x7FFF))
+                            is_last_sub = (cw & u16(0x8000)) != u16(0)
+                        }
+                        $cur_va := text_vmaddr + seg_off + u64(pi) * page_size + off_in_page
+                        $steps := 0
+                        while steps < 4096 {
+                            if cur_va < USER_MACHO_BASE || cur_va > USER_MACHO_LIMIT - u64(8) || (cur_va & u64(0xFFF)) > u64(4088) {
+                                <-
+                            }
+                            pa := x64.vmm_translate(user_pml4, cur_va)
+                            if pa == u64(0) { <- }
+                            $raw := u64(0)
+                            unsafe { raw = *(pa as *raw u64) }
+                            is_bind := (raw >> u64(63)) & u64(1)
+                            next_delta := (raw >> u64(51)) & u64(0xFFF)
+                            if is_bind != u64(0) {
+                                ord := raw & u64(0xFFFFFF)
+                                add8 := i64(i8(u8((raw >> u64(24)) & u64(0xFF))))
+                                $imp_addend := i64(0)
+                                $sp := 0 as *raw u8
+                                unsafe {
+                                    sp = macho_import_sym(cf, cf_size, imp_off, sym_off, imp_cnt, imp_fmt, ord, ($&imp_addend) as *raw i64)
+                                }
+                                $resolved := u64(0)
+                                if (sp as usize) != usize(0) {
+                                    if (drv_resolve_raw as usize) != usize(0) {
+                                        unsafe {
+                                            rfn := drv_resolve_raw as fn(*raw u8, int) u64
+                                            resolved = rfn(sp, 64)
+                                        }
+                                    }
+                                    if resolved == u64(0) {
+                                        if cstr_eq_lit(sp, 64, &s_clk) {
+                                            resolved = USER_MACHO_TRAMP_VA
+                                        } else if cstr_eq_lit(sp, 64, &s_chkstk) {
+                                            resolved = USER_MACHO_TRAMP_VA + u64(0x30)
+                                        } else {
+                                            resolved = macho_mod_lookup_sym(user_pml4, u64(0), sp)
+                                            if resolved == u64(0) && rt_loaded {
+                                                resolved = lookup_user_rt_export(user_pml4, sp)
+                                            }
+                                        }
+                                    }
+                                }
+                                if resolved == u64(0) {
+                                    resolved = USER_MACHO_TRAMP_VA + u64(0x20)
+                                    unresolved += u64(1)
+                                }
+                                final_val := resolved + u64(add8 + imp_addend)
+                                unsafe { *(pa as *raw u64) = final_val }
+                                binds += u64(1)
+                            } else {
+                                target := raw & u64(0xFFFFFFFFF)
+                                high8 := (raw >> u64(36)) & u64(0xFF)
+                                $val := slide + target
+                                if ptr_fmt == DYLD_CHAINED_PTR_64_OFFSET {
+                                    val = text_vmaddr + target
+                                }
+                                val = (high8 << u64(56)) | val
+                                unsafe { *(pa as *raw u64) = val }
+                                rebases += u64(1)
+                            }
+                            if next_delta == u64(0) { <- }
+                            cur_va += next_delta * u64(4)
+                            steps += 1
+                        }
+                        if is_last_sub { <- }
+                        sub_idx += 1
+                    }
+                }
+                pi += 1
+            }
+        }
+        si += u32(1)
+    }
+
+    unsafe {
+        g_last_macho_fixups_binds = binds
+        g_last_macho_fixups_rebases = rebases
+        g_last_macho_unresolved_syms = unresolved
+    }
+    << true
+}
+
+fn load_macho_dylib_internal(
+    bin_buf *raw u8,
+    bin_size int,
+    user_pml4 u64,
+    depth int,
+    name_ptr *raw u8,
+    name_len int,
+    out_base *raw u64,
+    init_fns *raw u64,
+    init_cnt *raw int
+) bool {
+    if bin_size < 32 || depth > MACHO_MAX_DEPTH { << false }
+    magic := rd_u32(bin_buf, usize(0))
+    cputype := rd_u32(bin_buf, usize(4))
+    filetype := rd_u32(bin_buf, usize(12))
+    ncmds := int(rd_u32(bin_buf, usize(16)))
+    sizeofcmds := int(rd_u32(bin_buf, usize(20)))
+    if magic != u32(MACHO_MAGIC_64) || cputype != u32(MACHO_CPU_X86_64) || filetype != u32(MACHO_FILETYPE_DYLIB) {
+        << false
+    }
+    if sizeofcmds <= 0 || 32 + sizeofcmds > bin_size { << false }
+
+    s_text := "__TEXT"
+    s_data_const := "__DATA_CONST"
+    s_dwarf := "__DWARF"
+
+    // Pass 1: compute virtual span and locate exports trie & chained fixups
+    $min_vm := 0xFFFFFFFFFFFFFFFFu64
+    $max_vm := u64(0)
+    $cf_dataoff := u32(0)
+    $cf_datasize := u32(0)
+    $exp_off := u32(0)
+    $exp_sz := u32(0)
+    $off := 32
+    $ci := 0
+    while ci < ncmds && off + 8 <= 32 + sizeofcmds {
+        cmd_ptr := ((bin_buf as usize) + usize(off)) as *raw u8
+        cmd := rd_u32(cmd_ptr, usize(0))
+        cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+        if cmdsize < 8 || off + cmdsize > 32 + sizeofcmds { << false }
+        if cmd == u32(LC_SEGMENT_64) && cmdsize >= 72 {
+            sname_ptr := ((cmd_ptr as usize) + usize(8)) as *raw u8
+            vmaddr := rd_u64(cmd_ptr, usize(24))
+            vmsize := rd_u64(cmd_ptr, usize(32))
+            initprot := rd_u32(cmd_ptr, usize(60))
+            if vmsize > u64(0) && initprot != u32(0) && !segname_eq(sname_ptr, &s_dwarf) {
+                if vmaddr < min_vm { min_vm = vmaddr }
+                if vmaddr + vmsize > max_vm { max_vm = vmaddr + vmsize }
+            }
+        } else if cmd == LC_DYLD_CHAINED_FIXUPS && cmdsize >= 16 {
+            cf_dataoff = rd_u32(cmd_ptr, usize(8))
+            cf_datasize = rd_u32(cmd_ptr, usize(12))
+        } else if cmd == u32(LC_DYLD_EXPORTS_TRIE) && cmdsize >= 16 {
+            exp_off = rd_u32(cmd_ptr, usize(8))
+            exp_sz = rd_u32(cmd_ptr, usize(12))
+        } else if (cmd == u32(LC_DYLD_INFO_ONLY) || cmd == u32(LC_DYLD_INFO)) && cmdsize >= 48 {
+            if exp_sz == u32(0) {
+                exp_off = rd_u32(cmd_ptr, usize(40))
+                exp_sz = rd_u32(cmd_ptr, usize(44))
+            }
+        }
+        off += cmdsize
+        ci += 1
+    }
+    if min_vm == 0xFFFFFFFFFFFFFFFFu64 || max_vm <= min_vm { << false }
+    img_span := ((max_vm - min_vm + u64(0xFFFF)) / u64(0x10000)) * u64(0x10000)
+    dylib_base := macho_mod_alloc_va(user_pml4, img_span)
+    if dylib_base == u64(0) { << false }
+    slide := dylib_base - min_vm
+
+    // Pass 2: map segments with strict W^X
+    $text_vmaddr := dylib_base
+    $data_const_vmaddr := u64(0)
+    $data_const_vmsize := u64(0)
+    $data_const_flags := u32(0)
+    off = 32
+    ci = 0
+    while ci < ncmds && off + 8 <= 32 + sizeofcmds {
+        cmd_ptr := ((bin_buf as usize) + usize(off)) as *raw u8
+        cmd := rd_u32(cmd_ptr, usize(0))
+        cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+        if cmd == u32(LC_SEGMENT_64) && cmdsize >= 72 {
+            sname_ptr := ((cmd_ptr as usize) + usize(8)) as *raw u8
+            vmaddr := rd_u64(cmd_ptr, usize(24)) + slide
+            vmsize := rd_u64(cmd_ptr, usize(32))
+            fileoff := rd_u64(cmd_ptr, usize(40))
+            filesize := rd_u64(cmd_ptr, usize(48))
+            initprot := rd_u32(cmd_ptr, usize(60))
+            seg_flags := rd_u32(cmd_ptr, usize(68))
+            if vmsize > u64(0) && initprot != u32(0) && !segname_eq(sname_ptr, &s_dwarf) {
+                if vmaddr < USER_MACHO_BASE || vmaddr >= USER_MACHO_LIMIT || vmsize > (USER_MACHO_LIMIT - vmaddr) {
+                    << false
+                }
+                if filesz_bad(fileoff, filesize, u64(bin_size)) { << false }
+                if segname_eq(sname_ptr, &s_text) {
+                    text_vmaddr = vmaddr
+                } else if segname_eq(sname_ptr, &s_data_const) {
+                    data_const_vmaddr = vmaddr
+                    data_const_vmsize = vmsize
+                    data_const_flags = seg_flags
+                }
+                is_w := (initprot & u32(2)) != u32(0)
+                is_x := (initprot & u32(4)) != u32(0)
+                if is_w && is_x { << false }
+                $pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+                if is_w { pte_flags = pte_flags | u64(x64.VMM_PAGE_WRITABLE) }
+                if !is_x { pte_flags = pte_flags | x64.vmm_nx_bit() }
+                if !map_seg_pages(user_pml4, bin_buf, vmaddr, vmsize, fileoff, filesize, pte_flags) {
+                    << false
+                }
+            }
+        }
+        off += cmdsize
+        ci += 1
+    }
+
+    // Register dylib BEFORE loading dependencies (prevents cycles and exposes exports immediately)
+    $trie_ptr := 0 as *raw u8
+    $trie_len := 0
+    if exp_sz > u32(0) && !filesz_bad(u64(exp_off), u64(exp_sz), u64(bin_size)) {
+        trie_ptr = ((bin_buf as usize) + usize(exp_off)) as *raw u8
+        trie_len = int(exp_sz)
+    }
+    if macho_mod_register(user_pml4, dylib_base, img_span, name_ptr, name_len, trie_ptr, trie_len) < 0 {
+        << false
+    }
+
+    // Pass 3: recursively load non-system LC_LOAD_DYLIB dependencies
+    off = 32
+    ci = 0
+    while ci < ncmds && off + 8 <= 32 + sizeofcmds {
+        cmd_ptr := ((bin_buf as usize) + usize(off)) as *raw u8
+        cmd := rd_u32(cmd_ptr, usize(0))
+        cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+        if (cmd == u32(LC_LOAD_DYLIB) || cmd == u32(LC_LOAD_WEAK_DYLIB) || cmd == u32(LC_REEXPORT_DYLIB)) && cmdsize >= 24 {
+            str_off := int(rd_u32(cmd_ptr, usize(8)))
+            if str_off >= 24 && str_off < cmdsize {
+                dep_name := ((cmd_ptr as usize) + usize(str_off)) as *raw u8
+                dep_len := macho_cstr_len(dep_name, cmdsize - str_off)
+                if dep_len > 0 && !macho_is_system_dylib(dep_name, dep_len) {
+                    $blen := 0
+                    $bptr := 0 as *raw u8
+                    unsafe { bptr = macho_basename(dep_name, dep_len, ($&blen) as *raw int) }
+                    eslot := macho_mod_find_name(user_pml4, bptr, blen)
+                    if eslot >= 0 {
+                        unsafe {
+                            _g := g_macho_mod_lock.acquire()
+                            g_macho_mods[eslot].refs += u16(1)
+                        }
+                    } else {
+                        $dpa := u64(0)
+                        $dpages := 0
+                        $dsz := 0
+                        unsafe {
+                            if macho_open_dylib_vfs(dep_name, dep_len, ($&dpa) as *raw u64, ($&dpages) as *raw int, ($&dsz) as *raw int) {
+                                $dbase := u64(0)
+                                _ := load_macho_dylib_internal(dpa as *raw u8, dsz, user_pml4, depth + 1, bptr, blen, ($&dbase) as *raw u64, init_fns, init_cnt)
+                                pmm.pmm_free_contiguous(dpa, dpages)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += cmdsize
+        ci += 1
+    }
+
+    // Pass 4: apply LC_DYLD_CHAINED_FIXUPS
+    if cf_datasize > u32(0) {
+        if !apply_macho_chained_fixups(bin_buf, bin_size, user_pml4, text_vmaddr, slide, cf_dataoff, cf_datasize, 0 as *raw u8) {
+            << false
+        }
+    }
+
+    // Pass 5: collect __mod_init_func / __init_offsets (post-order: leaf dylibs first!)
+    off = 32
+    ci = 0
+    while ci < ncmds && off + 8 <= 32 + sizeofcmds {
+        cmd_ptr := ((bin_buf as usize) + usize(off)) as *raw u8
+        cmd := rd_u32(cmd_ptr, usize(0))
+        cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+        if cmd == u32(LC_SEGMENT_64) {
+            macho_collect_init_sections(cmd_ptr, cmdsize, slide, text_vmaddr, user_pml4, init_fns, init_cnt)
+        }
+        off += cmdsize
+        ci += 1
+    }
+
+    // Pass 6: lock __DATA_CONST RO+NX
+    if data_const_vmaddr != u64(0) && (data_const_flags & u32(MACHO_SG_READ_ONLY)) != u32(0) {
+        ro_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+        $dva := data_const_vmaddr - (data_const_vmaddr & u64(0xFFF))
+        dend := ((data_const_vmaddr + data_const_vmsize + u64(4095)) / u64(4096)) * u64(4096)
+        while dva < dend {
+            if x64.vmm_translate(user_pml4, dva) != u64(0) {
+                _ := x64.vmm_protect_page(user_pml4, dva, ro_flags)
+            }
+            dva += u64(4096)
+        }
+    }
+
+    unsafe {
+        if (out_base as usize) != usize(0) { *out_base = dylib_base }
+    }
+    << true
+}
+
+fn load_macho_binary_ext(bin_buf *raw u8, bin_size int, user_pml4 u64, drv_resolve_raw *raw u8, out_entry *raw u64) bool {
     if bin_size < 32 {
         << false
     }
@@ -395,6 +1521,8 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
     $data_const_flags := u32(0)
     $entry_off := u64(0)
     $has_main := false
+    $cf_dataoff := u32(0)
+    $cf_datasize := u32(0)
     $off := 32
     $ci := 0
     s_text := "__TEXT"
@@ -404,6 +1532,10 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
 
     unsafe {
         g_last_macho_ro_got = 0
+        g_last_macho_fixups_binds = u64(0)
+        g_last_macho_fixups_rebases = u64(0)
+        g_last_macho_rt_loaded = u64(0)
+        g_last_macho_unresolved_syms = u64(0)
         g_last_got_pte = u64(0)
     }
 
@@ -456,6 +1588,10 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
             if cmdsize < 24 { << false }
             entry_off = rd_u64(cmd_ptr, usize(8))
             has_main = true
+        } else if cmd == LC_DYLD_CHAINED_FIXUPS {
+            if cmdsize < 16 { << false }
+            cf_dataoff = rd_u32(cmd_ptr, usize(8))
+            cf_datasize = rd_u32(cmd_ptr, usize(12))
         }
         off += cmdsize
         ci += 1
@@ -469,13 +1605,19 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
         << false
     }
 
-    // Install RX _clock_gettime trampoline page: mov eax, 228; syscall; ret
+    // Install RX Mach-O trampoline page:
+    // +0x00: _clock_gettime (mov eax, 228; syscall; ret)
+    // +0x10: LC_MAIN exit(eax) (mov edi, eax; mov eax, 0x02000001; syscall; hlt; jmp -3)
+    // +0x20: zero-stub (xor eax, eax; ret)
+    // +0x30: ___chkstk_darwin (ret)
     tramp_frame := pmm.pmm_alloc_frame()
     if tramp_frame == u64(0) {
         << false
     }
     unsafe {
         tb := tramp_frame as *raw u8
+        mem.memset(tb, u8(0x90), 64)
+        // +0x00: _clock_gettime
         *(((tb as usize) + usize(0)) as *raw u8) = u8(0xB8)
         *(((tb as usize) + usize(1)) as *raw u8) = u8(0xE4)
         *(((tb as usize) + usize(2)) as *raw u8) = u8(0x00)
@@ -484,24 +1626,97 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
         *(((tb as usize) + usize(5)) as *raw u8) = u8(0x0F)
         *(((tb as usize) + usize(6)) as *raw u8) = u8(0x05)
         *(((tb as usize) + usize(7)) as *raw u8) = u8(0xC3)
+        // +0x10: LC_MAIN return -> SYS_exit(eax)
+        *(((tb as usize) + usize(0x10)) as *raw u8) = u8(0x89)
+        *(((tb as usize) + usize(0x11)) as *raw u8) = u8(0xC7)
+        *(((tb as usize) + usize(0x12)) as *raw u8) = u8(0xB8)
+        *(((tb as usize) + usize(0x13)) as *raw u8) = u8(0x01)
+        *(((tb as usize) + usize(0x14)) as *raw u8) = u8(0x00)
+        *(((tb as usize) + usize(0x15)) as *raw u8) = u8(0x00)
+        *(((tb as usize) + usize(0x16)) as *raw u8) = u8(0x02)
+        *(((tb as usize) + usize(0x17)) as *raw u8) = u8(0x0F)
+        *(((tb as usize) + usize(0x18)) as *raw u8) = u8(0x05)
+        *(((tb as usize) + usize(0x19)) as *raw u8) = u8(0xF4)
+        *(((tb as usize) + usize(0x1A)) as *raw u8) = u8(0xEB)
+        *(((tb as usize) + usize(0x1B)) as *raw u8) = u8(0xFD)
+        // +0x20: zero-stub
+        *(((tb as usize) + usize(0x20)) as *raw u8) = u8(0x31)
+        *(((tb as usize) + usize(0x21)) as *raw u8) = u8(0xC0)
+        *(((tb as usize) + usize(0x22)) as *raw u8) = u8(0xC3)
+        // +0x30: ___chkstk_darwin
+        *(((tb as usize) + usize(0x30)) as *raw u8) = u8(0xC3)
     }
     if !x64.vmm_map_page(user_pml4, USER_MACHO_TRAMP_VA, tramp_frame, u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) {
         pmm.pmm_free_frame(tramp_frame)
         << false
     }
 
-    // Bind libSystem/_clock_gettime GOT slot in __DATA_CONST (v0.14.4+) or __DATA (legacy), then lock SG_READ_ONLY
-    $got_vmaddr := data_vmaddr
-    if data_const_vmaddr != u64(0) {
-        got_vmaddr = data_const_vmaddr
+    // Load non-system LC_LOAD_DYLIB dependencies recursively before applying chained fixups
+    $init_fns := [16]u64{}
+    $init_cnt := 0
+    if (drv_resolve_raw as usize) == usize(0) {
+        $doff := 32
+        $dci := 0
+        while dci < ncmds && doff + 8 <= 32 + sizeofcmds {
+            cmd_ptr := ((bin_buf as usize) + usize(doff)) as *raw u8
+            cmd := rd_u32(cmd_ptr, usize(0))
+            cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+            if (cmd == u32(LC_LOAD_DYLIB) || cmd == u32(LC_LOAD_WEAK_DYLIB) || cmd == u32(LC_REEXPORT_DYLIB)) && cmdsize >= 24 {
+                str_off := int(rd_u32(cmd_ptr, usize(8)))
+                if str_off >= 24 && str_off < cmdsize {
+                    dep_name := ((cmd_ptr as usize) + usize(str_off)) as *raw u8
+                    dep_len := macho_cstr_len(dep_name, cmdsize - str_off)
+                    if dep_len > 0 && !macho_is_system_dylib(dep_name, dep_len) {
+                        $blen := 0
+                        $bptr := 0 as *raw u8
+                        unsafe { bptr = macho_basename(dep_name, dep_len, ($&blen) as *raw int) }
+                        eslot := macho_mod_find_name(user_pml4, bptr, blen)
+                        if eslot >= 0 {
+                            unsafe {
+                                _g := g_macho_mod_lock.acquire()
+                                g_macho_mods[eslot].refs += u16(1)
+                            }
+                        } else {
+                            $dpa := u64(0)
+                            $dpages := 0
+                            $dsz := 0
+                            unsafe {
+                                if macho_open_dylib_vfs(dep_name, dep_len, ($&dpa) as *raw u64, ($&dpages) as *raw int, ($&dsz) as *raw int) {
+                                    $dbase := u64(0)
+                                    _ := load_macho_dylib_internal(dpa as *raw u8, dsz, user_pml4, 1, bptr, blen, ($&dbase) as *raw u64, ($&init_fns[0]) as *raw u64, ($&init_cnt) as *raw int)
+                                    pmm.pmm_free_contiguous(dpa, dpages)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            doff += cmdsize
+            dci += 1
+        }
     }
-    if got_vmaddr >= USER_MACHO_BASE && got_vmaddr <= USER_MACHO_LIMIT - u64(8) && (got_vmaddr & u64(0xFFF)) <= u64(4088) {
-        got_pte := x64.vmm_get_pte(user_pml4, got_vmaddr)
-        if (got_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
-            got_pa := x64.vmm_translate(user_pml4, got_vmaddr)
-            if got_pa != u64(0) {
-                unsafe {
-                    *(got_pa as *raw u64) = USER_MACHO_TRAMP_VA
+
+    // Apply LC_DYLD_CHAINED_FIXUPS (rebase + multi-symbol bind + optional libxucocoa.elf) before locking SG_READ_ONLY
+    $fixups_ok := false
+    if cf_datasize > u32(0) {
+        fixups_ok = apply_macho_chained_fixups(bin_buf, bin_size, user_pml4, text_vmaddr, u64(0), cf_dataoff, cf_datasize, drv_resolve_raw)
+        if !fixups_ok {
+            << false
+        }
+    } else {
+        // Legacy fallback: bind libSystem/_clock_gettime GOT slot 0 in __DATA_CONST or __DATA
+        $got_vmaddr := data_vmaddr
+        if data_const_vmaddr != u64(0) {
+            got_vmaddr = data_const_vmaddr
+        }
+        if got_vmaddr >= USER_MACHO_BASE && got_vmaddr <= USER_MACHO_LIMIT - u64(8) && (got_vmaddr & u64(0xFFF)) <= u64(4088) {
+            got_pte := x64.vmm_get_pte(user_pml4, got_vmaddr)
+            if (got_pte & u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE)) == u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER | x64.VMM_PAGE_WRITABLE) {
+                got_pa := x64.vmm_translate(user_pml4, got_vmaddr)
+                if got_pa != u64(0) {
+                    unsafe {
+                        *(got_pa as *raw u64) = USER_MACHO_TRAMP_VA
+                    }
                 }
             }
         }
@@ -526,10 +1741,154 @@ fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *ra
         }
     }
 
+    if (drv_resolve_raw as usize) == usize(0) {
+        $ioff := 32
+        $ici := 0
+        while ici < ncmds && ioff + 8 <= 32 + sizeofcmds {
+            cmd_ptr := ((bin_buf as usize) + usize(ioff)) as *raw u8
+            cmd := rd_u32(cmd_ptr, usize(0))
+            cmdsize := int(rd_u32(cmd_ptr, usize(4)))
+            if cmd == u32(LC_SEGMENT_64) {
+                unsafe { macho_collect_init_sections(cmd_ptr, cmdsize, u64(0), text_vmaddr, user_pml4, ($&init_fns[0]) as *raw u64, ($&init_cnt) as *raw int) }
+            }
+            ioff += cmdsize
+            ici += 1
+        }
+    }
+
+    $final_entry := entry
+    if init_cnt > 0 {
+        unsafe {
+            if macho_write_init_stub(user_pml4, entry, ($&init_fns[0]) as *raw u64, init_cnt) {
+                final_entry = USER_MACHO_TRAMP_VA + u64(0x100)
+            }
+        }
+    }
+
     unsafe {
-        *out_entry = entry
+        *out_entry = final_entry
     }
     << true
+}
+
+pub fn sys_darwin_dlopen(path_va u64, out_inits_va u64) u64 {
+    if out_inits_va != u64(0) && user_range_ok(out_inits_va, u64(8), u64(256)) {
+        $z := u64(0)
+        unsafe { _ := user_copy_to_user(out_inits_va, ($&z) as *raw u8, usize(8)) }
+    }
+    if path_va == u64(0) { << u64(1) }
+    $pbuf := [192]u8{}
+    $plen := 0
+    unsafe {
+        if !user_copy_cstr(($&pbuf[0]) as *raw u8, path_va, 192, ($&plen) as *raw int) {
+            << u64(0)
+        }
+    }
+    if plen <= 0 { << u64(0) }
+    unsafe {
+        if macho_is_system_dylib(($&pbuf[0]) as *raw u8, plen) { << u64(1) }
+    }
+    $pml4 := u64(0)
+    unsafe { pml4 = (*cpu_local()).active_user_pml4 }
+    $blen := 0
+    $bptr := 0 as *raw u8
+    unsafe { bptr = macho_basename(($&pbuf[0]) as *raw u8, plen, ($&blen) as *raw int) }
+    existing := macho_mod_find_name(pml4, bptr, blen)
+    if existing >= 0 {
+        $ebase := u64(0)
+        unsafe {
+            _g := g_macho_mod_lock.acquire()
+            g_macho_mods[existing].refs += u16(1)
+            ebase = g_macho_mods[existing].base
+        }
+        << ebase
+    }
+    $dpa := u64(0)
+    $dpages := 0
+    $dsz := 0
+    $dbase := u64(0)
+    $init_fns := [16]u64{}
+    $init_cnt := 0
+    $loaded := false
+    unsafe {
+        if !macho_open_dylib_vfs(($&pbuf[0]) as *raw u8, plen, ($&dpa) as *raw u64, ($&dpages) as *raw int, ($&dsz) as *raw int) {
+            << u64(0)
+        }
+        loaded = load_macho_dylib_internal(dpa as *raw u8, dsz, pml4, 0, bptr, blen, ($&dbase) as *raw u64, ($&init_fns[0]) as *raw u64, ($&init_cnt) as *raw int)
+        pmm.pmm_free_contiguous(dpa, dpages)
+    }
+    if !loaded || dbase == u64(0) { << u64(0) }
+    if out_inits_va != u64(0) && init_cnt > 0 {
+        $cap := init_cnt
+        if cap > 16 { cap = 16 }
+        if user_range_ok(out_inits_va, u64(8 + cap * 8), u64(256)) {
+            $cnt_u := u64(cap)
+            unsafe {
+                _ := user_copy_to_user(out_inits_va, ($&cnt_u) as *raw u8, usize(8))
+                $k := 0
+                while k < cap {
+                    $fv := init_fns[k]
+                    _ := user_copy_to_user(out_inits_va + u64(8 + k * 8), ($&fv) as *raw u8, usize(8))
+                    k += 1
+                }
+            }
+        }
+    }
+    << dbase
+}
+
+pub fn sys_darwin_dlsym(handle u64, sym_va u64) u64 {
+    if sym_va == u64(0) { << u64(0) }
+    $sbuf := [160]u8{}
+    $slen := 0
+    unsafe {
+        if !user_copy_cstr(($&sbuf[0]) as *raw u8, sym_va, 160, ($&slen) as *raw int) {
+            << u64(0)
+        }
+    }
+    if slen <= 0 { << u64(0) }
+    $pml4 := u64(0)
+    unsafe { pml4 = (*cpu_local()).active_user_pml4 }
+    unsafe { << macho_mod_lookup_sym(pml4, handle, ($&sbuf[0]) as *raw u8) }
+}
+
+pub fn sys_darwin_dlclose(handle u64) u64 {
+    if handle == u64(0) || handle == u64(1) { << u64(0) }
+    $pml4 := u64(0)
+    unsafe { pml4 = (*cpu_local()).active_user_pml4 }
+    slot := macho_mod_find_base(pml4, handle)
+    if slot < 0 { << u64(0) }
+    $ubase := u64(0)
+    $uspan := u64(0)
+    unsafe {
+        _g := g_macho_mod_lock.acquire()
+        if g_macho_mods[slot].used != u8(0) && g_macho_mods[slot].pml4 == pml4 {
+            if g_macho_mods[slot].refs > u16(1) {
+                g_macho_mods[slot].refs -= u16(1)
+            } else {
+                ubase = g_macho_mods[slot].base
+                uspan = g_macho_mods[slot].span
+                g_macho_mods[slot].used = u8(0)
+                g_macho_mods[slot].refs = u16(0)
+                g_macho_mods[slot].exp_len = u32(0)
+                g_macho_mods[slot].pml4 = u64(0)
+                g_macho_mods[slot].base = u64(0)
+                g_macho_mods[slot].span = u64(0)
+            }
+        }
+    }
+    if ubase != u64(0) && uspan != u64(0) {
+        x64.vmm_unmap_and_free_range(pml4, ubase, uspan)
+    }
+    << u64(0)
+}
+
+fn load_macho_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64) bool {
+    << load_macho_binary_ext(bin_buf, bin_size, user_pml4, 0 as *raw u8, out_entry)
+}
+
+pub fn load_macho_driver_image(bin_buf *raw u8, bin_size int, user_pml4 u64, drv_resolve_raw *raw u8, out_entry *raw u64) bool {
+    << load_macho_binary_ext(bin_buf, bin_size, user_pml4, drv_resolve_raw, out_entry)
 }
 
 fn filesz_bad(fileoff u64, filesize u64, total u64) bool {
@@ -537,13 +1896,17 @@ fn filesz_bad(fileoff u64, filesize u64, total u64) bool {
     << filesize > (total - fileoff)
 }
 
-fn prepare_user_binary_argv(
+fn prepare_user_binary_argv_env(
     path *raw u8,
     path_len int,
     argc int,
     arg_pool *raw u8,
     arg_offs *raw int,
     arg_lens *raw int,
+    extra_envc int,
+    env_pool *raw u8,
+    env_offs *raw int,
+    env_lens *raw int,
     out_entry *raw u64,
     out_abi *raw u64,
     out_rsp *raw u64,
@@ -654,6 +2017,8 @@ fn prepare_user_binary_argv(
     }
 
     if !load_ok {
+        macho_mod_cleanup_pml4(user_pml4)
+        bridge_cleanup_pe_pml4(user_pml4)
         x64.vmm_destroy_user_pml4(user_pml4)
         << u64(0)
     }
@@ -668,16 +2033,83 @@ fn prepare_user_binary_argv(
         if abi == u64(1) || abi == u64(2) || abi == u64(4) {
             *(tls_frame as *raw u64) = USER_TLS_VA
         } else if abi == u64(3) {
-            // Minimal XUOS-tailored Win64 TEB: StackBase (+0x08), StackLimit (+0x10), Self (+0x30)
+            // Minimal XUOS-tailored Win64 TEB: StackBase (+0x08), StackLimit (+0x10), Self (+0x30),
+            // ThreadLocalStoragePointer (+0x58), ProcessEnvironmentBlock (+0x60)
             *((tls_frame + u64(0x08)) as *raw u64) = USER_ELF_STACK_TOP
             *((tls_frame + u64(0x10)) as *raw u64) = USER_ELF_STACK_BASE
             *((tls_frame + u64(0x30)) as *raw u64) = USER_TLS_VA
+            *((tls_frame + u64(0x58)) as *raw u64) = USER_TLS_VA + u64(0x200)
+            *((tls_frame + u64(0x60)) as *raw u64) = USER_TLS_VA + u64(0x400)
+            if argc > 0 && (arg_pool as usize) != usize(0) && (arg_offs as usize) != usize(0) && (arg_lens as usize) != usize(0) {
+                tr_pa := x64.vmm_translate(user_pml4, USER_WIN_TRAMP_VA)
+                if tr_pa != u64(0) {
+                    $cp := 0
+                    $ai := 0
+                    while ai < argc && cp < 250 {
+                        if ai > 0 && cp < 250 {
+                            *((tr_pa + u64(0xA00 + cp)) as *raw u8) = u8(32)
+                            *((tr_pa + u64(0xD00 + cp * 2)) as *raw u16) = u16(32)
+                            cp += 1
+                        }
+                        ao := *(((arg_offs as usize) + usize(ai * 8)) as *raw int)
+                        al := *(((arg_lens as usize) + usize(ai * 8)) as *raw int)
+                        $needs_q := false
+                        $qi := 0
+                        while qi < al {
+                            cb := *(((arg_pool as usize) + usize(ao + qi)) as *raw u8)
+                            if cb == u8(32) || cb == u8(9) { needs_q = true }
+                            qi += 1
+                        }
+                        if needs_q && cp < 250 {
+                            *((tr_pa + u64(0xA00 + cp)) as *raw u8) = u8(34)
+                            *((tr_pa + u64(0xD00 + cp * 2)) as *raw u16) = u16(34)
+                            cp += 1
+                        }
+                        $ci := 0
+                        while ci < al && cp < 250 {
+                            cb := *(((arg_pool as usize) + usize(ao + ci)) as *raw u8)
+                            if cb == u8(34) && cp + 1 < 250 {
+                                *((tr_pa + u64(0xA00 + cp)) as *raw u8) = u8(92)
+                                *((tr_pa + u64(0xD00 + cp * 2)) as *raw u16) = u16(92)
+                                cp += 1
+                            }
+                            *((tr_pa + u64(0xA00 + cp)) as *raw u8) = cb
+                            *((tr_pa + u64(0xD00 + cp * 2)) as *raw u16) = u16(cb)
+                            cp += 1
+                            ci += 1
+                        }
+                        if needs_q && cp < 250 {
+                            *((tr_pa + u64(0xA00 + cp)) as *raw u8) = u8(34)
+                            *((tr_pa + u64(0xD00 + cp * 2)) as *raw u16) = u16(34)
+                            cp += 1
+                        }
+                        ai += 1
+                    }
+                    *((tr_pa + u64(0xA00 + cp)) as *raw u8) = u8(0)
+                    *((tr_pa + u64(0xD00 + cp * 2)) as *raw u16) = u16(0)
+                }
+            }
         }
     }
     if !x64.vmm_map_page(user_pml4, USER_TLS_VA, tls_frame, stk_flags) {
         pmm.pmm_free_frame(tls_frame)
         x64.vmm_destroy_user_pml4(user_pml4)
         << u64(0)
+    }
+    if abi == u64(1) {
+        // glibc x86_64 Variant-II TLS accesses negative offsets below %fs:0 (e.g. errno at %fs:-0x30)
+        // even before calling arch_prctl(ARCH_SET_FS).
+        tls_neg_frame := pmm.pmm_alloc_frame()
+        if tls_neg_frame == u64(0) {
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << u64(0)
+        }
+        unsafe { mem.memset(tls_neg_frame as *raw u8, u8(0), 4096) }
+        if !x64.vmm_map_page(user_pml4, USER_TLS_VA - u64(4096), tls_neg_frame, stk_flags) {
+            pmm.pmm_free_frame(tls_neg_frame)
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << u64(0)
+        }
     }
     if abi == u64(4) {
         si_frame := pmm.pmm_alloc_frame()
@@ -759,15 +2191,18 @@ fn prepare_user_binary_argv(
     unsafe {
         $user_rsp := USER_ELF_STACK_TOP - u64(8)
         if argc > 0 && (abi == u64(1) || abi == u64(2)) {
-            user_rsp = build_sysv_user_stack(user_pml4, abi, argc, arg_pool, arg_offs, arg_lens, &aux, out_argv_va, out_envp_va)
+            user_rsp = build_sysv_user_stack_env(user_pml4, abi, argc, arg_pool, arg_offs, arg_lens, extra_envc, env_pool, env_offs, env_lens, &aux, out_argv_va, out_envp_va)
         } else if abi == u64(1) {
             user_rsp = USER_ELF_STACK_TOP - u64(32)
             if (out_argv_va as usize) != usize(0) { *out_argv_va = user_rsp + u64(8) }
             if (out_envp_va as usize) != usize(0) { *out_envp_va = user_rsp + u64(16) }
         } else if abi == u64(2) {
-            user_rsp = USER_ELF_STACK_TOP - u64(16)
-            if (out_argv_va as usize) != usize(0) { *out_argv_va = user_rsp }
-            if (out_envp_va as usize) != usize(0) { *out_envp_va = user_rsp }
+            user_rsp = USER_ELF_STACK_TOP - u64(24)
+            _ := ustk_write_u64(user_pml4, user_rsp, USER_MACHO_TRAMP_VA + u64(0x10))
+            _ := ustk_write_u64(user_pml4, user_rsp + u64(8), u64(0))
+            _ := ustk_write_u64(user_pml4, user_rsp + u64(16), u64(0))
+            if (out_argv_va as usize) != usize(0) { *out_argv_va = user_rsp + u64(8) }
+            if (out_envp_va as usize) != usize(0) { *out_envp_va = user_rsp + u64(16) }
         } else if abi == u64(3) {
             user_rsp = USER_ELF_STACK_TOP - u64(40)
         } else if abi == u64(4) {
@@ -779,6 +2214,22 @@ fn prepare_user_binary_argv(
     }
     bridge_commpage_refresh()
     << user_pml4
+}
+
+fn prepare_user_binary_argv(
+    path *raw u8,
+    path_len int,
+    argc int,
+    arg_pool *raw u8,
+    arg_offs *raw int,
+    arg_lens *raw int,
+    out_entry *raw u64,
+    out_abi *raw u64,
+    out_rsp *raw u64,
+    out_argv_va *raw u64,
+    out_envp_va *raw u64
+) u64 {
+    << prepare_user_binary_argv_env(path, path_len, argc, arg_pool, arg_offs, arg_lens, 0, 0 as *raw u8, 0 as *raw int, 0 as *raw int, out_entry, out_abi, out_rsp, out_argv_va, out_envp_va)
 }
 
 fn prepare_user_binary(path *raw u8, path_len int, out_entry *raw u64, out_abi *raw u64, out_rsp *raw u64) u64 {
@@ -812,10 +2263,13 @@ pub fn init_cl_for_abi(cl *raw CpuLocal, user_pml4 u64, abi u64, user_rsp u64) {
         (*cl).active_user_pml4 = user_pml4
         (*cl).mmap_cursor = USER_MMAP_BASE
         ps.mmap_free_count = 0
+        ps.brk_base = u64(0)
+        ps.brk_cur = u64(0)
+        ps.shared_mmap_cursor = USER_MMAP_BASE
         if abi == u64(2) {
             (*cl).init_rdi = u64(0)
-            (*cl).init_rsi = user_rsp
-            (*cl).init_rdx = user_rsp
+            (*cl).init_rsi = user_rsp + u64(8)
+            (*cl).init_rdx = user_rsp + u64(16)
         } else if abi == u64(4) {
             (*cl).init_rdi = USER_XEX_STARTINFO_VA
             (*cl).init_rsi = u64(0)
@@ -936,6 +2390,10 @@ fn user_run_binary_caps_tier(path *raw u8, path_len int, in_cap_mask u32, in_app
         exit_code = user_enter_ring3_raw(entry, user_rsp, cl as u64, user_pml4)
     }
     proc_ctx_pop(ctx, i64(exit_code), false)
+    sched_reap_clone_threads_for_pml4(user_pml4)
+    _ := sched_gc_dead_users()
+    macho_mod_cleanup_pml4(user_pml4)
+    bridge_cleanup_pe_pml4(user_pml4)
     x64.vmm_destroy_user_pml4(user_pml4)
     << exit_code
 }
@@ -984,6 +2442,9 @@ pub fn user_exec_with_argv(
             if clear_cap { app_cap_len = 0 }
             app_last_rc = 0xFFFFFFFFFFFFFFFFu64
             << 0xFFFFFFFFFFFFFFFFu64
+        }
+        if !from_ring3 && (g_last_elf_interp != 0 || abi == u64(2) || abi == u64(3)) && !x64.smp_ap_is_online() {
+            _ := x64.smp_ensure_online()
         }
 
         pers := proc_infer_personality(abi, pbuf, path_len)
@@ -1072,13 +2533,169 @@ pub fn user_exec_with_argv(
             }
         }
 
+        final_pml4 := (*cl).active_user_pml4
+        $destroy_pml4 := child_pml4
+        if final_pml4 != u64(0) { destroy_pml4 = final_pml4 }
         proc_ctx_pop(ctx, i64(rc), true)
-        x64.vmm_destroy_user_pml4(child_pml4)
+        sched_reap_clone_threads_for_pml4(destroy_pml4)
+        _ := sched_gc_dead_users()
+        x64.vmm_destroy_user_pml4(destroy_pml4)
         if !from_ring3 {
             arch.sti()
         }
         << rc
     }
+}
+
+pub fn sys_execve_impl(path_va u64, argv_va u64, envp_va u64) u64 {
+    $pbuf := [128]u8{}
+    $plen := 0
+    unsafe {
+        pp := ($&pbuf[0]) as *raw u8
+        if !user_copy_cstr(pp, path_va, 127, ($&plen) as *raw int) || plen <= 0 {
+            << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        }
+    }
+    $arg_pool := [1024]u8{}
+    $arg_offs := [16]int{}
+    $arg_lens := [16]int{}
+    $argc := 0
+    $pool_used := 0
+    if argv_va != u64(0) {
+        unsafe {
+            ap := ($&arg_pool[0]) as *raw u8
+            while argc < 16 {
+                $aptr := u64(0)
+                if !user_copy_from_user(($&aptr) as *raw u8, argv_va + u64(argc * 8), usize(8)) {
+                    <-
+                }
+                if aptr == u64(0) { <- }
+                rem := 1023 - pool_used
+                if rem <= 1 { <- }
+                $alen := 0
+                if !user_copy_cstr(((ap as usize) + usize(pool_used)) as *raw u8, aptr, rem, ($&alen) as *raw int) {
+                    <-
+                }
+                arg_offs[argc] = pool_used
+                arg_lens[argc] = alen
+                pool_used += alen + 1
+                argc += 1
+            }
+        }
+    }
+    if argc == 0 {
+        unsafe {
+            mem.memcpy(($&arg_pool[0]) as *raw u8, ($&pbuf[0]) as *raw u8, plen)
+            arg_pool[plen] = u8(0)
+            arg_offs[0] = 0
+            arg_lens[0] = plen
+            argc = 1
+        }
+    }
+    $env_pool := [1024]u8{}
+    $env_offs := [16]int{}
+    $env_lens := [16]int{}
+    $envc := 0
+    $epool_used := 0
+    if envp_va != u64(0) {
+        unsafe {
+            ep := ($&env_pool[0]) as *raw u8
+            while envc < 16 {
+                $eptr := u64(0)
+                if !user_copy_from_user(($&eptr) as *raw u8, envp_va + u64(envc * 8), usize(8)) {
+                    <-
+                }
+                if eptr == u64(0) { <- }
+                rem := 1023 - epool_used
+                if rem <= 1 { <- }
+                $elen := 0
+                if !user_copy_cstr(((ep as usize) + usize(epool_used)) as *raw u8, eptr, rem, ($&elen) as *raw int) {
+                    <-
+                }
+                env_offs[envc] = epool_used
+                env_lens[envc] = elen
+                epool_used += elen + 1
+                envc += 1
+            }
+        }
+    }
+    $new_entry := u64(0)
+    $new_abi := u64(0)
+    $new_rsp := u64(0)
+    $argv_out := u64(0)
+    $envp_out := u64(0)
+    $new_pml4 := u64(0)
+    unsafe {
+        new_pml4 = prepare_user_binary_argv_env(
+            ($&pbuf[0]) as *raw u8, plen, argc,
+            ($&arg_pool[0]) as *raw u8, ($&arg_offs[0]) as *raw int, ($&arg_lens[0]) as *raw int,
+            envc, ($&env_pool[0]) as *raw u8, ($&env_offs[0]) as *raw int, ($&env_lens[0]) as *raw int,
+            ($&new_entry) as *raw u64, ($&new_abi) as *raw u64, ($&new_rsp) as *raw u64,
+            ($&argv_out) as *raw u64, ($&envp_out) as *raw u64
+        )
+    }
+    if new_pml4 == u64(0) {
+        << 0xFFFFFFFFFFFFFFFEu64 // -ENOENT
+    }
+    unsafe {
+        ps := user_proc_state() as $&UserProcState
+        $fi := 3
+        while fi < UFD_CAP {
+            if ps.ufd_table[fi].kind != u8(UFD_NONE) && (ps.ufd_table[fi].flags & u32(0x80000)) != u32(0) {
+                ufd_close_one(fi)
+            }
+            fi += 1
+        }
+        ps.mmap_free_count = 0
+        ps.shared_mmap_cursor = USER_MMAP_BASE
+        ps.brk_base = u64(0)
+        ps.brk_cur = u64(0)
+        $si := 0
+        while si < 32 {
+            ps.sig_handlers[si] = u64(0)
+            ps.sig_restorers[si] = u64(0)
+            ps.sig_flags[si] = u64(0)
+            si += 1
+        }
+        ps.sig_pending = u64(0)
+
+        cl := cpu_local()
+        old_pml4 := (*cl).active_user_pml4
+        sched_reap_clone_threads_for_pml4(old_pml4)
+
+        vfs_set_proc_exe(($&pbuf[0]) as *raw u8, plen)
+        (*cl).active_user_pml4 = new_pml4
+        (*cl).guest_abi = new_abi
+        (*cl).mmap_cursor = USER_MMAP_BASE
+        $fs_new := u64(0)
+        if new_abi == u64(1) || new_abi == u64(4) { fs_new = USER_TLS_VA }
+        sched_update_current_exec_pml4(new_pml4, new_abi, fs_new)
+        arch.write_cr3(x64.vmm_prepare_cr3_switch(new_pml4))
+        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), fs_new)
+        if old_pml4 != u64(0) && old_pml4 != new_pml4 {
+            x64.vmm_destroy_user_pml4(old_pml4)
+        }
+        frame_u := (*cl).active_syscall_frame
+        if frame_u != u64(0) {
+            frame := frame_u as *raw SyscallFrame
+            (*frame).rip = new_entry
+            (*frame).rsp = new_rsp
+            (*frame).rflags = u64(0x202)
+            (*frame).rbp = u64(0)
+            (*frame).rbx = u64(0)
+            (*frame).r12 = u64(0)
+            (*frame).r13 = u64(0)
+            (*frame).r14 = u64(0)
+            (*frame).r15 = u64(0)
+            *((frame_u - u64(8)) as *raw u64)  = u64(0)
+            *((frame_u - u64(16)) as *raw u64) = u64(0)
+            *((frame_u - u64(24)) as *raw u64) = u64(0)
+            *((frame_u - u64(32)) as *raw u64) = u64(0)
+            *((frame_u - u64(40)) as *raw u64) = u64(0)
+            *((frame_u - u64(48)) as *raw u64) = u64(0)
+        }
+    }
+    << u64(0)
 }
 
 fn user_exec_subapp(path &string) u64 {
@@ -1240,6 +2857,105 @@ pub fn user_spawn_xapp_async_root(
     << tid
 }
 
+pub fn user_spawn_xapp_async_ctrl(
+    bundle_ptr *raw u8,
+    bundle_len int,
+    boot_msg_ptr *raw u8,
+    boot_msg_len int,
+    out_boot_ep *raw u32,
+    out_pid *raw u32
+) int {
+    if (bundle_ptr as usize) == usize(0) || bundle_len <= 0 || bundle_len >= 128 || (out_pid as usize) == usize(0) {
+        << -1
+    }
+    if !x64.smp_ap_is_online() {
+        _ := x64.smp_ensure_online()
+    }
+    $epath := [112]u8{}
+    $elen := 0
+    $cap_mask := u32(0)
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&cap_mask) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+            << -1
+        }
+        $eff_caps := cap_mask
+        $tier := xkernel.TRUST_SYSTEM
+        prc := xucore.xucore_resolve_bundle_launch_policy(
+            bundle_ptr, bundle_len, cap_mask, ($&app_id[0]) as *raw u8, app_id_len,
+            false, u32(0), true, true, u32(0),
+            ($&eff_caps) as *raw u32, ($&tier) as *raw u8
+        )
+        if prc != xkernel.KERR_OK { << prc }
+        cap_mask = eff_caps
+        sched_set_next_trust_tier(tier)
+    }
+    $entry := u64(0)
+    $abi := u64(0)
+    $user_rsp := u64(0)
+    $user_pml4 := u64(0)
+    unsafe {
+        user_pml4 = prepare_user_binary(($&epath[0]) as *raw u8, elen, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
+    }
+    if user_pml4 == u64(0) || abi != u64(4) {
+        if user_pml4 != u64(0) { x64.vmm_destroy_user_pml4(user_pml4) }
+        << -1
+    }
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    $ep_parent := u32(0)
+    $ep_child := u32(0)
+    unsafe {
+        if xkernel.chan_create_pair_raw(($&ep_parent) as *raw u32, ($&ep_child) as *raw u32) != xkernel.KERR_OK {
+            x64.vmm_destroy_user_pml4(user_pml4)
+            << -1
+        }
+        if (boot_msg_ptr as usize) != usize(0) && boot_msg_len > 0 && boot_msg_len <= xkernel.CHAN_INLINE_MAX {
+            if xkernel.chan_send_raw(ep_parent, u32(0x58424F4F), boot_msg_ptr, boot_msg_len, u32(0)) != xkernel.KERR_OK {
+                xkernel.chan_release_ep(ep_parent)
+                xkernel.chan_release_ep(ep_child)
+                x64.vmm_destroy_user_pml4(user_pml4)
+                << -1
+            }
+        }
+    }
+    bh := child_ht.insert(xkernel.OBJ_CHANNEL, ep_child, xkernel.RIGHT_ALL)
+    if bh < 0 {
+        xkernel.chan_release_ep(ep_parent)
+        xkernel.chan_release_ep(ep_child)
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << -1
+    }
+    child_ht_id := child_ht.into_raw()
+    $tid := -1
+    unsafe {
+        tid = sched_spawn_user_async(
+            ($&epath[0]) as *raw u8, elen, user_pml4, entry, user_rsp,
+            USER_XEX_STARTINFO_VA, u64(bh), u64(0), u64(4), xkernel.PERSONALITY_XUCORE,
+            u32(0), child_ht_id, cap_mask, u32(bh),
+            ($&app_id[0]) as *raw u8, app_id_len, xkernel.CORE_ANY, xkernel.PRIO_NORMAL, true,
+            out_pid
+        )
+    }
+    if tid < 0 {
+        xkernel.chan_release_ep(ep_parent)
+        x64.vmm_destroy_user_pml4(user_pml4)
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        << -1
+    }
+    if (out_boot_ep as usize) != usize(0) {
+        unsafe { *out_boot_ep = ep_parent }
+    } else {
+        xkernel.chan_release_ep(ep_parent)
+    }
+    << tid
+}
+
 pub fn user_spawn_drvhost_async(
     path *raw u8,
     path_len int,
@@ -1388,7 +3104,27 @@ pub fn user_run_desktop_session(start_macos bool) {
         if mode == 0 {
             bp := "/apps/XuDesktop.xapp"
             x64.serial_puts("[UI] Launching Ring3 #ui/widgets Desktop (XuCore Native .xapp + Zero-Copy FB)...\n")
-            rc = user_run_xapp(&bp)
+            hman := "/apps/XuHerald.xapp/manifest.xun"
+            $hmbuf := [48]u8{}
+            for hi in 0:hman.len { hmbuf[hi] = u8(hman[hi] & 255) }
+            $has_herald := false
+            unsafe {
+                has_herald = fs.fs_file_size(($&hmbuf[0]) as *raw u8, hman.len) > 0
+            }
+            if !boot_no_pid1() && has_herald {
+                hb := "/apps/XuHerald.xapp"
+                hm := "PID1_UI"
+                $hbuf := [32]u8{}
+                $mbuf := [16]u8{}
+                for hi in 0:hb.len { hbuf[hi] = u8(hb[hi] & 255) }
+                for mi in 0:hm.len { mbuf[mi] = u8(hm[mi] & 255) }
+                x64.serial_puts("[PID1] Launching XuHerald 11-daemon UI supervisor...\n")
+                unsafe {
+                    rc = user_exec_xapp_nested_msg(($&hbuf[0]) as *raw u8, hb.len, ($&mbuf[0]) as *raw u8, hm.len, false, false)
+                }
+            } else {
+                rc = user_run_xapp(&bp)
+            }
         } else if mode == 2 {
             p := "/bin/desktop_macos"
             x64.serial_puts("[UI] Launching Ring3 #ui/widgets Desktop (macOS x86_64 Mach-O)...\n")

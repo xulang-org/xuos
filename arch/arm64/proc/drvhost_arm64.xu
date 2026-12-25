@@ -62,7 +62,88 @@ struct A64DrvMmioMap {
 static $g_a64_drv_dma [32]A64DrvDmaBuf
 static $g_a64_drv_mmio [32]A64DrvMmioMap
 static $g_a64_drv_iova_cur [8]u64
+static $g_a64_smmu_dom_p1 [8]i32
 static $g_a64_drv_lock sync.IrqSpinlock
+
+fn a64_smmu_ensure_dom(dom u8, hid u16) int {
+    if !a64hal.smmu_is_available() || dom == u8(0) || dom > u8(8) {
+        << -1
+    }
+    dom_idx := int(dom) - 1
+    $existing := i32(0)
+    unsafe { existing = g_a64_smmu_dom_p1[dom_idx] }
+    if existing > i32(0) {
+        << int(existing) - 1
+    }
+    $ent := drivers.empty_host_entry()
+    if !drivers.global_drvhost_get_by_id(hid, $&ent) {
+        << -1
+    }
+    $dn := drivers.empty_device_node()
+    if !drivers.global_devmgr_get_device_by_id(ent.dev_id, $&dn) {
+        << -1
+    }
+    if dn.bus != drivers.BUS_PCI_PCIE || dn.bus_addr == u32(0) {
+        << -1
+    }
+    bus := int((dn.bus_addr >> u32(16)) & u32(0xFF))
+    dev := int((dn.bus_addr >> u32(8)) & u32(0x1F))
+    func := int(dn.bus_addr & u32(7))
+    sid := u32((bus << 8) | (dev << 3) | func)
+    sd := a64hal.smmu_domain_create(sid)
+    if sd >= 0 {
+        unsafe { g_a64_smmu_dom_p1[dom_idx] = i32(sd + 1) }
+    }
+    << sd
+}
+
+fn a64_smmu_sync_map(dom u8, hid u16, iova u64, pa u64, blen u64, writable bool) {
+    sd := a64_smmu_ensure_dom(dom, hid)
+    if sd < 0 { << }
+    $off := u64(0)
+    while off < blen {
+        _ := a64hal.smmu_domain_map_4k(sd, iova + off, pa + off, writable)
+        off += u64(4096)
+    }
+}
+
+fn a64_smmu_sync_unmap(dom u8, iova u64, blen u64) {
+    if !a64hal.smmu_is_available() || dom == u8(0) || dom > u8(8) { << }
+    dom_idx := int(dom) - 1
+    $sd_p1 := i32(0)
+    unsafe { sd_p1 = g_a64_smmu_dom_p1[dom_idx] }
+    if sd_p1 <= i32(0) { << }
+    sd := int(sd_p1) - 1
+    $off := u64(0)
+    while off < blen {
+        _ := a64hal.smmu_domain_unmap_4k(sd, iova + off)
+        off += u64(4096)
+    }
+}
+
+fn a64_smmu_maybe_destroy(dom u8) {
+    if dom == u8(0) || dom > u8(8) { << }
+    dom_idx := int(dom) - 1
+    $sd_to_free := -1
+    unsafe {
+        _g := g_a64_drv_lock.acquire()
+        if g_a64_smmu_dom_p1[dom_idx] <= i32(0) { << }
+        $still_used := false
+        for i in 0:A64_MAX_DRV_DMA_BUFS {
+            if g_a64_drv_dma[i].active != u8(0) && g_a64_drv_dma[i].domain_id == dom {
+                still_used = true
+                <-
+            }
+        }
+        if !still_used {
+            sd_to_free = int(g_a64_smmu_dom_p1[dom_idx]) - 1
+            g_a64_smmu_dom_p1[dom_idx] = i32(0)
+        }
+    }
+    if sd_to_free >= 0 {
+        a64hal.smmu_domain_destroy(sd_to_free)
+    }
+}
 
 fn a64_kerr(err int) u64 {
     << u64(i64(err))
@@ -132,7 +213,9 @@ fn a64_free_dma_slot(idx int, unmap_user bool) {
         }
         if !was_active { << }
         if dom != u8(0) && iova != u64(0) {
+            a64_smmu_sync_unmap(dom, iova, blen)
             _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+            a64_smmu_maybe_destroy(dom)
         }
         if hid != u16(0) && blen > u64(0) {
             drivers.global_drvhost_dma_release(hid, blen)
@@ -148,7 +231,7 @@ pub fn a64_drvhost_quiesce_mmio(host_id u16) {
     if host_id == u16(0) { << }
     $ent := drivers.empty_host_entry()
     if !drivers.global_drvhost_get_by_id(host_id, $&ent) { << }
-    if (ent.grant.rights & drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) == u32(0) { << }
+    if (ent.grant.rights & (drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT | drivers.DRV_CAP_RIGHT_DMA_MAP)) == u32(0) { << }
     $dn := drivers.empty_device_node()
     if !drivers.global_devmgr_get_device_by_id(ent.dev_id, $&dn) { << }
     if dn.bus != drivers.BUS_VIRTIO || dn.res_base == u64(0) { << }
@@ -500,6 +583,7 @@ fn a64_drv_sys_alloc_dma_impl(hid u16, len u64, out_iova_uptr u64, perms u8, bus
             drivers.global_drvhost_dma_release(hid, aligned)
             << a64_kerr(xkernel.KERR_NO_SPACE)
         }
+        a64_smmu_sync_map(dom, hid, iova, dma_pa, aligned, (perms & drivers.IOMMU_PERM_WRITE) != u8(0))
 
         va_base := a64_mmap_anon(aligned)
         if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {

@@ -1,0 +1,1335 @@
+@xuos/proc
+$freestanding
+$x64
+
+// Shared Foreign DriverHost Lifecycle Supervisor (`@xuos/proc`, Layer 8).
+// Consolidates file staging, W^X RW user-page allocation, 16-slot track tables
+// (pool/DMA/MMIO), multi-device acquisition/reclaim (RNG/Net/Blk + MSI-X),
+// capability-scoped DriverHost registration, session detach/attach, synchronous
+// Ring-3 entry, AND Wave 10 resident async multi-OS DriverHost supervision
+// (8 slots, WaitSet+MSI-X wakeups, IPC request/response, #PF crash containment,
+// PCI Bus-Master quiesce, proxy quarantine, heartbeat watchdog & restart).
+
+#core/arch
+#core/mem
+#core/pci
+#core/sync
+#xuos/drivers
+bus #xuos/drivers/bus
+#xuos/drivers/entropy
+vnet #xuos/drivers/net
+storage #xuos/drivers/storage
+#xuos/hal/pmm
+#xuos/hal/x64
+#xuos/xkernel
+
+pub const FDRV_MAX_TRACK = 16
+pub const FDRV_MAX_RESIDENT = 8
+
+pub const FDRV_DEV_RNG = u8(1)
+pub const FDRV_DEV_NET = u8(2)
+pub const FDRV_DEV_BLK = u8(3)
+
+pub const FDRV_OS_LINUX = u8(1)
+pub const FDRV_OS_MACOS = u8(2)
+pub const FDRV_OS_WINDOWS = u8(3)
+
+pub const FDRV_STATE_EMPTY = u8(0)
+pub const FDRV_STATE_RUNNING = u8(1)
+pub const FDRV_STATE_CRASHED = u8(2)
+
+pub const FDRV_WS_KEY_IRQ = u64(0x2001)
+pub const FDRV_WS_KEY_CHAN = u64(0x2002)
+
+pub const FDRV_EV_TIMEOUT = u32(0)
+pub const FDRV_EV_IRQ = u32(1)
+pub const FDRV_EV_CHAN = u32(2)
+
+pub const FDRV_IPC_TAG_REQ = u32(0x46445251)
+pub const FDRV_IPC_TAG_RESP = u32(0x46445253)
+
+pub const FDRV_OP_WORK = u32(1)
+pub const FDRV_OP_CRASH = u32(2)
+pub const FDRV_OP_SHUTDOWN = u32(3)
+
+@repr("C")
+pub struct ForeignTrackEntry {
+    pub pml4 u64
+    pub va u64
+    pub len u64
+    pub iova u64
+    pub active u8
+    pub pad0 u8
+    pub pad1 u16
+    pub host_h i32
+}
+
+@repr("C")
+pub struct ForeignTrackTable {
+    pub pool [16]ForeignTrackEntry
+    pub dma  [16]ForeignTrackEntry
+    pub mmio [16]ForeignTrackEntry
+}
+
+@repr("C")
+pub struct ForeignDrvHostSession {
+    pub host_id u16
+    pub pad0 u16
+    pub host_h i32
+    pub saved_ht u32
+    pub saved_caps u32
+    pub saved_boot u32
+    pub saved_app_len int
+    pub saved_app [48]u8
+    pub saved_fs u64
+    pub saved_gs u64
+}
+
+@repr("C")
+pub struct ForeignResidentSlot {
+    pub state u8
+    pub os_kind u8
+    pub dev_kind u8
+    pub msix_armed u8
+    pub irq_bound u8
+    pub pad0 u8
+    pub host_id u16
+    pub dev_id u16
+    pub vendor_id u16
+    pub device_id u16
+    pub irq_vec u16
+    pub restarts u16
+    pub max_restarts u16
+    pub pad1 u16
+    pub host_h i32
+    pub ws_h i32
+    pub srv_chan_h i32
+    pub ws_id u32
+    pub srv_ep u32
+    pub ctl_ep u32
+    pub pid u32
+    pub pci_bdf u32
+    pub pml4 u64
+    pub bar_phys u64
+    pub bar_size u64
+    pub last_hb_tick u64
+    pub irq_wakeups u64
+    pub ipc_reqs u64
+    pub last_fv u64
+    pub path_len int
+    pub path [96]u8
+}
+
+@repr("C")
+struct FdrvIpcReq {
+    op u32
+    arg0 u32
+    seq u64
+}
+
+static $g_fdrv_res [FDRV_MAX_RESIDENT]ForeignResidentSlot
+static $g_fdrv_res_lock sync.IrqSpinlock
+static $g_fdrv_res_trk ForeignTrackTable
+
+pub fn fdrv_empty_session() ForeignDrvHostSession {
+    $s := ForeignDrvHostSession{
+        host_id: u16(0), pad0: u16(0), host_h: i32(0),
+        saved_ht: u32(0), saved_caps: u32(0), saved_boot: u32(0),
+        saved_app_len: 0, saved_app: [48]u8{},
+        saved_fs: u64(0), saved_gs: u64(0)
+    }
+    << s
+}
+
+pub fn fdrv_empty_resident_slot() ForeignResidentSlot {
+    $s := ForeignResidentSlot{
+        state: FDRV_STATE_EMPTY, os_kind: u8(0), dev_kind: u8(0),
+        msix_armed: u8(0), irq_bound: u8(0), pad0: u8(0),
+        host_id: u16(0), dev_id: u16(0), vendor_id: u16(0), device_id: u16(0),
+        irq_vec: u16(0), restarts: u16(0), max_restarts: u16(0), pad1: u16(0),
+        host_h: i32(0), ws_h: i32(0), srv_chan_h: i32(0),
+        ws_id: u32(0), srv_ep: u32(0), ctl_ep: u32(0), pid: u32(0), pci_bdf: u32(0),
+        pml4: u64(0), bar_phys: u64(0), bar_size: u64(0),
+        last_hb_tick: u64(0), irq_wakeups: u64(0), ipc_reqs: u64(0), last_fv: u64(0),
+        path_len: 0, path: [96]u8{}
+    }
+    << s
+}
+
+pub fn fdrv_track_reset(tbl *raw ForeignTrackTable) {
+    if (tbl as usize) == usize(0) { << }
+    unsafe {
+        mem.memset(tbl as *raw u8, u8(0), sizeof(ForeignTrackTable))
+    }
+}
+
+pub fn fdrv_track_add(arr *raw ForeignTrackEntry, host_h i32, pml4 u64, va u64, len u64, iova u64) bool {
+    if (arr as usize) == usize(0) { << false }
+    unsafe {
+        for i in 0:FDRV_MAX_TRACK {
+            e := ((arr as usize) + usize(i) * usize(sizeof(ForeignTrackEntry))) as *raw ForeignTrackEntry
+            if (*e).active == u8(0) {
+                (*e).active = u8(1)
+                (*e).pad0 = u8(0)
+                (*e).pad1 = u16(0)
+                (*e).host_h = host_h
+                (*e).pml4 = pml4
+                (*e).va = va
+                (*e).len = len
+                (*e).iova = iova
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn fdrv_track_take_va(arr *raw ForeignTrackEntry, pml4 u64, va u64, out_len *raw u64) bool {
+    if (arr as usize) == usize(0) { << false }
+    unsafe {
+        for i in 0:FDRV_MAX_TRACK {
+            e := ((arr as usize) + usize(i) * usize(sizeof(ForeignTrackEntry))) as *raw ForeignTrackEntry
+            if (*e).active != u8(0) && (*e).pml4 == pml4 && (*e).va == va {
+                if (out_len as usize) != usize(0) {
+                    *out_len = (*e).len
+                }
+                (*e).active = u8(0)
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn fdrv_track_lookup_iova(arr *raw ForeignTrackEntry, pml4 u64, va u64) u64 {
+    if (arr as usize) == usize(0) { << u64(0) }
+    unsafe {
+        for i in 0:FDRV_MAX_TRACK {
+            e := ((arr as usize) + usize(i) * usize(sizeof(ForeignTrackEntry))) as *raw ForeignTrackEntry
+            if (*e).active != u8(0) && (*e).pml4 == pml4 && (*e).va == va {
+                << (*e).iova
+            }
+        }
+    }
+    << u64(0)
+}
+
+pub fn fdrv_track_cleanup_pml4(tbl *raw ForeignTrackTable, pml4 u64) {
+    drvhost_cleanup_pml4_dma(pml4)
+    if (tbl as usize) == usize(0) { << }
+    unsafe {
+        for i in 0:FDRV_MAX_TRACK {
+            if (*tbl).pool[i].active != u8(0) && (*tbl).pool[i].pml4 == pml4 {
+                x64.vmm_unmap_and_free_range(pml4, (*tbl).pool[i].va, (*tbl).pool[i].len)
+                (*tbl).pool[i].active = u8(0)
+            }
+            if (*tbl).dma[i].pml4 == pml4 {
+                (*tbl).dma[i].active = u8(0)
+            }
+            if (*tbl).mmio[i].pml4 == pml4 {
+                (*tbl).mmio[i].active = u8(0)
+            }
+        }
+    }
+}
+
+pub fn fdrv_res_track_add(kind int, host_h i32, pml4 u64, va u64, len u64, iova u64) bool {
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        if kind == 0 {
+            << fdrv_track_add(($&g_fdrv_res_trk.pool[0]) as *raw ForeignTrackEntry, host_h, pml4, va, len, iova)
+        }
+        if kind == 1 {
+            << fdrv_track_add(($&g_fdrv_res_trk.dma[0]) as *raw ForeignTrackEntry, host_h, pml4, va, len, iova)
+        }
+        if kind == 2 {
+            << fdrv_track_add(($&g_fdrv_res_trk.mmio[0]) as *raw ForeignTrackEntry, host_h, pml4, va, len, iova)
+        }
+    }
+    << false
+}
+
+pub fn fdrv_res_track_take(kind int, pml4 u64, va u64, out_len *raw u64) bool {
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        if kind == 0 {
+            << fdrv_track_take_va(($&g_fdrv_res_trk.pool[0]) as *raw ForeignTrackEntry, pml4, va, out_len)
+        }
+        if kind == 1 {
+            << fdrv_track_take_va(($&g_fdrv_res_trk.dma[0]) as *raw ForeignTrackEntry, pml4, va, out_len)
+        }
+        if kind == 2 {
+            << fdrv_track_take_va(($&g_fdrv_res_trk.mmio[0]) as *raw ForeignTrackEntry, pml4, va, out_len)
+        }
+    }
+    << false
+}
+
+pub fn fdrv_res_track_lookup_dma_iova(pml4 u64, va u64) u64 {
+    if pml4 == u64(0) || va == u64(0) { << u64(0) }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        for i in 0:FDRV_MAX_TRACK {
+            e := &g_fdrv_res_trk.dma[i]
+            if e.active != u8(0) && e.pml4 == pml4 && va >= e.va && va < e.va + e.len {
+                << e.iova + (va - e.va)
+            }
+        }
+    }
+    << u64(0)
+}
+
+pub fn fdrv_on_pml4_exit(pml4 u64) {
+    if pml4 == u64(0) { << }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        for i in 0:FDRV_MAX_TRACK {
+            if g_fdrv_res_trk.pool[i].pml4 == pml4 { g_fdrv_res_trk.pool[i].active = u8(0) }
+            if g_fdrv_res_trk.dma[i].pml4 == pml4 { g_fdrv_res_trk.dma[i].active = u8(0) }
+            if g_fdrv_res_trk.mmio[i].pml4 == pml4 { g_fdrv_res_trk.mmio[i].active = u8(0) }
+        }
+    }
+}
+
+pub fn fdrv_read_file_pmm(
+    path *raw u8,
+    path_len int,
+    min_bytes int,
+    max_bytes int,
+    out_pa *raw u64,
+    out_pages *raw int,
+    out_size *raw int
+) bool {
+    if (path as usize) == usize(0) || path_len <= 0 { << false }
+    $fsize_u := u64(0)
+    $fmode := u32(0)
+    $fino := u64(0)
+    unsafe {
+        if !vfs_stat_any(path, path_len, ($&fsize_u) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
+            << false
+        }
+    }
+    if fsize_u < u64(min_bytes) || fsize_u > u64(max_bytes) { << false }
+    fsize := int(fsize_u)
+    scratch_pages := (fsize + 4095) / 4096
+    bin_pa := pmm.pmm_alloc_contiguous(scratch_pages)
+    if bin_pa == u64(0) { << false }
+    got := vfs_read_any_at(path, path_len, u64(0), bin_pa as *raw u8, fsize)
+    if got != fsize {
+        pmm.pmm_free_contiguous(bin_pa, scratch_pages)
+        << false
+    }
+    unsafe {
+        *out_pa = bin_pa
+        *out_pages = scratch_pages
+        *out_size = fsize
+    }
+    << true
+}
+
+pub fn fdrv_alloc_user_rw_pages(pml4 u64, byte_len u64) u64 {
+    if pml4 == u64(0) || byte_len == u64(0) { << u64(0) }
+    aligned := ((byte_len + u64(4095)) / u64(4096)) * u64(4096)
+    va := sys_mmap_anon(aligned)
+    if va == u64(0) || va >= 0xFFFFFFFFFFFFF000u64 { << u64(0) }
+    rw_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+    $off := u64(0)
+    while off < aligned {
+        pa := pmm.pmm_alloc_frame()
+        if pa == u64(0) {
+            if off > u64(0) {
+                x64.vmm_unmap_and_free_range(pml4, va, off)
+            }
+            << u64(0)
+        }
+        unsafe { mem.memset(pa as *raw u8, u8(0), 4096) }
+        if !x64.vmm_map_page(pml4, va + off, pa, rw_flags) {
+            pmm.pmm_free_frame(pa)
+            if off > u64(0) {
+                x64.vmm_unmap_and_free_range(pml4, va, off)
+            }
+            << u64(0)
+        }
+        off += u64(4096)
+    }
+    << va
+}
+
+pub fn fdrv_acquire_device(
+    dev_kind u8,
+    arm_msix bool,
+    out_dn *raw drivers.DeviceNode,
+    out_tvec *raw u16,
+    out_vid *raw u16,
+    out_did *raw u16
+) bool {
+    $dname := "virtio-rng-pci"
+    $def_vec := u16(0x52)
+    if dev_kind == FDRV_DEV_NET {
+        dname = "virtio-net-pci"
+        def_vec = u16(0x51)
+    } else if dev_kind == FDRV_DEV_BLK {
+        dname = "virtio-blk-pci"
+        def_vec = u16(0x50)
+    } else if dev_kind != FDRV_DEV_RNG {
+        << false
+    }
+
+    $dn := drivers.empty_device_node()
+    did := drivers.global_devmgr_find_by_name(&dname)
+    if did == u16(0) || !drivers.global_devmgr_get_device_by_id(did, $&dn) ||
+       dn.state == drivers.DEV_STATE_REMOVED || dn.is_io_port ||
+       dn.res_base == u64(0) || dn.res_size < u64(4096) {
+        << false
+    }
+
+    $q_ok := false
+    if dev_kind == FDRV_DEV_RNG {
+        q_ok = entropy.rng_quiesce_for_user_host()
+    } else if dev_kind == FDRV_DEV_NET {
+        q_ok = vnet.net_quiesce_for_user_host()
+    } else if dev_kind == FDRV_DEV_BLK {
+        _ := xkernel.vfs_sync_all()
+        q_ok = storage.blk_quiesce_for_user_host()
+    }
+    if !q_ok { << false }
+
+    $tvec := dn.irq_line
+    if tvec == u16(0) { tvec = def_vec }
+
+    pb := u8((dn.bus_addr >> u32(16)) & u32(0xFF))
+    pd := u8((dn.bus_addr >> u32(8)) & u32(0x1F))
+    pf := u8(dn.bus_addr & u32(7))
+    id_dw := pci.pci_read32(pb, pd, pf, u8(0))
+    vid := u16(id_dw & u32(0xFFFF))
+    dev_pci_id := u16((id_dw >> u32(16)) & u32(0xFFFF))
+
+    if arm_msix && x64.apic_ioapic_is_active() {
+        tvec = def_vec
+        if !bus.pci_enable_msix_entry(pb, pd, pf, u16(0), u8(tvec), x64.apic_bsp_id(), 0 as *raw u64, 0 as *raw u8) {
+            if dev_kind == FDRV_DEV_RNG { _ := entropy.rng_reclaim_kernel() }
+            else if dev_kind == FDRV_DEV_NET { _ := vnet.net_reclaim_kernel() }
+            else if dev_kind == FDRV_DEV_BLK { _ := storage.blk_reclaim_kernel() }
+            _ := drivers.global_devmgr_recover_device(dn.id)
+            << false
+        }
+    }
+
+    unsafe {
+        *out_dn = dn
+        *out_tvec = tvec
+        if (out_vid as usize) != usize(0) { *out_vid = vid }
+        if (out_did as usize) != usize(0) { *out_did = dev_pci_id }
+    }
+    << true
+}
+
+pub fn fdrv_release_device(dev_kind u8, dev_id u16, bus_addr u32, disarm_msix bool) {
+    if disarm_msix && bus_addr != u32(0) {
+        pb := u8((bus_addr >> u32(16)) & u32(0xFF))
+        pd := u8((bus_addr >> u32(8)) & u32(0x1F))
+        pf := u8(bus_addr & u32(7))
+        _ := bus.pci_disable_msix(pb, pd, pf)
+    }
+    if dev_kind == FDRV_DEV_RNG {
+        _ := entropy.rng_reclaim_kernel()
+    } else if dev_kind == FDRV_DEV_NET {
+        _ := vnet.net_reclaim_kernel()
+    } else if dev_kind == FDRV_DEV_BLK {
+        _ := storage.blk_reclaim_kernel()
+    }
+    if dev_id != u16(0) {
+        _ := drivers.global_devmgr_recover_device(dev_id)
+    }
+}
+
+pub fn fdrv_acquire_virtio_rng(out_dn *raw drivers.DeviceNode, out_tvec *raw u16) bool {
+    $vid := u16(0)
+    $did := u16(0)
+    unsafe {
+        << fdrv_acquire_device(FDRV_DEV_RNG, false, out_dn, out_tvec, ($&vid) as *raw u16, ($&did) as *raw u16)
+    }
+}
+
+pub fn fdrv_release_virtio_rng(dev_id u16) {
+    fdrv_release_device(FDRV_DEV_RNG, dev_id, u32(0), false)
+}
+
+pub fn fdrv_policy_rights(allow_bus_direct bool) u32 {
+    $r := drivers.DRV_CAP_RIGHT_MMIO_RW | drivers.DRV_CAP_RIGHT_DMA_MAP |
+          drivers.DRV_CAP_RIGHT_PCI_CFG | drivers.DRV_CAP_RIGHT_IRQ_WAIT |
+          drivers.DRV_CAP_RIGHT_IPC_SERVE
+    if allow_bus_direct {
+        r = r | drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT
+    }
+    << r
+}
+
+pub fn fdrv_session_begin(
+    sess *raw ForeignDrvHostSession,
+    dn &drivers.DeviceNode,
+    host_name &string,
+    quota_kb u32,
+    api_ver u32,
+    tvec u16
+) bool {
+    if (sess as usize) == usize(0) { << false }
+    rights := fdrv_policy_rights(true)
+    hid := drivers.global_drvhost_register(
+        dn.id, host_name, drivers.DRV_ISOLATION_USER_HOST,
+        quota_kb, api_ver, rights,
+        dn.res_base, dn.res_size,
+        dn.irq_domain, tvec, u16(0)
+    )
+    if hid == u16(0) { << false }
+    unsafe {
+        mem.memset(sess as *raw u8, u8(0), sizeof(ForeignDrvHostSession))
+        (*sess).host_id = hid
+        (*sess).saved_boot = xkernel.syscall_session_get_boot_h()
+        $app_len := 0
+        $ht := u32(0)
+        $caps := u32(0)
+        app_ptr := ((sess as usize) + usize(offsetof(ForeignDrvHostSession, saved_app))) as *raw u8
+        xkernel.syscall_session_get_app_id(app_ptr, ($&app_len) as *raw int)
+        xkernel.syscall_session_detach(($&ht) as *raw u32, ($&caps) as *raw u32)
+        (*sess).saved_app_len = app_len
+        (*sess).saved_ht = ht
+        (*sess).saved_caps = caps
+        host_h := xkernel.syscall_insert_session_drvhost(u32(hid), xkernel.RIGHT_ALL)
+        (*sess).host_h = i32(host_h)
+        (*sess).saved_fs = arch.rdmsr(u32(arch.MSR_IA32_FS_BASE))
+        (*sess).saved_gs = arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
+    }
+    << true
+}
+
+pub fn fdrv_session_enter_ring3(
+    pml4 u64,
+    entry_va u64,
+    user_rsp u64,
+    guest_abi u64,
+    out_fault_vec *raw u64
+) u64 {
+    $exit_code := u64(0xFFFFFFFF)
+    unsafe {
+        cl := cpu_local()
+        init_cl_for_abi(cl, pml4, guest_abi, user_rsp)
+        if guest_abi == u64(1) || guest_abi == u64(4) {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), USER_TLS_VA)
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), u64(0))
+        } else {
+            arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), u64(0))
+            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), USER_TLS_VA)
+        }
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+        exit_code = user_enter_ring3_raw(entry_va, user_rsp, cl as u64, pml4)
+        if (out_fault_vec as usize) != usize(0) {
+            *out_fault_vec = (*cl).fault_vec
+        }
+        (*cl).active_user_pml4 = u64(0)
+        (*cl).mmap_cursor = u64(0)
+        (*cl).active_syscall_frame = u64(0)
+        (*user_proc_state()).mmap_free_count = 0
+    }
+    << exit_code
+}
+
+pub fn fdrv_session_end(
+    sess *raw ForeignDrvHostSession,
+    pml4 u64,
+    tbl *raw ForeignTrackTable
+) {
+    if (sess as usize) == usize(0) { << }
+    unsafe {
+        cl := cpu_local()
+        arch.wrmsr(u32(arch.MSR_IA32_FS_BASE), (*sess).saved_fs)
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (*sess).saved_gs)
+        arch.wrmsr(u32(arch.MSR_IA32_KERNEL_GS_BASE), cl as u64)
+    }
+    fdrv_track_cleanup_pml4(tbl, pml4)
+    unsafe {
+        xkernel.syscall_session_cleanup()
+        xkernel.syscall_session_attach((*sess).saved_ht, (*sess).saved_caps)
+        xkernel.syscall_session_set_boot_h((*sess).saved_boot)
+        app_ptr := ((sess as usize) + usize(offsetof(ForeignDrvHostSession, saved_app))) as *raw u8
+        xkernel.syscall_session_set_app_id(app_ptr, (*sess).saved_app_len)
+    }
+    $hid := u16(0)
+    unsafe { hid = (*sess).host_id }
+    if hid != u16(0) {
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe { (*sess).host_id = u16(0) }
+    }
+}
+
+// ===== Wave 10: Resident Async Multi-OS Foreign DriverHost Supervisor =====
+
+fn fdrv_host_name_for(os_kind u8, dev_kind u8) string {
+    if os_kind == FDRV_OS_LINUX {
+        if dev_kind == FDRV_DEV_NET { << "res-lin-net" }
+        if dev_kind == FDRV_DEV_BLK { << "res-lin-blk" }
+        << "res-lin-rng"
+    }
+    if os_kind == FDRV_OS_MACOS {
+        if dev_kind == FDRV_DEV_NET { << "res-mac-net" }
+        if dev_kind == FDRV_DEV_BLK { << "res-mac-blk" }
+        << "res-mac-rng"
+    }
+    if dev_kind == FDRV_DEV_NET { << "res-win-net" }
+    if dev_kind == FDRV_DEV_BLK { << "res-win-blk" }
+    << "res-win-rng"
+}
+
+fn fdrv_dev_label(dev_kind u8) string {
+    if dev_kind == FDRV_DEV_RNG { << "rng" }
+    if dev_kind == FDRV_DEV_NET { << "net" }
+    if dev_kind == FDRV_DEV_BLK { << "blk" }
+    << "unk"
+}
+
+fn fdrv_os_label(os_kind u8) string {
+    if os_kind == FDRV_OS_LINUX { << "linux" }
+    if os_kind == FDRV_OS_MACOS { << "macos" }
+    if os_kind == FDRV_OS_WINDOWS { << "win" }
+    << "unk"
+}
+
+pub fn fdrv_resident_spawn_policy(
+    os_kind u8,
+    dev_kind u8,
+    dn &drivers.DeviceNode,
+    vid u16,
+    did u16,
+    tvec u16,
+    msix_armed bool,
+    path *raw u8,
+    path_len int,
+    user_pml4 u64,
+    entry_va u64,
+    user_rsp u64,
+    guest_abi u64,
+    personality u8,
+    allow_bus_direct bool
+) int {
+    if user_pml4 == u64(0) || entry_va == u64(0) || (path as usize) == usize(0) || path_len <= 0 || path_len >= 96 {
+        << -1
+    }
+    if !x64.smp_ap_is_online() {
+        _ := x64.smp_ensure_online()
+    }
+
+    $slot := -1
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        for i in 0:FDRV_MAX_RESIDENT {
+            if g_fdrv_res[i].state == FDRV_STATE_EMPTY {
+                g_fdrv_res[i] = fdrv_empty_resident_slot()
+                g_fdrv_res[i].state = FDRV_STATE_RUNNING
+                slot = i
+                <-
+            }
+        }
+    }
+    if slot < 0 { << -1 }
+
+    rights := fdrv_policy_rights(allow_bus_direct)
+    $idom := dn.irq_domain
+    if msix_armed { idom = drivers.IRQ_DOMAIN_PCIE_MSIX }
+    hname := fdrv_host_name_for(os_kind, dev_kind)
+    hid := drivers.global_drvhost_register(
+        dn.id, &hname, drivers.DRV_ISOLATION_USER_HOST,
+        u32(120 + slot), u32(0xA00 + slot), rights,
+        dn.res_base, dn.res_size,
+        idom, tvec, u16(2)
+    )
+    if hid == u16(0) {
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+
+    $ep_srv := u32(0)
+    $ep_cli := u32(0)
+    $ch_ok := false
+    unsafe {
+        ch_ok = xkernel.chan_create_pair_raw(($&ep_srv) as *raw u32, ($&ep_cli) as *raw u32) == xkernel.KERR_OK
+    }
+    if !ch_ok {
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+
+    $ws := xkernel.waitset_create()
+    if !ws.is_valid() {
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+    _ := ws.bind_channel(ep_srv, xkernel.SIG_READABLE | xkernel.SIG_PEER_CLOSED, FDRV_WS_KEY_CHAN)
+    ws_id := ws.into_raw()
+
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+
+    if !xkernel.cap_retain_object(xkernel.OBJ_DRVHOST, u32(hid)) {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+    drv_h := child_ht.insert(xkernel.OBJ_DRVHOST, u32(hid), xkernel.RIGHT_ALL)
+    if drv_h <= 0 {
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(hid))
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+    srv_h := child_ht.insert(xkernel.OBJ_CHANNEL, ep_srv, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT)
+    if srv_h <= 0 {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+    ws_h := child_ht.insert(xkernel.OBJ_WAITSET, ws_id, xkernel.RIGHT_ALL)
+    if ws_h <= 0 {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_EMPTY
+        }
+        << -1
+    }
+
+    child_ht_id := child_ht.into_raw()
+    $msix_u8 := u8(0)
+    if msix_armed { msix_u8 = u8(1) }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        sl := $&g_fdrv_res[slot]
+        sl.state = FDRV_STATE_RUNNING
+        sl.os_kind = os_kind
+        sl.dev_kind = dev_kind
+        sl.msix_armed = msix_u8
+        sl.irq_bound = u8(0)
+        sl.host_id = hid
+        sl.dev_id = dn.id
+        sl.vendor_id = vid
+        sl.device_id = did
+        sl.irq_vec = tvec
+        sl.restarts = u16(0)
+        sl.max_restarts = u16(2)
+        sl.host_h = i32(drv_h)
+        sl.ws_h = i32(ws_h)
+        sl.srv_chan_h = i32(srv_h)
+        sl.ws_id = ws_id
+        sl.srv_ep = ep_srv
+        sl.ctl_ep = ep_cli
+        sl.pid = u32(0)
+        sl.pci_bdf = dn.bus_addr
+        sl.pml4 = user_pml4
+        sl.bar_phys = dn.res_base
+        sl.bar_size = dn.res_size
+        sl.last_hb_tick = x64.trap_ticks()
+        sl.irq_wakeups = u64(0)
+        sl.ipc_reqs = u64(0)
+        sl.last_fv = u64(0)
+        sl.path_len = path_len
+        mem.memcpy(($&sl.path[0]) as *raw u8, path, path_len)
+        sl.path[path_len] = u8(0)
+    }
+
+    $aid := "fdrv.resident"
+    $aid_b := [16]u8{}
+    for ai in 0:aid.len { aid_b[ai] = u8(aid[ai] & 255) }
+    $pid := u32(0)
+    $tid := -1
+    unsafe {
+        tid = sched_spawn_user_async(
+            path, path_len, user_pml4, entry_va, user_rsp,
+            u64(drv_h), u64(srv_h), u64(1), guest_abi, personality,
+            u32(0), child_ht_id, u32(0), u32(srv_h),
+            ($&aid_b[0]) as *raw u8, aid.len,
+            xkernel.CORE_ANY, xkernel.PRIO_NORMAL, true,
+            ($&pid) as *raw u32
+        )
+    }
+    if tid < 0 || pid == u32(0) {
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        xkernel.chan_release_ep(ep_cli)
+        _ := drivers.global_drvhost_unregister(hid)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot] = fdrv_empty_resident_slot()
+        }
+        << -1
+    }
+
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        g_fdrv_res[slot].pid = pid
+    }
+    << slot
+}
+
+pub fn fdrv_resident_spawn(
+    os_kind u8,
+    dev_kind u8,
+    dn &drivers.DeviceNode,
+    vid u16,
+    did u16,
+    tvec u16,
+    msix_armed bool,
+    path *raw u8,
+    path_len int,
+    user_pml4 u64,
+    entry_va u64,
+    user_rsp u64,
+    guest_abi u64,
+    personality u8
+) int {
+    << fdrv_resident_spawn_policy(os_kind, dev_kind, dn, vid, did, tvec, msix_armed, path, path_len, user_pml4, entry_va, user_rsp, guest_abi, personality, !x64.vtd_is_available())
+}
+
+pub fn fdrv_resident_respawn_slot(
+    slot int,
+    user_pml4 u64,
+    entry_va u64,
+    user_rsp u64,
+    guest_abi u64,
+    personality u8
+) bool {
+    if slot < 0 || slot >= FDRV_MAX_RESIDENT || user_pml4 == u64(0) || entry_va == u64(0) {
+        << false
+    }
+    $snap := fdrv_empty_resident_slot()
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        if g_fdrv_res[slot].state != FDRV_STATE_CRASHED { << false }
+        snap = g_fdrv_res[slot]
+    }
+    if snap.msix_armed != u8(0) && snap.pci_bdf != u32(0) && x64.apic_ioapic_is_active() {
+        pb := u8((snap.pci_bdf >> u32(16)) & u32(0xFF))
+        pd := u8((snap.pci_bdf >> u32(8)) & u32(0x1F))
+        pf := u8(snap.pci_bdf & u32(7))
+        if !bus.pci_enable_msix_entry(pb, pd, pf, u16(0), u8(snap.irq_vec), x64.apic_bsp_id(), 0 as *raw u64, 0 as *raw u8) {
+            << false
+        }
+    }
+
+    $ep_srv := u32(0)
+    $ep_cli := u32(0)
+    $ch_ok := false
+    unsafe {
+        ch_ok = xkernel.chan_create_pair_raw(($&ep_srv) as *raw u32, ($&ep_cli) as *raw u32) == xkernel.KERR_OK
+    }
+    if !ch_ok { << false }
+
+    $ws := xkernel.waitset_create()
+    if !ws.is_valid() {
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+    _ := ws.bind_channel(ep_srv, xkernel.SIG_READABLE | xkernel.SIG_PEER_CLOSED, FDRV_WS_KEY_CHAN)
+    ws_id := ws.into_raw()
+
+    $child_ht := xkernel.handle_table_create()
+    if !child_ht.is_valid() {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+    if !xkernel.cap_retain_object(xkernel.OBJ_DRVHOST, u32(snap.host_id)) {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+    drv_h := child_ht.insert(xkernel.OBJ_DRVHOST, u32(snap.host_id), xkernel.RIGHT_ALL)
+    if drv_h <= 0 {
+        xkernel.cap_release_object(xkernel.OBJ_DRVHOST, u32(snap.host_id))
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+    srv_h := child_ht.insert(xkernel.OBJ_CHANNEL, ep_srv, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT)
+    if srv_h <= 0 {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_srv)
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+    ws_h := child_ht.insert(xkernel.OBJ_WAITSET, ws_id, xkernel.RIGHT_ALL)
+    if ws_h <= 0 {
+        xkernel.waitset_release_id(ws_id)
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+
+    if !drivers.global_drvhost_complete_restart(snap.host_id, u32(100 + slot), ep_srv) {
+        _ := child_ht.is_valid()
+        xkernel.chan_release_ep(ep_cli)
+        << false
+    }
+
+    child_ht_id := child_ht.into_raw()
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        sl := $&g_fdrv_res[slot]
+        sl.state = FDRV_STATE_RUNNING
+        sl.irq_bound = u8(0)
+        sl.host_h = i32(drv_h)
+        sl.ws_h = i32(ws_h)
+        sl.srv_chan_h = i32(srv_h)
+        sl.ws_id = ws_id
+        sl.srv_ep = ep_srv
+        sl.ctl_ep = ep_cli
+        sl.pid = u32(0)
+        sl.pml4 = user_pml4
+        sl.restarts += u16(1)
+        sl.last_hb_tick = x64.trap_ticks()
+    }
+
+    $aid := "fdrv.restart"
+    $aid_b := [16]u8{}
+    for ai in 0:aid.len { aid_b[ai] = u8(aid[ai] & 255) }
+    $pid := u32(0)
+    $tid := -1
+    unsafe {
+        tid = sched_spawn_user_async(
+            ($&snap.path[0]) as *raw u8, snap.path_len, user_pml4, entry_va, user_rsp,
+            u64(drv_h), u64(srv_h), u64(1), guest_abi, personality,
+            u32(0), child_ht_id, u32(0), u32(srv_h),
+            ($&aid_b[0]) as *raw u8, aid.len,
+            xkernel.CORE_ANY, xkernel.PRIO_NORMAL, true,
+            ($&pid) as *raw u32
+        )
+    }
+    if tid < 0 || pid == u32(0) {
+        _drop_cht := xkernel.HandleTable{id: u64(child_ht_id)}
+        _ := _drop_cht.is_valid()
+        xkernel.chan_release_ep(ep_cli)
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            g_fdrv_res[slot].state = FDRV_STATE_CRASHED
+            g_fdrv_res[slot].pml4 = u64(0)
+            g_fdrv_res[slot].ctl_ep = u32(0)
+        }
+        << false
+    }
+
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        g_fdrv_res[slot].pid = pid
+    }
+    << true
+}
+
+pub fn fdrv_cur_slot_lookup(out_slot *raw ForeignResidentSlot) int {
+    $pml4 := u64(0)
+    unsafe { pml4 = (*cpu_local()).active_user_pml4 }
+    if pml4 == u64(0) { << -1 }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        for i in 0:FDRV_MAX_RESIDENT {
+            if g_fdrv_res[i].state == FDRV_STATE_RUNNING && g_fdrv_res[i].pml4 == pml4 {
+                if (out_slot as usize) != usize(0) {
+                    *out_slot = g_fdrv_res[i]
+                }
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+pub fn fdrv_cur_bind_irq(irq_vec u16) int {
+    $sl := fdrv_empty_resident_slot()
+    $idx := -1
+    unsafe { idx = fdrv_cur_slot_lookup(($&sl) as *raw ForeignResidentSlot) }
+    if idx < 0 || sl.host_h <= i32(0) || sl.ws_h <= i32(0) {
+        << xkernel.KERR_ACCESS_DENIED
+    }
+    $vec := irq_vec
+    if vec == u16(0) { vec = sl.irq_vec }
+    rc := drv_sys_irq_bind(u64(sl.host_h), u64(sl.ws_h), u64(vec), FDRV_WS_KEY_IRQ)
+    if rc == u64(0) {
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            if g_fdrv_res[idx].pml4 == sl.pml4 {
+                g_fdrv_res[idx].irq_bound = u8(1)
+            }
+        }
+        << 0
+    }
+    << int(i64(rc))
+}
+
+pub fn fdrv_cur_wait_event(timeout_ms u64, out_kind *raw u32, out_seq *raw u64) int {
+    $sl := fdrv_empty_resident_slot()
+    $idx := -1
+    unsafe { idx = fdrv_cur_slot_lookup(($&sl) as *raw ForeignResidentSlot) }
+    if idx < 0 || sl.ws_id == u32(0) {
+        << xkernel.KERR_ACCESS_DENIED
+    }
+    if sl.host_h > i32(0) {
+        _ := drv_sys_heartbeat(u64(sl.host_h))
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            if g_fdrv_res[idx].pml4 == sl.pml4 {
+                g_fdrv_res[idx].last_hb_tick = x64.trap_ticks()
+            }
+        }
+    }
+    $tout := timeout_ms
+    if tout > u64(5000) { tout = u64(5000) }
+    $ev := xkernel.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+    $got := 0
+    unsafe {
+        got = proc_waitset_wait_kbuf(sl.ws_id, ($&ev) as *raw xkernel.WaitEvent, 1, tout)
+    }
+    if got < 0 { << got }
+    if got == 0 {
+        unsafe {
+            if (out_kind as usize) != usize(0) { *out_kind = FDRV_EV_TIMEOUT }
+            if (out_seq as usize) != usize(0) { *out_seq = u64(0) }
+        }
+        << 0
+    }
+    $ek := FDRV_EV_CHAN
+    $eseq := u64(ev.pending)
+    if ev.key == FDRV_WS_KEY_IRQ {
+        ek = FDRV_EV_IRQ
+        eseq = u64(xkernel.waitset_irq_seq(u32(sl.irq_vec)))
+        unsafe {
+            _g := g_fdrv_res_lock.acquire()
+            if g_fdrv_res[idx].pml4 == sl.pml4 {
+                g_fdrv_res[idx].irq_wakeups += u64(1)
+            }
+        }
+    }
+    unsafe {
+        if (out_kind as usize) != usize(0) { *out_kind = ek }
+        if (out_seq as usize) != usize(0) { *out_seq = eseq }
+    }
+    << 1
+}
+
+pub fn fdrv_cur_chan_recv(user_buf u64, cap u64, out_tag_uptr u64) i64 {
+    $sl := fdrv_empty_resident_slot()
+    $idx := -1
+    unsafe { idx = fdrv_cur_slot_lookup(($&sl) as *raw ForeignResidentSlot) }
+    if idx < 0 || sl.srv_ep == u32(0) { << i64(-1) }
+    if cap == u64(0) || cap > u64(256) || !user_range_ok(user_buf, cap, u64(256)) {
+        << i64(-2)
+    }
+    $kbuf := [256]u8{}
+    $tag := u32(0)
+    $rlen := 0
+    $vmo := u32(0)
+    $rc := -1
+    unsafe {
+        rc = xkernel.chan_recv_raw(sl.srv_ep, ($&tag) as *raw u32, ($&kbuf[0]) as *raw u8, int(cap), ($&rlen) as *raw int, ($&vmo) as *raw u32)
+    }
+    if vmo != u32(0) { xkernel.vmo_release_id(vmo) }
+    if rc == xkernel.KERR_WOULD_BLOCK { << i64(0) }
+    if rc != xkernel.KERR_OK { << i64(rc) }
+    if rlen > 0 {
+        unsafe {
+            if !user_copy_to_user(user_buf, ($&kbuf[0]) as *raw u8, usize(rlen)) {
+                << i64(-3)
+            }
+        }
+    }
+    if out_tag_uptr != u64(0) && user_range_ok(out_tag_uptr, u64(4), u64(4)) {
+        unsafe { _ := user_copy_to_user(out_tag_uptr, ($&tag) as *raw u8, usize(4)) }
+    }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        if g_fdrv_res[idx].pml4 == sl.pml4 {
+            g_fdrv_res[idx].ipc_reqs += u64(1)
+        }
+    }
+    << i64(rlen)
+}
+
+pub fn fdrv_cur_chan_send(tag u32, user_buf u64, len u64) i64 {
+    $sl := fdrv_empty_resident_slot()
+    $idx := -1
+    unsafe { idx = fdrv_cur_slot_lookup(($&sl) as *raw ForeignResidentSlot) }
+    if idx < 0 || sl.srv_ep == u32(0) { << i64(-1) }
+    if len > u64(256) || (len > u64(0) && !user_read_range_ok(user_buf, len, u64(256))) {
+        << i64(-2)
+    }
+    $kbuf := [256]u8{}
+    if len > u64(0) {
+        unsafe {
+            if !user_copy_from_user(($&kbuf[0]) as *raw u8, user_buf, usize(len)) {
+                << i64(-3)
+            }
+        }
+    }
+    $rc := -1
+    unsafe {
+        rc = xkernel.chan_send_raw(sl.srv_ep, tag, ($&kbuf[0]) as *raw u8, int(len), u32(0))
+    }
+    if rc != xkernel.KERR_OK { << i64(rc) }
+    << i64(len)
+}
+
+pub fn fdrv_cur_heartbeat() int {
+    $sl := fdrv_empty_resident_slot()
+    $idx := -1
+    unsafe { idx = fdrv_cur_slot_lookup(($&sl) as *raw ForeignResidentSlot) }
+    if idx < 0 || sl.host_h <= i32(0) { << -1 }
+    _ := drv_sys_heartbeat(u64(sl.host_h))
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        if g_fdrv_res[idx].pml4 == sl.pml4 {
+            g_fdrv_res[idx].last_hb_tick = x64.trap_ticks()
+        }
+    }
+    << 0
+}
+
+pub fn fdrv_cur_iommu_faults() u64 {
+    << u64(drivers.global_drvhost_iommu_fault_count())
+}
+
+pub fn fdrv_resident_get_slot(slot int, out *raw ForeignResidentSlot) bool {
+    if slot < 0 || slot >= FDRV_MAX_RESIDENT { << false }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        if g_fdrv_res[slot].state == FDRV_STATE_EMPTY { << false }
+        if (out as usize) != usize(0) { *out = g_fdrv_res[slot] }
+    }
+    << true
+}
+
+pub fn fdrv_resident_ipc_call(
+    slot int,
+    req_buf *raw u8,
+    req_len int,
+    resp_buf *raw u8,
+    resp_cap int,
+    timeout_ticks u64
+) int {
+    $sl := fdrv_empty_resident_slot()
+    unsafe {
+        if !fdrv_resident_get_slot(slot, ($&sl) as *raw ForeignResidentSlot) || sl.state != FDRV_STATE_RUNNING || sl.ctl_ep == u32(0) {
+            << -1
+        }
+    }
+    if xkernel.chan_send_raw(sl.ctl_ep, FDRV_IPC_TAG_REQ, req_buf, req_len, u32(0)) != xkernel.KERR_OK {
+        << -2
+    }
+    dl := x64.trap_ticks() + timeout_ticks
+    while x64.trap_ticks() < dl {
+        $tag := u32(0)
+        $rlen := 0
+        $vmo := u32(0)
+        $rc := -1
+        unsafe {
+            rc = xkernel.chan_recv_raw(sl.ctl_ep, ($&tag) as *raw u32, resp_buf, resp_cap, ($&rlen) as *raw int, ($&vmo) as *raw u32)
+        }
+        if vmo != u32(0) { xkernel.vmo_release_id(vmo) }
+        if rc == xkernel.KERR_OK && tag == FDRV_IPC_TAG_RESP {
+            << rlen
+        }
+        if rc != xkernel.KERR_OK && rc != xkernel.KERR_WOULD_BLOCK {
+            << rc
+        }
+        sched_sleep(1)
+    }
+    << -3
+}
+
+pub fn fdrv_resident_trigger_crash(
+    slot int,
+    out_fv *raw u64,
+    out_bm_off *raw bool,
+    out_quar *raw bool
+) bool {
+    $sl := fdrv_empty_resident_slot()
+    unsafe {
+        if !fdrv_resident_get_slot(slot, ($&sl) as *raw ForeignResidentSlot) || sl.state != FDRV_STATE_RUNNING {
+            << false
+        }
+    }
+    $req := FdrvIpcReq{op: FDRV_OP_CRASH, arg0: u32(0), seq: u64(999)}
+    if sl.ctl_ep != u32(0) {
+        unsafe { _ := xkernel.chan_send_raw(sl.ctl_ep, FDRV_IPC_TAG_REQ, ($&req) as *raw u8, sizeof(FdrvIpcReq), u32(0)) }
+    }
+    $ec := u64(0)
+    $sc := u64(0)
+    $fv := u64(0)
+    $reaped := false
+    if sl.pid != u32(0) {
+        unsafe { reaped = user_wait_pid_reap(sl.pid, u64(2500), ($&ec) as *raw u64, ($&sc) as *raw u64, ($&fv) as *raw u64) }
+    }
+    _ := sched_gc_dead_users()
+
+    pb := u8((sl.pci_bdf >> u32(16)) & u32(0xFF))
+    pd := u8((sl.pci_bdf >> u32(8)) & u32(0x1F))
+    pf := u8(sl.pci_bdf & u32(7))
+    bm_off := !bus.pci_is_bus_master_enabled(pb, pd, pf)
+    _ := drivers.global_drvhost_report_crash(sl.host_id, drivers.HOST_FAULT_CRASH)
+    $quar := false
+    $pidx := 0
+    while pidx < drivers.MAX_USER_CLASS_PROXIES {
+        $prx := drivers.UserClassProxy{
+            chan_h: u32(0), host_id: u16(0), dev_id: u16(0), dev_class: u8(0),
+            instance_id: u8(0), active: false, quarantined: false, name_len: u8(0),
+            pad0: u8(0), pad1: u16(0), name: [24]u8{}
+        }
+        if drivers.global_drvhost_proxy_get(pidx, $&prx) && prx.host_id == sl.host_id && !prx.active && prx.quarantined {
+            quar = true
+        }
+        pidx += 1
+    }
+    if sl.ctl_ep != u32(0) { xkernel.chan_release_ep(sl.ctl_ep) }
+    unsafe {
+        _g := g_fdrv_res_lock.acquire()
+        g_fdrv_res[slot].state = FDRV_STATE_CRASHED
+        g_fdrv_res[slot].pid = u32(0)
+        g_fdrv_res[slot].ctl_ep = u32(0)
+        g_fdrv_res[slot].srv_ep = u32(0)
+        g_fdrv_res[slot].ws_id = u32(0)
+        g_fdrv_res[slot].pml4 = u64(0)
+        g_fdrv_res[slot].last_fv = fv
+        if (out_fv as usize) != usize(0) { *out_fv = fv }
+        if (out_bm_off as usize) != usize(0) { *out_bm_off = bm_off }
+        if (out_quar as usize) != usize(0) { *out_quar = quar }
+    }
+    << reaped && fv == u64(14) && bm_off && quar
+}
+
+pub fn fdrv_resident_stop(slot int, out_exit *raw u64, out_fv *raw u64) bool {
+    $sl := fdrv_empty_resident_slot()
+    unsafe {
+        if !fdrv_resident_get_slot(slot, ($&sl) as *raw ForeignResidentSlot) {
+            << false
+        }
+    }
+    $ec := u64(0)
+    $sc := u64(0)
+    $fv := u64(0)
+    $reaped := true
+    if sl.state == FDRV_STATE_RUNNING {
+        if sl.ctl_ep != u32(0) {
+            $req := FdrvIpcReq{op: FDRV_OP_SHUTDOWN, arg0: u32(0), seq: u64(1000)}
+            unsafe { _ := xkernel.chan_send_raw(sl.ctl_ep, FDRV_IPC_TAG_REQ, ($&req) as *raw u8, sizeof(FdrvIpcReq), u32(0)) }
+        }
+        if sl.pid != u32(0) {
+            unsafe { reaped = user_wait_pid_reap(sl.pid, u64(2000), ($&ec) as *raw u64, ($&sc) as *raw u64, ($&fv) as *raw u64) }
+            if !reaped {
+                _ := xkernel.proc_request_kill(sl.pid, i64(-9))
+                unsafe { reaped = user_wait_pid_reap(sl.pid, u64(1500), ($&ec) as *raw u64, ($&sc) as *raw u64, ($&fv) as *raw u64) }
+            }
+        }
+        if sl.ctl_ep != u32(0) { xkernel.chan_release_ep(sl.ctl_ep) }
+    }
+    _ := sched_gc_dead_users()
+    if sl.host_id != u16(0) {
+        _ := drvhost_revoke_and_cleanup(sl.host_id)
+        _ := drivers.global_drvhost_unregister(sl.host_id)
+    }
+    fdrv_release_device(sl.dev_kind, sl.dev_id, sl.pci_bdf, sl.msix_armed != u8(0))
+    unsafe {
+        if (out_exit as usize) != usize(0) { *out_exit = ec }
+        if (out_fv as usize) != usize(0) { *out_fv = fv }
+        _g := g_fdrv_res_lock.acquire()
+        g_fdrv_res[slot] = fdrv_empty_resident_slot()
+    }
+    << reaped
+}
+
+pub fn fdrv_resident_status_print() {
+    $active := 0
+    $crashed := 0
+    for i in 0:FDRV_MAX_RESIDENT {
+        $sl := fdrv_empty_resident_slot()
+        $present := false
+        unsafe { present = fdrv_resident_get_slot(i, ($&sl) as *raw ForeignResidentSlot) }
+        if !present { -> }
+        if sl.state == FDRV_STATE_RUNNING { active += 1 }
+        if sl.state == FDRV_STATE_CRASHED { crashed += 1 }
+        x64.serial_puts("[FDRV-SLOT] slot=")
+        x64.serial_put_dec(i)
+        x64.serial_puts(" os=")
+        x64.serial_puts(fdrv_os_label(sl.os_kind))
+        x64.serial_puts(" dev=")
+        x64.serial_puts(fdrv_dev_label(sl.dev_kind))
+        x64.serial_puts(" state=")
+        if sl.state == FDRV_STATE_RUNNING { x64.serial_puts("RUN") } else { x64.serial_puts("CRASH") }
+        x64.serial_puts(" pid=")
+        x64.serial_put_dec(int(sl.pid))
+        x64.serial_puts(" host=")
+        x64.serial_put_dec(int(sl.host_id))
+        x64.serial_puts(" dom=")
+        x64.serial_put_dec(int(drivers.global_drvhost_iommu_domain(sl.host_id)))
+        x64.serial_puts(" msix=")
+        x64.serial_put_dec(int(sl.msix_armed))
+        x64.serial_puts(" irq_wake=")
+        x64.serial_put_dec(int(sl.irq_wakeups))
+        x64.serial_puts(" ipc=")
+        x64.serial_put_dec(int(sl.ipc_reqs))
+        x64.serial_puts(" restarts=")
+        x64.serial_put_dec(int(sl.restarts))
+        x64.serial_puts("\n")
+    }
+    x64.serial_puts("[FDRV-SUM] active=")
+    x64.serial_put_dec(active)
+    x64.serial_puts(" crashed=")
+    x64.serial_put_dec(crashed)
+    x64.serial_puts(" hosts=")
+    x64.serial_put_dec(drivers.global_drvhost_count())
+    x64.serial_puts(" proxies=")
+    x64.serial_put_dec(drivers.global_drvhost_proxy_count())
+    x64.serial_puts(" iommu_faults=")
+    x64.serial_put_dec(int(drivers.global_drvhost_iommu_fault_count()))
+    x64.serial_puts("\n")
+}

@@ -499,3 +499,136 @@ P11.2 upgrades `displayd` from a single-process prototype smoke test into a live
    - **Handle Retention Across Blocking & DriverHost Syscalls (`xkernel/syscall.xu`, `proc/user_syscall.xu`, `arch/arm64/proc/proc_arm64.xu`, `arch/arm64/proc/drvhost_arm64.xu`)**: Adds `syscall_resolve_{waitset,waitset_write,proc,drvhost}_retain`, ensuring `XU_SYS_PROC_WAIT`, `XU_SYS_WAITSET_WAIT`, and all `drv_sys_*`/`a64_drv_sys_*` hold strong references across sleeps and every return path with paired `cap_release_object`.
    - **ARM64 Scheduler Reap / Lock Protocol & Bounds Clamping (`arch/arm64/proc/{sched,proc,guest,vfs}_arm64.xu`, `proc/user_vfs_mm.xu`, `fs/xufs.xu`)**: Unifies `a64_sched_reap_user_by_pid` and `a64_sched_wait_user` to verify `pid/owns_l0/done/on_cpu` and unlink slots atomically under `g_a64_sched_lock`, upgrades `g_vmar_lock` to `sync.IrqSpinlock`, and adds IRQ-safe locks plus `47B`/`XUFS_MAX_NAME` bounds clamping across `a64_demand_page_allowed`, `g_a64_app_cap_buf`, `g_xur_tmp_dirs`, `g_last_ipc_reply`/`g_sys_locale`, and `XuFS` metadata stats.
    - **`NET-LIVE` Restart Transient Tolerance & Round-2 Regressions (`netstack/runtime_xuos.xu`, `services/{netd,herald}/main.xu`)**: Adds RX queue draining + 3 retries to `netstack_icmp_ping`, lazy re-probe in `NETD_OP_PING` when `arp_ok`/`icmp_ok` are unready, and `2500`-tick wait window in `herald_xunp_net_relay`; `arm64_sec_harden_test()` adds deterministic `63+2`-page cross-`L3` `l3_batch_64=OK` regression, and `sechardentest` expands to `checks=15/15` (verifying `48B+` `app_id` clamping and `WaitSet` `retain/close/release` zero-leak invariants).
+
+## 32. Wave 1: `v0.66.0` Scaling, Hybrid Post-Quantum Signing, XuFS WAL & 11-Daemon PID-1 (`P13.1`–`P15.1`)
+
+1. **64-Bit Kernel Object Arenas, 3-Tier Radix `Vmo`, `4 GiB` PMM/VMM & 16-Core SMP Readiness (`P13.1`)**:
+   - Migrates `xkernel/{z_pool_storage,handle,process,fence,service,vnode,channel,waitset}.xu` to pointer-backed 64-bit arenas (`PROC_MAX=128`, `VMO_MAX=256`, `CHAN_MAX_PAIRS=96`, `HANDLE_TABLE_MAX=64`, `HANDLE_SLOTS=64`, `FENCE_MAX=128`, `SVC_MAX=32`, `VNODE_POOL_CAP=64`, `XTASK_MAX=128`) while preserving exact static `.bss` capacities on 32-bit MCUs (`$!x64 $!arm64`) with zero SRAM growth; fixes `handle_table_destroy_id` cleanup arrays to `HANDLE_SLOTS`.
+   - Rewrites `xkernel/owned.xu` as a 3-tier Radix `Vmo` (L0 inline `<= 16` pages, L1 leaves `<= 8192` pages / `32 MiB`, L2 dir→leaves `<= 65536` pages / `256 MiB`) with cross-tier CoW splitting.
+   - Scales `hal/pmm/pmm.xu`, `hal/x64/{idt,vmm,smp}.xu`, `xkernel/{syscall,exec_guard}.xu`, and `proc/core_user.xu` to `PMM_MAX_FRAMES=1,048,576` (`4 GiB` physical memory with `PDPT[1..3]` 2 MiB huge pages) and `16-Core` SMP per-CPU structures.
+2. **Hybrid `Ed25519` + `ML-DSA-65` `.xapp` Signing & RFC 8439 `ChaCha20-Poly1305` Focus Input (`P14.2`)**:
+   - Integrates RFC 8032 `Ed25519` (required `sig_ed25519`) and NIST FIPS 204 `ML-DSA-65` (optional detached `sig_mldsa`, 3309 B) hybrid package signing and 1-bit tamper rejection in `pkg/crypto.xu`, `services/pkgd/main.xu`, and `services/herald/main.xu`.
+   - Replaces the focus-input stream/MAC in `compositor/protocol.xu` with RFC 8439 `ChaCha20-Poly1305` and `subtle.constant_time_byte_eq` while preserving the 48-byte `WirePacket48` wire format.
+3. **`XuFS` `64 MiB` File Ceiling, `4096` Inodes, Metadata WAL & `256 KiB` Pkg Staging (`P15.1`)**:
+   - Raises `xucore_xufs_write` cap from `1 MiB` to `64 MiB` (`67108864` B) in `xucore/xucore_vfs.xu` and staging buffers in `services/{pkgd,herald}/main.xu` to `256 KiB`.
+   - Extends `fs/xufs.xu` capacity to `4096` inodes (`8192`-slot hash table, `inode_sectors <= 2048`) and adds the 384-byte `XuFsWalRecord` (`XWAL0010`) crash-safe metadata staging WAL journal with idempotent mount-time replay (`fs_wal_recover_on_mount_locked` / `fs_wal_self_test`).
+4. **`XuDisplayD` Large-VMO Support & 11-Daemon PID-1 `XuHerald` Supervision (`P14.1`)**:
+   - Raises `services/displayd/main.xu` VMO cap to `8192` pages (`32 MiB`) and wires transparent `comp_client_*` adapters (`compositor/displayd_{xuos,host}.xu`) into `apps/desktop/fb_xuos.xu` with fallback to `sys.ring_*`.
+   - Adds `HeraldFullPlan` (`sysd/policy.xu`) and `"PID1"` / `"PID1_UI"` orchestration (`services/herald/main.xu`) supervising all 11 daemons (`XuHerald` + 10 isolated services including `XuKeychainD` and `XuSecAgentD`), verifying 4 exclusive masters, live `comp_client_*` + `ChaCha20-Poly1305` input, WaitSet crash/respawn, and `master_release`; extends `scripts/check_layering.py` cross-service isolation to `keychaind`/`secagentd`.
+   - Adds `p13test`, `pid1test` (`NUM_DIAG_SHELL_CMDS = 155`), and `pid1ui` on x86_64, plus `arm64_p13_scale_test()`, `arm64_pid1_full_live_test()` (`LIVE-CLUSTERS (7/7): PASS`), and the `pid1` bootarg on ARM64.
+
+## 33. Wave 2: `v0.67.0` RISC-V 64 Port, Multi-Root CRL & App AEAD, IPv6/RO-VMO & Default PID-1 UI (`P13.2`–`P15.2`)
+
+1. **`riscv64-none` Bare-Metal Port & Full Sv39 S-Mode/U-Mode Stack (`P13.2`)**:
+   - Adds `arch/riscv64/{hal,drivers,proc,shell}/`, `arch/riscv64/main.xu`, and `xkernel/z_pool_storage_riscv64.xu` (zero 32-bit MCU SRAM growth): OpenSBI boot, FDT discovery, `4 GiB` PMM and 64-bit dynamic kernel arenas, Sv39 3-level MMU (`W^X`, `SUM=0`, `PTE_RSW_RO_LOCKED`/`PTE_RSW_DMA_PINNED`, isolated U-mode roots, remote `sfence.vma`), OpenSBI HSM Dual-Hart SMP (1000-round atomic barrier, SBI IPI, cooperative context switch), VirtIO-MMIO Blk/RNG/Net (`XuFS` root discovery + `XWAL0010` WAL + GPT/FAT32 + ext2), U-mode `ecall` capability syscalls with kernel-pointer rejection (`XU_SYS_INFO(0x80200000)` -> `KERR_BAD_ADDRESS`), CoW `#PF` splitting, fault containment, and `verify_riscv64.py` / `verify_riscv64_release.py` gates.
+2. **Multi-Root Hybrid Package Trust, Persistent CRL & `XENC0010` App-Data AEAD (`P14.2b`)**:
+   - Extends `pkg/{protocol,crypto}.xu`, `services/pkgd/{manifest.xun,main.xu}`, and `services/herald/main.xu` with rotated root keys (`"root-v2"` default + `"root-v3"` for both `Ed25519` and `ML-DSA-65`, rejecting cross-root mismatch), persistent revocation list `/data/apps/org.xulang.pkgd/crl.txt` (`PKG_OP_REVOKE`, `PKG_OP_TRUST_STATUS`, `PKG_STATUS_REVOKED`), and `XENC0010` per-app at-rest encryption (RFC 5869 `HKDF-SHA256` + RFC 8439 `ChaCha20-Poly1305` binding `(uid, app_id, rel_path)` as AAD).
+3. **`XuNetD` v2 IPv6/ICMPv6/NDP/UDPv6, Zero-Copy RO-VMO TX & Desktop Adapter (`P15.2`)**:
+   - Adds RFC 8200 IPv6 (`0x86DD`), RFC 4861 NDP NS/NA, RFC 4443 ICMPv6 Echo, and UDPv6 (enforcing non-zero checksum and 1-bit tamper rejection), plus `NETD_OP_SEND_RO_VMO` zero-copy read-only VMO verification and `1200 B` MTU segmentation (rejecting unattenuated RW VMOs, validated across `XuXunpD` relay bits `XUNP_RELAY_BIT_IPV6_NDP` / `XUNP_RELAY_BIT_ZC_RO_VMO`); links `netstack.netd_client_*` adapters into `apps/desktop/fb_xuos.xu`.
+4. **`XuDisplayD` Sole-Surface Focus & Default PID-1 `XuHerald` Graphical Boot (`P14.1b`)**:
+   - Fixes teardown VMAR unmap (`fb_pages * 4096`) and adds sole-visible-subscribed-surface keyboard fallback when `focus_sidx < 0` without mutating `focus_sidx`/`focus_switches` in `services/displayd/main.xu`.
+   - Promotes `PID1_UI` (`/apps/XuHerald.xapp` 11-daemon supervisor session) to default graphical boot on `x86_64` and `ARM64` (`arch/x86_64/boot.S`, `proc/{core_user,user_loader}.xu`, `arch/arm64/main.xu`), keeping `nopid1` fallback and preserving `verify_iso.py` launch banners.
+
+## 34. Wave 3: `v0.68.0` RV64 Preemptive SMP & Linux Guest, XuFS Indirect Extents, Anti-Rollback & Keychain v2, Scissored Compositor & TCPv6 (`P13.3`–`P16.4`)
+
+1. **RISC-V 64 Preemptive Dual-Hart SMP Scheduler & Linux RISC-V 64 ELF64 U-Mode Guest Engine (`P13.3` + `P16.4`)**:
+   - Adds `arch/riscv64/proc/sched_rv64.xu`: 16-slot `Rv64SchedTask` pool (16 KiB contiguous PMM kernel stacks) pinned to fixed `cpu_affinity` (preserving `sscratch`/`[sp+280]` trap-dispatch integrity across `task.switch_context`), timer-quantum preemption (`RV64_QUANTUM_TICKS = 2`), and interactive `ps`.
+   - Adds `arch/riscv64/proc/guest_rv64.xu`: real frame-backed `rv64_mmap_anon`, `SSTATUS_FS_CLEAN` for RV64GC double-float ABI, `EM_RISCV = 243` Static-PIE (`ET_DYN`) loader with ASLR slide, strict `W^X`, `PT_GNU_RELRO`, `R_RISCV_RELATIVE`, `fence.i`, `ExecGuard` pre-exec quarantine gate, isolated `/linux/riscv64` container rootfs (`O_DIRECTORY = 0x10000`, `renameat2 = 276`), dedicated `build/riscv64/disk.img`, and `exec <path>`.
+2. **`XuFS` Single-Indirect Extent Blocks (`P15.3`)**:
+   - Preserves `sizeof(XuFsInode) == 256` and `XUFS0030` compatibility while adding `XUFS_FLAG_INDIRECT_EXT`, 512-byte CRC-32C-protected `"XIND"` `XuFsIndirectSector` (`14` direct + `62` indirect = `76` extents), and a 4-entry LRU cache across extent mapping, trimming, growth, unlink, and WAL replay; adds `fs_indirect_extent_self_test()` (`xufs_ind_ext=OK`) across x64, ARM64, and RISC-V 64.
+3. **Persistent Monotonic Anti-Rollback Ledger & `XuKeychainD` v2 (`P14.3`)**:
+   - Adds `PKG_STATUS_ROLLBACK`, `pkg_semver_cmp`, and `/data/apps/org.xulang.pkgd/versions.txt` in `pkg/{protocol,crypto}.xu`, `services/pkgd/main.xu`, and `services/herald/main.xu` (`0.1.0 -> 0.2.0` upgrade OK, signed `0.1.0` downgrade rejected, `anti_rollback=ok`).
+   - Upgrades `services/keychaind/main.xu` to RFC 5869 `HKDF-SHA256` + RFC 8439 `ChaCha20-Poly1305` (`"XKV2"` vault record, AAD bound to `(uid, app_hash, epoch, key_name)`, cross-epoch rotation isolation, `hkdf_aead=OK epoch_rot=OK`).
+4. **`XuDisplayD` v2 Scissored Dirty-Rect Compositing/Cursor Plane & `XuNetD` v2 TCPv6 (`P15.4` + `P16.2`)**:
+   - Adds `rect_intersect`, `fb_blit_vmo_clipped`, `fb_draw_cursor_clipped`, `COMP_OP_SET_CURSOR`, and scissored partial-row scanout commits in `compositor/{protocol,layout}.xu`, `services/displayd/main.xu`, and `services/herald/main.xu` (hidden cursor default preserves `COMPTEST` pixels, `dirty_clip=OK cursor_plane=OK`).
+   - Adds RFC 8200 §8.1 / RFC 9293 TCPv6 codec and 3-way handshake XUNP echo/tamper verification in `netstack/{protocol,wire,runtime_xuos,runtime_host}.xu`, `services/netd/main.xu`, `xunp/protocol.xu`, `services/xunpd/main.xu`, and `services/herald/main.xu` (`NETD_OP_TCPV6_XUNP_LOOP`, `XUNP_RELAY_BIT_TCPV6_XUNP`, `tcpv6_xunp=OK`).
+
+## 35. Wave 4: `v0.69.0` RV64 PLIC/SQPOLL/SLIRP, XuFS CoW Clones, SecAgent Hash Chain & PQ Attestation, XUNP-SEC v2 & Alpha Compositing (`P13.4`–`P16.4b`)
+
+1. **RISC-V 64 PLIC External IRQs, Hart 1 U-Mode 0-Syscall `XuRing` `SQPOLL` & Live SLIRP Net (`P13.4` + `P16.4b`)**:
+   - `arch/riscv64/hal/uart_mmu.xu` and `arch/riscv64/main.xu` initialize the BSP S-mode PLIC context for VirtIO-MMIO IRQs `1..8` (level-triggered `InterruptACK` clearing) and UART0 IRQ `10` (IRQ-safe RX ring buffer consumed by `serial_try_getc()`).
+   - `arch/riscv64/hal/smp_rv64.xu` and `arch/riscv64/proc/proc_rv64.xu` wire Hart 1's `xkernel.xuring_poll_sqpoll_once()` loop and real per-hart `satp` save/restore; `rv64_umode_sqpoll_self_test()` submits `NOP + VFS_READ` with 0 syscalls from U-mode and reads `"Welc"` directly from the shared `io_vmo`.
+   - `arch/riscv64/shell/{shell_rv64,diag_rv64}.xu` add `ifconfig`, `dhcp`, `ping`, and `[RV64-PLIC-NET]` (`dhcp=OK arp_icmp=OK sqpoll_ap=OK sqpoll_cqe=2 syscalls=0 leak=0`).
+2. **`XuFS` O(1) Copy-on-Write (CoW) Reflink File Clones (`P15.3b`)**:
+   - Preserves `XuFsSuper (64B)`, `XuFsExtent (8B)`, `XuFsInode (256B)`, and `XUFS0030` with only 4 bytes of added `.bss` (`g_fs_cow_inodes`), adding `XUFS_FLAG_COW_SHARED`, `fs_clone_cow` (0 data sectors copied), `fs_cow_unshare_log_range_locked` (sub-extent CoW splitting), and shared-sector safe reclamation; wired via `fs_cow_clone_self_test()` (`xufs_cow_clone=OK`) across x64, ARM64, and RISC-V 64.
+3. **`XuSecAgentD` v2 SHA-256 Audit Hash Chain & Hybrid PQ Remote Attestation (`P14.4`)**:
+   - `services/secagentd/main.xu` adds an oldest-to-newest SHA-256 audit hash chain (`sec_compute_audit_chain`, rejecting 1-bit tampering) and RFC 9334 hybrid `Ed25519` + `ML-DSA-65` remote attestation quotes (`SEC_OP_ATTEST_QUOTE`, HKDF-derived keys, strict nonce binding, dual-signature 1-bit tamper rejection).
+   - `services/herald/main.xu` exercises two distinct live challenge nonces in `PID1-FULL` via `herald_sysd_rpc_arg` (`pq_attest=OK`).
+4. **`XuNetD` `XUNP-SEC` v2 & `XuDisplayD` v2 Porter-Duff `SRC_OVER` Alpha Blending (`P15.2b` + `P15.4b`)**:
+   - `netstack/{crypto_tunnel,protocol,runtime_xuos,runtime_host}.xu`, `services/{netd,xunpd,herald}/main.xu`, and `xunp/protocol.xu` upgrade `XUNP-SEC` to RFC 5869 `HKDF-SHA256`, RFC 8446 §4.6.3 forward-secret `KeyUpdate` ratcheting, and an RFC 6479 64-packet sliding anti-replay window over UDPv6 (`NETD_OP_XUNP_SEC_V6`, `XUNP_RELAY_BIT_SEC_V6`, `sec_v6=OK`).
+   - `compositor/{protocol,layout}.xu`, `services/displayd/main.xu`, and `services/herald/main.xu` add `COMP_OP_SET_ALPHA`, `fb_blend_argb32_over`, and `fb_blit_vmo_clipped_alpha` (preserving the opaque fast path), verifying cross-client ownership rejection and live `0xFF8C6DA0` pixel blending (`alpha_blend=OK`).
+
+## 36. Wave 5: `v0.70.0` RV64 Hardening & DriverHost/IOPMP, XuFS fscrypt, XuAudioD v2 Ring/Pan & Stateful PID-1 Policy Coordination (`P13.4b`–`P16.4c`)
+
+1. **RISC-V 64 Sv39 Memory Hardening & U-Mode `DriverHost` (`P13.4b` + `P16.4c`)**:
+   - `arch/riscv64/hal/uart_mmu.xu` adds `rv64_is_ram_frame()`, `vmm_range_has_special_pages()`, `vmm_unmap_and_free_range()`, `vmm_unmap_and_free_range_force()`, and `rv64_is_valid_user_buf_ex()`. Never writes Sv39 reserved bits `[63:54]`, blocks permission updates and normal unmap/free on `PTE_RSW_DMA_PINNED` pages, and skips borrowed MMIO physical addresses during user root teardown.
+   - Adds `arch/riscv64/proc/drvhost_rv64.xu` wired into `arch/riscv64/proc/proc_rv64.xu` (`XU_SYS_DRV_*` with `IOMMU_BACKEND_RISCV_IOPMP` domain isolation, borrowed MMIO mapping, DMA pinning, and invalid-cap/OOB rejections). `arch/riscv64/shell/diag_rv64.xu` extends `[RV64-SECHARDEN]` (`mmio_borrow=OK ubuf_pte=OK l0_batch_64=OK`) and adds `[RV64-DRVHOST]` (`iommu=riscv-iopmp mmio_magic=0x74726976`).
+2. **`XuFS` Per-File Transparent At-Rest Encryption (`P15.3c`)**:
+   - Preserves `XuFsSuper (64B)`, `XuFsExtent (8B)`, `XuFsInode (256B)`, and `XUFS0030` with only 40 bytes of added `.bss`, adding `XUFS_FLAG_ENCRYPTED`, `fs_write_encrypted()`, `fs_set_fscrypt_master_key()`, and `fs_verify_file_integrity()` in `fs/xufs.xu`.
+   - Uses RFC 5869 `HKDF-SHA256` per-inode subkeys and RFC 8439 §2.3 20-round `ChaCha20` 512B sector ciphering (nonce bound to `(inode_idx, log_sec, phys_lba)`) across cached/uncached/large-bypass reads, full/partial writes, truncates, hole zeroing, and plaintext CRC-32C verification while disallowing CoW sharing on encrypted inodes; wired via `fs_fscrypt_self_test()` (`xufs_fscrypt=OK`) across x64, ARM64, and RISC-V 64.
+3. **`XuAudioD` v2 Per-Stream Gain/Mute/Stereo-Pan & Ring Cursor (`P15.5`)**:
+   - `audio/{protocol,mixer}.xu` and `services/audiod/main.xu` preserve `sizeof(AudMsg) == 128` while adding `AUD_OP_SET_STREAM_CTL`, `AUD_OP_ADVANCE_CURSOR`, `AUD_FLAG_MUTED`, and `mix_pcm16_accumulate_ring_pan()` (enforcing 4B stereo frame alignment and cross-client `AUD_ERR_PERM` isolation).
+   - `services/herald/main.xu` verifies cross-client hijack rejection, wrapped cursor `[192..256)->[0..64)` hard-right pan `+100` FNV-1a hash, and mute silence in `AUDIO-LIVE` (`stream_ctl=OK ring_pan=OK`).
+4. **Stateful PID-1 Policy Coordination (`P14.5`)**:
+   - `sysd/protocol.xu` and `services/{powerd,lifecycled,herald}/main.xu` add `SYSD_OP_PWR_WL_ACQUIRE`, `SYSD_OP_PWR_WL_RELEASE`, `SYSD_OP_PWR_TRY_SUSPEND`, `SYSD_OP_PWR_THERMAL_OPP`, and `SYSD_OP_LC_PRESSURE`.
+   - `PID1-FULL` live-verifies audio wakelock sleep blocking/release, thermal OPP throttling, and Jetsam memory-pressure reclamation preserving pinned and background-audio services (`pwr_gov=OK jetsam_coord=OK`).
+
+## 37. Wave 6: `v0.71.0` Tri-OS Desktop Application Compatibility Stack (macOS `LC_DYLD_CHAINED_FIXUPS` + Ring-3 `XuCocoa` + Ring-3 `XuWin32`)
+
+1. **Generic On-Demand Ring-3 Runtime Loader & Full x86_64 `LC_DYLD_CHAINED_FIXUPS`**:
+   - `proc/core_user.xu` reserves `[0x0000008001000000, 0x000000800E000000)` for strictly W^X on-demand runtime ELFs. `proc/user_loader.xu` exports `load_user_rt_elf()` and `lookup_user_rt_export()` (shared `XUCOCOA1` export table) and implements `apply_macho_chained_fixups()` covering `DYLD_CHAINED_PTR_64` / `DYLD_CHAINED_PTR_64_OFFSET`, `DYLD_CHAINED_IMPORT` (plus `_ADDEND`/`_ADDEND64`), and `DYLD_CHAINED_PTR_START_MULTI` prior to locking `__DATA_CONST` `SG_READ_ONLY`. `USER_MACHO_TRAMP_VA` hosts `_clock_gettime` (`+0x00`), the `LC_MAIN` return-to-`SYS_exit(eax)` trampoline (`+0x10`), a safe zero-stub (`+0x20`), and `___chkstk_darwin` (`+0x30`).
+2. **Ring-3 `XuCocoa` Runtime (`/lib/libxucocoa.elf`)**:
+   - `userprog/xucocoa_entry.S` and `userprog/xucocoa_rt.c` provide `libSystem`/`dyld` (`dlopen`/`dlsym`/heap/string/stdio), an Objective-C 2.0 runtime (`objc_msgSend`/`objc_msgSend_stret`/`objc_msgSendSuper2` forwarding integer, `xmm`, and stack `NSRect` arguments, classic 24B and relative 12B method lists, side-table metadata avoiding guest ivar collisions), `CFConstantString`, and `AppKit`/`CoreGraphics` (`NSApplication`, `NSWindow`, `NSView.drawRect:`, `NSTextField`, `NSButton`, `NSColor`, `NSFont`, `NSRectFill`, `CGContextFillRect`) rendering an Aqua desktop over `/dev/fb0`, `/dev/input`, and `/proc/mode`. Unmodified `clang -arch x86_64 -framework Cocoa` `userprog/cocoa_demo.m` passes `cocoatest` (`binds=39 rebases=94 rt=1 unresolved=0 ro_got=1 fb_presents=1 rc=0 leak=0 PASS`).
+3. **Ring-3 `XuWin32` GUI Runtime (`/lib/libxuwin32.elf`) & PE32+ `.rdata` Relocations**:
+   - `bridge/windows/win_bridge.xu` permits `DIR64` base relocations on read-only `.rdata` pages via physical-address writes while preserving Ring-3 RO+NX, lazily loads `/lib/libxuwin32.elf` for `USER32`/`GDI32` imports, and preserves `PE-RELRO`. `userprog/xuwin32_rt.c` exports `ms_abi` Win32 APIs backed by `WIN_SYS_CLASS` (`0x04000000+`), invoking guest `WndProc(WM_PAINT)` callbacks to render Fluent-styled windows. `proc/exec_vfs.xu`'s `sys_openat_kpath()` exposes `/dev/fb0`, `/dev/input`, and `/proc/mode`. Unmodified `x86_64-w64-mingw32-gcc` `userprog/win32_gui_demo.c` passes `win32guitest` (`gui_binds=23 rt=1 ro_iat=1 fb_presents=1 rc=0 leak=0 PASS`).
+4. **Rootless XUOS Desktop Compositing & Shell Integration**:
+   - `proc/user_vfs_mm.xu` adds `VFD_FB0` backing-store readback in `sys_pread64`/`sys_read_fd` (bypassed in `ui_smoke_mode`). `userprog/xurt_font8x8.h` centralizes XUOS Cyber-Oracle chrome (`2px #E11D48` top accent, squared `[x][-][o]` buttons, `macOS Cocoa` / `Win32 PE32+` pills, and standalone backdrop fallback). Both `libxucocoa.elf` and `libxuwin32.elf` render as rootless floating windows over the live `XuDesktop` (with titlebar dragging and close hit-testing); `apps/desktop/main.xu` and `VFD_CMD` wire `run_cocoa` / `run_win32`.
+   - `shell/diag_cmds.xu` registers `cocoa`, `cocoatest`, `win32gui`, `win32guitest`, and generic `run <path>`; `scripts/verify_qemu.py` enforces structured `COCOA-MACOS` and `WIN32-GUI` assertions.
+
+## 38. Wave 7–12: `v0.72.0` Unified Tri-OS Translation Spine, Resident Foreign Drivers, Virgl 3D & Permission Closure
+
+1. **Wave 7–8 (Real Tri-OS Ecosystem, Modular Split & Runtime Foundations)**:
+   - Enabled real Linux dynamic linking (`ld-linux-x86-64.so.2`), Wayland/XDG-Shell, DRM PRIME, and TLS 1.3 applications;
+   - Split the monolithic `proc/user_vfs_mm.xu` into `proc/user_mm.xu`, `proc/user_sock.xu`, and `proc/user_media_drm.xu`, and extracted the shared `proc/foreign_drvhost.xu` supervisor;
+   - Upgraded `userprog/xucocoa_rt.c` and `userprog/xuwin32_crt.h` with coalescing free-list allocators and real SMP threading (`clone`/`futex`).
+2. **Wave 9 (Single-Spine Convergence: `XuDisplayD` / `XuAudioD` / Unified Sockets)**:
+   - Converged Linux, macOS, and Windows display surfaces onto `XuDisplayD` VMO surfaces, sockets onto `proc/user_sock.xu`, and audio (`/dev/dsp`, CoreAudio, WinMM) onto `XuAudioD` with leak-free lifecycle reclamation.
+3. **Wave 10 (Resident Async Tri-OS Foreign Drivers + IOMMU)**:
+   - Upgraded `bridge/linux/linux_drvhost.xu` (`.ko`), `bridge/macos/macos_drvhost.xu` (`.dext`), and `bridge/windows/win_drvhost.xu` (`.sys`) to resident async Ring-3 `DriverHost` instances via `user_spawn_drvhost_async`, `WaitSet`, and MSI-X IRQ wakes;
+   - Wired `RNG`/`NET`/`BLK` class proxies and non-identity IOMMU IOVA domains with automatic PCI Bus Master disable, proxy quarantine, and hot restart on driver faults.
+4. **Wave 11 (Multi-Module Dynamic Loading, Virgl 3D GPU & ARM64 Alignment)**:
+   - Windows PE32+ recursive multi-`.dll` loading, export lookup (by name/ordinal), `DllMain(DLL_PROCESS_ATTACH/DETACH)`, and `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`;
+   - macOS Mach-O recursive `LC_LOAD_DYLIB`, ULEB128 `LC_DYLD_EXPORTS_TRIE`, `__mod_init_func`/`__init_offsets`, ObjC Blocks runtime, and `dlopen`/`dlsym`/`dlclose`;
+   - `drivers/display/vgpu.xu` and `proc/user_media_drm.xu` add `VGPU_F_VIRGL` negotiation, a software Gallium Virgl 3D rasterizer mirrored to `virtio-gpu-pci`, standard Linux UAPI VirtIO-GPU DRM ioctls, `user_gpu3d_bridge_op`, and `vgpu3dtest` (wired into `scripts/verify_qemu.py`);
+   - `arch/arm64/proc/guest_arm64.xu` aligns ARM64 Mach-O chained fixups, multi-`.dylib`, PE32+ dynamic modules, and teardown cleanup.
+5. **Wave 12 (End-to-End Permission & Security Closure)**:
+   - `proc/user_vfs_mm.xu`, `proc/exec_vfs.xu`, `proc/user_sock.xu`, and `proc/user_media_drm.xu` enforce `user_require_cap` (`XAPP_CAP_NET`/`DISPLAY`/`INPUT`/`AUDIO`) with `AUDIT_EV_PERM_DENY` logging and propagate real `syscall_session_get_app_id` identity to `XuDisplayD`/`XuAudioD`;
+   - x86_64/ARM64 dynamic loaders (`macho_try_read_vfs_path`, `win_try_read_vfs_path`, `ga_try_read_vfs_mod`) and all three `*_drvhost` loaders enforce `user_vfs_check_ro` / `xucore_exec_guard_check_file` without `/lib/<basename>` fallback for explicit absolute paths;
+   - `bridge/windows/nt_env.xu` gates serial/raw-disk/`DeviceIoControl`/`DefineDosDeviceA` and VFS read/write/delete paths;
+   - All three `*_drvhost` dispatchers enforce `is_res` or `active_pml4 == cur_pml4` at entry (returning `-1` / `0xC0000022` with zero leaked logs), and `proc/foreign_drvhost.xu` factors `fdrv_policy_rights(allow_bus_direct)` for least-privilege DMA policy.
+
+## 39. Wave 13: `v0.73.0` Real Hardware IOMMU (Intel VT-d + ARM SMMUv3) & Dual-Arch `/bin/xu` Self-Hosting
+
+1. **x86_64 Real Hardware Intel VT-d DMA Remapping (`hal/x64/vtd.xu` + `proc/user_syscall.xu`)**:
+   - Discovers ACPI `DMAR`/`DRHD`, programs legacy Root/Context tables (Pass-Through default on Bus 0 so unmanaged `virtio-blk`/`e1000e`/`ahci` DMA keeps working), manages 3/4-level SLPT page tables, global Context-Cache/IOTLB invalidation, and `FRCD` hardware fault polling;
+   - `drivers/entropy/rng.xu` negotiates `VIRTIO_F_ACCESS_PLATFORM`, and `proc/user_syscall.xu` synchronizes `DriverHost` DMA mappings into hardware SLPT domains when VT-d is active;
+   - `shell/diag_cmds.xu` adds `$!cfg(release)` `vtdtest`, verified on QEMU `-M q35 -device intel-iommu,aw-bits=39 -device virtio-rng-pci,disable-legacy=on,iommu_platform=on` (`hw_xlate=OK hw_unmap_fault=OK hw_ro_fault=OK leak=0 PASS`).
+2. **AArch64 Real Hardware ARM SMMUv3 (`arch/arm64/hal/smmuv3.xu` + `arch/arm64/hal/uart_mmu.xu`)**:
+   - FDT discovers `arm,smmu-v3` (`smmuv3@`) MMIO base; initializes linear Stream Table (Bypass default), Command Queue, Event Queue, per-device Context Descriptors, and 4-level Stage-1 page tables compatible with `IDR0.STALL_MODEL=1` (terminate-only);
+   - `arch/arm64/shell/diag_arm64.xu` adds `$!cfg(release)` `smmutest`, verified on QEMU HVF `-M virt,iommu=smmuv3 -device virtio-rng-pci,disable-legacy=on,iommu_platform=on` (`hw_xlate=OK`, `F_TRANSLATION (0x10)`, `F_PERMISSION (0x13)`, `leak=0 PASS`).
+3. **Dual-Arch True Self-Hosting `/bin/xu` Loop**:
+   - Upgraded `arch/arm64/shell/shell_arm64.xu`'s `run` command to parse `<path> [args...]` (proper `argv[0]` + up to 15 arguments, `host_fs=true` for `/bin/xu`);
+   - Both x86_64 and ARM64 ran `/bin/xu` inside XuOS for `check` → `build` Linux ELF → `ExecGuard` block → `appguard allow` → run (`6765`) → `build --target=xuos-{x64,arm64}` `.xex` → `ExecGuard` block → `appguard allow` → run (`6765`), with exact zero PMM/PT/heap leaks.
+
+## 40. Wave 14: `v0.74.0` Default Boot IOMMUs, VT-d-Enforced Foreign `.ko` & Tri-Arch `/bin/xu` Self-Hosting
+
+1. **Boot-Time Default Hardware IOMMUs & ARM64 DriverHost SMMUv3 Wiring**:
+   - `main.xu` and `arch/arm64/main.xu` invoke `x64.vtd_init()` / `a64hal.smmu_init()` by default after hardware discovery (silent no-op when absent); `cmd_vtdtest_h` and `arm64_smmu_hw_test` record `was_active` before init so they never tear down an active boot IOMMU;
+   - `arch/arm64/proc/drvhost_arm64.xu` mirrors x86_64 with `a64_smmu_ensure_dom`, `a64_smmu_sync_map`, `a64_smmu_sync_unmap`, and `a64_smmu_maybe_destroy`, and updates `a64_drvhost_quiesce_mmio` for `DRV_CAP_RIGHT_DMA_MAP`.
+2. **Resident Foreign Linux `.ko` Enforced by Real Hardware Intel VT-d**:
+   - `proc/foreign_drvhost.xu` passes `allow_bus_direct = !x64.vtd_is_available()` in `fdrv_resident_spawn`, and fixes `fdrv_resident_trigger_crash` to scan all `drivers.MAX_USER_CLASS_PROXIES` slots instead of the active-only proxy count;
+   - `drivers/drvhost.xu` raises the non-direct isolated IOVA aperture base from `0x10000000` to `0x60000000` (above 512 MiB RAM); `proc/user_syscall.xu` permits `PCI_COMMAND_BUS_MASTER` under active VT-d with `DRV_CAP_RIGHT_DMA_MAP` and still quiesces Bus Master on crash;
+   - `bridge/{linux,macos,windows}/*_drvhost.xu` omit `DRV_DMA_FLAG_BUS_DIRECT` when VT-d is active; `virtio_rng_async_linux.ko` negotiates `VIRTIO_F_ACCESS_PLATFORM` and executes under QEMU `intel-iommu` with non-identity IOVAs (`0x62003000` / `0x6200A000`), MSI-X wakes (`irq_seq=1->2`), crash containment (`fv=14 bus_master_off=1 quarantined=1`), restart recovery, and exact zero leaks.
+3. **x86_64 Self-Compiled Multi-Function `.xex` & Tri-Arch `/bin/xu` Self-Hosting (`x86_64` + `ARM64` + `RISC-V 64`)**:
+   - On x86_64, `/bin/xu build --target=xuos-x64` compiles multi-function `w14_self_app.xu` to `.xex`, blocked by `ExecGuard`, approved via `appguard allow`, and executed (`W14_SELF_APP_OK`, `96`, `rc=0`, exact zero leak);
+   - Upgraded `arch/riscv64/proc/guest_rv64.xu` (`256 KiB` stack, `20 MiB` ELF limit, `host_fs`, full `argv` + compiler env vars, real `/proc/self/exe` tracking, `exec_guard_push_user_ctx`/`pop`, syscalls `52/53/88/114/179/291`, and 64-bit `sizeof(int)` stride fix), `arch/riscv64/proc/proc_rv64.xu` (`64 MiB` `mmap`/`mremap` caps), and `arch/riscv64/shell/shell_rv64.xu` (`run`, `appguard list|allow|deny|revoke`), passing `/bin/xu --version` → `check` → `build` → `ExecGuard BLOCKED` → `appguard allow` → `SELFHOST_RV64_OK` / `6765` (`exit=0`, PMM `121689 -> 121689`).
