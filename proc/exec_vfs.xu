@@ -6,10 +6,12 @@ $x64
 #core/elf
 #core/fmt
 #core/mem
+#core/sync
 #xuos/xkernel
 #xuos/hal/pmm
 #xuos/fs
 #xuos/net
+#xuos/xucore
 v9p #xuos/drivers/fs
 #xuos/drivers/storage
 #xuos/hal/x64
@@ -109,8 +111,11 @@ static $g_exec_stage2_offs [EXEC_MAX_ARGS]int
 @align(16)
 static $g_exec_stage2_lens [EXEC_MAX_ARGS]int
 
+static $g_exec_vfs_lock sync.IrqSpinlock
+
 pub fn vfs_io_buf_ptr() *raw u8 {
     unsafe {
+        _g := g_exec_vfs_lock.acquire()
         if g_vfs_io_buf_pa == u64(0) {
             g_vfs_io_buf_pa = pmm.pmm_alloc_frame()
             if g_vfs_io_buf_pa != u64(0) {
@@ -123,6 +128,7 @@ pub fn vfs_io_buf_ptr() *raw u8 {
 
 fn vfs_ensure_cwd_init() {
     unsafe {
+        _g := g_exec_vfs_lock.acquire()
         if g_proc_cwd_len <= 0 {
             g_proc_cwd[0] = u8(47)
             g_proc_cwd[1] = u8(116)
@@ -148,11 +154,17 @@ pub fn user_arch_cur_cwd(out_buf *raw u8, out_cap int) int {
     }
     vfs_ensure_cwd_init()
     unsafe {
+        ps := user_proc_state()
+        $src := ($&g_proc_cwd[0]) as *raw u8
         $n := g_proc_cwd_len
+        if (ps as usize) != usize(0) && (*ps).proc_cwd_len > 0 {
+            src = ((ps as usize) + usize(offsetof(UserProcState, proc_cwd))) as *raw u8
+            n = (*ps).proc_cwd_len
+        }
         if n < 0 { n = 0 }
         if n >= out_cap { n = out_cap - 1 }
         for i in 0:n {
-            *(((out_buf as usize) + usize(i)) as *raw u8) = g_proc_cwd[i]
+            *(((out_buf as usize) + usize(i)) as *raw u8) = *(((src as usize) + usize(i)) as *raw u8)
         }
         *(((out_buf as usize) + usize(n)) as *raw u8) = u8(0)
         << n
@@ -164,6 +176,17 @@ pub fn user_arch_set_cwd(path *raw u8, len int) bool {
         << false
     }
     unsafe {
+        ps := user_proc_state()
+        if (ps as usize) != usize(0) {
+            dst := ((ps as usize) + usize(offsetof(UserProcState, proc_cwd))) as *raw u8
+            for i in 0:len {
+                *(((dst as usize) + usize(i)) as *raw u8) = *(((path as usize) + usize(i)) as *raw u8)
+            }
+            *(((dst as usize) + usize(len)) as *raw u8) = u8(0)
+            (*ps).proc_cwd_len = len
+            << true
+        }
+        _g := g_exec_vfs_lock.acquire()
         for i in 0:len {
             g_proc_cwd[i] = *(((path as usize) + usize(i)) as *raw u8)
         }
@@ -265,7 +288,7 @@ fn vfs_sync_v9p_tmp_to_xufs(orig *raw u8, orig_len int, rel *raw u8, rel_len int
         <<
     }
     ex := fs.fs_file_size(orig, orig_len)
-    if ex < 0 && fs.fs_file_count() >= 192 {
+    if ex < 0 && fs.fs_file_count() >= fs.fs_max_inodes() - 64 {
         <<
     }
     sz := int(fsize)
@@ -436,7 +459,14 @@ fn vfs_guest_is_passthrough(path *raw u8, plen int) bool {
 fn vfs_guest_is_ro_asset(path *raw u8, plen int) bool {
     s_etc := "/etc"
     s_bin := "/bin"
-    << kstr_is_ns(path, plen, &s_etc) || kstr_is_ns(path, plen, &s_bin)
+    s_lib := "/lib"
+    s_lib64 := "/lib64"
+    s_usr := "/usr"
+    << kstr_is_ns(path, plen, &s_etc) ||
+       kstr_is_ns(path, plen, &s_bin) ||
+       kstr_is_ns(path, plen, &s_lib) ||
+       kstr_is_ns(path, plen, &s_lib64) ||
+       kstr_is_ns(path, plen, &s_usr)
 }
 
 fn vfs_guest_copy_passthrough(src *raw u8, slen int, out_p *raw u8, out_cap int, out_len *raw int) bool {
@@ -455,8 +485,13 @@ fn vfs_guest_host_fs_exe() bool {
     p_xu := "/bin/xu"
     p_tmp := "/tmp/"
     unsafe {
-        ep := ($&g_proc_exe[0]) as *raw u8
-        elen := g_proc_exe_len
+        ps := user_proc_state()
+        $ep := ($&g_proc_exe[0]) as *raw u8
+        $elen := g_proc_exe_len
+        if (ps as usize) != usize(0) && (*ps).proc_exe_len > 0 {
+            ep = ((ps as usize) + usize(offsetof(UserProcState, proc_exe))) as *raw u8
+            elen = (*ps).proc_exe_len
+        }
         << kstr_eq_lit(ep, elen, &p_xu) || kstr_starts_with(ep, elen, &p_tmp)
     }
 }
@@ -650,7 +685,7 @@ pub fn vfs_stat_any(path *raw u8, path_len int, out_size *raw u64, out_mode *raw
            xkernel.vfs_is_guest_arch_root(path, tlen) || xkernel.vfs_is_guest_container_tmp(path, tlen) {
             if (out_size as usize) != usize(0) { *out_size = u64(4096) }
             if (out_mode as usize) != usize(0) { *out_mode = u32(0x41ED) }
-            if (out_ino as usize) != usize(0) { *out_ino = u64(17 + tlen) }
+            if (out_ino as usize) != usize(0) { *out_ino = fs.fs_synthetic_ino(path, tlen) }
             << true
         }
         $rw_buf := [256]u8{}
@@ -670,14 +705,14 @@ pub fn vfs_stat_any(path *raw u8, path_len int, out_size *raw u64, out_mode *raw
            kstr_eq_lit(path, tlen, &p_proc_self) {
             if (out_size as usize) != usize(0) { *out_size = u64(4096) }
             if (out_mode as usize) != usize(0) { *out_mode = u32(0x41ED) }
-            if (out_ino as usize) != usize(0) { *out_ino = u64(2 + tlen) }
+            if (out_ino as usize) != usize(0) { *out_ino = fs.fs_synthetic_ino(path, tlen) }
             << true
         }
         if kstr_eq_lit(path, tlen, &p_null) || kstr_eq_lit(path, tlen, &p_tcp) ||
            kstr_eq_lit(path, tlen, &p_urandom) || kstr_eq_lit(path, tlen, &p_random) {
             if (out_size as usize) != usize(0) { *out_size = u64(0) }
             if (out_mode as usize) != usize(0) { *out_mode = u32(0x21B6) }
-            if (out_ino as usize) != usize(0) { *out_ino = u64(9) }
+            if (out_ino as usize) != usize(0) { *out_ino = fs.fs_synthetic_ino(path, tlen) }
             << true
         }
         if kstr_eq_lit(path, tlen, &p_proc_auxv) {
@@ -701,7 +736,11 @@ pub fn vfs_stat_any(path *raw u8, path_len int, out_size *raw u64, out_mode *raw
                 if xsz >= 0 {
                     if (out_size as usize) != usize(0) { *out_size = u64(xsz) }
                     if (out_mode as usize) != usize(0) { *out_mode = u32(0x81ED) }
-                    if (out_ino as usize) != usize(0) { *out_ino = u64(200 + xsz) }
+                    if (out_ino as usize) != usize(0) {
+                        $ino_v := fs.fs_lookup_ino(path, tlen)
+                        if ino_v == u64(0) { ino_v = fs.fs_synthetic_ino(path, tlen) }
+                        *out_ino = ino_v
+                    }
                     << true
                 }
             }
@@ -770,7 +809,7 @@ pub fn vfs_read_any_at(path *raw u8, path_len int, file_off u64, dst *raw u8, le
             }
         }
     }
-    if file_off > u64(0x7FFFFFFF) {
+    if file_off > 0x0000FFFFFFFFFFFFu64 {
         << -1
     }
     << fs.fs_read_at(path, path_len, int(file_off), dst, len)
@@ -778,9 +817,13 @@ pub fn vfs_read_any_at(path *raw u8, path_len int, file_off u64, dst *raw u8, le
 
 fn v9p_slot_alloc() int {
     unsafe {
+        _g := g_exec_vfs_lock.acquire()
         $i := 0
         while i < V9P_FILE_SLOTS {
             if (*v9p_slot_at(i)).used == u8(0) {
+                (*v9p_slot_at(i)).used = u8(1)
+                (*v9p_slot_at(i)).refs = u16(1)
+                (*v9p_slot_at(i)).sync_xufs = u8(0)
                 << i
             }
             i += 1
@@ -791,9 +834,13 @@ fn v9p_slot_alloc() int {
 
 fn dir_slot_alloc() int {
     unsafe {
+        _g := g_exec_vfs_lock.acquire()
         $i := 0
         while i < DIR_BUF_SLOTS {
             if (*dir_slot_at(i)).used == u8(0) {
+                (*dir_slot_at(i)).used = u8(1)
+                (*dir_slot_at(i)).refs = u16(1)
+                (*dir_slot_at(i)).len = 0
                 << i
             }
             i += 1
@@ -804,6 +851,7 @@ fn dir_slot_alloc() int {
 
 pub fn vfs_ufd_add_ref(kind int, slot int) {
     unsafe {
+        _g := g_exec_vfs_lock.acquire()
         if kind == UFD_V9P && slot >= 0 && slot < V9P_FILE_SLOTS {
             (*v9p_slot_at(slot)).refs += u16(1)
         } else if kind == UFD_DIR && slot >= 0 && slot < DIR_BUF_SLOTS {
@@ -815,22 +863,40 @@ pub fn vfs_ufd_add_ref(kind int, slot int) {
 pub fn vfs_ufd_close(kind int, slot int) {
     unsafe {
         if kind == UFD_V9P && slot >= 0 && slot < V9P_FILE_SLOTS {
-            vs := v9p_slot_at(slot)
-            if (*vs).refs > u16(0) {
-                (*vs).refs -= u16(1)
-            }
-            if (*vs).refs == u16(0) {
-                if (*vs).sync_xufs != u8(0) {
-                    vfs_sync_v9p_tmp_to_xufs(
-                        v9p_slot_orig_ptr(slot),
-                        int((*vs).orig_len),
-                        v9p_slot_rel_ptr(slot),
-                        int((*vs).rel_len)
-                    )
+            $do_sync := false
+            $orig_copy := [256]u8{}
+            $rel_copy := [256]u8{}
+            $orig_len := 0
+            $rel_len := 0
+            if true {
+                _g := g_exec_vfs_lock.acquire()
+                vs := v9p_slot_at(slot)
+                if (*vs).refs > u16(0) {
+                    (*vs).refs -= u16(1)
                 }
-                (*vs).used = u8(0)
+                if (*vs).refs == u16(0) {
+                    if (*vs).sync_xufs != u8(0) {
+                        orig_len = int((*vs).orig_len)
+                        rel_len = int((*vs).rel_len)
+                        if orig_len > 0 && orig_len < EXEC_PATH_CAP && rel_len > 0 && rel_len < EXEC_PATH_CAP {
+                            mem.memcpy(($&orig_copy[0]) as *raw u8, v9p_slot_orig_ptr(slot), orig_len)
+                            mem.memcpy(($&rel_copy[0]) as *raw u8, v9p_slot_rel_ptr(slot), rel_len)
+                            do_sync = true
+                        }
+                    }
+                    (*vs).used = u8(0)
+                }
+            }
+            if do_sync {
+                vfs_sync_v9p_tmp_to_xufs(
+                    ($&orig_copy[0]) as *raw u8,
+                    orig_len,
+                    ($&rel_copy[0]) as *raw u8,
+                    rel_len
+                )
             }
         } else if kind == UFD_DIR && slot >= 0 && slot < DIR_BUF_SLOTS {
+            _g := g_exec_vfs_lock.acquire()
             if (*dir_slot_at(slot)).refs > u16(0) {
                 (*dir_slot_at(slot)).refs -= u16(1)
             }
@@ -886,19 +952,19 @@ fn dir_append_lit(dst *raw u8, cap int, cur int, ino u64, dtype u8, lit &string)
 
 fn vfs_populate_xufs_children(dst *raw u8, path *raw u8, path_len int, start_pos int, dedup bool) int {
     $pos := start_pos
-    $nbuf := [128]u8{}
+    $nbuf := [256]u8{}
     np := ($&nbuf[0]) as *raw u8
     plen := path_len + 1
     $idx := 0
     unsafe {
-        while idx < fs.XUFS_MAX_INODES {
+        while idx < fs.fs_max_inodes() {
             $sz := u32(0)
             $sc := u32(0)
             $fl := u32(0)
-            mem.memset(np, u8(0), 112)
-            if fs.fs_inode_summary(idx, ($&sz) as *raw u32, ($&sc) as *raw u32, ($&fl) as *raw u32, np, 104) {
+            mem.memset(np, u8(0), 256)
+            if fs.fs_inode_summary_ex(idx, true, ($&sz) as *raw u32, ($&sc) as *raw u32, ($&fl) as *raw u32, np, 256) {
                 $nl := 0
-                while nl < 104 && nbuf[nl] != u8(0) { nl += 1 }
+                while nl < 256 && nbuf[nl] != u8(0) { nl += 1 }
                 if nl > plen && nbuf[path_len] == u8(47) {
                     $pfx_ok := true
                     $pi := 0
@@ -1232,6 +1298,9 @@ pub fn sys_openat_kpath(in_kp *raw u8, in_klen int, flags u64) u64 {
         kpath[klen] = u8(0)
 
         p_null := "/dev/null"
+        p_fb0 := "/dev/fb0"
+        p_in := "/dev/input"
+        p_mode := "/proc/mode"
         p_tcp := "/dev/tcp"
         p_urandom := "/dev/urandom"
         p_random := "/dev/random"
@@ -1242,6 +1311,35 @@ pub fn sys_openat_kpath(in_kp *raw u8, in_klen int, flags u64) u64 {
             ps.vfd_eof[VFD_NULL] = u8(0)
             ps.vfd_off[VFD_NULL] = 0
             << u64(VFD_NULL)
+        }
+        if kstr_eq_lit(kp, klen, &p_fb0) {
+            cl := cpu_local()
+            if (*cl).guest_abi == u64(4) {
+                << 0xFFFFFFFFFFFFFFFEu64 // -ENOENT (retired for XuCore native)
+            }
+            if !user_require_cap(xkernel.XAPP_CAP_DISPLAY) {
+                << 0xFFFFFFFFFFFFFFF3u64 // -EACCES (-13)
+            }
+            ps.vfd_eof[VFD_FB0] = u8(0)
+            ps.vfd_off[VFD_FB0] = 0
+            << u64(VFD_FB0)
+        }
+        if kstr_eq_lit(kp, klen, &p_in) {
+            cl := cpu_local()
+            if (*cl).guest_abi == u64(4) {
+                << 0xFFFFFFFFFFFFFFFEu64 // -ENOENT (retired for XuCore native)
+            }
+            if !user_require_cap(xkernel.XAPP_CAP_INPUT) {
+                << 0xFFFFFFFFFFFFFFF3u64 // -EACCES (-13)
+            }
+            ps.vfd_eof[VFD_INPUT] = u8(0)
+            ps.vfd_off[VFD_INPUT] = 0
+            << u64(VFD_INPUT)
+        }
+        if kstr_eq_lit(kp, klen, &p_mode) {
+            ps.vfd_eof[VFD_MODE] = u8(0)
+            ps.vfd_off[VFD_MODE] = 0
+            << u64(VFD_MODE)
         }
         if kstr_eq_lit(kp, klen, &p_tcp) {
             cl := cpu_local()
@@ -1346,10 +1444,16 @@ pub fn sys_openat_kpath(in_kp *raw u8, in_klen int, flags u64) u64 {
                 if v9p.v9p_write_at(rp, rel_len, u64(0), 0 as *raw u8, 0, true, true) < 0 {
                     << 0xFFFFFFFFFFFFFFFBu64
                 }
+                if xkernel.exec_guard_should_quarantine_current_write(kp, klen) {
+                    xkernel.exec_guard_record_write(kp, klen, u64(0), u64(0), false)
+                }
                 vsz = u64(0)
             } else if (flags & LNX_O_TRUNC) != u64(0) && is_wr {
                 if !v9p.v9p_truncate_path(rp, rel_len, u64(0)) {
                     _ := v9p.v9p_write_at(rp, rel_len, u64(0), 0 as *raw u8, 0, false, true)
+                }
+                if xkernel.exec_guard_should_quarantine_current_write(kp, klen) {
+                    xkernel.exec_guard_record_write(kp, klen, u64(0), u64(0), false)
                 }
                 vsz = u64(0)
             }
@@ -1471,6 +1575,21 @@ pub fn ufd_v9p_read_at(slot int, offset int, user_buf u64, len u64) u64 {
     }
 }
 
+pub fn ufd_v9p_read_at_kbuf(slot int, offset int, kdst *raw u8, req int) int {
+    if slot < 0 || slot >= V9P_FILE_SLOTS || offset < 0 || req <= 0 {
+        << -1
+    }
+    unsafe {
+        vs := v9p_slot_at(slot)
+        if (*vs).used == u8(0) {
+            << -1
+        }
+        rp := v9p_slot_rel_ptr(slot)
+        rlen := int((*vs).rel_len)
+        << v9p.v9p_read_at(rp, rlen, u64(offset), kdst, req)
+    }
+}
+
 pub fn ufd_v9p_write_at(slot int, offset int, user_buf u64, len u64, is_append bool) u64 {
     if slot < 0 || slot >= V9P_FILE_SLOTS || offset < 0 {
         << 0xFFFFFFFFFFFFFFEAu64
@@ -1511,6 +1630,11 @@ pub fn ufd_v9p_write_at(slot int, offset int, user_buf u64, len u64, is_append b
             }
             done += wrote
             iters += 1
+        }
+        op := v9p_slot_orig_ptr(slot)
+        olen := int((*vs).orig_len)
+        if done > 0 && olen > 0 && xkernel.exec_guard_should_quarantine_current_write(op, olen) {
+            xkernel.exec_guard_record_write(op, olen, base_off + u64(done), u64(0), false)
         }
         << u64(done)
     }
@@ -1656,7 +1780,11 @@ pub fn sys_newfstatat_dfd(dfd i64, path_ptr u64, stat_ptr u64, flags u64) u64 {
         if !vfs_stat_any(kp, klen, ($&fsize) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
             << 0xFFFFFFFFFFFFFFFEu64
         }
-        fill_linux_x64_stat(($&st[0]) as *raw u64, fino, fmode, fsize)
+        $eff_ino := fino
+        if (fmode & u32(0xF000)) == u32(0x8000) {
+            eff_ino = vfs_path_ino(kp, klen)
+        }
+        fill_linux_x64_stat(($&st[0]) as *raw u64, eff_ino, fmode, fsize)
         if !user_copy_to_user(stat_ptr, ($&st[0]) as *raw u8, usize(144)) {
             << 0xFFFFFFFFFFFFFFF2u64
         }
@@ -1689,12 +1817,16 @@ pub fn sys_statx_dfd(dfd i64, path_ptr u64, flags u64, statx_ptr u64) u64 {
         if !vfs_stat_any(kp, klen, ($&fsize) as *raw u64, ($&fmode) as *raw u32, ($&fino) as *raw u64) {
             << 0xFFFFFFFFFFFFFFFEu64
         }
+        $eff_ino := fino
+        if (fmode & u32(0xF000)) == u32(0x8000) {
+            eff_ino = vfs_path_ino(kp, klen)
+        }
         sp := ($&sx[0]) as *raw u8
         *(((sp as usize) + usize(0)) as *raw u32) = u32(0x07FF)
         *(((sp as usize) + usize(4)) as *raw u32) = u32(4096)
         *(((sp as usize) + usize(16)) as *raw u32) = u32(1)
         *(((sp as usize) + usize(28)) as *raw u16) = u16(fmode & u32(0xFFFF))
-        *(((sp as usize) + usize(32)) as *raw u64) = fino
+        *(((sp as usize) + usize(32)) as *raw u64) = eff_ino
         *(((sp as usize) + usize(40)) as *raw u64) = fsize
         if !user_copy_to_user(statx_ptr, sp, usize(256)) {
             << 0xFFFFFFFFFFFFFFF2u64
@@ -1901,6 +2033,9 @@ pub fn sys_unlinkat_kpath(in_kp *raw u8, in_klen int, flags u64) u64 {
         if (kind == 1 || kind == 2) && v9p.v9p_unlink_path(rp, rel_len, u32(flags)) {
             removed = true
         }
+        if unix_unlink_path(kp, klen) {
+            removed = true
+        }
         if removed {
             << u64(0)
         }
@@ -2057,6 +2192,11 @@ pub fn sys_ftruncate_fd(fd u64, new_len u64) u64 {
         slot := int((*ps).ufd_table[fdi].slot)
         if kind == UFD_V9P && slot >= 0 && slot < V9P_FILE_SLOTS {
             if v9p.v9p_truncate_path(v9p_slot_rel_ptr(slot), int((*v9p_slot_at(slot)).rel_len), new_len) {
+                op := v9p_slot_orig_ptr(slot)
+                olen := int((*v9p_slot_at(slot)).orig_len)
+                if olen > 0 && xkernel.exec_guard_should_quarantine_current_write(op, olen) {
+                    xkernel.exec_guard_record_write(op, olen, new_len, u64(0), false)
+                }
                 << u64(0)
             }
             << 0xFFFFFFFFFFFFFFFBu64
@@ -2066,6 +2206,9 @@ pub fn sys_ftruncate_fd(fd u64, new_len u64) u64 {
                 << u64(0)
             }
             << 0xFFFFFFFFFFFFFFFBu64
+        }
+        if kind == UFD_MEMFD {
+            << sys_memfd_truncate(slot, new_len)
         }
     }
     << 0xFFFFFFFFFFFFFFEAu64
@@ -2353,6 +2496,10 @@ pub fn load_elf_vfs(path *raw u8, path_len int, total_size u64, hdr_buf *raw u8,
     $dyn_va := u64(0)
     $dyn_sz := u64(0)
     $phdr_va := u64(0)
+    $has_interp := false
+    $interp_off := u64(0)
+    $interp_sz := u64(0)
+    unsafe { g_last_elf_interp = 0 }
 
     $pi := 0
     while pi < phnum {
@@ -2399,6 +2546,14 @@ pub fn load_elf_vfs(path *raw u8, path_len int, total_size u64, hdr_buf *raw u8,
                         << false
                     }
                 }
+            } else if ptype == u32(ELF_PT_INTERP) {
+                if (*ph).p_filesz > u64(1) && (*ph).p_filesz < u64(200) && (*ph).p_offset <= total_size && (*ph).p_filesz <= (total_size - (*ph).p_offset) {
+                    has_interp = true
+                    interp_off = (*ph).p_offset
+                    interp_sz = (*ph).p_filesz
+                } else {
+                    << false
+                }
             } else if ptype == u32(ELF_PT_DYNAMIC) {
                 dyn_va = load_bias + (*ph).p_vaddr
                 dyn_sz = (*ph).p_memsz
@@ -2430,7 +2585,35 @@ pub fn load_elf_vfs(path *raw u8, path_len int, total_size u64, hdr_buf *raw u8,
         pi += 1
     }
 
-    if is_pie && dyn_va >= USER_PIE_BASE && dyn_sz >= u64(16) {
+    $interp_path := [200]u8{}
+    $interp_len := 0
+    if has_interp {
+        $interp_found := false
+        unsafe {
+            ip := ($&interp_path[0]) as *raw u8
+            got_i := vfs_read_any_at(path, path_len, interp_off, ip, int(interp_sz))
+            if got_i > 1 {
+                while interp_len < got_i && interp_path[interp_len] != u8(0) {
+                    interp_len += 1
+                }
+                interp_path[interp_len] = u8(0)
+                if interp_len > 1 {
+                    $isz_chk := u64(0)
+                    $im_chk := u32(0)
+                    $ii_chk := u64(0)
+                    interp_found = vfs_stat_any(ip, interp_len, ($&isz_chk) as *raw u64, ($&im_chk) as *raw u32, ($&ii_chk) as *raw u64) && isz_chk >= u64(64)
+                }
+            }
+        }
+        if !interp_found {
+            // Self-contained Static-PIE binaries emitted by xu carry a PT_INTERP header
+            // even with zero DT_NEEDED entries; fall back to in-kernel Static-PIE loading
+            // when the dynamic linker is not installed on disk.
+            has_interp = false
+        }
+    }
+
+    if !has_interp && is_pie && dyn_va >= USER_PIE_BASE && dyn_sz >= u64(16) {
         $rela_va := u64(0)
         $rela_sz := u64(0)
         $rela_ent := u64(24)
@@ -2485,7 +2668,7 @@ pub fn load_elf_vfs(path *raw u8, path_len int, total_size u64, hdr_buf *raw u8,
         }
     }
 
-    if has_relro {
+    if !has_interp && has_relro && is_pie {
         ro_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
         $rva := relro_va - (relro_va & u64(0xFFF))
         rend := ((relro_va + relro_memsz + u64(4095)) / u64(4096)) * u64(4096)
@@ -2522,6 +2705,78 @@ pub fn load_elf_vfs(path *raw u8, path_len int, total_size u64, hdr_buf *raw u8,
         }
     }
 
+    $out_base := load_bias
+    $main_entry := entry
+    if has_interp {
+        unsafe {
+            ip := ($&interp_path[0]) as *raw u8
+            $isz := u64(0)
+            $imode := u32(0)
+            $iino := u64(0)
+            if !vfs_stat_any(ip, interp_len, ($&isz) as *raw u64, ($&imode) as *raw u32, ($&iino) as *raw u64) || isz < u64(64) {
+                << false
+            }
+            ihdr_pa := pmm.pmm_alloc_frame()
+            if ihdr_pa == u64(0) { << false }
+            $ih_req := 4096
+            if isz < u64(4096) { ih_req = int(isz) }
+            ih_got := vfs_read_any_at(ip, interp_len, u64(0), ihdr_pa as *raw u8, ih_req)
+            if ih_got < 64 {
+                pmm.pmm_free_frame(ihdr_pa)
+                << false
+            }
+            ieh := ihdr_pa as *raw elf.Elf64Ehdr
+            $i_ok := (*ieh).magic == u32(elf.ELF_MAGIC) &&
+                     (*ieh).elf_class == u8(elf.ELFCLASS64) &&
+                     (*ieh).elf_data == u8(elf.ELFDATA2LSB) &&
+                     (*ieh).e_type == u16(elf.ET_DYN) &&
+                     (*ieh).e_machine == u16(elf.EM_X86_64) &&
+                     (*ieh).e_phentsize == u16(56) &&
+                     (*ieh).e_phnum > u16(0)
+            i_phoff := (*ieh).e_phoff
+            i_phnum := int((*ieh).e_phnum)
+            i_entry := (*ieh).e_entry
+            if !i_ok || i_phnum > 64 || i_phoff > u64(ih_got) || u64(i_phnum * 56) > u64(ih_got) - i_phoff {
+                pmm.pmm_free_frame(ihdr_pa)
+                << false
+            }
+            interp_base := USER_INTERP_BASE
+            $ipi := 0
+            while ipi < i_phnum && i_ok {
+                iph := (usize(ihdr_pa) + usize(i_phoff) + usize(ipi * 56)) as *raw elf.Elf64Phdr
+                if (*iph).p_type == u32(elf.PT_LOAD) && (*iph).p_memsz > u64(0) {
+                    iseg_va := interp_base + (*iph).p_vaddr
+                    iseg_msz := (*iph).p_memsz
+                    if (*iph).p_filesz > iseg_msz || (*iph).p_offset > isz || (*iph).p_filesz > (isz - (*iph).p_offset) ||
+                       iseg_va < USER_INTERP_BASE || iseg_va >= USER_INTERP_LIMIT || iseg_msz > (USER_INTERP_LIMIT - iseg_va) {
+                        i_ok = false
+                    } else {
+                        ipf := (*iph).p_flags
+                        iw := (ipf & u32(elf.PF_W)) != u32(0)
+                        ix := (ipf & u32(elf.PF_X)) != u32(0)
+                        if iw && ix {
+                            i_ok = false
+                        } else {
+                            $iflags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+                            if iw { iflags = iflags | u64(x64.VMM_PAGE_WRITABLE) }
+                            if !ix { iflags = iflags | x64.vmm_nx_bit() }
+                            if !map_seg_pages_vfs(user_pml4, ip, interp_len, iseg_va, iseg_msz, (*iph).p_offset, (*iph).p_filesz, iflags) {
+                                i_ok = false
+                            }
+                        }
+                    }
+                }
+                ipi += 1
+            }
+            pmm.pmm_free_frame(ihdr_pa)
+            if !i_ok { << false }
+            entry = interp_base + i_entry
+            if entry < USER_INTERP_BASE || entry >= USER_INTERP_LIMIT { << false }
+            out_base = interp_base
+            g_last_elf_interp = 1
+        }
+    }
+
     unsafe {
         *out_entry = entry
         if is_native { *out_abi = u64(0) } else { *out_abi = u64(1) }
@@ -2530,8 +2785,8 @@ pub fn load_elf_vfs(path *raw u8, path_len int, total_size u64, hdr_buf *raw u8,
                 phdr_va: phdr_va,
                 phent: u64(56),
                 phnum: u64(phnum),
-                base_va: load_bias,
-                entry_va: entry
+                base_va: out_base,
+                entry_va: main_entry
             }
         }
     }
@@ -2580,13 +2835,17 @@ fn ustk_push_lit_str(user_pml4 u64, io_sp *raw u64, lit &string) u64 {
     }
 }
 
-pub fn build_sysv_user_stack(
+pub fn build_sysv_user_stack_env(
     user_pml4 u64,
     abi u64,
     argc int,
     arg_pool *raw u8,
     arg_offs *raw int,
     arg_lens *raw int,
+    extra_envc int,
+    env_pool *raw u8,
+    env_offs *raw int,
+    env_lens *raw int,
     aux &ElfAuxInfo,
     out_argv_va *raw u64,
     out_envp_va *raw u64
@@ -2615,7 +2874,7 @@ pub fn build_sysv_user_stack(
         has_host_std = vfs_stat_any(($&hs_b[0]) as *raw u8, p_hs_std.len, ($&sz_h) as *raw u64, ($&md_h) as *raw u32, ($&in_h) as *raw u64)
     }
 
-    $env_vas := [11]u64{}
+    $env_vas := [28]u64{}
     e0 := "PATH=/bin"
     e1 := "HOME=/tmp"
     e2 := "TMPDIR=/tmp"
@@ -2643,7 +2902,26 @@ pub fn build_sysv_user_stack(
         env_vas[8] = ustk_push_lit_str(user_pml4, ($&sp) as *raw u64, &e8)
         env_vas[9] = ustk_push_lit_str(user_pml4, ($&sp) as *raw u64, &e9)
     }
-    envc := 10
+    $envc := 10
+    if extra_envc > 0 && (env_pool as usize) != usize(0) {
+        $ec := extra_envc
+        if ec > 16 { ec = 16 }
+        unsafe {
+            $ei := 0
+            while ei < ec {
+                eoff := *(((env_offs as usize) + usize(ei * sizeof(int))) as *raw int)
+                elen := *(((env_lens as usize) + usize(ei * sizeof(int))) as *raw int)
+                sp -= u64(elen + 1)
+                if elen > 0 {
+                    _ := ustk_write_bytes(user_pml4, sp, ((env_pool as usize) + usize(eoff)) as *raw u8, elen)
+                }
+                _ := ustk_write_byte(user_pml4, sp + u64(elen), u8(0))
+                env_vas[envc] = sp
+                envc += 1
+                ei += 1
+            }
+        }
+    }
 
     $eff_argc := argc
     if eff_argc < 0 { eff_argc = 0 }
@@ -2666,7 +2944,7 @@ pub fn build_sysv_user_stack(
 
     sp = sp & 0xFFFFFFFFFFFFFFF0u64
 
-    total_qwords := 1 + eff_argc + 1 + envc + 1 + 16
+    total_qwords := 1 + eff_argc + 1 + envc + 1 + 28
     if (total_qwords & 1) != 0 {
         sp -= u64(8)
     }
@@ -2709,15 +2987,29 @@ pub fn build_sysv_user_stack(
     _ := ustk_write_u64(user_pml4, cur + u64(88), aux.entry_va)
     _ := ustk_write_u64(user_pml4, cur + u64(96), AT_RANDOM)
     _ := ustk_write_u64(user_pml4, cur + u64(104), rand_va)
-    _ := ustk_write_u64(user_pml4, cur + u64(112), AT_NULL)
+    _ := ustk_write_u64(user_pml4, cur + u64(112), u64(11))  // AT_UID
     _ := ustk_write_u64(user_pml4, cur + u64(120), u64(0))
+    _ := ustk_write_u64(user_pml4, cur + u64(128), u64(12))  // AT_EUID
+    _ := ustk_write_u64(user_pml4, cur + u64(136), u64(0))
+    _ := ustk_write_u64(user_pml4, cur + u64(144), u64(13))  // AT_GID
+    _ := ustk_write_u64(user_pml4, cur + u64(152), u64(0))
+    _ := ustk_write_u64(user_pml4, cur + u64(160), u64(14))  // AT_EGID
+    _ := ustk_write_u64(user_pml4, cur + u64(168), u64(0))
+    _ := ustk_write_u64(user_pml4, cur + u64(176), u64(17))  // AT_CLKTCK
+    _ := ustk_write_u64(user_pml4, cur + u64(184), u64(100))
+    _ := ustk_write_u64(user_pml4, cur + u64(192), u64(23))  // AT_SECURE
+    _ := ustk_write_u64(user_pml4, cur + u64(200), u64(0))
+    _ := ustk_write_u64(user_pml4, cur + u64(208), AT_NULL)
+    _ := ustk_write_u64(user_pml4, cur + u64(216), u64(0))
 
     unsafe {
         if (out_argv_va as usize) != usize(0) { *out_argv_va = argv_va }
         if (out_envp_va as usize) != usize(0) { *out_envp_va = envp_va }
     }
     if abi == u64(2) {
-        << final_rsp - u64(8)
+        ret_rsp := final_rsp - u64(8)
+        _ := ustk_write_u64(user_pml4, ret_rsp, USER_MACHO_TRAMP_VA + u64(0x10))
+        << ret_rsp
     }
     << final_rsp
 }
@@ -2828,6 +3120,14 @@ fn resolve_exec_prog_path(raw_arg0 *raw u8, raw_len int, out_path *raw u8, out_l
 pub fn vfs_set_proc_exe(path *raw u8, path_len int) {
     if path_len > 0 && path_len < EXEC_PATH_CAP {
         unsafe {
+            ps := user_proc_state()
+            if (ps as usize) != usize(0) {
+                dst_e := ((ps as usize) + usize(offsetof(UserProcState, proc_exe))) as *raw u8
+                mem.memcpy(dst_e, path, path_len)
+                *(((dst_e as usize) + usize(path_len)) as *raw u8) = u8(0)
+                (*ps).proc_exe_len = path_len
+            }
+            _g := g_exec_vfs_lock.acquire()
             mem.memcpy(($&g_proc_exe[0]) as *raw u8, path, path_len)
             g_proc_exe[path_len] = u8(0)
             g_proc_exe_len = path_len
@@ -2879,6 +3179,10 @@ pub fn user_exec_cmdline(cmd_ptr *raw u8, cmd_len int, from_ring3 bool) u64 {
                      kstr_eq_lit(((pool as usize) + usize(g_exec_arg_offs[1])) as *raw u8, g_exec_arg_lens[1], &s_run)
 
         if !is_xu_run {
+            if xucore.xucore_exec_guard_check_file(pp, prog_len) != xkernel.KERR_OK {
+                app_last_rc = u64(i64(xkernel.KERR_EXEC_QUARANTINED))
+                << u64(i64(xkernel.KERR_EXEC_QUARANTINED))
+            }
             << user_exec_with_argv(pp, prog_len, argc, pool, offs, lens, from_ring3, true)
         }
 

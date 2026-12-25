@@ -226,9 +226,43 @@ static const EFI_GUID gEfiSimpleFileSystemProtocolGuid = {
 static const EFI_GUID gEfiFileInfoGuid = {
     0x09576E92, 0x6D3F, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}
 };
+typedef struct {
+    EFI_GUID VendorGuid;
+    void *VendorTable;
+} EFI_CONFIGURATION_TABLE;
+
 static const EFI_GUID gEfiGraphicsOutputProtocolGuid = {
     0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}
 };
+static const EFI_GUID gEfiAcpi20TableGuid = {
+    0x8868E871, 0xE4F1, 0x11D3, {0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81}
+};
+static const EFI_GUID gEfiAcpi10TableGuid = {
+    0xEB9D2D30, 0x2D88, 0x11D3, {0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}
+};
+
+static int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
+    if (a->Data1 != b->Data1 || a->Data2 != b->Data2 || a->Data3 != b->Data3) return 0;
+    for (int i = 0; i < 8; i++) {
+        if (a->Data4[i] != b->Data4[i]) return 0;
+    }
+    return 1;
+}
+
+static uint64_t find_efi_acpi_rsdp(EFI_SYSTEM_TABLE *st) {
+    if (!st || !st->ConfigurationTable) return 0ULL;
+    const EFI_CONFIGURATION_TABLE *tbl = (const EFI_CONFIGURATION_TABLE *)st->ConfigurationTable;
+    uint64_t rsdp_v1 = 0ULL;
+    for (UINTN i = 0; i < st->NumberOfTableEntries; i++) {
+        if (guid_eq(&tbl[i].VendorGuid, &gEfiAcpi20TableGuid) && tbl[i].VendorTable) {
+            return (uint64_t)(uintptr_t)tbl[i].VendorTable;
+        }
+        if (rsdp_v1 == 0ULL && guid_eq(&tbl[i].VendorGuid, &gEfiAcpi10TableGuid) && tbl[i].VendorTable) {
+            rsdp_v1 = (uint64_t)(uintptr_t)tbl[i].VendorTable;
+        }
+    }
+    return rsdp_v1;
+}
 
 #include "../../common/efi_boot_ro.h"
 
@@ -641,6 +675,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     EFI_BOOT_SERVICES *bs = SystemTable->BootServices;
     bs->SetWatchdogTimer(0, 0, 0, NULL);
 
+    /* Reserve kernel early scratch arena [0x01040000, 0x01100000) before UEFI allocates loader buffers. */
+    for (uint64_t sa = 0x01040000ULL; sa < 0x01100000ULL; sa += 0x10000ULL) {
+        uint64_t req_pa = sa;
+        (void)bs->AllocatePages(ALLOCATE_ADDRESS, EFI_LOADER_DATA, 16, &req_pa);
+    }
+    uint64_t acpi_rsdp_pa = find_efi_acpi_rsdp(SystemTable);
+
     EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
     EFI_STATUS st = bs->HandleProtocol(ImageHandle, &gEfiLoadedImageProtocolGuid, (void **)&loaded);
     if (EFI_ERROR(st) || !loaded) {
@@ -745,7 +786,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_puts(SystemTable, "  XUOS x86_64 UEFI Bootloader (BOOTX64.EFI)\n");
     con_puts(SystemTable, "====================================================\n");
     if (use_xufs) {
-        con_puts(SystemTable, "[UEFI] Boot source: Native XuFS v3 (GPT XUOS_ROOT)\n");
+        con_puts(SystemTable, "[UEFI] Boot source: Native XuFS v4 (GPT XUOS_ROOT)\n");
     } else if (use_iso) {
         con_puts(SystemTable, "[UEFI] Boot source: Live ISO9660 (gzip RAM-disk)\n");
     }
@@ -1071,6 +1112,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         *(uint8_t *)(mb_raw + 113) = 8U;
         *(uint8_t *)(mb_raw + 114) = (fb_fmt == 0U) ? 16U : 0U;
         *(uint8_t *)(mb_raw + 115) = 8U;
+        if (acpi_rsdp_pa != 0ULL) {
+            *(uint64_t *)(mb_raw + 120) = 0x58554F5352534450ULL; /* "XUOSRSDP" */
+            *(uint64_t *)(mb_raw + 128) = acpi_rsdp_pa;
+        }
 
         st = bs->ExitBootServices(ImageHandle, map_key);
         if (!EFI_ERROR(st)) break;

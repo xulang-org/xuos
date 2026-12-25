@@ -1,0 +1,840 @@
+@xuos/proc
+$freestanding
+$x64
+
+#core/arch
+#core/fmt
+#core/mem
+#core/sync
+#core/task
+#xuos/drivers
+#xuos/xkernel
+#xuos/hal
+#xuos/hal/pmm
+#xuos/kconfig
+#xuos/fs
+#xuos/net
+vnet #xuos/drivers/net
+entropy #xuos/drivers/entropy
+audio #xuos/drivers/audio
+#xuos/xucore
+#xuos/drivers/display
+v9p #xuos/drivers/fs
+drv_in #xuos/drivers/input
+#xuos/drivers/storage
+#xuos/hal/x64
+
+const MEMFD_MAX_BYTES = 37748736u64 // 36 MiB (9216 pages)
+const MEMFD_TBL_PAGES = 18
+
+pub static $g_vmar_remap_calls u64 = u64(0)
+pub static $g_vmar_remap_inplace u64 = u64(0)
+pub static $g_vmar_remap_moved_ptes u64 = u64(0)
+
+static $g_vmar_lock sync.IrqSpinlock
+
+@repr("C")
+struct MemFdSlot {
+    used u8
+    pad0 u8
+    refs u16
+    page_cnt u32
+    size u64
+    cap u64
+    frames_table_pa u64 // 18 contiguous 4 KiB frames holding up to 9216 backing frame PAs (36 MiB max for 4K DRM)
+}
+
+static $g_memfds [16]MemFdSlot
+
+fn memfd_free_slot_locked(slot int) {
+    if slot < 0 || slot >= 16 { << }
+    unsafe {
+        if g_memfds[slot].frames_table_pa != u64(0) {
+            tbl := g_memfds[slot].frames_table_pa as *raw u64
+            pc := int(g_memfds[slot].page_cnt)
+            $i := 0
+            while i < pc {
+                pa := *(((tbl as usize) + usize(i * 8)) as *raw u64)
+                if pa != u64(0) {
+                    pmm.pmm_free_frame(pa)
+                }
+                i += 1
+            }
+            pmm.pmm_free_contiguous(g_memfds[slot].frames_table_pa, MEMFD_TBL_PAGES)
+            g_memfds[slot].frames_table_pa = u64(0)
+        }
+        g_memfds[slot].page_cnt = u32(0)
+        g_memfds[slot].size = u64(0)
+        g_memfds[slot].cap = u64(0)
+        g_memfds[slot].used = u8(0)
+    }
+}
+
+fn memfd_ensure_pages(slot int, need_bytes u64) bool {
+    if slot < 0 || slot >= 16 { << false }
+    if need_bytes > MEMFD_MAX_BYTES { << false }
+    need_pages := int((need_bytes + u64(4095)) / u64(4096))
+    unsafe {
+        _g := g_efd_lock.acquire()
+        if g_memfds[slot].used == u8(0) { << false }
+        if need_pages > 0 && g_memfds[slot].frames_table_pa == u64(0) {
+            tpa := pmm.pmm_alloc_contiguous(MEMFD_TBL_PAGES)
+            if tpa == u64(0) { << false }
+            mem.memset(tpa as *raw u8, u8(0), MEMFD_TBL_PAGES * 4096)
+            g_memfds[slot].frames_table_pa = tpa
+        }
+        tbl := usize(g_memfds[slot].frames_table_pa)
+        $pc := int(g_memfds[slot].page_cnt)
+        while pc < need_pages {
+            fpa := pmm.pmm_alloc_user_frame()
+            if fpa == u64(0) { << false }
+            mem.memset(x64.vmm_phys_to_hhdm(fpa) as *raw u8, u8(0), 4096)
+            *((tbl + usize(pc * 8)) as *raw u64) = fpa
+            pc += 1
+        }
+        g_memfds[slot].page_cnt = u32(pc)
+        g_memfds[slot].cap = u64(pc) * u64(4096)
+    }
+    << true
+}
+
+pub fn sys_memfd_truncate(slot int, new_len u64) u64 {
+    if slot < 0 || slot >= 16 || new_len > MEMFD_MAX_BYTES {
+        << 0xFFFFFFFFFFFFFFEAu64
+    }
+    if !memfd_ensure_pages(slot, new_len) {
+        << 0xFFFFFFFFFFFFFFF4u64
+    }
+    unsafe {
+        _g := g_efd_lock.acquire()
+        if g_memfds[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+        g_memfds[slot].size = new_len
+    }
+    << u64(0)
+}
+
+fn memfd_read_at_kbuf(slot int, pos u64, dst *raw u8, req int) int {
+    if slot < 0 || slot >= 16 || req <= 0 { << -1 }
+    unsafe {
+        _g := g_efd_lock.acquire()
+        if g_memfds[slot].used == u8(0) { << -1 }
+        sz := g_memfds[slot].size
+        if pos >= sz { << 0 }
+        $avail := sz - pos
+        if avail > u64(req) { avail = u64(req) }
+        tbl := usize(g_memfds[slot].frames_table_pa)
+        pc := int(g_memfds[slot].page_cnt)
+        $done := 0
+        while done < int(avail) {
+            cur := pos + u64(done)
+            pi := int(cur >> u64(12))
+            poff := int(cur & u64(0xFFF))
+            if pi >= pc || tbl == usize(0) { <- }
+            fpa := *((tbl + usize(pi * 8)) as *raw u64)
+            $chunk := 4096 - poff
+            if chunk > int(avail) - done { chunk = int(avail) - done }
+            mem.memcpy(((dst as usize) + usize(done)) as *raw u8, (usize(x64.vmm_phys_to_hhdm(fpa)) + usize(poff)) as *raw u8, chunk)
+            done += chunk
+        }
+        << done
+    }
+}
+
+fn memfd_write_at_kbuf(slot int, pos u64, src *raw u8, req int) int {
+    if slot < 0 || slot >= 16 || req <= 0 { << -1 }
+    end_pos := pos + u64(req)
+    if !memfd_ensure_pages(slot, end_pos) { << -1 }
+    unsafe {
+        _g := g_efd_lock.acquire()
+        if g_memfds[slot].used == u8(0) { << -1 }
+        tbl := usize(g_memfds[slot].frames_table_pa)
+        pc := int(g_memfds[slot].page_cnt)
+        $done := 0
+        while done < req {
+            cur := pos + u64(done)
+            pi := int(cur >> u64(12))
+            poff := int(cur & u64(0xFFF))
+            if pi >= pc || tbl == usize(0) { <- }
+            fpa := *((tbl + usize(pi * 8)) as *raw u64)
+            $chunk := 4096 - poff
+            if chunk > req - done { chunk = req - done }
+            mem.memcpy((usize(x64.vmm_phys_to_hhdm(fpa)) + usize(poff)) as *raw u8, ((src as usize) + usize(done)) as *raw u8, chunk)
+            done += chunk
+        }
+        if pos + u64(done) > g_memfds[slot].size {
+            g_memfds[slot].size = pos + u64(done)
+        }
+        << done
+    }
+}
+
+
+pub fn sys_memfd_create_impl(name_ptr u64, flags u64) u64 {
+    _ := name_ptr
+    unsafe {
+        $slot := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $i := 0
+            while i < 16 {
+                if g_memfds[i].used == u8(0) {
+                    g_memfds[i] = MemFdSlot{used: u8(1), pad0: u8(0), refs: u16(1), page_cnt: u32(0), size: u64(0), cap: u64(0), frames_table_pa: u64(0)}
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+        fd := ufd_alloc_fd()
+        if fd < 0 {
+            _g := g_efd_lock.acquire()
+            g_memfds[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_MEMFD), slot: u8(slot), pad: u16(0), flags: u32(flags), off: 0}
+        << u64(fd)
+    }
+}
+
+
+pub fn user_export_mmap_anon(len u64) u64 {
+    << sys_mmap_anon(len)
+}
+
+pub fn user_arch_munmap_anon(addr u64, len u64) u64 {
+    << sys_munmap_anon(addr, len)
+}
+
+pub fn user_arch_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
+    << sys_vmar_remap_anon(old_addr, old_len, new_len)
+}
+
+
+fn user_active_vmar_ctl(user_pml4 u64) *raw xkernel.XuRingVmarCtl {
+    if user_pml4 == u64(0) {
+        << 0 as *raw xkernel.XuRingVmarCtl
+    }
+    unsafe {
+        si_pa := x64.vmm_translate(user_pml4, USER_XEX_STARTINFO_VA)
+        if si_pa == u64(0) {
+            << 0 as *raw xkernel.XuRingVmarCtl
+        }
+        si := usize(x64.vmm_phys_to_hhdm(si_pa)) as *raw xkernel.XexStartInfo
+        if ((*si).co_flags & u32(0x20)) == u32(0) {
+            << 0 as *raw xkernel.XuRingVmarCtl
+        }
+        ring_va := (*si).pre_ring_va
+        if ring_va <= u64(4096) {
+            << 0 as *raw xkernel.XuRingVmarCtl
+        }
+        ring_pa := x64.vmm_phys_to_hhdm(x64.vmm_translate(user_pml4, ring_va))
+        if ring_pa == u64(0) {
+            << 0 as *raw xkernel.XuRingVmarCtl
+        }
+        ctl := (usize(ring_pa) + usize(xkernel.XURING_VMAR_CTL_OFF)) as *raw xkernel.XuRingVmarCtl
+        if (*ctl).magic != xkernel.XURING_VMAR_CTL_MAGIC {
+            << 0 as *raw xkernel.XuRingVmarCtl
+        }
+        << ctl
+    }
+}
+
+fn sys_mmap_anon_locked(len u64) u64 {
+    $sz := len
+    if sz == u64(0) {
+        sz = u64(4096)
+    }
+    if sz > (USER_MMAP_LIMIT - USER_MMAP_BASE) || sz > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM (-12)
+    }
+    aligned := ((sz + u64(4095)) / u64(4096)) * u64(4096)
+    unsafe {
+        ps := user_proc_state() as $&UserProcState
+        $i := 0
+        while i < ps.mmap_free_count {
+            if ps.mmap_free_slots[i].len >= aligned {
+                addr := ps.mmap_free_slots[i].base
+                if ps.mmap_free_slots[i].len == aligned {
+                    ps.mmap_free_count -= 1
+                    ps.mmap_free_slots[i] = ps.mmap_free_slots[ps.mmap_free_count]
+                } else {
+                    ps.mmap_free_slots[i].base += aligned
+                    ps.mmap_free_slots[i].len -= aligned
+                }
+                << addr
+            }
+            i += 1
+        }
+        cl := active_user_cpu_local()
+        $base := (*cl).mmap_cursor
+        if ps.shared_mmap_cursor > base {
+            base = ps.shared_mmap_cursor
+        }
+        if base == u64(0) || aligned > (USER_MMAP_LIMIT - base) {
+            << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM (-12)
+        }
+        (*cl).mmap_cursor = base + aligned
+        ps.shared_mmap_cursor = base + aligned
+        << base
+    }
+}
+
+fn vfs_pread_fd_kbuf(fd u64, pos u64, kdst *raw u8, req int) int {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP || pos > 0x0000FFFFFFFFFFFFu64 || req <= 0 {
+        << -1
+    }
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
+        if kind == UFD_XUFS {
+            if slot < 0 || slot >= USER_MAX_FILES || user_xfiles[slot].used == u8(0) { << -1 }
+            if user_xfiles[slot].xufs_idx > i32(0) {
+                << fs.fs_read_by_idx_at(int(user_xfiles[slot].xufs_idx), int(pos), kdst, req)
+            }
+            kp := (&user_xfiles[slot].path[0]) as *raw u8
+            klen := int(user_xfiles[slot].path_len)
+            << vfs_read_any_at(kp, klen, pos, kdst, req)
+        }
+        if kind == UFD_V9P {
+            << ufd_v9p_read_at_kbuf(slot, int(pos), kdst, req)
+        }
+        if kind == UFD_MEMFD {
+            << memfd_read_at_kbuf(slot, pos, kdst, req)
+        }
+    }
+    << -1
+}
+
+pub fn sys_mmap_anon(len u64) u64 {
+    unsafe {
+        _g := g_vmar_lock.acquire()
+        << sys_mmap_anon_locked(len)
+    }
+}
+
+pub fn sys_mmap_linux(addr u64, len u64, prot u64, flags u64, fd u64, offset u64) u64 {
+    if len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    want_write := (prot & u64(2)) != u64(0)
+    want_exec := (prot & u64(4)) != u64(0)
+    if want_write && want_exec {
+        << 0xFFFFFFFFFFFFFFF3u64 // -EACCES (W^X)
+    }
+    is_fixed := (flags & u64(0x10)) != u64(0)
+    is_anon := (flags & u64(0x20)) != u64(0)
+    if is_anon && !is_fixed && !want_exec {
+        << sys_mmap_anon(len)
+    }
+    if !is_anon && (offset & u64(0xFFF)) != u64(0) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
+    $target_va := u64(0)
+    if is_fixed {
+        if (addr & u64(0xFFF)) != u64(0) || aligned > (0xFFFFFFFFFFFFFFFFu64 - addr) {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        in_mmap := addr >= USER_MMAP_BASE && addr < USER_MMAP_LIMIT && aligned <= (USER_MMAP_LIMIT - addr)
+        in_interp := addr >= USER_INTERP_BASE && addr < USER_INTERP_LIMIT && aligned <= (USER_INTERP_LIMIT - addr)
+        in_pie := addr >= USER_PIE_BASE && addr < USER_PIE_LIMIT && aligned <= (USER_PIE_LIMIT - addr)
+        if !in_mmap && !in_interp && !in_pie {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        target_va = addr
+    } else {
+        target_va = sys_mmap_anon(aligned)
+        if target_va >= 0xFFFFFFFFFFFFF000u64 {
+            << target_va
+        }
+    }
+    $pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+    if want_write {
+        pte_flags = pte_flags | u64(x64.VMM_PAGE_WRITABLE)
+    }
+    if !want_exec {
+        pte_flags = pte_flags | x64.vmm_nx_bit()
+    }
+    unsafe {
+        cl := active_user_cpu_local()
+        pml4 := (*cl).active_user_pml4
+        if pml4 == u64(0) {
+            << 0xFFFFFFFFFFFFFFF4u64
+        }
+        is_shared := (flags & u64(1)) != u64(0)
+        $is_memfd_shared := false
+        $memfd_slot := -1
+        $memfd_off := offset
+        if !is_anon && is_shared && fd >= u64(3) && fd < u64(UFD_CAP) {
+            ps_m := user_proc_state()
+            mkind := int((*ps_m).ufd_table[int(fd)].kind)
+            if mkind == UFD_MEMFD {
+                ms := int((*ps_m).ufd_table[int(fd)].slot)
+                if ms >= 0 && ms < 16 {
+                    is_memfd_shared = true
+                    memfd_slot = ms
+                    _ := memfd_ensure_pages(ms, offset + aligned)
+                }
+            } else if mkind == UFD_DRM {
+                _fg := g_efd_lock.acquire()
+                $di := 0
+                while di < 8 {
+                    if g_drm_dumbs[di].used != u8(0) && offset >= g_drm_dumbs[di].mmap_off &&
+                       (offset - g_drm_dumbs[di].mmap_off) < g_drm_dumbs[di].size {
+                        ms := int(g_drm_dumbs[di].memfd_slot)
+                        if ms >= 0 && ms < 16 && g_memfds[ms].used != u8(0) {
+                            is_memfd_shared = true
+                            memfd_slot = ms
+                            memfd_off = offset - g_drm_dumbs[di].mmap_off
+                        }
+                        <-
+                    }
+                    di += 1
+                }
+            }
+        }
+        $off_p := u64(0)
+        while off_p < aligned {
+            va := target_va + off_p
+            old_pte := x64.vmm_get_pte(pml4, va)
+            if (old_pte & u64(x64.VMM_PAGE_PRESENT)) != u64(0) {
+                if (old_pte & (x64.VMM_PAGE_DMA_PINNED | x64.VMM_PAGE_MMIO_BORROWED)) != u64(0) {
+                    << 0xFFFFFFFFFFFFFFF3u64
+                }
+                old_pa := old_pte & u64(x64.VMM_ADDR_MASK)
+                _ := x64.vmm_unmap_page(pml4, va)
+                if old_pa != u64(0) {
+                    pmm.pmm_free_frame(old_pa)
+                }
+            }
+            if is_memfd_shared {
+                $mpa := u64(0)
+                if true {
+                    _fg := g_efd_lock.acquire()
+                    pi := int((memfd_off + off_p) >> u64(12))
+                    if g_memfds[memfd_slot].used != u8(0) && pi < int(g_memfds[memfd_slot].page_cnt) {
+                        tbl := usize(g_memfds[memfd_slot].frames_table_pa)
+                        mpa = *((tbl + usize(pi * 8)) as *raw u64)
+                        if mpa != u64(0) {
+                            _ := pmm.pmm_ref_inc(mpa)
+                        }
+                    }
+                }
+                if mpa == u64(0) {
+                    << 0xFFFFFFFFFFFFFFF4u64
+                }
+                if !x64.vmm_map_page(pml4, va, mpa, pte_flags | x64.VMM_PAGE_SHARED) {
+                    pmm.pmm_free_frame(mpa)
+                    << 0xFFFFFFFFFFFFFFF4u64
+                }
+                off_p += u64(4096)
+                ->
+            }
+            pa := pmm.pmm_alloc_frame()
+            if pa == u64(0) {
+                << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM
+            }
+            mem.memset(pa as *raw u8, u8(0), 4096)
+            if !is_anon && off_p < len {
+                $chunk := 4096
+                if len - off_p < u64(4096) { chunk = int(len - off_p) }
+                got := vfs_pread_fd_kbuf(fd, offset + off_p, pa as *raw u8, chunk)
+                if got < 0 {
+                    pmm.pmm_free_frame(pa)
+                    << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+                }
+            }
+            if !x64.vmm_map_page(pml4, va, pa, pte_flags) {
+                pmm.pmm_free_frame(pa)
+                << 0xFFFFFFFFFFFFFFF4u64
+            }
+            off_p += u64(4096)
+        }
+    }
+    << target_va
+}
+
+pub fn sys_brk_impl(addr u64) u64 {
+    brk_span := 0x01000000u64 // 16 MiB lazy demand-paged brk arena
+    unsafe {
+        _g := g_vmar_lock.acquire()
+        ps := user_proc_state() as $&UserProcState
+        if ps.brk_base == u64(0) {
+            base := sys_mmap_anon_locked(brk_span)
+            if base >= 0xFFFFFFFFFFFFF000u64 {
+                << u64(0)
+            }
+            ps.brk_base = base
+            ps.brk_cur = base
+        }
+        if addr == u64(0) || addr < ps.brk_base || addr > (ps.brk_base + brk_span) {
+            << ps.brk_cur
+        }
+        ps.brk_cur = addr
+        << ps.brk_cur
+    }
+}
+
+fn sys_munmap_validate_locked(addr u64, len u64, out_pml4 *raw u64, out_start *raw u64, out_aligned *raw u64) i32 {
+    if len == u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) || addr < USER_MMAP_BASE || addr >= USER_MMAP_LIMIT {
+        << i32(0)
+    }
+    start := addr - (addr & u64(0xFFF))
+    $aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
+    unsafe {
+        cl := active_user_cpu_local()
+        cursor := (*cl).mmap_cursor
+        if start < USER_MMAP_BASE || start >= cursor || aligned == u64(0) {
+            << i32(0)
+        }
+        max_avail := cursor - start
+        if aligned > max_avail {
+            aligned = max_avail
+        }
+        pml4 := (*cl).active_user_pml4
+        if pml4 != u64(0) && x64.vmm_range_has_special_pages(pml4, start, aligned) {
+            << i32(-1)
+        }
+        ps := user_proc_state() as $&UserProcState
+        end := start + aligned
+        $i := 0
+        while i < ps.mmap_free_count {
+            sb := ps.mmap_free_slots[i].base
+            se := sb + ps.mmap_free_slots[i].len
+            if sb < end && start < se {
+                << i32(-22)
+            }
+            i += 1
+        }
+        *out_pml4 = pml4
+        *out_start = start
+        *out_aligned = aligned
+    }
+    << i32(1)
+}
+
+fn sys_munmap_record_free_locked(start u64, aligned u64) {
+    unsafe {
+        cl := active_user_cpu_local()
+        ps := user_proc_state() as $&UserProcState
+        end := start + aligned
+        $li := -1
+        $ri := -1
+        $i := 0
+        while i < ps.mmap_free_count {
+            sb := ps.mmap_free_slots[i].base
+            se := sb + ps.mmap_free_slots[i].len
+            if se == start { li = i }
+            if sb == end { ri = i }
+            i += 1
+        }
+
+        if end == (*cl).mmap_cursor {
+            if li >= 0 {
+                (*cl).mmap_cursor = ps.mmap_free_slots[li].base
+                ps.mmap_free_count -= 1
+                ps.mmap_free_slots[li] = ps.mmap_free_slots[ps.mmap_free_count]
+            } else {
+                (*cl).mmap_cursor = start
+            }
+            <<
+        }
+
+        if li >= 0 && ri >= 0 {
+            total_end := ps.mmap_free_slots[ri].base + ps.mmap_free_slots[ri].len
+            ps.mmap_free_slots[li].len = total_end - ps.mmap_free_slots[li].base
+            ps.mmap_free_count -= 1
+            if ri < ps.mmap_free_count {
+                ps.mmap_free_slots[ri] = ps.mmap_free_slots[ps.mmap_free_count]
+            }
+        } else if li >= 0 {
+            ps.mmap_free_slots[li].len += aligned
+        } else if ri >= 0 {
+            ps.mmap_free_slots[ri].base = start
+            ps.mmap_free_slots[ri].len += aligned
+        } else if ps.mmap_free_count < MMAP_FREE_CAP {
+            ps.mmap_free_slots[ps.mmap_free_count] = MmapFreeSlot{base: start, len: aligned}
+            ps.mmap_free_count += 1
+        }
+
+        $rewound := true
+        while rewound {
+            rewound = false
+            $k := 0
+            while k < ps.mmap_free_count {
+                if ps.mmap_free_slots[k].base + ps.mmap_free_slots[k].len == (*cl).mmap_cursor {
+                    (*cl).mmap_cursor = ps.mmap_free_slots[k].base
+                    ps.mmap_free_count -= 1
+                    ps.mmap_free_slots[k] = ps.mmap_free_slots[ps.mmap_free_count]
+                    rewound = true
+                    <-
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+fn sys_munmap_anon_locked(addr u64, len u64, out_pml4 *raw u64, out_va *raw u64, out_pages *raw u64) u64 {
+    $pml4 := u64(0)
+    $start := u64(0)
+    $aligned := u64(0)
+    unsafe {
+        rc := sys_munmap_validate_locked(addr, len, ($&pml4) as *raw u64, ($&start) as *raw u64, ($&aligned) as *raw u64)
+        if rc == i32(-1) { << 0xFFFFFFFFFFFFFFFFu64 } // -EPERM
+        if rc == i32(-22) { << 0xFFFFFFFFFFFFFFEAu64 } // -EINVAL
+        if rc <= i32(0) { << u64(0) }
+        if pml4 != u64(0) {
+            x64.vmm_unmap_and_free_range(pml4, start, aligned)
+            if out_pml4 != (0 as *raw u64) {
+                *out_pml4 = pml4
+                *out_va = start
+                *out_pages = aligned / u64(4096)
+            }
+        }
+        sys_munmap_record_free_locked(start, aligned)
+    }
+    << u64(0)
+}
+
+pub fn sys_munmap_anon(addr u64, len u64) u64 {
+    $pml4 := u64(0)
+    $start := u64(0)
+    $aligned := u64(0)
+    $valid := i32(0)
+    unsafe {
+        if true {
+            _g := g_vmar_lock.acquire()
+            valid = sys_munmap_validate_locked(addr, len, ($&pml4) as *raw u64, ($&start) as *raw u64, ($&aligned) as *raw u64)
+        }
+        if valid == i32(-1) { << 0xFFFFFFFFFFFFFFFFu64 }
+        if valid == i32(-22) { << 0xFFFFFFFFFFFFFFEAu64 }
+        if valid <= i32(0) { << u64(0) }
+        if pml4 != u64(0) {
+            end := start + aligned
+            $va := start
+            $pas := [64]u64{}
+            while va < end {
+                $next_va := va
+                $unmapped := u64(0)
+                $cnt := 0
+                if true {
+                    _g := g_vmar_lock.acquire()
+                    cnt = x64.vmm_unmap_take_batch(pml4, va, end, false, ($&next_va) as *raw u64, ($&pas[0]) as *raw u64, 64, ($&unmapped) as *raw u64)
+                }
+                chunk_pages := (next_va - va) / u64(4096)
+                if unmapped > u64(0) || cnt > 0 {
+                    x64.vmm_flush_tlb_and_free_batch(pml4, va, chunk_pages, ($&pas[0]) as *raw u64, cnt)
+                }
+                va = next_va
+            }
+        }
+        _g2 := g_vmar_lock.acquire()
+        sys_munmap_record_free_locked(start, aligned)
+    }
+    << u64(0)
+}
+
+pub fn sys_vmar_remap_anon(old_addr u64, old_len u64, new_len u64) u64 {
+    if (old_addr & u64(0xFFF)) != u64(0) || old_addr < USER_MMAP_BASE || old_addr >= USER_MMAP_LIMIT ||
+       old_len == u64(0) || new_len == u64(0) ||
+       old_len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) || new_len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL (-22)
+    }
+    old_aligned := ((old_len + u64(4095)) / u64(4096)) * u64(4096)
+    new_aligned := ((new_len + u64(4095)) / u64(4096)) * u64(4096)
+    if new_aligned > u64(268435456) {
+        << 0xFFFFFFFFFFFFFFF4u64 // -ENOMEM (-12)
+    }
+    $need_move := false
+    $need_shrink := false
+    $pml4 := u64(0)
+    $new_va := u64(0)
+    $res_rc := u64(0)
+    unsafe {
+        if true {
+            _g := g_vmar_lock.acquire()
+            cl := active_user_cpu_local()
+            pml4 = (*cl).active_user_pml4
+            cursor := (*cl).mmap_cursor
+            if pml4 == u64(0) || old_addr >= cursor || old_aligned > (cursor - old_addr) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            if x64.vmm_range_has_special_pages(pml4, old_addr, old_aligned) {
+                << 0xFFFFFFFFFFFFFFFFu64
+            }
+            g_vmar_remap_calls += u64(1)
+            if new_aligned == old_aligned {
+                g_vmar_remap_inplace += u64(1)
+                << old_addr
+            }
+            if new_aligned < old_aligned {
+                need_shrink = true
+            }
+            grow := new_aligned - old_aligned
+            old_end := old_addr + old_aligned
+            if !need_shrink && old_end == cursor {
+                if grow <= (USER_MMAP_LIMIT - cursor) {
+                    (*cl).mmap_cursor = cursor + grow
+                    g_vmar_remap_inplace += u64(1)
+                    << old_addr
+                }
+                << 0xFFFFFFFFFFFFFFF4u64
+            }
+            ctl := user_active_vmar_ctl(pml4)
+            if !need_shrink && ctl != (0 as *raw xkernel.XuRingVmarCtl) {
+                if old_addr >= (*ctl).vmar_base && old_end == (*ctl).vmar_cur && grow <= ((*ctl).vmar_end - (*ctl).vmar_cur) {
+                    (*ctl).vmar_cur = (*ctl).vmar_cur + grow
+                    (*ctl).inplace_syncs += u64(1)
+                    g_vmar_remap_inplace += u64(1)
+                    << old_addr
+                }
+            }
+            if !need_shrink {
+                ps := user_proc_state() as $&UserProcState
+                $i := 0
+                while i < ps.mmap_free_count {
+                    if ps.mmap_free_slots[i].base == old_end && ps.mmap_free_slots[i].len >= grow {
+                        if ps.mmap_free_slots[i].len == grow {
+                            ps.mmap_free_count -= 1
+                            ps.mmap_free_slots[i] = ps.mmap_free_slots[ps.mmap_free_count]
+                        } else {
+                            ps.mmap_free_slots[i].base += grow
+                            ps.mmap_free_slots[i].len -= grow
+                        }
+                        g_vmar_remap_inplace += u64(1)
+                        << old_addr
+                    }
+                    i += 1
+                }
+                new_va = sys_mmap_anon_locked(new_aligned)
+                if new_va >= 0xFFFFFFFFFFFFF000u64 {
+                    << new_va
+                }
+                need_move = true
+            }
+        }
+        if need_shrink {
+            _ := sys_munmap_anon(old_addr + new_aligned, old_aligned - new_aligned)
+            if true {
+                _g2 := g_vmar_lock.acquire()
+                g_vmar_remap_inplace += u64(1)
+            }
+            << old_addr
+        }
+        if need_move {
+            $moved := u64(0)
+            if !x64.vmm_move_user_range(pml4, old_addr, new_va, old_aligned, ($&moved) as *raw u64) {
+                _ := sys_munmap_anon(new_va, new_aligned)
+                << 0xFFFFFFFFFFFFFFF4u64
+            }
+            if true {
+                _g2 := g_vmar_lock.acquire()
+                g_vmar_remap_moved_ptes += moved
+            }
+            _ := sys_munmap_anon(old_addr, old_aligned)
+            res_rc = new_va
+        }
+    }
+    << res_rc
+}
+
+
+pub fn sys_mprotect(addr u64, len u64, prot u64) u64 {
+    if len == u64(0) {
+        << u64(0)
+    }
+    if (addr & u64(0xFFF)) != u64(0) || len > (0xFFFFFFFFFFFFFFFFu64 - u64(4095)) {
+        << 0xFFFFFFFFFFFFFFEAu64 // -EINVAL
+    }
+    want_write := (prot & u64(2)) != u64(0)
+    want_exec := (prot & u64(4)) != u64(0)
+    if want_write && want_exec {
+        << 0xFFFFFFFFFFFFFFF3u64 // -EACCES (W^X)
+    }
+    $pml4 := u64(0)
+    $end_va := u64(0)
+    unsafe {
+        if true {
+            _g := g_vmar_lock.acquire()
+            cl := cpu_local()
+            pml4 = (*cl).active_user_pml4
+            cursor := (*cl).mmap_cursor
+            if pml4 == u64(0) {
+                << u64(0)
+            }
+            in_mmap := addr >= USER_MMAP_BASE && addr < cursor
+            in_pie := addr >= USER_PIE_BASE && addr < USER_PIE_LIMIT
+            in_interp := addr >= USER_INTERP_BASE && addr < USER_INTERP_LIMIT
+            in_lnx := addr >= USER_LINUX_BASE && addr < USER_LINUX_LIMIT
+            if !in_mmap && !in_pie && !in_interp && !in_lnx {
+                << u64(0)
+            }
+            $aligned := ((len + u64(4095)) / u64(4096)) * u64(4096)
+            $max_avail := u64(0)
+            if in_mmap { max_avail = cursor - addr }
+            else if in_pie { max_avail = USER_PIE_LIMIT - addr }
+            else if in_interp { max_avail = USER_INTERP_LIMIT - addr }
+            else { max_avail = USER_LINUX_LIMIT - addr }
+            if aligned == u64(0) || aligned > max_avail {
+                aligned = max_avail
+            }
+            end_va = addr + aligned
+            if in_mmap {
+                ps := user_proc_state() as $&UserProcState
+                $fi := 0
+                while fi < ps.mmap_free_count {
+                    sb := ps.mmap_free_slots[fi].base
+                    se := sb + ps.mmap_free_slots[fi].len
+                    if sb < end_va && addr < se {
+                        << 0xFFFFFFFFFFFFFFEAu64
+                    }
+                    fi += 1
+                }
+            }
+        }
+        $base_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+        if !want_exec {
+            base_flags = base_flags | x64.vmm_nx_bit()
+        }
+        $rw_flags := base_flags
+        if want_write {
+            rw_flags = rw_flags | u64(x64.VMM_PAGE_WRITABLE)
+        }
+        $va := addr
+        while va < end_va {
+            pte := x64.vmm_get_pte(pml4, va)
+            if (pte & u64(x64.VMM_PAGE_PRESENT)) != u64(0) {
+                if (pte & (x64.VMM_PAGE_DMA_PINNED | x64.VMM_PAGE_MMIO_BORROWED)) != u64(0) {
+                    << 0xFFFFFFFFFFFFFFF3u64
+                }
+                if want_write && (pte & x64.VMM_PAGE_RO_LOCKED) != u64(0) {
+                    << 0xFFFFFFFFFFFFFFF3u64
+                }
+                $eff_flags := rw_flags
+                if (pte & x64.VMM_PAGE_COW) != u64(0) {
+                    if !want_write || pmm.pmm_ref_count(pte & u64(x64.VMM_ADDR_MASK)) > u16(1) {
+                        eff_flags = base_flags | x64.VMM_PAGE_COW
+                    }
+                }
+                if !x64.vmm_protect_page(pml4, va, eff_flags) {
+                    << 0xFFFFFFFFFFFFFFF3u64
+                }
+            }
+            va += u64(4096)
+        }
+    }
+    << u64(0)
+}
+
+
+pub fn sys_mremap_linux(old_addr u64, old_len u64, new_len u64, flags u64) u64 {
+    _ := flags
+    << sys_vmar_remap_anon(old_addr, old_len, new_len)
+}
+
+

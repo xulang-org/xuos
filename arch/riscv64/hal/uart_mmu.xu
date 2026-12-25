@@ -1,0 +1,1225 @@
+@xuos/arch/riscv64/hal
+$riscv64
+$freestanding
+
+// QEMU RISC-V 64 `virt` Hardware Abstraction Layer:
+// - 16550A UART0 console (`0x1000_0000`)
+// - OpenSBI FDT handoff (`boot_magic` = hartid, `boot_info_addr` = dtb_pa)
+// - Shared PMM region + 64-bit XuCore arena binding
+// - Sv39 3-level hardware MMU with NX PMM pool, RSW RO_LOCKED/DMA_PINNED, SUM=0
+// - S-mode / U-mode trap vector, timer IRQ, PLIC external IRQ, software IPI
+// - Contained U-mode call/return trampoline (`rv64_umode_call`)
+
+#core/arch
+#core/fdt
+#core/mem
+#core/mmu
+#core/sync
+#core/task
+#xuos/hal/pmm
+#xuos/xkernel
+
+pub const UART0_BASE_PA    = 0x10000000u64
+pub const SIFIVE_TEST_PA   = 0x00100000u64
+pub const CLINT_BASE_PA    = 0x02000000u64
+pub const PLIC_BASE_PA     = 0x0C000000u64
+pub const VIRTIO_MMIO_BASE = 0x10001000u64
+pub const VIRTIO_MMIO_STEP = 0x00001000u64
+pub const VIRTIO_MMIO_MAX  = 8
+
+pub const KERN_LOAD_BASE   = 0x80000000u64
+pub const PMM_REFCNT_PA    = 0x82000000u64
+pub const PMM_BITMAP_PA    = 0x82200000u64
+pub const PMM_POOL_BASE    = 0x82400000u64
+pub const DEFAULT_RAM_END  = 0x90000000u64 // 256 MiB default
+
+// Abstract MMU flags matching `hal/arch.xu`
+pub const VMM_PAGE_PRESENT   = 1
+pub const VMM_PAGE_WRITABLE  = 2
+pub const VMM_PAGE_USER      = 4
+pub const VMM_NX_FLAG        = 0x8000000000000000u64
+
+// Sv39 RSW software protection bits (bits [9:8])
+pub const PTE_RSW_RO_LOCKED  = 0x100u64
+pub const PTE_RSW_DMA_PINNED = 0x200u64
+pub const PTE_RSW_COW        = 0x100u64 // alias used in CoW test pages (distinct from DMA_PINNED)
+
+pub const RV64_USER_PIE_BASE   = 0x0000000800000000u64
+pub const RV64_USER_PIE_LIMIT  = 0x0000000F00000000u64
+pub const RV64_USER_CODE_VA    = 0x0000001000000000u64
+pub const RV64_USER_STACK_VA   = 0x0000001000010000u64
+pub const RV64_USER_DATA_VA    = 0x0000001000020000u64
+pub const RV64_USER_STACK_TOP  = 0x0000001000080000u64
+pub const RV64_USER_BRK_BASE   = 0x0000001001000000u64
+pub const RV64_USER_BRK_LIMIT  = 0x0000001008000000u64
+pub const RV64_USER_MMAP_BASE  = 0x0000001010000000u64
+pub const RV64_USER_MMAP_LIMIT = 0x0000003FF0000000u64
+pub const RV64_HHDM_VA_BASE    = 0xFFFFFFC000000000u64 // VPN[2]=256..321: 66 GiB supervisor-only direct map
+const RV64_MAX_RAM_END_PA      = 0x1080000000u64       // 66 GiB PA ceiling (64 GiB RAM from 0x8000_0000)
+const RV64_DMA32_END_PA        = 0x100000000u64        // 4 GiB PA boundary for ZONE_DMA32
+
+pub const RV64_SYS_UMODE_EXIT = 0x58550000u64
+
+pub const MAX_HARTS = 64
+const TICK_CYCLES = 100000u64 // ~10 ms at 10 MHz QEMU virt timebase
+
+pub const SSTATUS_SIE  = 0x2u64
+pub const SSTATUS_SPIE = 0x20u64
+pub const SSTATUS_SPP  = 0x100u64
+pub const SSTATUS_SUM  = 0x40000u64
+pub const SSTATUS_FS_CLEAN = 0x4000u64
+
+const SIE_SSIE = 0x2u64
+const SIE_STIE = 0x20u64
+const SIE_SEIE = 0x200u64
+
+static $g_uart_lock sync.IrqSpinlock
+static $g_vmm_lock sync.IrqSpinlock
+static $g_bsp_hart u64 = u64(0)
+static $g_bsp_plic_s_ctx u32 = u32(1)
+static $g_dtb_pa u64 = u64(0)
+static $g_ram_end u64 = DEFAULT_RAM_END
+static $g_cpu_count int = 1
+static $g_fdt_ok bool = false
+static $g_sbi_ok bool = false
+static $g_bootargs [256]u8
+static $g_bootargs_len int = 0
+
+static $g_kern_root_pa u64 = u64(0)
+static $g_kern_l1_ram_pa u64 = u64(0)
+static $g_cpu_hartid [MAX_HARTS]u64
+static $g_cpu_online_mask u64 = u64(1)
+static $g_trap_dispatch [MAX_HARTS]arch.Rv64TrapDispatch
+static $g_bsp_trap_stack [32768]u8
+static $g_trap_stack_bases [MAX_HARTS]u64
+static $g_hart_ticks [MAX_HARTS]u64
+static $g_hart_ipis [MAX_HARTS]u64
+static $g_hart_ext_irqs [MAX_HARTS]u64
+static $g_virtio_ext_irqs u64 = u64(0)
+static $g_uart_ext_irqs u64 = u64(0)
+static $g_uart_rx_buf [256]u8
+static $g_uart_rx_head u32 = u32(0)
+static $g_uart_rx_tail u32 = u32(0)
+
+@repr("C")
+pub struct Rv64UmodeCallCtx {
+    pub save [16]u64
+    pub ret_pc u64
+    pub ret_sstatus u64
+    pub exit_code u64
+}
+
+static $g_umode_syscall_fn fn(*raw task.Rv64TrapFrame)
+static $g_umode_cow_fn fn(u64) bool
+static $g_timer_hook_fn fn(int, u64)
+static $g_timer_hook_set int = 0
+static $g_umode_active [MAX_HARTS]int
+static $g_umode_ctx [MAX_HARTS]u64
+static $g_last_fault_scause u64 = u64(0)
+static $g_last_fault_stval u64 = u64(0)
+static $g_last_fault_sepc u64 = u64(0)
+static $g_umode_cow_faults u64 = u64(0)
+static $g_umode_fault_cnt u64 = u64(0)
+
+// ===== 16550A UART0 Console =====
+
+pub fn serial_init() {
+    unsafe {
+        g_uart_lock = sync.irq_spinlock_new()
+        g_vmm_lock = sync.irq_spinlock_new()
+        volatile_write((UART0_BASE_PA + u64(1)) as *raw u8, u8(0)) // disable UART IRQ
+        volatile_write((UART0_BASE_PA + u64(3)) as *raw u8, u8(0x03)) // 8N1
+        volatile_write((UART0_BASE_PA + u64(2)) as *raw u8, u8(0x01)) // FIFO enable
+    }
+}
+
+fn uart_putc_unlocked(c u8) {
+    unsafe {
+        $spins := 0
+        while spins < 100000 {
+            lsr := volatile_read((UART0_BASE_PA + u64(5)) as *raw u8)
+            if (lsr & u8(0x20)) != u8(0) { <- }
+            spins += 1
+        }
+        volatile_write(UART0_BASE_PA as *raw u8, c)
+    }
+}
+
+pub fn serial_putc(c u8) {
+    unsafe {
+        _g := g_uart_lock.acquire()
+        if c == u8(10) {
+            uart_putc_unlocked(u8(13))
+        }
+        uart_putc_unlocked(c)
+    }
+}
+
+pub fn serial_put_buf(buf *raw u8, len int) {
+    if (buf as usize) == usize(0) || len <= 0 { << }
+    unsafe {
+        _g := g_uart_lock.acquire()
+        $i := 0
+        while i < len {
+            c := *(((buf as usize) + usize(i)) as *raw u8)
+            if c == u8(10) { uart_putc_unlocked(u8(13)) }
+            uart_putc_unlocked(c)
+            i += 1
+        }
+    }
+}
+
+pub fn serial_puts(s string) {
+    if s.len <= 0 { << }
+    unsafe {
+        _g := g_uart_lock.acquire()
+        for i in 0:s.len {
+            c := u8(s[i] & 255)
+            if c == u8(10) { uart_putc_unlocked(u8(13)) }
+            uart_putc_unlocked(c)
+        }
+    }
+}
+
+pub fn serial_put_dec(v int) {
+    if v == 0 {
+        serial_putc(u8(48))
+        <<
+    }
+    $x := v
+    if x < 0 {
+        serial_putc(u8(45))
+        x = 0 - x
+    }
+    $buf := [24]u8{}
+    $n := 0
+    while x > 0 && n < 23 {
+        buf[n] = u8(48 + (x % 10))
+        x = x / 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        serial_putc(buf[n])
+    }
+}
+
+pub fn serial_put_u64(v u64) {
+    if v == u64(0) {
+        serial_putc(u8(48))
+        <<
+    }
+    $x := v
+    $buf := [24]u8{}
+    $n := 0
+    while x > u64(0) && n < 23 {
+        buf[n] = u8(48) + u8(x % u64(10))
+        x = x / u64(10)
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        serial_putc(buf[n])
+    }
+}
+
+pub fn serial_put_hex(v u64) {
+    serial_puts("0x")
+    digits := "0123456789abcdef"
+    $started := false
+    $sh := 60
+    while sh >= 0 {
+        nib := int((v >> u64(sh)) & u64(15))
+        if nib != 0 || started || sh == 0 {
+            started = true
+            serial_putc(u8(digits[nib] & 255))
+        }
+        sh -= 4
+    }
+}
+
+pub fn serial_try_getc() int {
+    unsafe {
+        _g := g_uart_lock.acquire()
+        if g_uart_rx_tail != g_uart_rx_head {
+            ch := int(g_uart_rx_buf[int(g_uart_rx_tail & u32(255))])
+            g_uart_rx_tail += u32(1)
+            << ch
+        }
+        lsr := volatile_read((UART0_BASE_PA + u64(5)) as *raw u8)
+        if (lsr & u8(1)) == u8(0) {
+            << -1
+        }
+        << int(volatile_read(UART0_BASE_PA as *raw u8))
+    }
+}
+
+pub fn plic_ext_irq_count() u64 {
+    unsafe { << arch.atomic_load_u64(($&g_hart_ext_irqs[0]) as *raw u64) }
+}
+
+pub fn plic_virtio_irq_count() u64 {
+    unsafe { << arch.atomic_load_u64(($&g_virtio_ext_irqs) as *raw u64) }
+}
+
+pub fn plic_uart_irq_count() u64 {
+    unsafe { << arch.atomic_load_u64(($&g_uart_ext_irqs) as *raw u64) }
+}
+
+pub fn rv64_plic_init_bsp() {
+    unsafe {
+        s_ctx := u32(1) + u32(g_bsp_hart * u64(2))
+        g_bsp_plic_s_ctx = s_ctx
+        // Drain any stale UART0 RX bytes before enabling RX interrupt
+        $drain := 0
+        while drain < 64 {
+            lsr := volatile_read((UART0_BASE_PA + u64(5)) as *raw u8)
+            if (lsr & u8(1)) == u8(0) { <- }
+            _ := volatile_read(UART0_BASE_PA as *raw u8)
+            drain += 1
+        }
+        // Enable VirtIO-MMIO slots 0..7 (IRQs 1..8) and UART0 (IRQ 10)
+        $irq := u32(1)
+        while irq <= u32(8) {
+            arch.plic_set_priority(PLIC_BASE_PA, irq, u32(1))
+            arch.plic_enable_irq(PLIC_BASE_PA, s_ctx, irq)
+            irq += u32(1)
+        }
+        arch.plic_set_priority(PLIC_BASE_PA, u32(10), u32(1))
+        arch.plic_enable_irq(PLIC_BASE_PA, s_ctx, u32(10))
+        arch.plic_set_threshold(PLIC_BASE_PA, s_ctx, u32(0))
+        volatile_write((UART0_BASE_PA + u64(1)) as *raw u8, u8(0x01))
+    }
+}
+
+// ===== OpenSBI & FDT Discovery =====
+
+pub fn rv64_bsp_hart() u64 {
+    unsafe { << g_bsp_hart }
+}
+
+pub fn rv64_cpu_hartid(idx int) u64 {
+    if idx < 0 || idx >= MAX_HARTS {
+        unsafe { << g_bsp_hart }
+    }
+    unsafe {
+        if idx == 0 { << g_bsp_hart }
+        << g_cpu_hartid[idx]
+    }
+}
+
+pub fn rv64_register_cpu_hartid(idx int, hartid u64) {
+    if idx < 0 || idx >= MAX_HARTS { << }
+    unsafe {
+        g_cpu_hartid[idx] = hartid
+        _ := arch.atomic_fetch_or_u64(($&g_cpu_online_mask) as *raw u64, u64(1) << u64(idx))
+    }
+}
+
+pub fn rv64_online_cpu_mask() u64 {
+    unsafe { << arch.atomic_load_u64(($&g_cpu_online_mask) as *raw u64) }
+}
+
+pub fn rv64_online_cpu_count() int {
+    $m := rv64_online_cpu_mask()
+    $cnt := 0
+    while m != u64(0) {
+        if (m & u64(1)) != u64(0) { cnt += 1 }
+        m = m >> u64(1)
+    }
+    if cnt == 0 { << 1 }
+    << cnt
+}
+
+pub fn rv64_dtb_pa() u64 {
+    unsafe { << g_dtb_pa }
+}
+
+pub fn rv64_pa_to_kva(pa u64) u64 {
+    if pa == u64(0) { << u64(0) }
+    if pa < RV64_MAX_RAM_END_PA {
+        << RV64_HHDM_VA_BASE + pa
+    }
+    << pa
+}
+
+pub fn rv64_kva_to_pa(kva u64) u64 {
+    if kva >= RV64_HHDM_VA_BASE && kva < RV64_HHDM_VA_BASE + RV64_MAX_RAM_END_PA {
+        << kva - RV64_HHDM_VA_BASE
+    }
+    << kva
+}
+
+pub fn rv64_ram_end() u64 {
+    unsafe { << g_ram_end }
+}
+
+pub fn rv64_cpu_count() int {
+    unsafe { << g_cpu_count }
+}
+
+pub fn rv64_fdt_ok() bool {
+    unsafe { << g_fdt_ok }
+}
+
+pub fn rv64_sbi_ok() bool {
+    unsafe { << g_sbi_ok }
+}
+
+pub fn rv64_current_cpu_idx() int {
+    unsafe {
+        tp := arch.rv64_read_tp()
+        if tp >= u64(MAX_HARTS) { << 0 }
+        << int(tp)
+    }
+}
+
+pub fn rv64_capture_boot_info() {
+    unsafe {
+        g_bsp_hart = arch.boot_magic()
+        g_cpu_hartid[0] = g_bsp_hart
+        arch.atomic_store_u64(($&g_cpu_online_mask) as *raw u64, u64(1))
+        g_dtb_pa = arch.boot_info_addr()
+        arch.rv64_write_tp(u64(0))
+        sbi_v := arch.sbi_spec_version()
+        g_sbi_ok = sbi_v > i64(0)
+        if g_dtb_pa != u64(0) && fdt.fdt_valid(g_dtb_pa) {
+            g_fdt_ok = true
+            $sum := fdt.FdtSummary{
+                total_size: u32(0), node_count: 0, cpu_count: 0,
+                mem_base: u64(0), mem_size: u64(0),
+                has_uart: false, uart_base: u64(0),
+                has_gic: false, gic_dist_base: u64(0),
+                has_plic: false, plic_base: u64(0),
+                has_clint: false, clint_base: u64(0)
+            }
+            if fdt.fdt_parse_summary(g_dtb_pa, ($&sum) as *raw fdt.FdtSummary) {
+                if sum.cpu_count > 0 { g_cpu_count = sum.cpu_count }
+                if sum.mem_base == KERN_LOAD_BASE && sum.mem_size >= 0x08000000u64 {
+                    $end := sum.mem_base + sum.mem_size
+                    if end > RV64_MAX_RAM_END_PA { end = RV64_MAX_RAM_END_PA }
+                    g_ram_end = end
+                }
+            }
+            $blen := u32(0)
+            bptr := fdt.fdt_chosen_bootargs(g_dtb_pa, ($&blen) as *raw u32)
+            if bptr != u64(0) && blen > u32(0) {
+                $n := int(blen)
+                if n > 255 { n = 255 }
+                $i := 0
+                while i < n {
+                    c := *(usize(bptr + u64(i)) as *raw u8)
+                    if c == u8(0) { <- }
+                    g_bootargs[i] = c
+                    i += 1
+                }
+                g_bootargs_len = i
+            }
+        }
+    }
+}
+
+pub fn rv64_bootargs_has(tok &string) bool {
+    if tok.len <= 0 { << false }
+    unsafe {
+        $i := 0
+        while i < g_bootargs_len {
+            while i < g_bootargs_len && (g_bootargs[i] == u8(32) || g_bootargs[i] == u8(9)) { i += 1 }
+            $start := i
+            while i < g_bootargs_len && g_bootargs[i] != u8(32) && g_bootargs[i] != u8(9) { i += 1 }
+            if i - start == tok.len {
+                $eq := true
+                for k in 0:tok.len {
+                    if g_bootargs[start + k] != u8(tok[k] & 255) {
+                        eq = false
+                        <-
+                    }
+                }
+                if eq { << true }
+            }
+        }
+    }
+    << false
+}
+
+pub fn rv64_power_off() {
+    arch.sbi_shutdown()
+    unsafe {
+        volatile_write(SIFIVE_TEST_PA as *raw u32, u32(0x5555))
+    }
+    while true {
+        unsafe { arch.wfi() }
+    }
+}
+
+pub fn rv64_reboot() {
+    unsafe {
+        _ := arch.rv64_sbi_ecall(u64(arch.SBI_EXT_SRST), u64(0), u64(1), u64(0), u64(0))
+        volatile_write(SIFIVE_TEST_PA as *raw u32, u32(0x7777))
+    }
+    while true {
+        unsafe { arch.wfi() }
+    }
+}
+
+// ===== Shared PMM & 64-Bit Kernel Arena Binding =====
+
+pub fn rv64_pmm_init() bool {
+    unsafe {
+        if g_ram_end <= PMM_POOL_BASE + 0x01000000u64 { << false }
+        $lo_end := g_ram_end
+        if lo_end > RV64_DMA32_END_PA { lo_end = RV64_DMA32_END_PA }
+        pool_bytes := lo_end - PMM_POOL_BASE
+        $total_frames := int(pool_bytes >> u64(12))
+        if total_frames > pmm.PMM_MAX_FRAMES { total_frames = pmm.PMM_MAX_FRAMES }
+        if total_frames < 8192 { << false }
+        $cfg := pmm.PmmRegionConfig{
+            pool_base: PMM_POOL_BASE,
+            refcnt_base: PMM_REFCNT_PA,
+            bitmap_base: PMM_BITMAP_PA,
+            pinned_lo: u64(0),
+            pinned_hi: u64(0),
+            total_frames: total_frames,
+            reserved_frames: 0,
+            start_all_used: u32(0),
+            pad0: u32(0)
+        }
+        pmm.pmm_init_region(($&cfg) as *raw pmm.PmmRegionConfig)
+        arena_bytes := xkernel.xucore_pool_storage_bytes()
+        arena_pages := int((arena_bytes + usize(4095)) / usize(4096))
+        arena_pa := pmm.pmm_alloc_contiguous(arena_pages)
+        if arena_pa == u64(0) { << false }
+        mem.memset(usize(arena_pa) as *raw u8, u8(0), arena_pages * 4096)
+        << xkernel.xucore_bind_pool_storage(usize(arena_pa) as *raw u8, usize(arena_pages * 4096))
+    }
+}
+
+pub fn rv64_pmm_init_highmem() {
+    unsafe {
+        if g_ram_end <= RV64_DMA32_END_PA { << }
+        hi_base := RV64_DMA32_END_PA
+        $hi_end := g_ram_end & 0xFFFFFFFFFFFFF000u64
+        if hi_end > RV64_MAX_RAM_END_PA { hi_end = RV64_MAX_RAM_END_PA }
+        $span := int((hi_end - hi_base) >> u64(12))
+        if span > pmm.PMM_HIGH_MAX_FRAMES { span = pmm.PMM_HIGH_MAX_FRAMES }
+        bmap_pages := u64((span + 7) / 8 + 4095) / u64(4096)
+        refcnt_pages := u64(span * 2 + 4095) / u64(4096)
+        meta_bytes := (bmap_pages + refcnt_pages) * u64(4096)
+        if hi_end <= hi_base + meta_bytes + u64(4096) { << }
+        bmap_kva := rv64_pa_to_kva(hi_base)
+        refcnt_kva := rv64_pa_to_kva(hi_base + bmap_pages * u64(4096))
+        pmm.pmm_register_highmem_zone(hi_base, span, bmap_kva, refcnt_kva)
+        pmm.pmm_highmem_release_range(hi_base + meta_bytes, hi_end)
+    }
+}
+
+// ===== Sv39 3-Level Hardware MMU =====
+
+pub fn vmm_nx_bit() u64 { << VMM_NX_FLAG }
+pub fn vmm_ro_locked_bit() u64 { << PTE_RSW_RO_LOCKED }
+pub fn vmm_dma_pinned_bit() u64 { << PTE_RSW_DMA_PINNED }
+pub fn vmm_kern_root_pa() u64 { unsafe { << g_kern_root_pa } }
+
+pub fn rv64_is_ram_frame(pa u64) bool {
+    unsafe { << pa >= PMM_POOL_BASE && pa < g_ram_end }
+}
+
+fn flags_to_sv39_pte(flags u64) u64 {
+    $p := mmu.RV64_PTE_V | mmu.RV64_PTE_R | mmu.RV64_PTE_A | mmu.RV64_PTE_D
+    if (flags & u64(VMM_PAGE_WRITABLE)) != u64(0) {
+        p = p | mmu.RV64_PTE_W
+    }
+    if (flags & VMM_NX_FLAG) == u64(0) {
+        p = p | mmu.RV64_PTE_X
+    }
+    if (flags & u64(VMM_PAGE_USER)) != u64(0) {
+        p = p | mmu.RV64_PTE_U
+    }
+    if (flags & PTE_RSW_RO_LOCKED) != u64(0) {
+        p = p | PTE_RSW_RO_LOCKED
+    }
+    if (flags & PTE_RSW_DMA_PINNED) != u64(0) {
+        p = p | PTE_RSW_DMA_PINNED
+    }
+    << p
+}
+
+fn sv39_pte_ptr(table_pa u64, idx usize) *raw u64 {
+    << usize(table_pa + u64(idx) * u64(8)) as *raw u64
+}
+
+fn sv39_walk_leaf_ptr(root_pa u64, va u64) *raw u64 {
+    if root_pa == u64(0) { << 0 as *raw u64 }
+    rwx := mmu.RV64_PTE_R | mmu.RV64_PTE_W | mmu.RV64_PTE_X
+    unsafe {
+        p2 := *sv39_pte_ptr(root_pa, mmu.rv64_sv39_vpn2(va))
+        if (p2 & mmu.RV64_PTE_V) == u64(0) || (p2 & rwx) != u64(0) { << 0 as *raw u64 }
+        l1 := mmu.rv64_sv39_pte_phys(p2)
+        p1 := *sv39_pte_ptr(l1, mmu.rv64_sv39_vpn1(va))
+        if (p1 & mmu.RV64_PTE_V) == u64(0) || (p1 & rwx) != u64(0) { << 0 as *raw u64 }
+        l0 := mmu.rv64_sv39_pte_phys(p1)
+        << sv39_pte_ptr(l0, mmu.rv64_sv39_vpn0(va))
+    }
+}
+
+fn mmu_alloc_page_cb(ctx *raw u8) u64 {
+    _ := ctx
+    << pmm.pmm_alloc_frame()
+}
+
+pub fn rv64_mmu_init() bool {
+    root_pa := pmm.pmm_alloc_frame()
+    l1_ram := pmm.pmm_alloc_frame()
+    if root_pa == u64(0) || l1_ram == u64(0) { << false }
+    unsafe {
+        mem.memset(usize(root_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(l1_ram) as *raw u8, u8(0), 4096)
+
+        // VPN[2] = 0: 1 GiB gigapage covering CLINT / PLIC / UART / VirtIO-MMIO / PCIe MMIO (RW, NX, U=0)
+        mmio_flags := mmu.RV64_PTE_V | mmu.RV64_PTE_R | mmu.RV64_PTE_W | mmu.RV64_PTE_A | mmu.RV64_PTE_D | mmu.RV64_PTE_G
+        *sv39_pte_ptr(root_pa, usize(0)) = mmu.rv64_sv39_pte_make(u64(0), mmio_flags)
+
+        // VPN[2] = 2: 2 MiB megapages for [0x8000_0000, min(g_ram_end, 0xC000_0000))
+        //   [0x8000_0000, 0x8200_0000) -> R|W|X (OpenSBI + kernel ELF)
+        //   [0x8200_0000, 0xC000_0000) -> R|W only (strict NX on PMM/arena/user data frames!)
+        $ram2_end := g_ram_end
+        if ram2_end > 0xC0000000u64 { ram2_end = 0xC0000000u64 }
+        $pa := KERN_LOAD_BASE
+        $i := usize(0)
+        while pa < ram2_end && i < usize(512) {
+            $fl := mmu.RV64_PTE_V | mmu.RV64_PTE_R | mmu.RV64_PTE_W | mmu.RV64_PTE_A | mmu.RV64_PTE_D | mmu.RV64_PTE_G
+            if pa < PMM_REFCNT_PA {
+                fl = fl | mmu.RV64_PTE_X
+            }
+            *sv39_pte_ptr(l1_ram, i) = mmu.rv64_sv39_pte_make(pa, fl)
+            pa += u64(0x200000)
+            i += usize(1)
+        }
+        *sv39_pte_ptr(root_pa, usize(2)) = mmu.rv64_sv39_pte_make(l1_ram, mmu.RV64_PTE_V)
+
+        // VPN[2] = 3: 1 GiB gigapage for [0xC000_0000, 0x1_0000_0000) when > 1 GiB RAM is present
+        if g_ram_end > 0xC0000000u64 {
+            ram3_flags := mmu.RV64_PTE_V | mmu.RV64_PTE_R | mmu.RV64_PTE_W | mmu.RV64_PTE_A | mmu.RV64_PTE_D | mmu.RV64_PTE_G
+            *sv39_pte_ptr(root_pa, usize(3)) = mmu.rv64_sv39_pte_make(0xC0000000u64, ram3_flags)
+        }
+
+        // VPN[2] = 256..321: 66 x 1 GiB supervisor-only HHDM gigapages (RV64_HHDM_VA_BASE + pa)
+        hhdm_flags := mmu.RV64_PTE_V | mmu.RV64_PTE_R | mmu.RV64_PTE_W | mmu.RV64_PTE_A | mmu.RV64_PTE_D | mmu.RV64_PTE_G
+        $hg := 0
+        while hg < 66 {
+            *sv39_pte_ptr(root_pa, usize(256 + hg)) = mmu.rv64_sv39_pte_make(u64(hg) << u64(30), hhdm_flags)
+            hg += 1
+        }
+
+        g_kern_root_pa = root_pa
+        g_kern_l1_ram_pa = l1_ram
+
+        // Ensure sstatus.SUM == 0 so S-mode faults on any accidental direct U-mode dereference.
+        ss := arch.rv64_read_sstatus()
+        arch.rv64_write_sstatus(ss & (0xFFFFFFFFFFFFFFFFu64 ^ SSTATUS_SUM))
+        satp := mmu.RV64_SATP_MODE_SV39 | (root_pa >> u64(12))
+        arch.rv64_write_satp(satp)
+    }
+    rv64_pmm_init_highmem()
+    << true
+}
+
+pub fn rv64_mmu_enable_hart() {
+    unsafe {
+        if g_kern_root_pa == u64(0) { << }
+        ss := arch.rv64_read_sstatus()
+        arch.rv64_write_sstatus(ss & (0xFFFFFFFFFFFFFFFFu64 ^ SSTATUS_SUM))
+        satp := mmu.RV64_SATP_MODE_SV39 | (g_kern_root_pa >> u64(12))
+        arch.rv64_write_satp(satp)
+    }
+}
+
+pub fn vmm_switch_root(root_pa u64) {
+    unsafe {
+        satp := mmu.RV64_SATP_MODE_SV39 | (root_pa >> u64(12))
+        arch.rv64_write_satp(satp)
+    }
+}
+
+pub fn vmm_create_user_root() u64 {
+    root_pa := pmm.pmm_alloc_frame()
+    if root_pa == u64(0) { << u64(0) }
+    unsafe {
+        mem.memset(usize(root_pa) as *raw u8, u8(0), 4096)
+        _g := g_vmm_lock.acquire()
+        for k in 0:4 {
+            *sv39_pte_ptr(root_pa, usize(k)) = *sv39_pte_ptr(g_kern_root_pa, usize(k))
+        }
+        for hk in 256:322 {
+            *sv39_pte_ptr(root_pa, usize(hk)) = *sv39_pte_ptr(g_kern_root_pa, usize(hk))
+        }
+    }
+    << root_pa
+}
+
+pub fn vmm_destroy_user_root(root_pa u64) {
+    unsafe {
+        if root_pa == u64(0) || root_pa == g_kern_root_pa { << }
+    }
+    $free_pas := [64]u64{}
+    $fcnt := 0
+    rwx := mmu.RV64_PTE_R | mmu.RV64_PTE_W | mmu.RV64_PTE_X
+    unsafe {
+        if true {
+            _g := g_vmm_lock.acquire()
+            for i2 in 4:256 {
+                p2_ptr := sv39_pte_ptr(root_pa, usize(i2))
+                p2 := *p2_ptr
+                if (p2 & mmu.RV64_PTE_V) == u64(0) { -> }
+                *p2_ptr = u64(0)
+                if (p2 & rwx) != u64(0) { -> }
+                l1 := mmu.rv64_sv39_pte_phys(p2)
+                for i1 in 0:512 {
+                    p1_ptr := sv39_pte_ptr(l1, usize(i1))
+                    p1 := *p1_ptr
+                    if (p1 & mmu.RV64_PTE_V) == u64(0) { -> }
+                    *p1_ptr = u64(0)
+                    if (p1 & rwx) != u64(0) { -> }
+                    l0 := mmu.rv64_sv39_pte_phys(p1)
+                    for i0 in 0:512 {
+                        p0_ptr := sv39_pte_ptr(l0, usize(i0))
+                        p0 := *p0_ptr
+                        if (p0 & mmu.RV64_PTE_V) != u64(0) && (p0 & rwx) != u64(0) {
+                            *p0_ptr = u64(0)
+                            leaf_pa := mmu.rv64_sv39_pte_phys(p0)
+                            if (p0 & PTE_RSW_DMA_PINNED) == u64(0) && leaf_pa >= PMM_POOL_BASE && leaf_pa < g_ram_end {
+                                free_pas[fcnt] = leaf_pa
+                                fcnt += 1
+                                if fcnt == 64 {
+                                    arch.fence()
+                                    for fi in 0:64 {
+                                        pmm.pmm_free_frame(free_pas[fi])
+                                    }
+                                    fcnt = 0
+                                }
+                            }
+                        }
+                    }
+                    free_pas[fcnt] = l0
+                    fcnt += 1
+                    if fcnt == 64 {
+                        arch.fence()
+                        for fi in 0:64 { pmm.pmm_free_frame(free_pas[fi]) }
+                        fcnt = 0
+                    }
+                }
+                free_pas[fcnt] = l1
+                fcnt += 1
+                if fcnt == 64 {
+                    arch.fence()
+                    for fi in 0:64 { pmm.pmm_free_frame(free_pas[fi]) }
+                    fcnt = 0
+                }
+            }
+        }
+    }
+    arch.tlb_flush_all_smp()
+    for fi in 0:fcnt {
+        pmm.pmm_free_frame(free_pas[fi])
+    }
+    pmm.pmm_free_frame(root_pa)
+}
+
+pub fn vmm_map_page(root_pa u64, va u64, pa u64, flags u64) bool {
+    if root_pa == u64(0) || (va & u64(0xFFF)) != u64(0) || (pa & u64(0xFFF)) != u64(0) {
+        << false
+    }
+    pflags := flags_to_sv39_pte(flags)
+    $rc := mmu.MMU_ERR_INVALID
+    unsafe {
+        if true {
+            _g := g_vmm_lock.acquire()
+            rc = mmu.rv64_sv39_map_4k_hhdm(root_pa, va, pa, pflags, u64(0), mmu_alloc_page_cb, 0 as *raw u8)
+        }
+    }
+    if rc == mmu.MMU_OK {
+        unsafe { arch.rv64_sfence_vma_addr(va) }
+        << true
+    }
+    << false
+}
+
+pub fn vmm_protect_page(root_pa u64, va u64, new_flags u64) bool {
+    if root_pa == u64(0) || (va & u64(0xFFF)) != u64(0) { << false }
+    $ok := false
+    unsafe {
+        if true {
+            _g := g_vmm_lock.acquire()
+            pte_ptr := sv39_walk_leaf_ptr(root_pa, va)
+            if (pte_ptr as usize) != usize(0) {
+                cur := *pte_ptr
+                if (cur & mmu.RV64_PTE_V) != u64(0) && (cur & PTE_RSW_DMA_PINNED) == u64(0) {
+                    want_w := (new_flags & u64(VMM_PAGE_WRITABLE)) != u64(0)
+                    if !((cur & PTE_RSW_RO_LOCKED) != u64(0) && want_w) {
+                        pa := mmu.rv64_sv39_pte_phys(cur)
+                        keep_rsw := cur & (PTE_RSW_RO_LOCKED | PTE_RSW_DMA_PINNED)
+                        *pte_ptr = mmu.rv64_sv39_pte_make(pa, flags_to_sv39_pte(new_flags) | keep_rsw)
+                        ok = true
+                    }
+                }
+            }
+        }
+    }
+    if ok {
+        arch.tlb_flush_page_smp(va)
+    }
+    << ok
+}
+
+pub fn vmm_unmap_page(root_pa u64, va u64) u64 {
+    if root_pa == u64(0) || (va & u64(0xFFF)) != u64(0) { << u64(0) }
+    $pa := u64(0)
+    unsafe {
+        if true {
+            _g := g_vmm_lock.acquire()
+            pte_ptr := sv39_walk_leaf_ptr(root_pa, va)
+            if (pte_ptr as usize) != usize(0) {
+                cur := *pte_ptr
+                if (cur & mmu.RV64_PTE_V) != u64(0) && (cur & PTE_RSW_DMA_PINNED) == u64(0) {
+                    pa = mmu.rv64_sv39_pte_phys(cur)
+                    *pte_ptr = u64(0)
+                }
+            }
+        }
+    }
+    if pa != u64(0) {
+        arch.tlb_flush_page_smp(va)
+    }
+    << pa
+}
+
+pub fn vmm_translate(root_pa u64, va u64) u64 {
+    pte := vmm_get_pte(root_pa, va)
+    if (pte & mmu.RV64_PTE_V) == u64(0) { << u64(0) }
+    << mmu.rv64_sv39_pte_phys(pte) | (va & u64(0xFFF))
+}
+
+pub fn vmm_get_pte(root_pa u64, va u64) u64 {
+    if root_pa == u64(0) { << u64(0) }
+    unsafe {
+        _g := g_vmm_lock.acquire()
+        << mmu.rv64_sv39_walk_hhdm(root_pa, va, u64(0))
+    }
+}
+
+pub fn vmm_clear_dma_pin(root_pa u64, va u64) {
+    unsafe {
+        _g := g_vmm_lock.acquire()
+        pte_ptr := sv39_walk_leaf_ptr(root_pa, va)
+        if (pte_ptr as usize) != usize(0) {
+            *pte_ptr = (*pte_ptr) & (0xFFFFFFFFFFFFFFFFu64 ^ PTE_RSW_DMA_PINNED)
+        }
+    }
+}
+
+pub fn vmm_range_has_special_pages(root_pa u64, va u64, bytes u64) bool {
+    if root_pa == u64(0) || bytes == u64(0) { << false }
+    start := va & 0xFFFFFFFFFFFFF000u64
+    if bytes > 0xFFFFFFFFFFFFFFFFu64 - va { << true }
+    end := va + bytes
+    $cur := start
+    while cur < end {
+        pte := vmm_get_pte(root_pa, cur)
+        if (pte & mmu.RV64_PTE_V) != u64(0) {
+            pa := mmu.rv64_sv39_pte_phys(pte)
+            if (pte & PTE_RSW_DMA_PINNED) != u64(0) || !rv64_is_ram_frame(pa) {
+                << true
+            }
+        }
+        cur += u64(4096)
+    }
+    << false
+}
+
+pub fn vmm_unmap_and_free_range(root_pa u64, va u64, bytes u64) {
+    if root_pa == u64(0) || bytes == u64(0) || (va & u64(0xFFF)) != u64(0) { << }
+    pages := (bytes + u64(4095)) / u64(4096)
+    $i := u64(0)
+    while i < pages {
+        pa := vmm_unmap_page(root_pa, va + i * u64(4096))
+        if pa != u64(0) && rv64_is_ram_frame(pa) {
+            pmm.pmm_free_frame(pa)
+        }
+        i += u64(1)
+    }
+}
+
+pub fn vmm_unmap_and_free_range_force(root_pa u64, va u64, bytes u64) {
+    if root_pa == u64(0) || bytes == u64(0) || (va & u64(0xFFF)) != u64(0) { << }
+    pages := (bytes + u64(4095)) / u64(4096)
+    $i := u64(0)
+    while i < pages {
+        cur := va + i * u64(4096)
+        vmm_clear_dma_pin(root_pa, cur)
+        pa := vmm_unmap_page(root_pa, cur)
+        if pa != u64(0) && rv64_is_ram_frame(pa) {
+            pmm.pmm_free_frame(pa)
+        }
+        i += u64(1)
+    }
+}
+
+pub fn rv64_is_valid_user_buf_ex(root_pa u64, va u64, len usize, for_write bool) bool {
+    if root_pa == u64(0) || len == usize(0) { << false }
+    if va < RV64_USER_PIE_BASE || va >= 0x0000004000000000u64 { << false }
+    if u64(len) > 0x0000004000000000u64 - va { << false }
+    end := va + u64(len)
+    $cur := va & 0xFFFFFFFFFFFFF000u64
+    while cur < end {
+        pte := vmm_get_pte(root_pa, cur)
+        if (pte & (mmu.RV64_PTE_V | mmu.RV64_PTE_U)) != (mmu.RV64_PTE_V | mmu.RV64_PTE_U) {
+            << false
+        }
+        if for_write && (pte & mmu.RV64_PTE_W) == u64(0) {
+            << false
+        }
+        cur += u64(4096)
+    }
+    << true
+}
+
+pub fn vmm_mark_cow(root_pa u64, va u64) bool {
+    $ok := false
+    unsafe {
+        if true {
+            _g := g_vmm_lock.acquire()
+            pte_ptr := sv39_walk_leaf_ptr(root_pa, va)
+            if (pte_ptr as usize) != usize(0) {
+                cur := *pte_ptr
+                if (cur & mmu.RV64_PTE_V) != u64(0) {
+                    pa := mmu.rv64_sv39_pte_phys(cur)
+                    fl := (cur & u64(0x3FF)) & (0xFFFFFFFFFFFFFFFFu64 ^ mmu.RV64_PTE_W)
+                    *pte_ptr = mmu.rv64_sv39_pte_make(pa, fl | PTE_RSW_COW)
+                    ok = true
+                }
+            }
+        }
+    }
+    if ok { unsafe { arch.rv64_sfence_vma_addr(va) } }
+    << ok
+}
+
+// ===== Trap & Interrupt Handling =====
+
+pub fn trap_ticks() u64 {
+    unsafe { << arch.atomic_load_u64(($&g_hart_ticks[0]) as *raw u64) }
+}
+
+pub fn hart_tick_count(idx int) u64 {
+    if idx < 0 || idx >= MAX_HARTS { << u64(0) }
+    unsafe { << arch.atomic_load_u64(($&g_hart_ticks[idx]) as *raw u64) }
+}
+
+pub fn hart_ipi_count(idx int) u64 {
+    if idx < 0 || idx >= MAX_HARTS { << u64(0) }
+    unsafe { << arch.atomic_load_u64(($&g_hart_ipis[idx]) as *raw u64) }
+}
+
+pub fn rv64_register_timer_hook(h fn(int, u64)) {
+    unsafe {
+        g_timer_hook_fn = h
+        arch.fence()
+        g_timer_hook_set = 1
+    }
+}
+
+pub fn rv64_set_trap_kernel_sp(cpu_idx int, ksp u64) {
+    if cpu_idx < 0 || cpu_idx >= MAX_HARTS { << }
+    unsafe {
+        if ksp != u64(0) {
+            g_trap_dispatch[cpu_idx].kernel_sp = ksp - (ksp & u64(15))
+        } else {
+            $base := g_trap_stack_bases[cpu_idx]
+            if base == u64(0) {
+                base = (($&g_bsp_trap_stack[0]) as *raw u8) as u64
+            }
+            stack_top := base + u64(32768)
+            g_trap_dispatch[cpu_idx].kernel_sp = stack_top - (stack_top & u64(15))
+        }
+    }
+}
+
+pub fn umode_is_active(cpu_idx int) bool {
+    if cpu_idx < 0 || cpu_idx >= MAX_HARTS { << false }
+    unsafe { << g_umode_active[cpu_idx] != 0 }
+}
+
+pub fn rv64_umode_save_hart_state(cpu int, out_active *raw int, out_ctx *raw u64) {
+    if cpu < 0 || cpu >= MAX_HARTS { << }
+    unsafe {
+        if (out_active as usize) != usize(0) { *out_active = g_umode_active[cpu] }
+        if (out_ctx as usize) != usize(0) { *out_ctx = g_umode_ctx[cpu] }
+    }
+}
+
+pub fn rv64_umode_restore_hart_state(cpu int, active int, ctx u64) {
+    if cpu < 0 || cpu >= MAX_HARTS { << }
+    unsafe {
+        g_umode_active[cpu] = active
+        g_umode_ctx[cpu] = ctx
+    }
+}
+
+pub fn umode_register_handlers(sys_fn fn(*raw task.Rv64TrapFrame), cow_fn fn(u64) bool) {
+    unsafe {
+        g_umode_syscall_fn = sys_fn
+        g_umode_cow_fn = cow_fn
+    }
+}
+
+static $g_umode_demand_fn fn(u64) bool
+static $g_umode_demand_set u8 = u8(0)
+
+pub fn umode_register_demand_handler(demand_fn fn(u64) bool) {
+    unsafe {
+        g_umode_demand_fn = demand_fn
+        g_umode_demand_set = u8(1)
+    }
+}
+
+pub fn umode_last_fault_scause() u64 { unsafe { << g_last_fault_scause } }
+pub fn umode_last_fault_stval() u64 { unsafe { << g_last_fault_stval } }
+pub fn umode_last_fault_sepc() u64 { unsafe { << g_last_fault_sepc } }
+pub fn umode_cow_faults() u64 { unsafe { << g_umode_cow_faults } }
+pub fn umode_fault_count() u64 { unsafe { << g_umode_fault_cnt } }
+
+pub fn umode_request_exit(tf *raw task.Rv64TrapFrame, code u64) {
+    unsafe {
+        cidx := rv64_current_cpu_idx()
+        ctx_addr := g_umode_ctx[cidx]
+        if ctx_addr == u64(0) { << }
+        ctx := usize(ctx_addr) as *raw Rv64UmodeCallCtx
+        (*ctx).exit_code = code
+        (*tf).x1 = (*ctx).save[0]
+        (*tf).x2 = (*ctx).save[1]
+        (*tf).x3 = (*ctx).save[2]
+        (*tf).x4 = (*ctx).save[3]
+        (*tf).x8 = (*ctx).save[4]
+        (*tf).x9 = (*ctx).save[5]
+        (*tf).x18 = (*ctx).save[6]
+        (*tf).x19 = (*ctx).save[7]
+        (*tf).x20 = (*ctx).save[8]
+        (*tf).x21 = (*ctx).save[9]
+        (*tf).x22 = (*ctx).save[10]
+        (*tf).x23 = (*ctx).save[11]
+        (*tf).x24 = (*ctx).save[12]
+        (*tf).x25 = (*ctx).save[13]
+        (*tf).x26 = (*ctx).save[14]
+        (*tf).x27 = (*ctx).save[15]
+        (*tf).x10 = code
+        (*tf).sepc = (*ctx).ret_pc
+        $rss := (*ctx).ret_sstatus | SSTATUS_SPP
+        if (rss & SSTATUS_SIE) != u64(0) {
+            rss = rss | SSTATUS_SPIE
+        }
+        (*tf).sstatus = rss
+    }
+}
+
+fn rv64_trap_dispatch(tf *raw task.Rv64TrapFrame) {
+    unsafe {
+        scause := (*tf).scause
+        stval := (*tf).stval
+        sstatus := (*tf).sstatus
+        cidx := rv64_current_cpu_idx()
+
+        // S-mode Timer Interrupt (scause = 0x8000000000000005): preempt both S-mode & U-mode tasks
+        if scause == 0x8000000000000005u64 {
+            now := arch.atomic_fetch_add_u64(($&g_hart_ticks[cidx]) as *raw u64, u64(1)) + u64(1)
+            _ := arch.sbi_set_timer(arch.rv64_read_time() + TICK_CYCLES)
+            if cidx == 0 {
+                _ := xkernel.xtask_on_tick_irq(now)
+            }
+            if g_timer_hook_set != 0 && ((sstatus & SSTATUS_SPP) != u64(0) || g_umode_active[cidx] != 0) {
+                hfn := g_timer_hook_fn
+                hfn(cidx, now)
+            }
+            <<
+        }
+        // S-mode Software Interrupt / IPI (scause = 0x8000000000000001)
+        if scause == 0x8000000000000001u64 {
+            arch.rv64_write_sip(arch.rv64_read_sip() & (0xFFFFFFFFFFFFFFFFu64 ^ SIE_SSIE))
+            _ := arch.atomic_fetch_add_u64(($&g_hart_ipis[cidx]) as *raw u64, u64(1))
+            <<
+        }
+        // S-mode External Interrupt via PLIC (scause = 0x8000000000000009)
+        if scause == 0x8000000000000009u64 {
+            $s_ctx := g_bsp_plic_s_ctx
+            if cidx > 0 {
+                s_ctx = u32(1) + u32(g_cpu_hartid[cidx] * u64(2))
+            }
+            $iter := 0
+            while iter < 16 {
+                irq := arch.plic_claim(PLIC_BASE_PA, s_ctx)
+                if irq == u32(0) { <- }
+                _ := arch.atomic_fetch_add_u64(($&g_hart_ext_irqs[cidx]) as *raw u64, u64(1))
+                if irq == u32(10) {
+                    _ := arch.atomic_fetch_add_u64(($&g_uart_ext_irqs) as *raw u64, u64(1))
+                    $ub := 0
+                    while ub < 64 {
+                        lsr := volatile_read((UART0_BASE_PA + u64(5)) as *raw u8)
+                        if (lsr & u8(1)) == u8(0) { <- }
+                        ch := volatile_read(UART0_BASE_PA as *raw u8)
+                        if (g_uart_rx_head - g_uart_rx_tail) < u32(256) {
+                            g_uart_rx_buf[int(g_uart_rx_head & u32(255))] = ch
+                            g_uart_rx_head += u32(1)
+                        }
+                        ub += 1
+                    }
+                } else if irq >= u32(1) && irq <= u32(8) {
+                    _ := arch.atomic_fetch_add_u64(($&g_virtio_ext_irqs) as *raw u64, u64(1))
+                    // Deassert level-triggered VirtIO-MMIO IRQ via InterruptACK (0x064)
+                    mbase := VIRTIO_MMIO_BASE + u64(irq - u32(1)) * VIRTIO_MMIO_STEP
+                    ist := volatile_read((mbase + u64(0x060)) as *raw u32)
+                    if ist != u32(0) {
+                        volatile_write((mbase + u64(0x064)) as *raw u32, ist & u32(3))
+                    }
+                }
+                arch.plic_complete(PLIC_BASE_PA, s_ctx, irq)
+                iter += 1
+            }
+            <<
+        }
+
+        // U-mode synchronous traps (SPP == 0)
+        if (sstatus & SSTATUS_SPP) == u64(0) {
+            if scause == u64(8) {
+                // Environment call from U-mode
+                (*tf).sepc = (*tf).sepc + u64(4)
+                nr := (*tf).x17
+                if nr == RV64_SYS_UMODE_EXIT {
+                    umode_request_exit(tf, (*tf).x10)
+                    <<
+                }
+                if g_umode_active[cidx] != 0 {
+                    sfn := g_umode_syscall_fn
+                    sfn(tf)
+                    <<
+                }
+                (*tf).x10 = 0xFFFFFFFFFFFFFFFDu64
+                <<
+            }
+            if (scause == u64(13) || scause == u64(15)) && g_umode_active[cidx] != 0 && g_umode_demand_set != u8(0) {
+                dfn := g_umode_demand_fn
+                if dfn(stval) {
+                    <<
+                }
+            }
+            if scause == u64(15) && g_umode_active[cidx] != 0 {
+                cfn := g_umode_cow_fn
+                if cfn(stval) {
+                    g_umode_cow_faults += u64(1)
+                    <<
+                }
+            }
+            // Contained U-mode fault -> return cleanly to S-mode caller trampoline
+            g_last_fault_scause = scause
+            g_last_fault_stval = stval
+            g_last_fault_sepc = (*tf).sepc
+            g_umode_fault_cnt += u64(1)
+            umode_request_exit(tf, 0x8000000000000000u64 | scause)
+            <<
+        }
+
+        // Unexpected S-mode exception: log and halt safely
+        serial_puts("\n[RV64 TRAP] Fatal S-mode exception scause=")
+        serial_put_hex(scause)
+        serial_puts(" sepc=")
+        serial_put_hex((*tf).sepc)
+        serial_puts(" stval=")
+        serial_put_hex(stval)
+        serial_puts("\n")
+        while true { arch.wfi() }
+    }
+}
+
+pub fn rv64_set_trap_stack_base(cpu_idx int, base u64) {
+    if cpu_idx <= 0 || cpu_idx >= MAX_HARTS { << }
+    unsafe {
+        g_trap_stack_bases[cpu_idx] = base
+    }
+}
+
+pub fn rv64_trap_init_hart(cpu_idx int) {
+    if cpu_idx < 0 || cpu_idx >= MAX_HARTS { << }
+    unsafe {
+        $base := g_trap_stack_bases[cpu_idx]
+        if base == u64(0) {
+            base = (($&g_bsp_trap_stack[0]) as *raw u8) as u64
+        }
+        stack_top := base + u64(32768)
+        aligned_sp := stack_top - (stack_top & u64(15))
+        g_trap_dispatch[cpu_idx] = arch.Rv64TrapDispatch{
+            kernel_sp: aligned_sp,
+            handler: rv64_trap_dispatch as u64,
+            scratch_t0: u64(0),
+            user_data: u64(cpu_idx)
+        }
+        arch.rv64_write_sscratch((($&g_trap_dispatch[cpu_idx]) as *raw arch.Rv64TrapDispatch) as u64)
+        arch.rv64_write_stvec(arch.rv64_trap_entry_addr())
+        arch.rv64_write_sie(SIE_SSIE | SIE_STIE | SIE_SEIE)
+        _ := arch.sbi_set_timer(arch.rv64_read_time() + TICK_CYCLES)
+    }
+}
+
+pub fn rv64_enable_irqs() {
+    unsafe {
+        ss := arch.rv64_read_sstatus()
+        arch.rv64_write_sstatus(ss | SSTATUS_SIE)
+    }
+}
+
+// ===== Contained U-mode Entry / Return Trampoline =====
+// Saves caller callee-saved registers & SP into `g_umode_save`, switches `satp`
+// to `user_root`, calls `arch.rv64_enter_umode`, and restores cleanly on exit/fault.
+
+@naked
+fn rv64_umode_exec_stub(entry u64, user_sp u64, arg0 u64, sstatus u64, save_ptr *raw u64, out_ret_pc *raw u64) u64 {
+    unsafe {
+        asm!(".u32 0x00173023; .u32 0x00273423; .u32 0x00373823; .u32 0x00473C23; .u32 0x02873023; .u32 0x02973423; .u32 0x03273823; .u32 0x03373C23; .u32 0x05473023; .u32 0x05573423; .u32 0x05673823; .u32 0x05773C23; .u32 0x07873023; .u32 0x07973423; .u32 0x07A73823; .u32 0x07B73C23; .u32 0x00000297; .u32 0x02028293; .u32 0x0057B023; .u32 0x14151073; .u32 0x10069073; .u32 0x00058113; .u32 0x00060513; .u32 0x10200073; .u32 0x00008067")
+    }
+}
+
+pub fn rv64_umode_call(user_root u64, entry u64, user_sp u64, arg0 u64) u64 {
+    unsafe {
+        cidx := rv64_current_cpu_idx()
+        saved_satp := arch.rv64_read_satp()
+        saved_ss := arch.rv64_read_sstatus()
+        prev_active := g_umode_active[cidx]
+        prev_ctx := g_umode_ctx[cidx]
+        $uctx := Rv64UmodeCallCtx{
+            save: [16]u64{},
+            ret_pc: u64(0),
+            ret_sstatus: saved_ss,
+            exit_code: u64(0)
+        }
+        g_umode_ctx[cidx] = (($&uctx) as *raw Rv64UmodeCallCtx) as u64
+        g_umode_active[cidx] = 1
+        // U-mode sstatus: SPP=0, SPIE=1, SUM=0, ensure FS!=Off for RV64GC double-float ABI
+        $umode_ss := (saved_ss & (0xFFFFFFFFFFFFFFFFu64 ^ (SSTATUS_SPP | SSTATUS_SUM | SSTATUS_SIE))) | SSTATUS_SPIE
+        if (umode_ss & u64(0x6000)) == u64(0) {
+            umode_ss = umode_ss | SSTATUS_FS_CLEAN
+        }
+        vmm_switch_root(user_root)
+        rc := rv64_umode_exec_stub(
+            entry,
+            user_sp,
+            arg0,
+            umode_ss,
+            ($&uctx.save[0]) as *raw u64,
+            ($&uctx.ret_pc) as *raw u64
+        )
+        // Re-read current hart index after return in case preempted & resumed on same hart
+        rc_cpu := rv64_current_cpu_idx()
+        g_umode_active[rc_cpu] = prev_active
+        g_umode_ctx[rc_cpu] = prev_ctx
+        arch.rv64_write_satp(saved_satp)
+        arch.rv64_sfence_vma()
+        << rc
+    }
+}

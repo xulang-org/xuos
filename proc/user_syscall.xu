@@ -128,7 +128,87 @@ struct DrvDmaBuf {
 
 static $g_drv_dma_bufs [32]DrvDmaBuf
 static $g_drv_dma_iova_cursor [8]u64
+static $g_drv_vtd_dom_p1 [8]i32
 static $g_drv_dma_lock sync.IrqSpinlock
+
+fn drv_vtd_ensure_dom(dom u8, hid u16) int {
+    if !x64.vtd_is_available() || dom == u8(0) || dom > u8(8) {
+        << -1
+    }
+    dom_idx := int(dom) - 1
+    $existing := i32(0)
+    unsafe { existing = g_drv_vtd_dom_p1[dom_idx] }
+    if existing > i32(0) {
+        << int(existing) - 1
+    }
+    $ent := drivers.empty_host_entry()
+    if !drivers.global_drvhost_get_by_id(hid, $&ent) {
+        << -1
+    }
+    $dn := drivers.empty_device_node()
+    if !drivers.global_devmgr_get_device_by_id(ent.dev_id, $&dn) {
+        << -1
+    }
+    if (dn.bus != drivers.BUS_PCI_PCIE && dn.bus != drivers.BUS_VIRTIO) || dn.bus_addr == u32(0) {
+        << -1
+    }
+    bus := u8((dn.bus_addr >> u32(16)) & u32(0xFF))
+    dev := u8((dn.bus_addr >> u32(8)) & u32(0x1F))
+    func := u8(dn.bus_addr & u32(7))
+    vd := x64.vtd_domain_create(bus, dev, func)
+    if vd >= 0 {
+        unsafe { g_drv_vtd_dom_p1[dom_idx] = i32(vd + 1) }
+    }
+    << vd
+}
+
+fn drv_vtd_sync_map(dom u8, hid u16, iova u64, pa u64, blen u64, writable bool) {
+    vd := drv_vtd_ensure_dom(dom, hid)
+    if vd < 0 { << }
+    $off := u64(0)
+    while off < blen {
+        _ := x64.vtd_domain_map_4k(vd, iova + off, pa + off, writable)
+        off += u64(4096)
+    }
+}
+
+fn drv_vtd_sync_unmap(dom u8, iova u64, blen u64) {
+    if !x64.vtd_is_available() || dom == u8(0) || dom > u8(8) { << }
+    dom_idx := int(dom) - 1
+    $vd_p1 := i32(0)
+    unsafe { vd_p1 = g_drv_vtd_dom_p1[dom_idx] }
+    if vd_p1 <= i32(0) { << }
+    vd := int(vd_p1) - 1
+    $off := u64(0)
+    while off < blen {
+        _ := x64.vtd_domain_unmap_4k(vd, iova + off)
+        off += u64(4096)
+    }
+}
+
+fn drv_vtd_maybe_destroy(dom u8) {
+    if dom == u8(0) || dom > u8(8) { << }
+    dom_idx := int(dom) - 1
+    $vd_to_free := -1
+    unsafe {
+        _g := g_drv_dma_lock.acquire()
+        if g_drv_vtd_dom_p1[dom_idx] <= i32(0) { << }
+        $still_used := false
+        for i in 0:MAX_DRV_DMA_BUFS {
+            if g_drv_dma_bufs[i].active != u8(0) && g_drv_dma_bufs[i].domain_id == dom {
+                still_used = true
+                <-
+            }
+        }
+        if !still_used {
+            vd_to_free = int(g_drv_vtd_dom_p1[dom_idx]) - 1
+            g_drv_vtd_dom_p1[dom_idx] = i32(0)
+        }
+    }
+    if vd_to_free >= 0 {
+        x64.vtd_domain_destroy(vd_to_free)
+    }
+}
 
 fn drv_resolve_handle(drv_h u64, req_rights u8, out_hid *raw u16) int {
     if drv_h == u64(0) || drv_h > u64(0x7FFFFFFF) || (out_hid as usize) == usize(0) {
@@ -208,7 +288,9 @@ fn drv_free_dma_slot_idx(idx int, unmap_user bool) {
             <<
         }
         if dom != u8(0) && iova != u64(0) {
+            drv_vtd_sync_unmap(dom, iova, blen)
             _ := drivers.global_drvhost_iommu_unmap(dom, iova)
+            drv_vtd_maybe_destroy(dom)
         }
         if hid != u16(0) && blen > u64(0) {
             drivers.global_drvhost_dma_release(hid, blen)
@@ -228,7 +310,7 @@ fn drvhost_quiesce_pci_bus_master(host_id u16) {
     if !drivers.global_drvhost_get_by_id(host_id, $&ent) {
         <<
     }
-    if (ent.grant.rights & drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) == u32(0) {
+    if (ent.grant.rights & (drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT | drivers.DRV_CAP_RIGHT_DMA_MAP)) == u32(0) {
         <<
     }
     $dn := drivers.empty_device_node()
@@ -517,15 +599,21 @@ fn drv_sys_alloc_dma_impl(hid u16, len u64, out_iova_uptr u64, perms u8, bus_dir
             mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
         } else {
             _gi := g_drv_dma_lock.acquire()
+            $iso_base := ap_base
+            $iso_span := ap_span
+            if ap_base == u64(0x00100000) && ap_span >= u64(0x70000000) {
+                iso_base = u64(0x60000000) + u64(dom_idx) * u64(0x01000000)
+                iso_span = u64(0x01000000)
+            }
             $cur := g_drv_dma_iova_cursor[dom_idx]
-            if cur + aligned > ap_span {
+            if cur + aligned > iso_span {
                 cur = u64(0)
             }
-            iova = ap_base + cur
+            iova = iso_base + cur
             mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
             if !mapped_iommu && cur != u64(0) {
                 cur = u64(0)
-                iova = ap_base
+                iova = iso_base
                 mapped_iommu = drivers.global_drvhost_iommu_map(dom, u32(hid), iova, dma_pa, aligned, perms)
             }
             if mapped_iommu {
@@ -543,6 +631,7 @@ fn drv_sys_alloc_dma_impl(hid u16, len u64, out_iova_uptr u64, perms u8, bus_dir
             drivers.global_drvhost_dma_release(hid, aligned)
             << kerr_u64(xkernel.KERR_NO_SPACE)
         }
+        drv_vtd_sync_map(dom, hid, iova, dma_pa, aligned, (perms & drivers.IOMMU_PERM_WRITE) != u8(0))
 
         va_base := sys_mmap_anon(aligned)
         if va_base == u64(0) || va_base >= 0xFFFFFFFFFFFFF000u64 {
@@ -768,7 +857,8 @@ fn drv_sys_pci_cfg_impl(hid u16, bdf u64, reg_off u64, is_write u64, val u64) u6
             << kerr_u64(xkernel.KERR_ACCESS_DENIED)
         }
         if off == u8(0x04) && (val & u64(0x0004)) != u64(0) &&
-           !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) {
+           !drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_BUS_DIRECT) &&
+           !(x64.vtd_is_available() && drivers.global_drvhost_has_right(hid, drivers.DRV_CAP_RIGHT_DMA_MAP)) {
             << kerr_u64(xkernel.KERR_ACCESS_DENIED)
         }
         hdr_reg := u64(pci.pci_read32(bus, dev, func, u8(0x0C)))
@@ -1384,18 +1474,18 @@ pub fn drvhost_cap_self_test() bool {
 
 fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64, arg_u64 u64) u64 {
     plen := int(path_len)
-    if path_va == u64(0) || plen <= 0 || plen >= 128 {
+    if path_va == u64(0) || plen <= 0 || plen >= 256 {
         << kerr_u64(xkernel.KERR_INVALID_ARG)
     }
-    $raw_p := [128]u8{}
-    $norm_p := [128]u8{}
+    $raw_p := [256]u8{}
+    $norm_p := [256]u8{}
     $nlen := 0
     unsafe {
         if !user_copy_from_user(($&raw_p[0]) as *raw u8, path_va, usize(plen)) {
             << kerr_u64(xkernel.KERR_BAD_ADDRESS)
         }
         raw_p[plen] = u8(0)
-        nlen = xkernel.vfs_canonicalize_path(0 as *raw u8, 0, ($&raw_p[0]) as *raw u8, plen, ($&norm_p[0]) as *raw u8, 128)
+        nlen = xkernel.vfs_canonicalize_path(0 as *raw u8, 0, ($&raw_p[0]) as *raw u8, plen, ($&norm_p[0]) as *raw u8, 256)
         if nlen <= 0 {
             << kerr_u64(xkernel.KERR_INVALID_ARG)
         }
@@ -1409,7 +1499,7 @@ fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64
     $child_caps := req_caps
     $app_id := [48]u8{}
     $app_id_len := 0
-    $epath := [112]u8{}
+    $epath := [256]u8{}
     $elen := 0
     $exec_p := 0 as *raw u8
     $exec_len := 0
@@ -1424,33 +1514,47 @@ fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64
     if is_xapp {
         $man_caps := u32(0)
         unsafe {
+            if xucore.xucore_exec_guard_check_bundle(($&norm_p[0]) as *raw u8, nlen, 0 as *raw u8, 0) != xkernel.KERR_OK {
+                << kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+            }
             if !xucore.xucore_parse_xapp_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&man_caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
                 << kerr_u64(xkernel.KERR_NOT_FOUND)
+            }
+            if xucore.xucore_exec_guard_check_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+                << kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
             }
             if !xkernel.vfs_check_path_access(($&epath[0]) as *raw u8, elen, false) {
                 << kerr_u64(xkernel.KERR_ACCESS_DENIED)
             }
-            is_trusted_svc := xucore.xapp_bundle_is_trusted(($&norm_p[0]) as *raw u8, nlen) &&
-                              xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SVC_ADMIN)
-            if !xkernel.syscall_session_is_sandboxed() || is_trusted_svc {
-                if req_caps != u32(0) {
-                    child_caps = man_caps & req_caps
-                } else {
-                    child_caps = man_caps
-                }
-            } else {
-                child_caps = man_caps & xkernel.syscall_session_cap_mask()
-                if req_caps != u32(0) {
-                    child_caps = child_caps & req_caps
-                }
+            $parent_caps := xkernel.syscall_session_cap_mask()
+            $parent_sb := xkernel.syscall_session_is_sandboxed()
+            $eff_caps := u32(0)
+            $child_tier := xkernel.TRUST_SANDBOX_CHILD
+            prc := xucore.xucore_resolve_bundle_launch_policy(
+                ($&norm_p[0]) as *raw u8, nlen, man_caps, ($&app_id[0]) as *raw u8, app_id_len,
+                parent_sb, parent_caps,
+                (parent_caps & xkernel.XAPP_CAP_SVC_ADMIN) != u32(0),
+                (parent_caps & xkernel.XAPP_CAP_EXEC_APPROVE) != u32(0),
+                req_caps, ($&eff_caps) as *raw u32, ($&child_tier) as *raw u8
+            )
+            if prc != xkernel.KERR_OK {
+                << kerr_u64(prc)
             }
+            child_caps = eff_caps
+            sched_set_next_trust_tier(child_tier)
             exec_p = ($&epath[0]) as *raw u8
             exec_len = elen
         }
     } else {
         unsafe {
-            if xkernel.syscall_session_is_sandboxed() {
-                child_caps = req_caps & xkernel.syscall_session_cap_mask()
+            if xkernel.syscall_session_get_trust_tier() == xkernel.TRUST_USER_APPROVED &&
+               !xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SPAWN) {
+                << kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            $parent_sb := xkernel.syscall_session_is_sandboxed()
+            $parent_caps := xkernel.syscall_session_cap_mask()
+            if parent_sb {
+                child_caps = req_caps & parent_caps
                 xkernel.syscall_session_get_app_id(($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int)
             } else if (sflags & xkernel.PROC_SPAWN_SANDBOX) != u32(0) {
                 sb_id := "xuos.sandbox.child"
@@ -1459,6 +1563,22 @@ fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64
                 }
                 app_id[sb_id.len] = u8(0)
                 app_id_len = sb_id.len
+            }
+            $force_sb := false
+            $eff_caps := child_caps
+            $b_tier := xkernel.TRUST_KERNEL
+            $drop_id := [48]u8{}
+            $drop_len := 0
+            xucore.xucore_resolve_bare_exec_policy(
+                ($&norm_p[0]) as *raw u8, nlen, child_caps, parent_sb, parent_caps,
+                ($&force_sb) as *raw bool, ($&eff_caps) as *raw u32, ($&b_tier) as *raw u8,
+                ($&drop_id[0]) as *raw u8, ($&drop_len) as *raw int
+            )
+            if force_sb {
+                child_caps = eff_caps
+                for di in 0:(drop_len + 1) { app_id[di] = drop_id[di] }
+                app_id_len = drop_len
+                sched_set_next_trust_tier(b_tier)
             }
             exec_p = ($&norm_p[0]) as *raw u8
             exec_len = nlen
@@ -1493,6 +1613,9 @@ fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64
     $user_rsp := u64(0)
     $child_pml4 := u64(0)
     unsafe {
+        if xucore.xucore_exec_guard_check_file(exec_p, exec_len) != xkernel.KERR_OK {
+            << kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+        }
         child_pml4 = prepare_user_binary(exec_p, exec_len, ($&entry) as *raw u64, ($&abi) as *raw u64, ($&user_rsp) as *raw u64)
     }
     if child_pml4 == u64(0) {
@@ -1505,7 +1628,13 @@ fn proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64
     }
     $affinity := xkernel.CORE_ANY
     if (sflags & xkernel.PROC_SPAWN_PIN_AP) != u32(0) && x64.smp_ap_is_online() {
-        affinity = u8(1)
+        ncpus := int(x64.smp_online_cpu_count())
+        span := ncpus - 1
+        if span > 0 {
+            affinity = u8(1 + (int(child_ht.raw_id()) % span))
+        } else {
+            affinity = u8(1)
+        }
     }
 
     $init_rdi := arg_u64
@@ -1629,18 +1758,17 @@ fn proc_sys_wait(proc_h u64, out_exit_va u64, timeout_ticks u64) u64 {
     << res
 }
 
-fn proc_sys_waitset_wait_impl(ws_id u32, out_va u64, cap_ev int, timeout_ticks u64) u64 {
+pub fn proc_waitset_wait_kbuf(ws_id u32, out_evs *raw xkernel.WaitEvent, cap_ev int, timeout_ticks u64) int {
     ws := xkernel.waitset_ref(ws_id)
-    $evs := [16]xkernel.WaitEvent{}
     unsafe {
         _ := xkernel.xuring_poll_sqpoll_once()
-        $got := ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+        $got := ws.poll(out_evs, cap_ev)
         if got < 0 {
-            << kerr_u64(got)
+            << got
         }
         if got == 0 && timeout_ticks > u64(0) {
             if xkernel.proc_is_kill_pending(proc_current_pid()) {
-                << kerr_u64(xkernel.KERR_CANCELED)
+                << xkernel.KERR_CANCELED
             }
             $wait_ticks := timeout_ticks
             if wait_ticks > u64(600000) {
@@ -1651,11 +1779,11 @@ fn proc_sys_waitset_wait_impl(ws_id u32, out_va u64, cap_ev int, timeout_ticks u
             wtag := xkernel.waitset_wait_tag(ws_id)
             while got == 0 && x64.trap_ticks() < deadline {
                 if xkernel.proc_is_kill_pending(proc_current_pid()) {
-                    << kerr_u64(xkernel.KERR_CANCELED)
+                    << xkernel.KERR_CANCELED
                 }
                 seq_before := ws.notify_count()
                 _ := xkernel.xuring_poll_sqpoll_once()
-                got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+                got = ws.poll(out_evs, cap_ev)
                 if got != 0 {
                     <-
                 }
@@ -1682,11 +1810,22 @@ fn proc_sys_waitset_wait_impl(ws_id u32, out_va u64, cap_ev int, timeout_ticks u
                     _ := sys_sleep_tick()
                 }
                 if xkernel.proc_is_kill_pending(proc_current_pid()) {
-                    << kerr_u64(xkernel.KERR_CANCELED)
+                    << xkernel.KERR_CANCELED
                 }
                 _ := xkernel.xuring_poll_sqpoll_once()
-                got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+                got = ws.poll(out_evs, cap_ev)
             }
+        }
+        << got
+    }
+}
+
+fn proc_sys_waitset_wait_impl(ws_id u32, out_va u64, cap_ev int, timeout_ticks u64) u64 {
+    $evs := [16]xkernel.WaitEvent{}
+    unsafe {
+        got := proc_waitset_wait_kbuf(ws_id, ($&evs[0]) as *raw xkernel.WaitEvent, cap_ev, timeout_ticks)
+        if got < 0 {
+            << kerr_u64(got)
         }
         if got > 0 {
             if !user_copy_to_user(out_va, ($&evs[0]) as *raw u8, usize(got * 16)) {
@@ -1695,6 +1834,118 @@ fn proc_sys_waitset_wait_impl(ws_id u32, out_va u64, cap_ev int, timeout_ticks u
         }
         << u64(got)
     }
+}
+
+fn futex_wait_ms(uaddr u64, key_hi u64, expected u32, wait_ticks u64, bitset u32) u64 {
+    ep := xkernel.futex_bucket_epoch(key_hi, uaddr)
+    $cur_val := u32(0)
+    unsafe {
+        if !user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) {
+            << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        }
+    }
+    if cur_val != expected {
+        << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+    }
+    deadline := x64.trap_ticks() + wait_ticks
+    is_u := sched_current_is_user()
+    cur_xtid := sched_current_xtid()
+    if is_u && cur_xtid != u32(0) {
+        slot := xkernel.futex_prepare_wait(key_hi, uaddr, cur_val, expected, bitset, cur_xtid, ep)
+        if slot == xkernel.FUTEX_WAIT_AGAIN {
+            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+        }
+        if slot >= 0 {
+            $woken := false
+            brc := xkernel.xtask_block_wait(cur_xtid, xkernel.FUTEX_WAIT_TAG_BASE | u32(slot), deadline)
+            if brc == xkernel.KERR_OK {
+                while xkernel.xtask_state(cur_xtid) == xkernel.XTASK_BLOCKED_WAIT && x64.trap_ticks() < deadline {
+                    if xkernel.futex_bucket_epoch(key_hi, uaddr) != ep {
+                        woken = true
+                        <-
+                    }
+                    unsafe {
+                        if !user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) {
+                            _ := xkernel.futex_cancel_wait(slot)
+                            _ := xkernel.xtask_unblock(cur_xtid)
+                            _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+                            << 0xFFFFFFFFFFFFFFF2u64
+                        }
+                    }
+                    if cur_val != expected {
+                        woken = true
+                        <-
+                    }
+                    if xkernel.proc_is_kill_pending(proc_current_pid()) {
+                        _ := xkernel.futex_cancel_wait(slot)
+                        _ := xkernel.xtask_unblock(cur_xtid)
+                        _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+                        << 0xFFFFFFFFFFFFFFFCu64 // -EINTR
+                    }
+                    arch.sti()
+                    arch.halt()
+                    arch.cli()
+                }
+            }
+            _ := xkernel.futex_cancel_wait(slot)
+            _ := xkernel.xtask_unblock(cur_xtid)
+            _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+            if woken || xkernel.futex_bucket_epoch(key_hi, uaddr) != ep {
+                << u64(0)
+            }
+            unsafe {
+                if user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) && cur_val != expected {
+                    << u64(0)
+                }
+            }
+            << 0xFFFFFFFFFFFFFF92u64 // -ETIMEDOUT
+        }
+    }
+    while x64.trap_ticks() < deadline {
+        if xkernel.futex_bucket_epoch(key_hi, uaddr) != ep {
+            << u64(0)
+        }
+        unsafe {
+            if !user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+        }
+        if cur_val != expected {
+            << u64(0)
+        }
+        if xkernel.proc_is_kill_pending(proc_current_pid()) {
+            << 0xFFFFFFFFFFFFFFFCu64 // -EINTR
+        }
+        arch.sti()
+        arch.halt()
+        arch.cli()
+    }
+    << 0xFFFFFFFFFFFFFF92u64 // -ETIMEDOUT
+}
+
+pub fn user_futex_wait(uaddr u64, expected u32, timeout_ms u64) u64 {
+    if (uaddr & u64(3)) != u64(0) || !user_range_ok(uaddr, u64(4), u64(4)) {
+        << 0xFFFFFFFFFFFFFFF2u64
+    }
+    $key_hi := u64(0)
+    unsafe { key_hi = (*cpu_local()).active_user_pml4 }
+    $ms := timeout_ms
+    if ms == u64(0) || ms > u64(5000) { ms = u64(5000) }
+    << futex_wait_ms(uaddr, key_hi, expected, ms, xkernel.FUTEX_BITSET_MATCH_ANY)
+}
+
+pub fn user_futex_wake(uaddr u64, count u64) u64 {
+    if (uaddr & u64(3)) != u64(0) || !user_range_ok(uaddr, u64(4), u64(4)) {
+        << u64(0)
+    }
+    $key_hi := u64(0)
+    unsafe { key_hi = (*cpu_local()).active_user_pml4 }
+    $max_w := int(count)
+    if max_w < 1 { max_w = 1 }
+    if max_w > xkernel.FUTEX_MAX_WAITERS { max_w = xkernel.FUTEX_MAX_WAITERS }
+    w1 := xkernel.futex_wake(key_hi, uaddr, max_w, xkernel.FUTEX_BITSET_MATCH_ANY)
+    w2 := xkernel.futex_wake(u64(0), uaddr, max_w, xkernel.FUTEX_BITSET_MATCH_ANY)
+    << u64(w1 + w2)
 }
 
 fn sys_futex_impl(uaddr u64, futex_op u64, val u64, timeout u64, uaddr2 u64, val3 u64) u64 {
@@ -1706,13 +1957,19 @@ fn sys_futex_impl(uaddr u64, futex_op u64, val u64, timeout u64, uaddr2 u64, val
         << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
     }
     $key_hi := u64(0)
-    if (futex_op & LNX_FUTEX_PRIVATE_FLAG) != u64(0) {
-        unsafe {
-            cl := cpu_local()
+    $key_lo := uaddr
+    unsafe {
+        cl := cpu_local()
+        if (futex_op & LNX_FUTEX_PRIVATE_FLAG) != u64(0) {
             key_hi = (*cl).active_user_pml4
+        } else {
+            fpa := x64.vmm_translate_user((*cl).active_user_pml4, uaddr, false)
+            if fpa != u64(0) {
+                key_hi = u64(1)
+                key_lo = fpa
+            }
         }
     }
-    key_lo := uaddr
     cmd := futex_op & LNX_FUTEX_CMD_MASK
 
     if cmd == LNX_FUTEX_WAKE || cmd == LNX_FUTEX_WAKE_BITSET {
@@ -1733,6 +1990,25 @@ fn sys_futex_impl(uaddr u64, futex_op u64, val u64, timeout u64, uaddr2 u64, val
         << u64(xkernel.futex_wake(key_hi, key_lo, max_w, bitset))
     }
 
+    if cmd == u64(3) || cmd == u64(4) { // FUTEX_REQUEUE / FUTEX_CMP_REQUEUE
+        if cmd == u64(4) {
+            $cur_val := u32(0)
+            unsafe {
+                if !user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) {
+                    << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+                }
+            }
+            if cur_val != u32(val3) {
+                << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+            }
+        }
+        << u64(xkernel.futex_wake(key_hi, key_lo, xkernel.FUTEX_MAX_WAITERS, xkernel.FUTEX_BITSET_MATCH_ANY))
+    }
+
+    if cmd == u64(5) { // FUTEX_WAKE_OP: let glibc fall back cleanly to FUTEX_WAKE
+        << 0xFFFFFFFFFFFFFFDAu64 // -ENOSYS
+    }
+
     if cmd == LNX_FUTEX_WAIT || cmd == LNX_FUTEX_WAIT_BITSET {
         $bitset := xkernel.FUTEX_BITSET_MATCH_ANY
         if cmd == LNX_FUTEX_WAIT_BITSET {
@@ -1741,38 +2017,26 @@ fn sys_futex_impl(uaddr u64, futex_op u64, val u64, timeout u64, uaddr2 u64, val
             }
             bitset = u32(val3)
         }
-        $cur_val := u32(0)
-        unsafe {
-            if !user_copy_from_user(($&cur_val) as *raw u8, uaddr, usize(4)) {
-                << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        $wait_ticks := u64(5000)
+        if timeout != u64(0) && user_read_range_ok(timeout, u64(16), u64(16)) {
+            $ts := [2]i64{}
+            unsafe {
+                if user_copy_from_user(($&ts[0]) as *raw u8, timeout, usize(16)) {
+                    $ms := ts[0] * i64(1000) + ts[1] / i64(1000000)
+                    if ms < i64(1) { ms = i64(1) }
+                    if ms > i64(5000) { ms = i64(5000) }
+                    wait_ticks = u64(ms)
+                }
             }
         }
-        if cur_val != u32(val) {
-            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
-        }
-        ep := xkernel.futex_bucket_epoch(key_hi, key_lo)
-        slot := xkernel.futex_prepare_wait(key_hi, key_lo, cur_val, u32(val), bitset, u32(0), ep)
-        if slot == xkernel.FUTEX_WAIT_AGAIN {
-            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
-        }
-        if slot == xkernel.FUTEX_WAIT_ABORTED {
-            << u64(0)
-        }
-        if slot >= 0 {
-            _ := xkernel.futex_cancel_wait(slot)
-            if timeout != u64(0) {
-                _ := sys_sleep_tick()
-                << 0xFFFFFFFFFFFFFF92u64 // -ETIMEDOUT
-            }
-        }
-        << u64(0)
+        << futex_wait_ms(uaddr, key_hi, u32(val), wait_ticks, bitset)
     }
 
     << u64(0)
 }
 
 @export("xu_syscall_dispatch")
-pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64, a5 u64) u64 {
     unsafe {
         cl := cpu_local()
         (*cl).syscall_count += u64(1)
@@ -1948,10 +2212,13 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << u64(xkernel.kerr_to_ntstatus(xkernel.KERR_NOT_SUPPORTED))
         }
 
-        // macOS Personality: XNU Mach Traps (0x01000000+) & Darwin BSD Syscalls (0x02000000+)
+        // macOS Personality: XNU Mach Traps (0x01000000+), Darwin BSD Syscalls (0x02000000+), DriverKit/IOKit (0x07000000+)
         if pers == xkernel.PERSONALITY_MACOS {
             if (nr & MACH_TRAP_MASK) == MACH_TRAP_CLASS {
                 << bridge_mach_trap(nr, a0, a1, a2, a3, a4)
+            }
+            if (nr & MACDRV_SYS_MASK) == MACDRV_SYS_CLASS {
+                << bridge_macdrv_syscall(nr, a0, a1, a2, a3, a4)
             }
             if nr >= MAC_BASE {
                 dnr := nr - MAC_BASE
@@ -2048,6 +2315,94 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
                 if dnr == u64(MAC_POLL) {
                     << sys_sleep_tick()
                 }
+                if dnr == u64(MAC_BSDTHREAD_CREATE) {
+                    tid := sched_spawn_user_thread_ext(a0, a1, a2, a3, u64(2), u8(xkernel.PERSONALITY_MACOS))
+                    if tid == u64(0) {
+                        << 0xFFFFFFFFFFFFFFDDu64 // -EAGAIN (-35 on Darwin)
+                    }
+                    << tid
+                }
+                if dnr == u64(MAC_BSDTHREAD_TERMINATE) {
+                    (*cl).user_exit_code = a0
+                    << a0
+                }
+                if dnr == u64(MAC_ULOCK_WAIT) {
+                    $ms := u64(5000)
+                    if a3 != u64(0) {
+                        ms = (a3 + u64(999)) / u64(1000)
+                    }
+                    << user_futex_wait(a1, u32(a2), ms)
+                }
+                if dnr == u64(MAC_ULOCK_WAKE) {
+                    $cnt := a2
+                    if cnt == u64(0) { cnt = u64(1) }
+                    << user_futex_wake(a1, cnt)
+                }
+                if dnr == u64(MAC_SOCKET) {
+                    << sys_socket_impl(a0, a1, a2)
+                }
+                if dnr == u64(MAC_BIND) {
+                    << sys_bind_impl(a0, a1, a2)
+                }
+                if dnr == u64(MAC_LISTEN) {
+                    << sys_listen_impl(a0, a1)
+                }
+                if dnr == u64(MAC_ACCEPT) {
+                    << sys_accept4_impl(a0, a1, a2, u64(0))
+                }
+                if dnr == u64(MAC_CONNECT) {
+                    << sys_connect_impl(a0, a1, a2)
+                }
+                if dnr == u64(MAC_SENDTO) {
+                    << sys_sendto_impl(a0, a1, a2, a3, a4, a5)
+                }
+                if dnr == u64(MAC_RECVFROM) {
+                    << sys_recvfrom_impl(a0, a1, a2, a3, a4, a5)
+                }
+                if dnr == u64(MAC_GETSOCKNAME) {
+                    << sys_getsockname_impl(a0, a1, a2)
+                }
+                if dnr == u64(MAC_GETPEERNAME) {
+                    << sys_getpeername_impl(a0, a1, a2)
+                }
+                if dnr == u64(MAC_SOCKETPAIR) {
+                    << sys_socketpair_impl(a0, a1, a2, a3)
+                }
+                if dnr == u64(MAC_XU_SURF_CREATE) {
+                    sx := i32(a0 & u64(0xFFFFFFFF))
+                    sy := i32((a0 >> u64(32)) & u64(0xFFFFFFFF))
+                    sw := i32(a1 & u64(0xFFFFFFFF))
+                    sh := i32((a1 >> u64(32)) & u64(0xFFFFFFFF))
+                    << user_surface_create(sx, sy, sw, sh, i32(a2), a3)
+                }
+                if dnr == u64(MAC_XU_SURF_COMMIT) {
+                    x0 := i32(a1 & u64(0xFFFFFFFF))
+                    y0 := i32((a1 >> u64(32)) & u64(0xFFFFFFFF))
+                    x1 := i32(a2 & u64(0xFFFFFFFF))
+                    y1 := i32((a2 >> u64(32)) & u64(0xFFFFFFFF))
+                    << user_surface_commit(a0, x0, y0, x1, y1)
+                }
+                if dnr == u64(MAC_XU_SURF_POLL) {
+                    << user_surface_poll_input(a0, a1, a2)
+                }
+                if dnr == u64(MAC_XU_SURF_DESTROY) {
+                    << user_surface_destroy(a0)
+                }
+                if dnr == u64(MAC_XU_AUDIO_WRITE) {
+                    << user_audio_submit_pcm(a0, a1, u8(a2))
+                }
+                if dnr == u64(MAC_XU_DLOPEN) {
+                    << sys_darwin_dlopen(a0, a1)
+                }
+                if dnr == u64(MAC_XU_DLSYM) {
+                    << sys_darwin_dlsym(a0, a1)
+                }
+                if dnr == u64(MAC_XU_DLCLOSE) {
+                    << sys_darwin_dlclose(a0)
+                }
+                if dnr == u64(MAC_XU_GPU3D_OP) {
+                    << user_gpu3d_bridge_op(a0, a1, a2, a3)
+                }
                 if dnr == u64(MAC_GETENTROPY) {
                     _ := sys_getrandom(a0, a1)
                     << u64(0)
@@ -2087,6 +2442,11 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << u64(n)
         }
 
+        // Linux x86_64 LKM DriverHost syscalls (0x06000000+)
+        if pers == xkernel.PERSONALITY_LINUX && (nr & LINUXDRV_SYS_MASK) == LINUXDRV_SYS_CLASS {
+            << bridge_linuxdrv_syscall(nr, a0, a1, a2, a3, a4)
+        }
+
         // Linux x86_64 syscalls
         if nr == u64(LNX_EXIT_GROUP) || nr == u64(SYS_EXIT) {
             (*cl).user_exit_code = a0
@@ -2116,8 +2476,80 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == u64(LNX_NEWFSTATAT) {
             << sys_newfstatat_dfd(i64(a0), a1, a2, a3)
         }
-        if nr == u64(LNX_STATX) {
-            << sys_statx_dfd(i64(a0), a1, a2, a4)
+        if nr == u64(LNX_POLL) {
+            << sys_poll_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_EPOLL_CREATE1) {
+            << sys_epoll_create1_impl(a0)
+        }
+        if nr == u64(LNX_EPOLL_CREATE) {
+            << sys_epoll_create1_impl(u64(0))
+        }
+        if nr == u64(LNX_EPOLL_CTL) {
+            << sys_epoll_ctl_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_EPOLL_WAIT) || nr == u64(LNX_EPOLL_PWAIT) {
+            << sys_epoll_wait_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_TIMERFD_CREATE) {
+            << sys_timerfd_create_impl(a0, a1)
+        }
+        if nr == u64(LNX_TIMERFD_SETTIME) {
+            << sys_timerfd_settime_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_TIMERFD_GETTIME) {
+            << sys_timerfd_gettime_impl(a0, a1)
+        }
+        if nr == u64(LNX_EVENTFD) {
+            << sys_eventfd2_impl(a0, u64(0))
+        }
+        if nr == u64(LNX_EVENTFD2) {
+            << sys_eventfd2_impl(a0, a1)
+        }
+        if nr == u64(LNX_MEMFD_CREATE) {
+            << sys_memfd_create_impl(a0, a1)
+        }
+        if nr == u64(LNX_SOCKET) {
+            << sys_socket_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_BIND) {
+            << sys_bind_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_LISTEN) {
+            << sys_listen_impl(a0, a1)
+        }
+        if nr == u64(LNX_CONNECT) {
+            << sys_connect_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_ACCEPT) {
+            << sys_accept4_impl(a0, a1, a2, u64(0))
+        }
+        if nr == u64(LNX_ACCEPT4) {
+            << sys_accept4_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_SENDMSG) {
+            << sys_sendmsg_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_RECVMSG) {
+            << sys_recvmsg_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_SOCKETPAIR) {
+            << sys_socketpair_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_SENDTO) {
+            << sys_sendto_impl(a0, a1, a2, a3, a4, a5)
+        }
+        if nr == u64(LNX_RECVFROM) {
+            << sys_recvfrom_impl(a0, a1, a2, a3, a4, a5)
+        }
+        if nr == u64(LNX_GETSOCKNAME) {
+            << sys_getsockname_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_GETPEERNAME) {
+            << sys_getpeername_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_GETSOCKOPT) {
+            << sys_getsockopt_impl(a0, a1, a2, a3, a4)
         }
         if nr == u64(LNX_GETDENTS64) {
             << sys_getdents64_fd(a0, a1, a2)
@@ -2146,8 +2578,11 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == u64(LNX_DUP) {
             << sys_dup(a0)
         }
-        if nr == u64(LNX_DUP2) || nr == u64(LNX_DUP3) {
+        if nr == u64(LNX_DUP2) {
             << sys_dup2(a0, a1)
+        }
+        if nr == u64(LNX_DUP3) {
+            << sys_dup3_impl(a0, a1, a2)
         }
         if nr == u64(LNX_UNAME) {
             << sys_uname(a0)
@@ -2173,6 +2608,9 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
         if nr == u64(LNX_RMDIR) {
             << sys_unlinkat_dfd(i64(-100), a0, u64(0x200))
         }
+        if nr == u64(LNX_UNLINK) {
+            << sys_unlinkat_dfd(i64(-100), a0, u64(0))
+        }
         if nr == u64(LNX_UNLINKAT) {
             << sys_unlinkat_dfd(i64(a0), a1, a2)
         }
@@ -2192,7 +2630,7 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << sys_ftruncate_fd(a0, a1)
         }
         if nr == u64(LNX_MMAP) {
-            << sys_mmap_anon(a1)
+            << sys_mmap_linux(a0, a1, a2, a3, a4, a5)
         }
         if nr == u64(LNX_MUNMAP) {
             << sys_munmap_anon(a0, a1)
@@ -2201,16 +2639,52 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << sys_mprotect(a0, a1, a2)
         }
         if nr == u64(LNX_BRK) {
-            << u64(0)
+            << sys_brk_impl(a0)
+        }
+        if nr == u64(LNX_MREMAP) {
+            << sys_mremap_linux(a0, a1, a2, a3)
         }
         if nr == u64(LNX_IOCTL) {
-            << 0xFFFFFFFFFFFFFFE7u64 // -ENOTTY (-25)
+            << sys_ioctl_impl(a0, a1, a2)
         }
         if nr == u64(LNX_CLONE) {
-            << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN (-11): stay cleanly on M0
+            if (a0 & u64(0x100)) != u64(0) {
+                << sched_spawn_linux_thread(a0, a1, a2, a3, a4)
+            }
+            << sched_fork_linux_process(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_FORK) || nr == u64(LNX_VFORK) {
+            << sched_fork_linux_process(u64(0), u64(0), u64(0), u64(0))
+        }
+        if nr == u64(LNX_EXECVE) {
+            << sys_execve_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_WAIT4) {
+            << sys_wait4_impl(a0, a1, a2, a3)
         }
         if nr == u64(LNX_PRLIMIT64) {
             << sys_prlimit64_impl(a1, a2, a3)
+        }
+        if nr == u64(LNX_GETRLIMIT) {
+            << sys_prlimit64_impl(a0, u64(0), a1)
+        }
+        if nr == u64(LNX_SYSINFO) {
+            << sys_sysinfo_impl(a0)
+        }
+        if nr == u64(LNX_PRCTL) {
+            << sys_prctl_impl(a0, a1, a2, a3, a4)
+        }
+        if nr == u64(LNX_PPOLL) {
+            << sys_ppoll_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(273) { // set_robust_list
+            << u64(0)
+        }
+        if nr == u64(334) { // rseq: glibc falls back cleanly on -ENOSYS
+            << 0xFFFFFFFFFFFFFFDAu64
+        }
+        if nr == u64(332) { // statx: glibc falls back cleanly to newfstatat/fstat
+            << 0xFFFFFFFFFFFFFFDAu64
         }
         if nr == u64(LNX_RT_SIGACTION) {
             _ := a3
@@ -2232,15 +2706,30 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             _ := xkernel.vfs_sync_all()
             << u64(0)
         }
-        if nr == u64(LNX_FCNTL) || nr == u64(LNX_FLOCK) ||
-           nr == u64(LNX_SETSOCKOPT) || nr == u64(LNX_GETSOCKOPT) || nr == u64(LNX_SHUTDOWN) ||
+        if nr == u64(LNX_SCHED_YIELD) {
+            if sched_current_is_user() {
+                cur_xtid := sched_current_xtid()
+                if cur_xtid != u32(0) {
+                    _ := xkernel.xtask_yield(cur_xtid)
+                    arch.sti()
+                    arch.halt()
+                    arch.cli()
+                    _ := xkernel.xtask_set_running(cur_xtid, u8(x64.smp_current_cpu_idx()))
+                }
+            }
+            << u64(0)
+        }
+        if nr == u64(LNX_FCNTL) {
+            << sys_fcntl_impl(a0, a1, a2)
+        }
+        if nr == u64(LNX_FLOCK) ||
+           nr == u64(LNX_SETSOCKOPT) || nr == u64(LNX_SHUTDOWN) ||
            nr == u64(LNX_CHMOD) || nr == u64(LNX_FCHMOD) || nr == u64(LNX_FCHMODAT) ||
-           nr == u64(LNX_MADVISE) || nr == u64(LNX_SCHED_YIELD) ||
-           nr == u64(LNX_PPOLL) {
+           nr == u64(LNX_MADVISE) {
             << u64(0)
         }
         if nr == u64(LNX_FUTEX) {
-            << sys_futex_impl(a0, a1, a2, a3, a4, u64(xkernel.FUTEX_BITSET_MATCH_ANY))
+            << sys_futex_impl(a0, a1, a2, a3, a4, a5)
         }
         if nr == u64(LNX_UMASK) {
             << u64(18)
@@ -2298,7 +2787,16 @@ pub fn syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
             << sys_sleep_tick()
         }
         if nr == u64(LNX_CLOCK_GETTIME) {
-            << sys_clock_gettime(a1)
+            << sys_clock_gettime(a0, a1)
+        }
+        if nr == u64(LNX_CLOCK_GETRES) {
+            << sys_clock_getres_impl(a0, a1)
+        }
+        if nr == u64(LNX_CLOCK_NANOSLEEP) {
+            << sys_clock_nanosleep_impl(a0, a1, a2, a3)
+        }
+        if nr == u64(LNX_GETTIMEOFDAY) {
+            << sys_gettimeofday(a0)
         }
         if nr == u64(LNX_GETRANDOM) {
             << sys_getrandom(a0, a1)

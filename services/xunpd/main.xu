@@ -173,6 +173,83 @@ fn xunpd_handle_net_relay(sess $&xunp.XunpFrontendSession, dec &xunp.XunpDecoded
         }
     }
 
+    // 9. IPv6 / NDP / ICMPv6 / UDPv6 relay check (with RFC 8200 zero-csum + tamper rejection)
+    $v6_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    $v6_rpc_ok := false
+    unsafe {
+        p_v6 := (($&pay_scf[0]) as *raw u8) as u64
+        v6_rpc_ok = netstack.netd_rpc_call(netstack.NETD_OP_IPV6_NDP_LOOP, u32(dec.seq) + u32(330), u32(0), netstack.NET_XUNP_UDP_PORT, p_v6, scf.len, $&v6_rep)
+    }
+    if v6_rpc_ok && v6_rep.status == netstack.NETD_OK && v6_rep.aux == u16(1) && int(v6_rep.pay_len) == scf.len {
+        $echo_v6 := xunp.empty_wire_frame()
+        $eq_v6 := true
+        for k in 0:scf.len {
+            echo_v6.data[k] = v6_rep.payload[k]
+            if echo_v6.data[k] != scf.data[k] { eq_v6 = false }
+        }
+        echo_v6.len = scf.len
+        v6_res := xunp.xunp_handle_frame(sess, &echo_v6)
+        v6_dec := xunp.xunp_unpack_frame(&v6_res)
+        if eq_v6 && v6_dec.valid && v6_dec.flags == u16(xunp.XUNP_OK) {
+            checks = checks | xunp.XUNP_RELAY_BIT_IPV6_NDP
+        }
+    }
+
+    // 10. Zero-copy RO-VMO TX check (deny RW VMO, accept attenuated RO VMO with matching CRC-32C + 5 segs)
+    vh := netstack.rt_vmo_create(2)
+    if vh > 0 {
+        va := netstack.rt_vmo_map(vh, 2, true)
+        if va != u64(0) {
+            unsafe {
+                for bi in 0:6000 {
+                    *(usize(va + u64(bi)) as *raw u8) = u8((bi * 131 + 17) & 255)
+                }
+            }
+            exp_crc := netstack.netd_crc32c_raw(va, 6000)
+            _ := netstack.rt_vmar_free(va, u64(8192))
+            rw_h := netstack.rt_handle_dup(vh, int(sys.RIGHT_READ | sys.RIGHT_WRITE | sys.RIGHT_MAP | sys.RIGHT_TRANSFER))
+            ro_h := netstack.rt_handle_dup(vh, int(sys.RIGHT_READ | sys.RIGHT_MAP | sys.RIGHT_TRANSFER))
+            $bad_crc := u32(0)
+            $bad_segs := u32(0)
+            $got_crc := u32(0)
+            $got_segs := u32(0)
+            $rw_denied := false
+            if rw_h > 0 {
+                rw_denied = netstack.netd_client_send_ro_vmo(rw_h, 2, 6000, $&bad_crc, $&bad_segs) == netstack.NETD_ERR_DENIED
+            }
+            $ro_ok := false
+            if ro_h > 0 {
+                ro_ok = netstack.netd_client_send_ro_vmo(ro_h, 2, 6000, $&got_crc, $&got_segs) == netstack.NETD_OK &&
+                        got_crc == exp_crc && got_segs == u32(5)
+            }
+            if rw_denied && ro_ok {
+                checks = checks | xunp.XUNP_RELAY_BIT_ZC_RO_VMO
+            }
+        }
+        _ := netstack.rt_handle_close(vh)
+    }
+
+    // 11. RFC 8200 §8.1 / RFC 9293 TCPv6 3-way handshake + XUNP echo + tamper rejection
+    $t6_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_TCPV6_XUNP_LOOP, u32(dec.seq) + u32(440), u32(0), u16(7742), u64(0), 0, $&t6_rep) &&
+       t6_rep.status == netstack.NETD_OK && t6_rep.aux == u16(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_TCPV6_XUNP
+    }
+
+    // 12. XUNP-SEC v2: HKDF KeyUpdate ratchet + RFC 6479 64-pkt window + UDPv6 PQ tunnel
+    $s6_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_XUNP_SEC_V6, u32(dec.seq) + u32(450), u32(0), netstack.NET_XUNP_UDP_PORT, u64(0), 0, $&s6_rep) &&
+       s6_rep.status == netstack.NETD_OK && s6_rep.aux == u16(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_SEC_V6
+    }
+
+    // 13. RFC 8446 TLS 1.3 wire handshake + XUNP app_data + KeyUpdate + tamper rejection
+    $t13_rep := netstack.netd_msg_init(u8(0), netstack.NETD_ERR, u32(0), u32(0), u16(0))
+    if netstack.netd_rpc_call(netstack.NETD_OP_TLS13_XUNP_LOOP, u32(dec.seq) + u32(460), u32(0), u16(8443), u64(0), 0, $&t13_rep) &&
+       t13_rep.status == netstack.NETD_OK && t13_rep.aux == u16(1) {
+        checks = checks | xunp.XUNP_RELAY_BIT_TLS13
+    }
+
     rresp := xunp.XunpNetRelayResp{
         checks_mask: checks,
         netd_pid: netd_pid,
@@ -206,7 +283,7 @@ fn xunpd_serve_loop() int {
         $ev_key := u64(0)
         wrc := xunp.xunp_waitset_wait(ws_h, $&ev_key, u64(5))
         if wrc == sys.KERR_CANCELED {
-            while true {}
+            <-
         }
         if wrc > 0 {
             $ctag := 0

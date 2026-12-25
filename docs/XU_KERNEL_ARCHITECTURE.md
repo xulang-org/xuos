@@ -2,7 +2,7 @@
 
 > **定位声明**：XUOS 不是“用 Xu 语言重写一遍 XNU/Darwin 或 Linux”，而是拥有独立架构与原生 ABI 的 **XuCore** 内核——把 Xu 语言的核心特长（零 GC 编译期所有权、原生 CSP 协程与强类型通道、符号化错误流、严格隔离的 `unsafe` 边界）直接转化为操作系统内核机制；Linux、macOS、Windows 应用支持则统一降级为薄的**功能桥接层（Functional Bridges）**。
 >
-> **实现状态说明（v0.64.0，P1–P7 架构整治完成）**：第 1 节表格记录的是 P1 改造前的历史基线诊断；当前代码已完成 P1–P7 全阶段落地，关键重构进展如下：`unsafe` 边界收敛并集中至 HAL/MM/Syscall 底层、原生 `XU_SYS_*` 错误码归一化为 `KERR_*`、系统调用经 `proc/personality.xu` 按进程 Personality 隔离分发、每进程动态 `ProcContext`（独立 8 页内核栈）与真实 PID/PPID、`xkernel/task.xu` + `xkernel/vnode.xu` + `hal/arch.xu` 跨架构抽象统一、`#xuos/sys` 与 `#xuos/xdf` 用户态包去重提取，以及由根目录 `xu.xun` 驱动的单一版本门禁。
+> **实现状态说明（v0.76.0，P1–P7 及 Wave 15 安全加固与去伪造完成）**：第 1 节表格记录的是 P1 改造前的历史基线诊断；当前代码已完成 P1–P7 全阶段落地，关键重构进展如下：`unsafe` 边界收敛并集中至 HAL/MM/Syscall 底层、原生 `XU_SYS_*` 错误码归一化为 `KERR_*`、系统调用经 `proc/personality.xu` 按进程 Personality 隔离分发、每进程动态 `ProcContext`（独立 8 页内核栈）与真实 PID/PPID、`xkernel/task.xu` + `xkernel/vnode.xu` + `hal/arch.xu` 跨架构抽象统一、`#xuos/sys` 与 `#xuos/xdf` 用户态包去重提取，以及由根目录 `xu.xun` 驱动的单一版本门禁。
 
 ---
 
@@ -504,6 +504,261 @@ P11.2 将 `displayd` 从单进程原型烟雾测试升级为真实的多进程�
    - **阻塞与 DriverHost 系统调用句柄引用保留（`xkernel/syscall.xu`, `proc/user_syscall.xu`, `arch/arm64/proc/proc_arm64.xu`, `arch/arm64/proc/drvhost_arm64.xu`）**：新增 `syscall_resolve_{waitset,waitset_write,proc,drvhost}_retain`，确保 `XU_SYS_PROC_WAIT`、`XU_SYS_WAITSET_WAIT` 及全部 `drv_sys_*`/`a64_drv_sys_*` 在跨休眠与多返回路径全程持有强引用并在退出时成对 `cap_release_object`；
    - **ARM64 调度回收/锁协议与边界保护（`arch/arm64/proc/{sched,proc,guest,vfs}_arm64.xu`, `proc/user_vfs_mm.xu`, `fs/xufs.xu`）**：`a64_sched_reap_user_by_pid` 与 `a64_sched_wait_user` 统一在 `g_a64_sched_lock` 内核实 `pid/owns_l0/done/on_cpu` 并原子摘除槽位，`g_vmar_lock` 升级为 `sync.IrqSpinlock`，`a64_demand_page_allowed`、`g_a64_app_cap_buf`、`g_xur_tmp_dirs`、`g_last_ipc_reply`/`g_sys_locale` 及 `XuFS` 元数据统计补齐关中断锁与 `47B`/`XUFS_MAX_NAME` 边界钳位；
    - **`NET-LIVE` 重启瞬态容错与二轮回归验证（`netstack/runtime_xuos.xu`, `services/{netd,herald}/main.xu`）**：`netstack_icmp_ping` 补齐清空接收队列与 3 次重试、`NETD_OP_PING` 在 `arp_ok`/`icmp_ok` 未就绪时惰性重探、`herald_xunp_net_relay` 等待窗增至 `2500` tick；`arm64_sec_harden_test()` 新增跨两张 `L3` 表的 `63+2` 页 `l3_batch_64=OK` 确定性回归，`sechardentest` 增至 `checks=15/15`（检验 `48B+` `app_id` 钳位及 `WaitSet` `retain/close/release` 零泄漏）。
+
+## 32. Wave 1：`v0.66.0` 容量扩展、混合后量子签名、XuFS WAL 与 11 守护进程 PID-1 闭环（`P13.1`–`P15.1`）
+
+1. **64 位内核对象 Arena 扩容、三级 Radix `Vmo`、`4 GiB` PMM/VMM 与 16 核 SMP 就绪（`P13.1`）**：
+   - 将 `xkernel/{z_pool_storage,handle,process,fence,service,vnode,channel,waitset}.xu` 迁移至指针背书的 64 位独立 Arena（`PROC_MAX=128`、`VMO_MAX=256`、`CHAN_MAX_PAIRS=96`、`HANDLE_TABLE_MAX=64`、`HANDLE_SLOTS=64`、`FENCE_MAX=128`、`SVC_MAX=32`、`VNODE_POOL_CAP=64`、`XTASK_MAX=128`），32 位嵌入式 MCU（`$!x64 $!arm64`）维持原静态 `.bss` 容量零 SRAM 增长；同步修复 `handle_table_destroy_id` 销毁回收数组至 `HANDLE_SLOTS`；
+   - `xkernel/owned.xu` 升级为三级 Radix `Vmo`（L0 内联 `<=16` 页、L1 叶子 `<=8192` 页 / `32 MiB`、L2 二级目录 `<=65536` 页 / `256 MiB`），支持跨层级 CoW 写时分裂；
+   - `hal/pmm/pmm.xu` 与 `hal/x64/{idt,vmm,smp}.xu`、`xkernel/{syscall,exec_guard}.xu`、`proc/core_user.xu` 扩展至 `PMM_MAX_FRAMES=1,048,576`（`4 GiB` 物理内存、`PDPT[1..3]` 2 MiB 大页恒等映射）与 `16-Core` SMP 每核结构。
+2. **混合 `Ed25519` + `ML-DSA-65` `.xapp` 签名与 RFC 8439 `ChaCha20-Poly1305` 合成焦点输入（`P14.2`）**：
+   - `pkg/crypto.xu`、`services/pkgd/main.xu` 与 `services/herald/main.xu` 接入 RFC 8032 `Ed25519`（强制 `sig_ed25519`）与 NIST FIPS 204 `ML-DSA-65`（可选分离签名 `sig_mldsa` / 3309 B）混合包签名验证与 1-bit 篡改拒绝；
+   - `compositor/protocol.xu` 在保持 48 B `WirePacket48` 布局不变的前提下，以 RFC 8439 `ChaCha20-Poly1305` 替换焦点输入流混淆与认证 MAC，并使用 `subtle.constant_time_byte_eq` 恒定时间比较。
+3. **`XuFS` `64 MiB` 文件上限、`4096` Inode、元数据 WAL 日志与 `256 KiB` 包暂存（`P15.1`）**：
+   - `xucore/xucore_vfs.xu` 将 `xucore_xufs_write` 上限从 `1 MiB` 提升至 `64 MiB`（`67108864` B）；`services/{pkgd,herald}/main.xu` 暂存缓冲扩容至 `256 KiB`；
+   - `fs/xufs.xu` 扩展上限至 `4096` inode（`8192` 槽哈希表、`inode_sectors <= 2048`），引入 384 B `XuFsWalRecord`（`XWAL0010`）崩溃安全元数据暂存日志与挂载期幂等重放（`fs_wal_recover_on_mount_locked` / `fs_wal_self_test`）。
+4. **`XuDisplayD` 大 VMO 合成与 11 守护进程 PID-1 `XuHerald` 全量监管（`P14.1`）**：
+   - `services/displayd/main.xu` 将客户端 VMO 上限提升至 `8192` 页（`32 MiB`），`compositor/displayd_{xuos,host}.xu` 提供透明 `comp_client_*` 适配器并接入 `apps/desktop/fb_xuos.xu`（回退至 `sys.ring_*`）；
+   - `sysd/policy.xu` 新增 `HeraldFullPlan`、`services/herald/main.xu` 实现 `"PID1"` / `"PID1_UI"` 全量 11 守护进程（`XuHerald` + 10 个隔离服务，纳入 `XuKeychainD`、`XuSecAgentD`）拓扑拉起、4 大主控席位校验、实时 `comp_client_*` + `ChaCha20-Poly1305` 输入验证、崩后 WaitSet 捕获重启与 `master_release` 回收；`scripts/check_layering.py` 补充 `keychaind`/`secagentd` 跨服务隔离门禁；
+   - x86_64 新增 `p13test`、`pid1test`（`NUM_DIAG_SHELL_CMDS = 155`）与 `pid1ui` 命令；ARM64 新增 `arm64_p13_scale_test()`、`arm64_pid1_full_live_test()`（`LIVE-CLUSTERS (7/7): PASS`）与 `pid1` 启动参数。
+
+## 33. Wave 2：`v0.67.0` RISC-V 64 裸机移植、多根吊销与加密存储、IPv6/RO-VMO 与默认 PID-1 图形启动（`P13.2`–`P15.2`）
+
+1. **`riscv64-none` 64 位裸机移植与 Sv39 S-mode/U-mode 全栈闭环（`P13.2`）**：
+   - 新增 `arch/riscv64/{hal,drivers,proc,shell}/` 与 `arch/riscv64/main.xu`、`xkernel/z_pool_storage_riscv64.xu`（32 位 MCU 零 SRAM 增长）：支持 OpenSBI 引导、FDT 发现、`4 GiB` PMM 与 64 位动态内核对象 Arena、Sv39 三级页表（`W^X`、`SUM=0`、`PTE_RSW_RO_LOCKED`/`PTE_RSW_DMA_PINNED`、U-mode 地址空间隔离与远程 `sfence.vma`）、OpenSBI HSM 双核 SMP（1000 轮原子屏障、SBI IPI、协作切换）、VirtIO-MMIO Blk/RNG/Net（`XuFS` 自动探测挂载 + `XWAL0010` WAL + GPT/FAT32 + ext2）、U-mode `ecall` 能力系统调用与内核指针拦截（`XU_SYS_INFO(0x80200000)` -> `KERR_BAD_ADDRESS`）、CoW `#PF` 写时分裂与异常隔离，以及 `verify_riscv64.py` / `verify_riscv64_release.py`（Release 诊断剥离）门禁。
+2. **多根混合包信任轮换、持久化 CRL 与 `XENC0010` 应用数据 AEAD（`P14.2b`）**：
+   - `pkg/{protocol,crypto}.xu`、`services/pkgd/{manifest.xun,main.xu}` 与 `services/herald/main.xu` 扩展支持多根密钥（默认 `"root-v2"` 与轮换 `"root-v3"`，覆盖 `Ed25519` 与 `ML-DSA-65`，跨根错配拒绝）、持久化吊销列表 `/data/apps/org.xulang.pkgd/crl.txt`（`PKG_OP_REVOKE`、`PKG_OP_TRUST_STATUS`、`PKG_STATUS_REVOKED`）以及基于 RFC 5869 `HKDF-SHA256` + RFC 8439 `ChaCha20-Poly1305` 的 `XENC0010` 应用数据静态加密（AAD 绑定 `(uid, app_id, rel_path)`）。
+3. **`XuNetD` v2 IPv6/ICMPv6/NDP/UDPv6、零拷贝 RO-VMO 发送与桌面适配器（`P15.2`）**：
+   - `netstack/{protocol,wire,runtime_xuos,runtime_host}.xu`、`services/netd/main.xu`、`xunp/protocol.xu` 与 `services/xunpd/main.xu` 新增 RFC 8200 IPv6（`0x86DD`）、RFC 4861 NDP NS/NA、RFC 4443 ICMPv6 Echo 与 UDPv6（强制非零校验和与篡改拒绝），以及 `NETD_OP_SEND_RO_VMO` 零拷贝只读 VMO 校验与 `1200 B` MTU 分片发送（拒绝未降权 RW VMO，通过 `XuXunpD` 转发位 `XUNP_RELAY_BIT_IPV6_NDP` / `XUNP_RELAY_BIT_ZC_RO_VMO` 验证）；`apps/desktop/fb_xuos.xu` 接入 `netstack.netd_client_*` 适配器。
+4. **`XuDisplayD` 单表面键盘路由与默认 PID-1 `XuHerald` 图形启动（`P14.1b`）**：
+   - `services/displayd/main.xu` 修复退出时 `fb_pages * 4096` VMAR 释放，并新增无焦点且仅有一个可见已订阅表面时的键盘事件路由回退（不篡改 `focus_sidx`/`focus_switches`）；
+   - `arch/x86_64/boot.S`、`proc/{core_user,user_loader}.xu` 与 `arch/arm64/main.xu` 将 `PID1_UI`（`/apps/XuHerald.xapp` 11 守护进程监管会话）提升为默认图形启动路径，保留 `nopid1` 回退及 `verify_iso.py` 兼容横幅。
+
+## 34. Wave 3：`v0.68.0` RISC-V 64 抢占调度与 Linux 客体、XuFS 单间接区段、防回滚与钥匙串 v2、剪裁合成与 TCPv6（`P13.3`–`P16.4`）
+
+1. **RISC-V 64 抢占式双核 SMP 调度与 Linux RISC-V 64 ELF64 U-mode 客体引擎（`P13.3` + `P16.4`）**：
+   - 新增 `arch/riscv64/proc/sched_rv64.xu`：16 槽位 `Rv64SchedTask` 任务池（16 KiB 连续 PMM 内核栈），严格绑定 `cpu_affinity`（避免跨核迁移破坏 `sscratch`/`[sp+280]` 陷阱帧不变量），基于 S-mode 定时器时间片（`RV64_QUANTUM_TICKS = 2`）与 `task.switch_context` 实现双核抢占调度与 `ps` 命令。
+   - 新增 `arch/riscv64/proc/guest_rv64.xu`：升级 `rv64_mmap_anon` 为真实物理页帧映射，开启 `SSTATUS_FS_CLEAN` 支持 RV64GC 双精度浮点 ABI；实现 `EM_RISCV = 243` Static-PIE（`ET_DYN`）装载、ASLR 滑动、`W^X`、`PT_GNU_RELRO`、`R_RISCV_RELATIVE` 重定位、`fence.i` 指令缓存同步、`ExecGuard` 隔离校验、`/linux/riscv64` 根容器隔离（注意 `O_DIRECTORY = 0x10000` 与 `renameat2 = 276`），以及独立 `build/riscv64/disk.img` 与 `exec <path>` shell 命令。
+2. **`XuFS` 单间接区段块（`P15.3`）**：
+   - 在严格保持 `sizeof(XuFsInode) == 256` 与 `XUFS0030` 兼容性的前提下，于 `fs/xufs.xu` 新增 `XUFS_FLAG_INDIRECT_EXT` 与 512 B CRC-32C 保护的 `"XIND"` `XuFsIndirectSector`（`14` 直接 + `62` 间接 = `76` 区段上限）及 4 槽位 LRU 缓存，覆盖 `fs_extent_map_run`、`fs_trim_inode_extents_locked`、`fs_grow_inode_sectors_locked`、`fs_unlink_idx_locked` 与 WAL 重放，并在三架构 `P13-SCALE` 接入 `fs_indirect_extent_self_test()`（`xufs_ind_ext=OK`）。
+3. **持久化单调防回滚账本与 `XuKeychainD` v2（`P14.3`）**：
+   - `pkg/{protocol,crypto}.xu`、`services/pkgd/main.xu` 与 `services/herald/main.xu` 新增 `PKG_STATUS_ROLLBACK`、`pkg_semver_cmp` 与持久化账本 `/data/apps/org.xulang.pkgd/versions.txt`（升级 `0.1.0 -> 0.2.0` 通过、降级 `0.1.0` 拒绝，`anti_rollback=ok`）；
+   - `services/keychaind/main.xu` 升级为 RFC 5869 `HKDF-SHA256` + RFC 8439 `ChaCha20-Poly1305`（`"XKV2"` 记录、AAD 绑定 `(uid, app_hash, epoch, key_name)`、纪元轮换隔离，`hkdf_aead=OK epoch_rot=OK`）。
+4. **`XuDisplayD` v2 剪裁脏矩形合成/软件光标与 `XuNetD` v2 TCPv6（`P15.4` + `P16.2`）**：
+   - `compositor/{protocol,layout}.xu`、`services/displayd/main.xu` 与 `services/herald/main.xu` 新增 `rect_intersect`、`fb_blit_vmo_clipped`、`fb_draw_cursor_clipped`、`COMP_OP_SET_CURSOR` 与按 `clip` 剪裁的局部扫描输出（默认隐藏光标保持 `COMPTEST` 像素一致，`dirty_clip=OK cursor_plane=OK`）；
+   - `netstack/{protocol,wire,runtime_xuos,runtime_host}.xu`、`services/netd/main.xu`、`xunp/protocol.xu`、`services/xunpd/main.xu` 与 `services/herald/main.xu` 新增 RFC 8200 §8.1 / RFC 9293 TCPv6 编解码与三握手 XUNP 回环/篡改拒绝（`NETD_OP_TCPV6_XUNP_LOOP`、`XUNP_RELAY_BIT_TCPV6_XUNP`，`tcpv6_xunp=OK`）。
+
+## 35. Wave 4：`v0.69.0` RISC-V 64 PLIC/SQPOLL/SLIRP、XuFS CoW 克隆、安全代理哈希链与后量子证明、XUNP-SEC v2 与 Alpha 合成（`P13.4`–`P16.4b`）
+
+1. **RISC-V 64 PLIC 外部中断、Hart 1 U-mode 0 系统调用 `XuRing` `SQPOLL` 与实时 SLIRP 网络（`P13.4` + `P16.4b`）**：
+   - `arch/riscv64/hal/uart_mmu.xu` 与 `arch/riscv64/main.xu` 实现 BSP S-mode PLIC 上下文初始化（VirtIO-MMIO IRQ `1..8` 电平触发 `InterruptACK` 确认与 UART0 IRQ `10` 中断接收环形缓冲），`serial_try_getc()` 切换为关中断锁保护的环形队列读取。
+   - `arch/riscv64/hal/smp_rv64.xu` 与 `arch/riscv64/proc/proc_rv64.xu` 接入 Hart 1 `xkernel.xuring_poll_sqpoll_once()` 后台轮询与真实 per-hart `satp` 切换/恢复；新增 `rv64_umode_sqpoll_self_test()`（U-mode 0 系统调用提交 `NOP + VFS_READ`，Hart 1 直接写入共享 `io_vmo` 返回 `"Welc"`）。
+   - `arch/riscv64/shell/{shell_rv64,diag_rv64}.xu` 新增 `ifconfig` / `dhcp` / `ping` 命令与 `[RV64-PLIC-NET]` 验证（`dhcp=OK arp_icmp=OK sqpoll_ap=OK sqpoll_cqe=2 syscalls=0 leak=0`）。
+2. **`XuFS` O(1) Copy-on-Write (CoW) Reflink 文件克隆（`P15.3b`）**：
+   - 在严格保持 `XuFsSuper (64B)`、`XuFsExtent (8B)`、`XuFsInode (256B)` 与 `XUFS0030` 兼容且仅增加 4 字节 `.bss`（`g_fs_cow_inodes`）的前提下，于 `fs/xufs.xu` 新增 `XUFS_FLAG_COW_SHARED`、`fs_clone_cow`（0 数据扇区拷贝）、`fs_cow_unshare_log_range_locked`（子区段 CoW 切分）及共享扇区安全回收；接入三架构 `P13-SCALE` 的 `fs_cow_clone_self_test()`（`xufs_cow_clone=OK`）。
+3. **`XuSecAgentD` v2 SHA-256 审计哈希链与混合后量子远程证明（`P14.4`）**：
+   - `services/secagentd/main.xu` 新增从旧到新的 SHA-256 审计哈希链（`sec_compute_audit_chain`，1-bit 篡改必拒）以及 RFC 9334 混合 `Ed25519` + `ML-DSA-65` 远程证明引用（`SEC_OP_ATTEST_QUOTE`，HKDF 派生种子、Nonce 强绑定与双签名 1-bit 篡改拒绝）。
+   - `services/herald/main.xu` 在 `PID1-FULL` 中通过 `herald_sysd_rpc_arg` 实时发送两组不同 Nonce 并验证返回不同的非零证明摘要（`pq_attest=OK`）。
+4. **`XuNetD` `XUNP-SEC` v2 与 `XuDisplayD` v2 Porter-Duff `SRC_OVER` Alpha 混合（`P15.2b` + `P15.4b`）**：
+   - `netstack/{crypto_tunnel,protocol,runtime_xuos,runtime_host}.xu`、`services/{netd,xunpd,herald}/main.xu` 与 `xunp/protocol.xu` 升级 `XUNP-SEC` 为 RFC 5869 `HKDF-SHA256` + RFC 8446 §4.6.3 前向安全 `KeyUpdate` 棘轮 + RFC 6479 64 包滑动防重放窗口（乱序 `2,3,1` 接受、重放及越界拒绝、跨 epoch 密文拒绝），并在 UDPv6 隧道验证（`NETD_OP_XUNP_SEC_V6`、`XUNP_RELAY_BIT_SEC_V6`，`sec_v6=OK`）。
+   - `compositor/{protocol,layout}.xu`、`services/displayd/main.xu` 与 `services/herald/main.xu` 新增 `COMP_OP_SET_ALPHA`、`fb_blend_argb32_over` 与 `fb_blit_vmo_clipped_alpha`（保持不透明快速路径），校验跨客户端表面归属拒绝与实时 `0xFF8C6DA0` 像素混合（`alpha_blend=OK`）。
+
+## 36. Wave 5：`v0.70.0` RV64 内存加固与 DriverHost/IOPMP、XuFS 透明加密、XuAudioD v2 环形缓冲混音与有状态 PID-1 策略协调（`P13.4b`–`P16.4c`）
+
+1. **RISC-V 64 Sv39 内存安全加固与 U-mode `DriverHost`（`P13.4b` + `P16.4c`）**：
+   - `arch/riscv64/hal/uart_mmu.xu` 新增 `rv64_is_ram_frame()`、`vmm_range_has_special_pages()`、`vmm_unmap_and_free_range()`、`vmm_unmap_and_free_range_force()` 与 `rv64_is_valid_user_buf_ex()`；严格禁止在 Sv39 PTE 写入保留位 `[63:54]`，禁止对 `PTE_RSW_DMA_PINNED` 页面改写权限或普通回收，并在销毁用户页表时跳过借用 MMIO 物理地址。
+   - 新增 `arch/riscv64/proc/drvhost_rv64.xu` 并接入 `arch/riscv64/proc/proc_rv64.xu` 的 `XU_SYS_DRV_*` 系统调用分发（含 `IOMMU_BACKEND_RISCV_IOPMP` 域隔离、借用 MMIO 映射、DMA 钉扎与越界/无效句柄拒绝）；`arch/riscv64/shell/diag_rv64.xu` 扩展 `[RV64-SECHARDEN]`（`mmio_borrow=OK ubuf_pte=OK l0_batch_64=OK`）并新增 `[RV64-DRVHOST]`（`iommu=riscv-iopmp mmio_magic=0x74726976`）。
+2. **`XuFS` 单文件透明落盘加密（`P15.3c`）**：
+   - 在严格保持 `XuFsSuper (64B)`、`XuFsExtent (8B)`、`XuFsInode (256B)` 与 `XUFS0030` 兼容且仅新增 40 字节 `.bss` 的前提下，于 `fs/xufs.xu` 新增 `XUFS_FLAG_ENCRYPTED`、`fs_write_encrypted()`、`fs_set_fscrypt_master_key()` 与 `fs_verify_file_integrity()`。
+   - 采用 RFC 5869 `HKDF-SHA256` 每 inode 派生子密钥 + RFC 8439 §2.3 20 轮 `ChaCha20` 512 B 扇区流密码（Nonce 绑定 `(inode_idx, log_sec, phys_lba)`），透明覆盖缓存/直读/大文件绕过/写入/局部 `fs_write_at`/截断/清零空洞与磁盘明文 CRC-32C 校验，并拒绝加密文件的 CoW 共享；三架构 `P13-SCALE` 均接入 `fs_fscrypt_self_test()`（`xufs_fscrypt=OK`）。
+3. **`XuAudioD` v2 每流增益/静音/立体声声像与环形缓冲游标（`P15.5`）**：
+   - `audio/{protocol,mixer}.xu` 与 `services/audiod/main.xu` 保持 `sizeof(AudMsg) == 128`，新增 `AUD_OP_SET_STREAM_CTL`、`AUD_OP_ADVANCE_CURSOR`、`AUD_FLAG_MUTED` 与 `mix_pcm16_accumulate_ring_pan()`（强制 4 B 立体声帧对齐与跨客户端归属 `AUD_ERR_PERM` 拒绝）。
+   - `services/herald/main.xu` 在 `AUDIO-LIVE` 中验证跨客户端劫持拒绝、游标回绕 `[192..256)->[0..64)` 右声像 `+100` 混音 FNV-1a 哈希与静音归零（`stream_ctl=OK ring_pan=OK`）。
+4. **有状态 PID-1 策略协调（`P14.5`）**：
+   - `sysd/protocol.xu`、`services/{powerd,lifecycled,herald}/main.xu` 新增 `SYSD_OP_PWR_WL_ACQUIRE`、`SYSD_OP_PWR_WL_RELEASE`、`SYSD_OP_PWR_TRY_SUSPEND`、`SYSD_OP_PWR_THERMAL_OPP` 与 `SYSD_OP_LC_PRESSURE`。
+   - `PID1-FULL` 实时验证多域唤醒锁阻断休眠/释放后允许休眠、高温 OPP 降频及内存压力 Jetsam 冻结回收且保护置顶与音频后台服务（`pwr_gov=OK jetsam_coord=OK`）。
+
+## 37. Wave 6：`v0.71.0` 三平台桌面应用兼容栈（macOS `LC_DYLD_CHAINED_FIXUPS` + Ring-3 `XuCocoa` + Ring-3 `XuWin32`）
+
+1. **通用按需 Ring-3 运行时加载器与完整 x86_64 `LC_DYLD_CHAINED_FIXUPS`**：
+   - `proc/core_user.xu` 划分 `[0x0000008001000000, 0x000000800E000000)` 作为严格 W^X 的按需运行时映射区间；`proc/user_loader.xu` 导出 `load_user_rt_elf()` 与 `lookup_user_rt_export()`（统一 `XUCOCOA1` 导出表），并在 `apply_macho_chained_fixups()` 中完整解析 `DYLD_CHAINED_PTR_64` / `DYLD_CHAINED_PTR_64_OFFSET`、`DYLD_CHAINED_IMPORT`（含 `_ADDEND`/`_ADDEND64`）与 `DYLD_CHAINED_PTR_START_MULTI`，在锁定 `__DATA_CONST` `SG_READ_ONLY` 前完成全部 rebase 与符号绑定；`USER_MACHO_TRAMP_VA` 同时提供 `_clock_gettime`（`+0x00`）、`LC_MAIN` 返回即 `SYS_exit(eax)` 栈蹦床（`+0x10`）、安全零桩（`+0x20`）与 `___chkstk_darwin`（`+0x30`）。
+2. **Ring-3 `XuCocoa` 运行时（`/lib/libxucocoa.elf`）**：
+   - `userprog/xucocoa_entry.S` 与 `userprog/xucocoa_rt.c` 在用户态实现 `libSystem`/`dyld`（`dlopen`/`dlsym`/堆/字符串/stdio）、Objective-C 2.0 运行时（完整保留整数与 `xmm` 与栈 `NSRect` 参数的 `objc_msgSend`/`objc_msgSend_stret`/`objc_msgSendSuper2`、经典 24B 与相对 12B 方法列表查询、侧表元数据零 ivar 冲突）、`CFConstantString` 与 `AppKit`/`CoreGraphics`（`NSApplication`、`NSWindow`、`NSView.drawRect:`、`NSTextField`、`NSButton`、`NSColor`、`NSFont`、`NSRectFill`、`CGContextFillRect`），经 `/dev/fb0`、`/dev/input` 与 `/proc/mode` 渲染 macOS Aqua 桌面与交互窗口；原生 `clang -arch x86_64 -framework Cocoa` 编译的 `userprog/cocoa_demo.m` 通过 `cocoatest`（`binds=39 rebases=94 rt=1 unresolved=0 ro_got=1 fb_presents=1 rc=0 leak=0 PASS`）。
+3. **Ring-3 `XuWin32` GUI 运行时（`/lib/libxuwin32.elf`）与 PE32+ `.rdata` 重定位**：
+   - `bridge/windows/win_bridge.xu` 修复只读 `.rdata` 段内的 `DIR64` 基址重定位（内核经物理地址写入，Ring-3 仍保持 RO+NX），并在导入 `USER32`/`GDI32` 函数时按需加载 `/lib/libxuwin32.elf` 并保持 `PE-RELRO`；`userprog/xuwin32_rt.c` 以 Microsoft x64 `ms_abi` 导出窗口与绘图 API 并经 `WIN_SYS_CLASS`（`0x04000000+`）回调客户程序 `WndProc(WM_PAINT)` 渲染 Windows 11 风格界面；`proc/exec_vfs.xu` 的 `sys_openat_kpath()` 补齐 `/dev/fb0`、`/dev/input`、`/proc/mode`；原生 `x86_64-w64-mingw32-gcc` 编译的 `userprog/win32_gui_demo.c` 通过 `win32guitest`（`gui_binds=23 rt=1 ro_iat=1 fb_presents=1 rc=0 leak=0 PASS`）。
+4. **Rootless XUOS 桌面同屏合成与 Shell 集成**：
+   - `proc/user_vfs_mm.xu` 为 `VFD_FB0` 补齐 `sys_pread64`/`sys_read_fd` 后备缓冲回读（`ui_smoke_mode` 下跳过）；`userprog/xurt_font8x8.h` 统一提供 XUOS Cyber-Oracle 主题装饰（2 px `#E11D48` 顶线、方形 `[x][-][o]` 按钮、`macOS Cocoa` / `Win32 PE32+` 徽章与无背景独立回退）；`libxucocoa.elf` 与 `libxuwin32.elf` 在检测到实时桌面时以 Rootless 浮窗直接叠加于 `XuDesktop` 之上（支持标题栏拖拽与关闭），`apps/desktop/main.xu` 与 `VFD_CMD` 接入 `run_cocoa` / `run_win32`。
+   - `shell/diag_cmds.xu` 新增 `cocoa`、`cocoatest`、`win32gui`、`win32guitest` 与通用 `run <path>` 命令；`scripts/verify_qemu.py` 接入 `COCOA-MACOS` 与 `WIN32-GUI` 结构化校验。
+
+## 38. Wave 7–12：`v0.72.0` 三平台统一转译主干、常驻外来驱动、Virgl 3D 与权限闭环规整
+
+1. **Wave 7–8（真实三平台生态、模块拆分与运行时地基）**：
+   - 打通真实 Linux 动态链接（`ld-linux-x86-64.so.2`）、Wayland/XDG-Shell、DRM PRIME 与 TLS 1.3 应用；
+   - 将巨型 `proc/user_vfs_mm.xu` 拆分为 `proc/user_mm.xu`、`proc/user_sock.xu`、`proc/user_media_drm.xu` 并抽出公共外来驱动监督器 `proc/foreign_drvhost.xu`；
+   - `userprog/xucocoa_rt.c` 与 `userprog/xuwin32_crt.h` 升级为合并空闲链表分配器并接入真实 SMP 多线程（`clone`/`futex`）。
+2. **Wave 9（单一主干汇聚：`XuDisplayD` / `XuAudioD` / 统一 Socket）**：
+   - Linux / macOS / Windows 图形表面统一汇聚至 `XuDisplayD` VMO Surface，网络 Socket 统一汇聚至 `proc/user_sock.xu` 通道，音频（`/dev/dsp`、CoreAudio、WinMM）统一汇聚至 `XuAudioD` 混音器，保留跨平台零拷贝与并发窗口生命周期回收。
+3. **Wave 10（常驻异步三平台外来驱动 + IOMMU）**：
+   - `bridge/linux/linux_drvhost.xu`（`.ko`）、`bridge/macos/macos_drvhost.xu`（`.dext`）与 `bridge/windows/win_drvhost.xu`（`.sys`）统一通过 `user_spawn_drvhost_async` + `WaitSet` + MSI-X 中断唤醒常驻运行；
+   - 接入 `RNG`/`NET`/`BLK` 设备类代理及 IOMMU 非恒等 IOVA 域隔离，驱动崩溃时自动关闭 PCI Bus Master、隔离代理并支持热重启。
+4. **Wave 11（多模块动态加载、Virgl 3D GPU 与 ARM64 对齐）**：
+   - Windows PE32+ 支持递归多 `.dll` 加载、按名/序号导出解析、`DllMain(DLL_PROCESS_ATTACH/DETACH)` 与 `LoadLibraryA`/`GetProcAddress`/`FreeLibrary`；
+   - macOS Mach-O 支持递归 `LC_LOAD_DYLIB`、ULEB128 `LC_DYLD_EXPORTS_TRIE`、`__mod_init_func`/`__init_offsets`、ObjC Blocks 运行时与 `dlopen`/`dlsym`/`dlclose`；
+   - `drivers/display/vgpu.xu` 与 `proc/user_media_drm.xu` 落地 `VGPU_F_VIRGL` 协商、软件 Gallium Virgl 3D 光栅器（镜像至真实 `virtio-gpu-pci`）、标准 Linux UAPI VirtIO-GPU DRM ioctl、`user_gpu3d_bridge_op` 与 `vgpu3dtest`（已接入 `scripts/verify_qemu.py`）；
+   - `arch/arm64/proc/guest_arm64.xu` 对齐 ARM64 Mach-O chained fixups、多 `.dylib`、PE32+ 动态模块加载与销毁回收。
+5. **Wave 12（三平台转译与外来驱动权限闭环规整）**：
+   - `proc/user_vfs_mm.xu`、`proc/exec_vfs.xu`、`proc/user_sock.xu` 与 `proc/user_media_drm.xu` 统一通过 `user_require_cap` 强制校验 `XAPP_CAP_NET`/`DISPLAY`/`INPUT`/`AUDIO` 并记录 `AUDIT_EV_PERM_DENY`，Surface 服务连接改为透传真实 `syscall_session_get_app_id`；
+   - x86_64/ARM64 动态库加载器（`macho_try_read_vfs_path`、`win_try_read_vfs_path`、`ga_try_read_vfs_mod`）与三平台 `*_drvhost` 加载入口均补齐 `user_vfs_check_ro` / `xucore_exec_guard_check_file`（显式绝对路径不再回退 `/lib/<basename>`）；
+   - `bridge/windows/nt_env.xu` 补齐串口/裸盘/`DeviceIoControl`/`DefineDosDeviceA` 与 VFS 读写删能力检查；
+   - 三个 `*_drvhost` 分发首部强制校验 `is_res` 或 `active_pml4 == cur_pml4`（非驱动越权返回 `-1` / `0xC0000022` 且不泄漏日志），`proc/foreign_drvhost.xu` 拆分 `fdrv_policy_rights(allow_bus_direct)` 支持最小权限 DMA 策略。
+
+## 39. Wave 13：`v0.73.0` 真实硬件 IOMMU（Intel VT-d + ARM SMMUv3）与双架构 `/bin/xu` 自举闭环
+
+1. **x86_64 真实硬件 Intel VT-d DMA 重映射（`hal/x64/vtd.xu` + `proc/user_syscall.xu`）**：
+   - 解析 ACPI `DMAR`/`DRHD`，构建 legacy Root/Context 表（Bus 0 未纳管设备默认 Pass-Through 保障既有 `virtio-blk`/`e1000e`/`ahci` 正常 DMA），支持 3/4 级 SLPT 页表、Context-Cache / IOTLB 全局失效与 `FRCD` 硬件故障轮询；
+   - `drivers/entropy/rng.xu` 协商 `VIRTIO_F_ACCESS_PLATFORM`，`proc/user_syscall.xu` 在 VT-d 可用时将 `DriverHost` DMA 域实时同步至硬件 SLPT；
+   - `shell/diag_cmds.xu` 新增 `$!cfg(release)` `vtdtest`，在 QEMU `-M q35 -device intel-iommu,aw-bits=39 -device virtio-rng-pci,disable-legacy=on,iommu_platform=on` 上验证非恒等硬件翻译、未映射 IOVA 故障拦截与只读页写保护拦截（`hw_xlate=OK hw_unmap_fault=OK hw_ro_fault=OK leak=0 PASS`）。
+2. **AArch64 真实硬件 ARM SMMUv3（`arch/arm64/hal/smmuv3.xu` + `arch/arm64/hal/uart_mmu.xu`）**：
+   - FDT 自动发现 `arm,smmu-v3`（`smmuv3@`）MMIO 基址；配置线性 Stream Table（默认 Bypass）、Command Queue 与 Event Queue，支持每设备 Context Descriptor 与 4 级 Stage-1 页表；按 QEMU `IDR0.STALL_MODEL=1`（terminate-only）正确清除 `S1STALLD`；
+   - `arch/arm64/shell/diag_arm64.xu` 新增 `$!cfg(release)` `smmutest`，在 QEMU HVF `-M virt,iommu=smmuv3 -device virtio-rng-pci,disable-legacy=on,iommu_platform=on` 上验证 `hw_xlate=OK`、`F_TRANSLATION (0x10)`、`F_PERMISSION (0x13)` 与 `leak=0 PASS`。
+3. **双架构 `/bin/xu` 真自举编译运行闭环**：
+   - 升级 `arch/arm64/shell/shell_arm64.xu` 的 `run` 命令支持 `<path> [args...]`（完整 `argv[0]` 与最多 15 个参数，并对 `/bin/xu` 启用 `host_fs=true`）；
+   - x86_64 与 ARM64 均在 XuOS 内部用 `/bin/xu` 实测 `check` → `build` Linux ELF → `ExecGuard` 隔离拦下 → `appguard allow` → 运行输出 `6765` → `build --target=xuos-{x64,arm64}` `.xex` → `ExecGuard` 隔离拦下 → `appguard allow` → 运行输出 `6765`，全流程 PMM/PT/Heap 精确零泄漏。
+
+## 40. Wave 14：`v0.74.0` 启动默认硬件 IOMMU、VT-d 约束下的外来 `.ko` 与三架构 `/bin/xu` 自举闭环
+
+1. **启动默认硬件 IOMMU 与 ARM64 DriverHost SMMUv3 接通**：
+   - `main.xu` 与 `arch/arm64/main.xu` 在设备探测完成后默认调用 `x64.vtd_init()` / `a64hal.smmu_init()`（硬件不存在时静默回退）；`cmd_vtdtest_h` 与 `arm64_smmu_hw_test` 在测试前记录 `was_active` 避免销毁启动期已激活的硬件 IOMMU；
+   - `arch/arm64/proc/drvhost_arm64.xu` 对齐 x86_64，新增 `a64_smmu_ensure_dom` / `a64_smmu_sync_map` / `a64_smmu_sync_unmap` / `a64_smmu_maybe_destroy` 并扩展 `a64_drvhost_quiesce_mmio` 支持 `DRV_CAP_RIGHT_DMA_MAP`。
+2. **真实硬件 Intel VT-d 强制约束下的常驻外来 Linux `.ko` 驱动**：
+   - `proc/foreign_drvhost.xu` 的 `fdrv_resident_spawn` 按 `!x64.vtd_is_available()` 传入 `allow_bus_direct`，并修复 `fdrv_resident_trigger_crash` 代理扫描上限为 `drivers.MAX_USER_CLASS_PROXIES`（避免唯一代理被隔离后 `active` 计数归零漏判）；
+   - `drivers/drvhost.xu` 将非直通隔离 IOVA 孔径基址从 `0x10000000` 提升至 `0x60000000`（彻底避开 512M 物理 RAM）；`proc/user_syscall.xu` 在 VT-d 激活且持有 `DRV_CAP_RIGHT_DMA_MAP` 时允许设置 `PCI_COMMAND_BUS_MASTER` 并在崩溃时强制关闭 Bus Master；
+   - 三平台 `bridge/{linux,macos,windows}/*_drvhost.xu` 在 VT-d 激活时自动省略 `DRV_DMA_FLAG_BUS_DIRECT`；`virtio_rng_async_linux.ko` 协商 `VIRTIO_F_ACCESS_PLATFORM`，在 QEMU `intel-iommu` 下以非恒等 IOVA（`0x62003000` / `0x6200A000`）完成 MSI-X 中断驱动的真硬件熵读取、`fv=14` 崩溃隔离（`bus_master_off=1 quarantined=1`）、重启恢复与精确零泄漏停止。
+3. **x86_64 自编译多函数原生 XuCore `.xex` 与三架构 `/bin/xu` 自举闭环（x86_64 + ARM64 + RISC-V 64）**：
+   - x86_64 在 XuOS 内用 `/bin/xu build --target=xuos-x64` 编译多函数 `w14_self_app.xu` 为 `.xex`，验证 `ExecGuard` 隔离拦截 → `appguard allow` → 运行输出 `W14_SELF_APP_OK` 与 `96`（`rc=0`，精确零泄漏）；
+   - 升级 `arch/riscv64/proc/guest_rv64.xu`（栈 `256 KiB`、ELF 上限 `20 MiB`、`host_fs`、完整多参数与编译器环境变量、`readlinkat("/proc/self/exe")`、`exec_guard_push_user_ctx`/`pop`、补充 `52/53/88/114/179/291` 系统调用并修复 64 位 `sizeof(int)` 步长）、`arch/riscv64/proc/proc_rv64.xu`（`mmap`/`mremap` 上限升至 `64 MiB`）与 `arch/riscv64/shell/shell_rv64.xu`（新增 `run`、`appguard list|allow|deny|revoke`）；RISC-V 64 实测 `/bin/xu --version` → `check` → `build` → `ExecGuard BLOCKED` → `appguard allow` → `SELFHOST_RV64_OK`、`6765`（`exit=0`，PMM `121689 -> 121689` 零泄漏）。
+
+## 41. Wave 15：`v0.75.0` 全栈安全性、SMP、加密协议、存储/网络与裸机就绪加固
+
+1. **版本/工具链对齐与零警告门禁**：
+   - `xu.xun` 与全部 21 个用户态 `xu.xun` 同步升级至 `XuOS v0.75.0` / `Xu 0.20.26`，更新 `kmeta/mod.xu`、`shell_arm64.xu`、`shell_rv64.xu`、`apps/installer/main.xu`、`site/site.json` 与 `.github/workflows/release-images.yml`（新增 `build-riscv64`）并加固 `scripts/check_versions.py`；
+   - 去重 `shell/diag_cmds.xu` 中 26 处冗余 `drv_surf_ok` 自检并清零全仓 `possible division by zero` 警告。
+2. **P0 内核内存安全与 SMP 硬化**：
+   - `hal/x64/vmm.xu` 与 `idt.xu`：物理页 `0` 设为 Supervisor RO+NX（保留 `0x40E` BDA 读取同时拦截 `*NULL` 写），引入 4 级权限与 CoW 感知的 `vmm_translate_user`、按需 2 MiB 大页拆分（`vmm_split_huge_pde_locked`）及 `vmm_map_page` 覆写 TLB shootdown；
+   - `hal/x64/smp.xu`：无死锁 CAS TLB shootdown 与 `INVPCID` 局部刷新；`hal/x64/xsave.xu` / `boot.S` / `proc/sched.xu`：每任务 64B 对齐 `XSAVE64`/`FXSAVE64` + `PKRU` 抢占保存恢复与 `fork`/`clone` `syscall_session_snapshot`；
+   - `xkernel/{owned,syscall,handle}.xu`：CoW `hal_ref_count` 判定（兼容零拷贝 `XuRing`）与 `max_handles` / `VMO_CLONE_COW` 配额审计；`arch/arm64/proc/proc_arm64.xu`：补齐 EL0 CoW 权限异常拆分；`proc/{core_user,exec_vfs}.xu`：进程级 `proc_cwd`/`proc_exe` 与 `g_exec_vfs_lock`。
+3. **实时合成器、XuHerald 守护进程监管与密码学去戏剧化**：
+   - `compositor/displayd_{xuos,host}.xu`、`xdf/sw.xu` 与全部独立 GUI `.xapp` 统一切换至 `comp_app_fb_*` / `comp_app_input_poll`；`services/herald/main.xu` 接入 `WaitSet` 守护进程崩溃自动拉起；消除 8 个守护进程中的 `KERR_CANCELED { while true {} }` 忙等；
+   - `pkg/crypto.xu`、`services/pkgd/main.xu` 与 `xucore/xucore_vfs.xu`：公钥直验（无 `static` 全局，兼容宿主 `--lib`）、强制 `ML-DSA-65`、`256 KiB` → `16 MiB` VMO 流式读取；`netstack/crypto_tunnel.xu` 实现双方线缆 `ML-KEM-768`（`ek_wire`/`ct_wire`）握手；补全 `keychaind`/`portald`/`lifecycled`/`powerd` 有状态服务循环。
+4. **VFS/XuFS/TCP/`epoll` 正确性**：
+   - `fs/xufs.xu`：导出持久化 `fs_lookup_ino`（`idx + 1000`）与 FNV-1a `fs_synthetic_ino`，`xkernel/vfs.xu` 加入 `sync.IrqSpinlock`；加密文件覆写（`fs_write_ex` / `fs_write_at` / `fs_zero_inode_range_locked`）采用 allocate-before-free 异地新扇区分配，彻底消除 `ChaCha20` Two-Time-Pad 密钥流重用（`fs_fscrypt_self_test` 实证 `lba_a0_after != lba_a0 && lba_a5_after == lba_a5`）；
+   - `net/http_client.xu` & `net/socket.xu`：跨架构 SplitMix64 不可预测 ISN、真实 `rwnd` 通告与 `peer_seq` 钳制、单飞 TX RTO 指数退避重传及入站线缆 `TCP_SYN` 被动监听接收；`proc/user_sock.xu` 修复 `epoll_wait(-1)` / `poll(-1)` 无限等待并在进程被杀时返回 `-EINTR`。
+5. **裸机启动、多总线 IOMMU 与 Release Ring-3 验收**：
+   - `arch/x86_64/efi/bootx64.c`、`boot.S` 与 `hal/x64/{idt,apic,smp,vtd}.xu`：UEFI `ConfigurationTable` ACPI 2.0/1.0 RSDP 透传（`mb_raw + 120/128` `"XUOSRSDP"`，保持 `sizeof(BootInfo) == 64`）、预保留 `[0x01040000, 0x01100000)` 早期工作区、VT-d `!ECAP.C` `clflush` 与 0..255 多总线 Context 表；
+   - `drivers/{net/virtio_net,display/vgpu,fs/v9p,storage/blk}.xu` 统一按设备提供协商 `VIRTIO_F_ACCESS_PLATFORM`；`arch/arm64/hal/smmuv3.xu` 补齐 `arm64_map_mmio_region`、`arm64_kva_to_pa`/`pa_to_kva` 与 2 级 Stream Table（`sid < 65536`）；`arch/riscv64/proc/sched_rv64.xu` 每任务独立 `custom_fn_addr`；`scripts/verify_release.py` 增加 Release 内核真实 Ring-3 `exec /bin/hello.elf` 校验。
+
+## 42. Wave 16：`v0.76.0` HHDM/KMMIO 大内存、xHCI USB 键盘、32 位硬件 U-mode 与 RV64 原生 `.xex` 抢占
+
+1. **x86_64 Higher-Half Direct Map (`HHDM`) 与 64 位 Kernel MMIO/GOP 孔径 (`KMMIO`)**：
+   - 在 `hal/x64/{idt,vmm}.xu` 保留仅内核态可见的 `PML4[256]`（`X64_HHDM_VA_BASE = 0xFFFF800000000000`，`512 GiB`）与 `PML4[510]`（`X64_KMMIO_VA_BASE = 0xFFFFFF0000000000`，`512 GiB`），物理页 0 在 HHDM 下同样保持 Supervisor RO+NX；在 `vmm_create_user_pml4` 共享两项并将 `vmm_destroy_user_pml4` / `vmm_clone_user_pml4_cow` 回收/克隆循环收敛至用户半区 `i4 < 256`；
+   - 解析 E820 `>= 4 GiB` 可用内存段（上限 16 段、剔除重叠保留区），经 HHDM 2 MiB 大页映射并建立 HHDM 驻留位图分配器（`x64_highmem_*`）；`drivers/display/{fb,fb_console}.xu` 移除 GOP `< 4 GiB` 限制并通过 `vmm_map_mmio_region` 映射 `fb_virt`，`hal/x64/vtd.xu` 与 `drivers/bus/xhci.xu` 同步接入 KMMIO，`shell/diag_cmds.xu` 新增 `hhdmtest`。
+2. **实时 xHCI 1.2 中断 IN 端点与 USB HID 1.11 Boot 键盘驱动**：
+   - `drivers/bus/xhci.xu` 实现完整描述符解析（`3:1:1` 接口 + 中断 IN 端点）、`SET_PROTOCOL(Boot)` / `SET_IDLE(0)`、`CONFIGURE_ENDPOINT`（TRB Type 12）、`XHCI_DATA_BUF_PHYS+0x400` 64-TRB EP1 中断环与 8 槽报告缓冲，并提供非阻塞 `xhci_hid_poll_report`；
+   - `drivers/input/input.xu` 新增 HID Usage Table（含字母、数字、符号、功能键、方向键及修饰键状态）转换器 `input_inject_usb_kbd_report` 与 `input_register_hw_poll_hook`，`main.xu` 启动时自动启用并在 `kbd_try_getc` / `input_read_events` 中轮询。
+3. **32 位 `RV32` 与 `Cortex-M4` 真实硬件 U-mode + 负向 PMP/MPU 故障隔离**：
+   - `arch/qemu32/xex/xex_exec_rv32.xu` 经 `mepc` + `mstatus.MPP=0` + `mret` 真正进入硬件 U-mode，仅接受 `mcause == 8` 作为系统调用，退出/故障时置 `MPP=3` 返回 M-mode，并新增读内核 `.bss` 触发 `mcause == 5` Load Access Fault 的隔离自检；
+   - `arch/qemu32/xex/xex_exec_thumb.xu` 在特权 MSP 上构造 `PSP` 初始异常帧并经 `svc #0` + `CONTROL.nPRIV=1` + `EXC_RETURN=0xFFFFFFFD` 原子切入 Unprivileged Thread Mode（不向非特权代码暴露内核 Flash），`th_svc_vector` 改用 `mrs r0, psp` 并在 `VTOR` 挂载 `MemManage`（#4）与 `HardFault`（#3），新增读特权 SRAM（`0x20000100`）触发硬件 `MemManage` `DACCVIOL` 的隔离自检（临时挂起 `MPU_CTRL` 写入 4B 探针以遵守 `AP=P:RO/U:RO`）。
+4. **RISC-V 64 原生 `XEX_ARCH_RISCV64` 加载器、每 Hart/每任务 U-mode 上下文与抢占式多任务**：
+   - `xkernel/xex.xu` 新增 `XEX_ARCH_RISCV64 = u16(5)`；`arch/riscv64/hal/uart_mmu.xu` 将 U-mode 返回上下文改为每 Hart `Rv64UmodeCallCtx` 指针（栈上驻留）并放开 U-mode 定时器抢占，`umode_request_exit` 完整保留 `SIE`/`SPIE`；
+   - `arch/riscv64/proc/sched_rv64.xu` 为每任务分配独立 32 KiB `kstack_pa`/`utrap_pa` 并在 IRQ 安全 `rv64_sched_switch_to`（`irq_save`/`irq_restore`）中保存/恢复 `satp`、`utrap_pa`、`umode_active`、`umode_ctx`、`active_user_root`、`guest_linux_mode` 与 `SyscallSessionState`；`arch/riscv64/proc/proc_rv64.xu` 实现签名 `.xex` 加载器 `rv64_exec_xex_bytes` 与双 Hart 4 任务抢占自检 `rv64_xex_preempt_self_test`（`[RV64-XEX-PREEMPT]`）。
+5. **全 6 架构零除零警告闭环**：
+   - 清零 `arch/esp32p4/`（`hw_disp_ppa_p4.xu`、`sdcard_p4.xu`、`usb_msc_p4.xu`、`usb_p4.xu`、`xumos_bridge.xu`、`xumos_gfx_p4.xu`）全部 30 处与 `hal/x64/vmm.xu` 1 处 `possible division by zero` 警告，`xuos` 全 6 架构（`x86_64`、`arm64`、`riscv64`、`rv32`、`thumb`、`esp32p4`）实现零编译警告。
+
+## 43. Wave 17：`v0.77.0` XuFS v4 分层目录 inode、RFC 8446 TLS 1.3 全线缆协议栈、RV64 10 守护进程集群与 Horizon v0.16.1
+
+1. **`XuFS v4` (`XUFS0040`) 分层目录树 inode**：
+   - `fs/xufs.xu` 将原先 103 字节扁平全路径 inode 升级为分层 `(parent_ino, name_len, name[96])` 目录树结构（`XUFS_VERSION = 4`、`XUFS_INODE_SECTORS = 512`、`XUFS_MAX_INODES = 1024`、`XUFS_DATA_START = 549`、`XUFS_MAX_COMP = 95`、`XUFS_MAX_PATH = 255`），实现 O(1) 子树目录 `fs_rename` 与零堆分配 `fs_dir_v4_self_test()`；同步更新 `xkernel/vnode.xu`、`xucore/xucore_{vfs,sys}.xu`、`arch/common/xufs_ro.h`、UEFI/BIOS 引导器、`scripts/{mkdisk,package_images,verify_installer}.py` 及三处扇区 4 超块魔数断言（`0x5346555830303430`）。
+2. **独立内核与用户态完整 RFC 8446 TLS 1.3 线缆协议栈**：
+   - 新增 `net/tls13.xu`（SHA-256、HKDF-SHA256 `tls13 ` 密钥调度、ChaCha20-Poly1305、AES-128-GCM、X25519、Ed25519、ECDSA P-256、X.509 DER 与 SAN `dNSName`/`iPAddress` + CN 校验、`signature_algorithms_cert`、`KeyUpdate`、`close_notify` 与 6 用例 `net_tls13_wire_self_test()`）；
+   - `net/http_client.xu` 移除合成 `"301 TLS Redirect"` HTML 回退，接入 `HttpTlsIoCtx` 与 `tls13_https_exchange`，实现真实 `https://` 与 `301 -> https://` 重定向升级；用户态新增 `netstack/tls13.xu` 与 `NETD_OP_TLS13_XUNP_LOOP`（`XUNP_RELAY_BIT_TLS13`），接入 `services/{netd,xunpd,herald}/main.xu` 及三架构诊断命令（`tls13test`、`[A64-TLS13]`、`[RV64-TLS13]`）。
+3. **RISC-V 64 `.xex` / `.xapp` 多进程集群对等性与 `Horizon v0.16.1` 零警告集成**：
+   - 在 `xkernel/xapp.xu`、`xucore/xucore_{sys,vfs}.xu`、`services/pkgd/main.xu` 与全部 23 个 `manifest.xun` 补齐 `entry_riscv64`；新增 `scripts/pack_xex_rv64.py`（ELF64 `EM_RISCV=243` → 签名 `XEX_ARCH_RISCV64=5` `.xex`）与 `apps/native/sys_rv64.xu`、`userprog/rv64_xapps/{common_rv64,daemon_rv64,herald_rv64,app_stub_rv64,cfg_*.xu}`；
+   - `arch/riscv64/proc/proc_rv64.xu` 修复 `ArchUserOps` 的 `op_user_range_ok`/`op_user_read_range_ok` 三参数适配器与 `op_vmm_map_page` 占位页释放适配器，并在 `rv64_spawn_xapp_async_ex` 预置 `proc_enable_cap_managed(..., hold_cap_ref)` 消除退出竞态，实现 `XuNative.xapp` 与 `XuHerald.xapp` + 10 守护进程集群（跨核 RPC、`XuNetD` `NET_CTL_QUERY`、崩溃自动拉起与优雅退出，`leak=0`）全量通过；
+   - `../horizon` 同步升级至 `v0.16.1`（补齐 `entry_riscv64` 并清零全部 12 处除零警告及 `webgl.xu` 截断缺陷），默认 `WITH_HORIZON=1` 构建并验证 `XuBrowser`。
+
+## 44. Wave 18：`v0.78.0` 微内核桌面数据面打通、VFS `255B` 全栈对齐与 `XuFS v4` / NVMe 安全止血
+
+1. **VFS 栈溢出根治、`255B` 路径统一与基础缺陷修复**：
+   - 修复 `xkernel/vnode.xu` 全部 10 处 `[128]u8` 栈缓冲区溢出至 `[256]u8`（`VNODE_PATH_MAX`），并增加长度边界保护；
+   - 统一提升 `fs/xufs.xu` `XUFS_MAX_NAME = 255`（保留 `fs_scan_quarantined_to_exec_guard` 的 `103B` ABI 约束）、`xkernel/syscall.xu`、`sys/{xuos,ring}.xu`、`proc/{core_user,user_vfs_mm}.xu`、`xucore/xucore_vfs.xu` 与 `arch/arm64/proc/vfs_arm64.xu` 的路径缓冲与校验上限；
+   - 修复 `proc/exec_vfs.xu` `vfs_populate_xufs_children` 传入 `include_dirs=true` 使 `getdents64` 正常显示 `XuFS v4` 子目录，以及 `net/dhcp_dns.xu` `net_dns_resolve("localhost")` 正确返回 `127.0.0.1`（`NET_LOOPBACK_IP`）。
+2. **微内核 `PID1_UI` 桌面数据面打通（保留 `*Master` 隔离负例）**：
+   - `apps/desktop/manifest.xun` 补齐 `xuos.net.tcp` 与 `xuos.audio.out` 权限，解除桌面拉起子应用的能力降权；
+   - `netstack/protocol.xu` 与 `services/netd/main.xu` 新增 8 槽位持久化 TCPv4 流表、4 槽位 UDPv4 接收队列及 L2 RX 多路复用分发器（`NETD_OP_SOCK_TCP_{OPEN,WRITE,READ,CLOSE}`、`NETD_OP_SOCK_UDP_{SENDTO,RECVFROM}`）；
+   - `sys/ring.xu` 与 `../horizon/platform/xuos_abi.xu` 在保留内核直连 `*Master` 拒绝语义的前提下，透明接入 `XuDisplayD`（表面 VMO + Fence 提交 + ChaCha20-Poly1305 输入解密）、`XuNetD` 与 `XuAudioD`；
+   - `proc/user_vfs_mm.xu`（`/dev/cmd`）补齐 `net_master_allows_ht` 仲裁，消除 Ring-0 与 `XuNetD` 的 VirtIO-Net RX 争抢；`proc/user_sock.xu` 在 `XuNetD` 持有 `NetMaster` 时将客体 TCPv4/UDPv4 透明路由至 `XuNetD`。
+3. **`XuFS v4` 安全性加固、NVMe 批量 DMA 与缺失 SMP 锁补齐**：
+   - `fs/xufs.xu` 新增 `XUFS_ORPHAN_PARENT` 与打开 inode 引用计数（`fs_open_pin_path` / `fs_open_release_idx` / `fs_read_by_idx_at` / `fs_write_by_idx_at`）实现 POSIX `unlink-while-open` 并接入 `UserXufsFile`；
+   - 间接叶扇区改为分配后替换（CoW），`fs_write_ex` 移除破坏性预清空并支持完整 76 extent；检查 `fs_wal_stage_inode_locked` 返回值、在 WAL 回放前统计 `g_fs_cow_inodes` 并保护 CoW 共享块；支持 `".."` 父目录解析、`mtime_sec` 更新、纯追加写增量 `fs_crc32c_append` 与锁外 `fs_list` 串口输出；
+   - `drivers/storage/nvme.xu` 扩容 `NVME_DMA_PAGES = 6` 实现单次持锁/切 CR3 的 16 扇区（`8 KiB`）批量 PRP1/PRP2 DMA；
+   - 补齐 `xkernel/vfs.xu` `g_vfs_blkfs_lock`、`proc/exec_vfs.xu` `g_exec_vfs_lock`、`arch/riscv64/drivers/virtio_rv64.xu` 与 `guest_{arm64,rv64}.xu` FD 表 SMP 锁。
+
+## 45. Wave 19：`v0.79.0` 零私钥信任根硬化、持久化 `XKV3` 密钥链、WebPKI TLS 1.3 与可靠 TCP 滑动窗口
+
+1. **零私钥运行时信任根、离线签名器与 `.xex` RFC 8032 Ed25519 强校验**：
+   - 新增纯宿主机离线签名工具 `scripts/xuos_sign.py`（零第三方 Python 依赖，基于 `build/host_signer/xuos_sign_bin` 调用 `#crypto/ed25519` 与 `#crypto/mldsa`），私钥种子严格隔离于 `build/signing_keys/`；`scripts/mkdisk.py` 自动打包离线 `XPKGF001` 包签名夹具（`/etc/pkg/xunative_fixtures.dat`）；
+   - `pkg/crypto.xu`、`services/pkgd/main.xu` 与 `services/herald/main.xu` 彻底移除全部运行时根私钥种子与 `pkg_sign_bundle_*` 签名函数，仅保留 `root-v2` / `root-v3` 公钥；
+   - `xkernel/xex.xu` 内置 freestanding RFC 8032 Ed25519 验签器与 `XEX_FLAG_ASYM_SIGNED` / `XexSigTrailer`（`"XSIG"`，头部偏移 `72..80`）校验，并接入 `proc/user_{xapp,loader}.xu`、`arch/arm64/proc/proc_arm64.xu` 与 `arch/riscv64/proc/proc_rv64.xu`：`TRUST_SYSTEM` 镜像强制要求有效 Ed25519 签名，无签名或篡改镜像立即拒绝（`ed25519_sig_deny=OK unsigned_sys_deny=OK`）。
+2. **持久化 32 槽位 `"XKV3"` `XuKeychainD` 密钥链保险库**：
+   - `services/keychaind/main.xu` 由单条覆盖/重置 `(1, 1)` 升级为 32 槽位 `"XKV3"` 多条目目录（`KC_VAULT_BYTES = 7720`），启用 CSPRNG `vault_salt`、重启严格单调递增 `next_nonce`（每次重载 `+1`）与持久化 `min_valid_epoch`（`multi_key=OK nonce_mono=OK`）。
+3. **Fail-Closed 6 根 WebPKI TLS 1.3、RFC 5280 / RSA-PSS / HRR 与 HTTP 防御加固**：
+   - `hal/arch.xu` 新增 `arch_unix_seconds()` 并在 x64 RTC 与 ARM64 挂钩；`net/tls13.xu` 内置 6 张真实 WebPKI 根证书（`ISRG Root X1`、`DigiCert Global Root G2`、`GTS Root R1`、`Amazon Root CA 1`、`Amazon Root CA 3`、`GlobalSign Root CA - R3`）并废除 fail-open 旁路；
+   - 新增 2048..4096 位 Montgomery RSA（`rsa_pkcs1_sha256` 与 `rsa_pss_rsae_sha256` / RSASSA-PSS）、完整 RFC 5280 校验（有效期、`Issuer==Subject`、`BasicConstraints cA`、`KeyUsage`、`ExtendedKeyUsage`、未知关键扩展拒绝）、显式 P-256 曲线点验证 + P-256 ECDHE、RFC 8446 §4.1.4 `HelloRetryRequest`（`message_hash` + `cookie` + `secp256r1`）、`hs_buf` 驱动的后握手 `NewSessionTicket`/`KeyUpdate` 组帧与 ChaCha20 CSPRNG；`netstack/tls13.xu` 升级为真实 DER X.509 v3 CA+叶链校验；
+   - `net/http_client.xu` 增加 `32 KiB` fail-closed 响应头上限（`-5`）、RFC 9112 §7.1 有状态 chunked EOF 扫描器与 `TcpRxInfo.window` 解析。
+4. **可靠 TCP 滑动发送窗口、8 槽重传环与 4 槽 OOO 乱序重组**：
+   - `net/socket.xu` 在原有 `16,384 B` `NET_TCP_TX_STAGE_OFF` 空间内（零额外 PMM 页）实现 8 槽 TX 在途重传环（`8 × 1400 B`）、对端 `rwnd` 流控、RFC 5681 Slow Start / AIMD `cwnd`/`ssthresh`、RFC 6298 `srtt_ms`/`rttvar_ms`/`rto_ms` 估计、部分 ACK 裁剪、3-dup-ACK Fast Retransmit、RTO 指数退避，以及 `net_tcp_window_retransmit_self_test()`（`[TCP-WINDOW]`）；
+   - `services/netd/main.xu` 新增 4 槽乱序 RX 暂存与重叠裁剪、延迟 `FIN` 排空与 RFC 5681 §4.2 即时 dup-ACK，并在打开/关闭流槽位时清理 `ooo_used`/`ooo_fin`。
+
+## 46. Wave 20：`v0.80.0` 硬件规模化 — 64 核 SMP、64 GiB 双区 PMM/HHDM、多 TiB XuFS v4/ext4 存储与 4K VirtIO-GPU 管线
+
+1. **真 2..64 核 SMP（`x86_64` / `ARM64` / `RISC-V 64`）**：
+   - `hal/pmm/pmm.xu` `PCP_MAX_CPUS = 64`，三架构任务池 `XTASK_MAX = 256`、`MAX_TASKS = 256`、`XTASK_WS_CPUS = 64`、`SYS_MAX_CPUS = 64`、`EXEC_GUARD_MAX_CPUS = 64`；
+   - `hal/x64/smp.xu` 支持 MADT Type 0/1/5/9 遍历、x2APIC MSR (`0x802..0x83E`)、按需 PMM `16 KiB` AP 栈与 `u64` TLB shootdown 掩码，ASID 代际表移入 `.bss`；
+   - `arch/arm64/hal/{uart_mmu,smp_arm64}.xu` 支持 `A64_MAX_CPUS = 64`、`arm,gic-v3` 发现、MPIDR 路由 SGI、`TPIDR_EL1` O(1) CPU 索引；
+   - `arch/riscv64/hal/{uart_mmu,smp_rv64}.xu` 支持 `MAX_HARTS = 64`、hartid 映射修复 PLIC 上下文、PMM 陷阱栈与 OpenSBI `sbi_remote_sfence_vma` 多核启动。
+2. **64 GiB 双区 PMM、三架构 HHDM、16 GiB VMO 与 191..511 GiB 惰性用户 VMAR**：
+   - `hal/pmm/pmm.xu` 保持 `ZONE_DMA32` 服务内核结构/页表/32-bit DMA，新增注册制 `ZONE_HIGH`（最高 `16,777,216` 帧 = `64 GiB`），通过 `hal.arch_pa_to_kva` / `xkernel.hal_pa_to_kva` 统一翻译；
+   - `VMO_MAX_PAGES = 4194304`（`16 GiB`），`x86_64` `PML4[256]`、`ARM64` `L0[510]` 与 `RISC-V 64` Sv39 `VPN[2]=256..321`（66 GiB gigapages，保留 `RV64_USER_PIE_BASE`）完整直映 64 GiB；
+   - 用户 `USER_MMAP_LIMIT` 提至 `511.75 GiB`（`x86_64`/`ARM64`）与 `191.9 GiB`（`RISC-V 64`），`rv64_mmap_anon` 升级为 O(1) 惰性预留与缺页按需分配。
+3. **多 TiB 磁盘、`> 4 GiB` 单文件、`XuFS v4` 集群扩展与 16 MiB `ZONE_HIGH` 双缓存**：
+   - `drivers/storage/blk.xu` 提供 64 KiB 低 4 GiB DMA 弹跳缓冲；`xkernel/block_fs.xu` 支持 `ext4` `INCOMPAT_64BIT` / `0xF30A` extent 树 / 64 位 `i_size_high`、FAT32 游标缓存及 `> 1 GiB` RAM 下懒分配 16 MiB `ZONE_HIGH` L2 读缓存；
+   - `fs/xufs.xu` 启用兼容 `[64..128)` `XuFsSuperExt`（`"XFSX0040"`，`cluster_shift` 在 8 TiB 卷上取 `11` = `1 MiB` 集群，`< 4 GiB` 卷保持 `0` 位级兼容）、最高 `65,535` 动态 inode、131,072 槽位动态 `i32` 哈希表、48 位文件大小、稀疏空洞 extent (`start_sector == 0`)、`XUFS_FLAG_CRC_SKIP`（`>= 16 MiB`）与 16 MiB `ZONE_HIGH` 页缓存（valid bit 置于 bit 63 支持 `>= 256 MiB` 偏移）；
+   - `proc/user_vfs_mm.xu` 接入 `fs_stat_by_idx64` 消除 `> 4 GiB` 文件大小截断。
+4. **原生 4K（`3840×2160`）GPU 管线、`VirtIO-GPU` `cursorq` 与 RISC-V 64 显示对齐**：
+   - `FB_MAX_*` 提升至 `3840×2160`（`33,177,600 B`，`8,100` 页）；`drivers/display/vgpu.xu` 扩容 20 页 DMA 区（64 KiB 命令缓冲）、新增 Queue 1 `cursorq`（56B 单 OUT 描述符）、`RESOURCE_UNREF`、散聚 `RESOURCE_ATTACH_BACKING_SG`、双缓冲 `SET_SCANOUT` 翻页及 16-bit Z-buffer 深度剔除；
+   - `drivers/display/fb.xu` 新增 `fb_set_mode`；`proc/user_media_drm.xu` 支持 4K `CREATE_DUMB` / VMO 支撑 3D 资源与 64 KiB PMM 暂存 `VIRTGPU_EXECBUFFER`；
+   - `arch/arm64/drivers/virtio_arm64.xu` 与 `arch/riscv64/drivers/virtio_rv64.xu` 对齐 Queue 1 `cursorq` 与 4K SG 翻页 + 64×64 Pineda 16-bit Z-buffer 自检；`Makefile` 与 `scripts/verify_riscv64.py` 启用现代 `virtio-gpu-device`。
+5. **端到端规模验证门禁 (`verify-scale`)**：
+   - 新增诊断命令 `scaletest` 与 `scripts/verify_scale.py`（纯 `must_parse_kv`，`audit_verify_literals.py` 保持 `0` 命中），在三架构以 `-smp 8 -m 6G` + `8 TiB` 稀疏盘实测 `[SCALE-SMP]` / `[SCALE-MEM]` / `[SCALE-DISK]` / `[SCALE-GPU]` / `[SCALE-E2E]`。
+
+## 47. Wave 21：`v0.81.0` 规模化深度加固 — `ZONE_HIGH` 全路径安全、`2..64` 核用户态抢占、`XuFS v4` 集群读写、NVMe PRP-List 与 4K Virgl Z-Buffer
+
+1. **`ZONE_HIGH` 全路径 HHDM 安全与 `2..64` 核用户态抢占调度**：
+   - 审计并修复 `xkernel/{syscall,channel,xuring,selftest}.xu`、`proc/{sched,user_mm,user_xapp,user_loader,user_syscall}.xu`、`hal/x64/idt.xu`、`bridge/macos/mach.xu`、`bridge/windows/win_bridge.xu`、`arch/riscv64/proc/proc_rv64.xu`、`arch/arm64/shell/xex_arm64.xu` 与 `shell/user_selftest.xu` 中所有对物理页直解引用的残留站点，统一经过 `hal_pa_to_kva` / `vmm_phys_to_hhdm` / `rv64_pa_to_kva` / `arm64_pa_to_kva` 翻译；非私有 `futex` 改按翻译后物理地址 `(1, fpa)` 建键；
+   - `hal/x64/smp.xu` 扩宽 `g_apic_to_cpu` 为 `[256]i16` 并抽出 `smp_boot_all_aps()` 在 `main.xu` 调度前拉起 AP 且不覆盖 BSP `GS_BASE`/LAPIC 定时器；`hal/x64/vmm.xu` 修复 PCID/ASID 槽位索引 bug（按 `0..63` `slot_idx` 而非 `asid`）；
+   - 解锁 `RISC-V 64` harts `2..63` 参与调度（`rv64_ap_sched_poll` 仅限 `cpu == 1` 轮询 SQPOLL）与 `CORE_ANY` 负载均衡；`ARM64` `arm64_ap_sched_ready()` 检查全部 `1..A64_MAX_CPUS-1`；`smpusertest` 动态按 `min(online_cpus, 16)` 扩缩 Ring-3 工作线程。
+2. **`XuFS v4` 集群读写、流式安装、`ext4` extent 保护、引导器扩展与多页存储 DMA**：
+   - `fs/xufs.xu` 全面打通 `cluster_shift > 0` 读写（`fs_ind_read/write_locked` 移位、`fs_extent_map_run` 委托 `fs_extent_map_sectors64`、`fs_write_contiguous_run` / `fs_write_extents_payload` / `fs_write_ex` 集群化、`fs_truncate64` 48 位稀疏扩容/截断、`fs_clone_cow` CoW 移位修正）并新增 `64 KiB` 流式 `xufs_writer_add_file_from_xufs` 接入 `fs/installer.xu`；
+   - `xkernel/block_fs.xu` 将 `ext4_extent_lookup_node` 改为迭代（深度 `0..5`）并保护 `EXT4_EXTENTS_FL`（`0x80000`）避免释放/覆写破坏；
+   - `arch/common/xufs_ro.h` 新增 `XuFsSuperExt`（`"XFSX0040"`）、`cluster_shift`、48 位长度及 `"XIND"` 间接 extent 解析（零 64 位乘除，兼容 32 位 BIOS `stage2.c`）；
+   - `proc/user_vfs_mm.xu` 与 `arch/{arm64,riscv64}/proc/guest_*.xu` 放开 `> 16 MiB` / `48-bit` 文件写与 `ftruncate(46)` / `pwrite64(68)` / 文件映射 `mmap(222)`；
+   - `drivers/storage/{nvme,blk}.xu` 与 `arch/arm64/drivers/pcie_blk_arm64.xu` 升级为 `21` 页 DMA + PRP-list + `128` 扇区（`64 KiB`）跨 4 GiB 守卫弹跳缓冲；`arch/riscv64/drivers/virtio_rv64.xu` 升至 `128` 扇区并用 `volatile_read` 读取 `used_idx`。
+3. **原生 4K Virgl 全目标分页 Z-Buffer、`36 MiB` `ZONE_HIGH` `memfd`/DRM、安全模式切换与实时 `cursorq`**：
+   - `drivers/display/vgpu.xu` 为 `virgl_pages_{write,read}_px` 补全 `vmm_phys_to_hhdm`，将固定 `64×64` Z-buffer 升级为按需分页 `16-bit` 全目标 Z-buffer（最高 `4,608` 页），在 `SUBMIT_3D` 前强制 `vgpu_ensure_virgl_ctx`，接入实时 `cursorq`（`vgpu_has_cursorq` / `vgpu_live_cursor_move`），并在 `vgpu_scale_self_test()` 增加 4K `(3200, 1800)` 深度遮挡自检；
+   - `proc/user_mm.xu` 与 `services/displayd/main.xu` 将 `memfd` / `ATTACH_VMO` 上限提升至 `36 MiB`（`9,216` 页，走 `ZONE_HIGH`）；`proc/user_media_drm.xu` 动态上报当前 framebuffer 分辨率并修复 `user_surface_create` 高内存清零；
+   - `drivers/display/fb.xu` 在 `fb_set_mode` 增加 Bochs VBE 显存校验与 `old_back` 引用计数安全释放，并将 `fb_sync_hw_cursor` 接入实时 `cursorq`；`ARM64` 仅在低内存下条件启用 `scale=2` 并在 `gpu_reclaim_kernel` 重武装 `cursorq`；`RISC-V 64` 接入 `VIRTIO_GPU_CMD_GET_DISPLAY_INFO`。
+4. **端到端验证加固**：
+   - 三架构 `scaletest` 与 `scripts/verify_scale.py` 新增 `xuring_high_ok=1`、`write_ex_ok=1`、`trunc64_ok=1` 与 4K `(3200, 1800)` Z-buffer 校验；`scripts/verify_installer.py` 新增 Phase 6（`6 GiB` 稀疏 GPT 盘 `cluster_shift=3` 安装、宿主机校验 `"XFSX0040"` 与双次 UEFI 冷启动持久化校验）。
 
 
 

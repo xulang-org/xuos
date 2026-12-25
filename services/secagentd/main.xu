@@ -1,0 +1,405 @@
+@main
+
+#crypto/ed25519
+#crypto/hkdf
+#crypto/mldsa
+#crypto/sha256
+#xuos/sys
+#xuos/sysd
+
+// Minimal-TCB Security Agent Daemon (`org.xulang.secagentd`, v2).
+// Zero network, zero /tmp write, zero spawn, zero disk admin caps.
+// Always authenticates IPC callers via kernel-stamped `sys.chan_last_cred()`.
+// Provides tamper-evident SHA-256 audit hash chaining and RFC 9334 hybrid
+// Ed25519 + NIST FIPS 204 ML-DSA-65 remote attestation quotes.
+
+const SEC_OP_PING = u8(1)
+const SEC_OP_AUDIT_SUMMARY = u8(2)
+const SEC_OP_ATTEST_QUOTE = u8(3)
+
+fn sec_ok_str(b bool) string {
+    if b { << "OK" }
+    << "FAIL"
+}
+
+fn sec_rc_str(b bool) string {
+    if b { << "0" }
+    << "1"
+}
+
+fn secagent_empty_cred() sys.XuSenderCred {
+    << sys.XuSenderCred{
+        pid: u32(0), uid: u32(0), cap_mask: u32(0), app_id_hash: u32(0),
+        role: u8(0), trust_tier: u8(0), valid: u8(0), pad0: u8(0), seq: u64(0)
+    }
+}
+
+fn secagent_empty_audit() sys.XuAuditStatus {
+    << sys.XuAuditStatus{
+        total_events: u64(0), denied_total: u64(0), auth_events: u64(0),
+        exec_events: u64(0), perm_events: u64(0), quota_events: u64(0)
+    }
+}
+
+fn secagent_empty_entry() sys.XuAuditEntry {
+    << sys.XuAuditEntry{
+        seq: u64(0), tick: u64(0), kind: u8(0), role: u8(0), trust_tier: u8(0),
+        subject_len: u8(0), uid: u32(0), pid: u32(0), detail: u32(0),
+        subject: [32]u8{}
+    }
+}
+
+fn sec_be32_str(v u32) string {
+    $s := make_string(4)
+    s[0] = int((v >> u32(24)) & u32(0xFF))
+    s[1] = int((v >> u32(16)) & u32(0xFF))
+    s[2] = int((v >> u32(8)) & u32(0xFF))
+    s[3] = int(v & u32(0xFF))
+    << s
+}
+
+fn sec_be64_str(v u64) string {
+    << sec_be32_str(u32((v >> u64(32)) & u64(0xFFFFFFFF))) + sec_be32_str(u32(v & u64(0xFFFFFFFF)))
+}
+
+fn sec_rd_be64_str(s &string, off int) u64 {
+    if off < 0 || off + 8 > s.len { << u64(0) }
+    $v := u64(0)
+    for i in 0:8 {
+        v = (v << u64(8)) | u64(s[off + i] & 255)
+    }
+    << v
+}
+
+fn sec_hex_nibble(v u8) string {
+    digits := "0123456789abcdef"
+    idx := int(v & u8(15))
+    << digits[idx:idx + 1]
+}
+
+fn sec_bytes_to_hex(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := u8(s[i] & 255)
+        out = out + sec_hex_nibble((b >> u8(4)) & u8(15)) + sec_hex_nibble(b & u8(15))
+    }
+    << out
+}
+
+// Tamper-evident SHA-256 hash chain over audit entries (oldest -> newest)
+fn sec_compute_audit_chain(entries &[8]sys.XuAuditEntry, cnt int) string {
+    $n := cnt
+    if n < 0 { n = 0 }
+    if n > 8 { n = 8 }
+    $tip := sha256.sum256_bytes("XUOS-AUDIT-CHAIN-V1")
+    $i := n - 1
+    while i >= 0 {
+        e := &entries[i]
+        $slen := int(e.subject_len)
+        if slen < 0 { slen = 0 }
+        if slen > 31 { slen = 31 }
+        $subj := make_string(slen)
+        for j in 0:slen {
+            subj[j] = int(e.subject[j])
+        }
+        $meta := make_string(4)
+        meta[0] = int(e.kind)
+        meta[1] = int(e.role)
+        meta[2] = int(e.trust_tier)
+        meta[3] = int(slen)
+        rec := tip +
+               sec_be64_str(e.seq) +
+               sec_be64_str(e.tick) +
+               meta +
+               sec_be32_str(e.uid) +
+               sec_be32_str(e.pid) +
+               sec_be32_str(e.detail) +
+               subj
+        tip = sha256.sum256_bytes(rec)
+        i -= 1
+    }
+    << tip
+}
+
+fn sec_derive_rats_seed(info &string) string {
+    ikm := "xuos-secagent-root-ikm-v2"
+    salt := "xuos-rats-salt"
+    << hkdf.key(&ikm, &salt, info, 32) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn sec_attest_claims(profile_id u8, uid u32, ast &sys.XuAuditStatus, nonce u64, tip &string) string {
+    tip_hex := sec_bytes_to_hex(tip)
+    nonce_hi := int((nonce >> u64(32)) & u64(0xFFFFFFFF))
+    nonce_lo := int(nonce & u64(0xFFFFFFFF))
+    << "XATT0010|prof=" + str(int(profile_id)) +
+       "|uid=" + str(int(uid)) +
+       "|ev=" + str(int(ast.total_events)) +
+       "|den=" + str(int(ast.denied_total)) +
+       "|nonce=" + str(nonce_hi) + ":" + str(nonce_lo) +
+       "|tip=" + tip_hex
+}
+
+fn sec_mldsa_verify(pk &mldsa.PublicKey65, msg &string, ctx &string, sig &string) bool {
+    << mldsa.verify_with_context(pk, msg, ctx, sig)
+}
+
+fn sec_generate_and_verify_quote(
+    profile_id u8,
+    uid u32,
+    ast &sys.XuAuditStatus,
+    nonce u64,
+    tip &string,
+    out_pq_ok $&bool,
+    out_nonce_ok $&bool
+) u64 {
+    *out_pq_ok = false
+    *out_nonce_ok = false
+    if tip.len != 32 { << u64(0) }
+    ed_info := "xuos-rats-ed25519-v1"
+    pq_info := "xuos-rats-mldsa65-v1"
+    ed_seed := sec_derive_rats_seed(&ed_info)
+    pq_seed := sec_derive_rats_seed(&pq_info)
+    if ed_seed.len != 32 || pq_seed.len != 32 { << u64(0) }
+
+    claims := sec_attest_claims(profile_id, uid, ast, nonce, tip)
+    bad_claims := sec_attest_claims(profile_id, uid, ast, nonce ^ u64(1), tip)
+    ctx := "xuos-rats-v1"
+
+    // Sign with Ed25519
+    ed_priv := ed25519.new_key_from_seed(ed_seed) >>> (err) {
+        _ := err
+        << u64(0)
+    }
+    ed_pub := ed25519.public(&ed_priv) >>> (err) {
+        _ := err
+        << u64(0)
+    }
+    ed_sig := ed25519.sign(&ed_priv, &claims) >>> (err) {
+        _ := err
+        << u64(0)
+    }
+
+    // Sign with NIST FIPS 204 ML-DSA-65
+    pq_sk := mldsa.new_private_key_from_seed(&pq_seed) >>> (err) {
+        _ := err
+        << u64(0)
+    }
+    pq_pk := pq_sk.public_key()
+    pq_sig := pq_sk.sign_deterministic(&claims, &ctx) >>> (err) {
+        _ := err
+        << u64(0)
+    }
+
+    ed_ok := ed25519.verify_strict(&ed_pub, &claims, &ed_sig)
+    pq_ok := sec_mldsa_verify(&pq_pk, &claims, &ctx, &pq_sig)
+
+    // Verify 1-bit tamper rejection on both Ed25519 and ML-DSA-65 signatures
+    $ed_bad := ed_sig + ""
+    ed_bad[0] = (ed_bad[0] & 255) ^ 1
+    ed_tamper_rej := !ed25519.verify_strict(&ed_pub, &claims, &ed_bad)
+
+    $pq_bad := pq_sig + ""
+    pq_bad[16] = (pq_bad[16] & 255) ^ 1
+    pq_tamper_rej := !sec_mldsa_verify(&pq_pk, &claims, &ctx, &pq_bad)
+
+    // Verify nonce binding: mismatched challenge nonce must fail both verifiers
+    ed_nonce_ok := ed25519.verify_strict(&ed_pub, &bad_claims, &ed_sig)
+    pq_nonce_ok := sec_mldsa_verify(&pq_pk, &bad_claims, &ctx, &pq_sig)
+
+    *out_pq_ok = ed_ok && pq_ok && ed_tamper_rej && pq_tamper_rej
+    *out_nonce_ok = !ed_nonce_ok && !pq_nonce_ok
+    if !(*out_pq_ok) || !(*out_nonce_ok) { << u64(0) }
+
+    binder_in := ed_sig + pq_sig[0:64] + *tip
+    bdig := sha256.sum256_bytes(binder_in)
+    << sec_rd_be64_str(&bdig, 0) | u64(1)
+}
+
+fn secagent_serve_loop() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    svc_name := "org.xulang.secagentd"
+    acc_h := sysd.rt_svc_register(&svc_name, sys.XAPP_SURF_ALL, sys.XAPP_CAP_VFS_RO)
+    if acc_h <= 0 { << 10 }
+    ws_h := sysd.rt_waitset_create()
+    if ws_h <= 0 {
+        _ := sysd.rt_svc_unregister(&svc_name)
+        _ := sysd.rt_handle_close(acc_h)
+        << 11
+    }
+    _ := sysd.rt_waitset_bind(ws_h, acc_h, sys.SIG_READABLE, u64(1))
+
+    $own_pid := u32(0)
+    $qinfo := sys.XuSvcInfo{
+        owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    if sysd.rt_svc_query(&svc_name, $&qinfo) == 0 {
+        own_pid = qinfo.owner_pid
+    }
+
+    while true {
+        $bt := u64(0)
+        bcmd := sysd.rt_bootstrap_recv($&bt)
+        if bcmd == "STOP" { <- }
+
+        $ev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+        wrc := sysd.rt_waitset_wait(ws_h, $&ev, u64(5))
+        if wrc == sys.KERR_CANCELED {
+            <-
+        }
+        if wrc > 0 {
+            $ctag := 0
+            $cli_h := 0
+            $cid := ""
+            if sysd.rt_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
+                $rtag := 0
+                $req := sysd.SysdMsg{
+                    magic: u32(0), version: u32(0), op: u8(0), profile_id: u8(0),
+                    seq: u16(0), arg0: u64(0), arg1: u64(0), crc32c: u32(0)
+                }
+                if sysd.rt_sysd_recv_msg(cli_h, $&rtag, $&req, 100) {
+                    $cred := secagent_empty_cred()
+                    crc_ok := sys.chan_last_cred($&cred) == 0 && cred.valid == u8(1)
+                    $rval := u64(0)
+                    if crc_ok && req.op == SEC_OP_PING {
+                        rval = u64(1)
+                    } else if crc_ok && req.op == SEC_OP_AUDIT_SUMMARY && cred.role == sys.USER_ROLE_ADMIN {
+                        $ast := secagent_empty_audit()
+                        if sys.audit_status($&ast) == 0 {
+                            rval = (ast.total_events << u64(16)) | (ast.denied_total & u64(0xFFFF))
+                        }
+                    } else if crc_ok && req.op == SEC_OP_ATTEST_QUOTE && cred.role == sys.USER_ROLE_ADMIN {
+                        $ast := secagent_empty_audit()
+                        if sys.audit_status($&ast) == 0 {
+                            $entries := [8]sys.XuAuditEntry{
+                                secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry(),
+                                secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry()
+                            }
+                            $cnt := 0
+                            unsafe {
+                                cnt = sys.audit_read(($&entries[0]) as *raw sys.XuAuditEntry, 8)
+                            }
+                            if cnt < 0 { cnt = 0 }
+                            if cnt > 8 { cnt = 8 }
+                            tip := sec_compute_audit_chain(&entries, cnt)
+                            $pq_ok := false
+                            $nb_ok := false
+                            rval = sec_generate_and_verify_quote(tel.profile_id, cred.uid, &ast, req.arg0, &tip, $&pq_ok, $&nb_ok)
+                        }
+                    }
+                    rep := sysd.SysdMsg{
+                        magic: sysd.SYSD_MAGIC,
+                        version: sysd.SYSD_PROTO_VERSION,
+                        op: req.op,
+                        profile_id: tel.profile_id,
+                        seq: req.seq,
+                        arg0: u64(own_pid),
+                        arg1: rval,
+                        crc32c: u32(0)
+                    }
+                    _ := sysd.rt_sysd_send_msg(cli_h, rtag, &rep)
+                }
+                _ := sysd.rt_handle_close(cli_h)
+            }
+        }
+    }
+
+    _ := sysd.rt_svc_unregister(&svc_name)
+    _ := sysd.rt_handle_close(acc_h)
+    _ := sysd.rt_handle_close(ws_h)
+    << 0
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := sysd.rt_bootstrap_recv($&btag)
+    if bmsg == "SERVE" {
+        << secagent_serve_loop()
+    }
+
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+
+    $au_st := sys.XuAuthStatus{
+        active_uid: u32(0), active_role: u8(0), locked: u8(0), elevated: u8(0), user_count: u8(0),
+        elevate_ttl_ticks: u32(0), failed_logins: u32(0),
+        total_logins: u64(0), total_lockouts: u64(0), total_elevations: u64(0),
+        active_user: [24]u8{}
+    }
+    auth_ok := sys.auth_status($&au_st) == 0 && au_st.user_count >= u8(1)
+
+    $ad_st := secagent_empty_audit()
+    audit_ok := sys.audit_status($&ad_st) == 0
+
+    $ep_a := 0
+    $ep_b := 0
+    $cred_ok := false
+    if sys.chan_create($&ep_a, $&ep_b) && ep_a > 0 && ep_b > 0 {
+        ping := "SEC-CRED"
+        if sys.chan_send(ep_a, 0x53454331, &ping, 0) {
+            $rtag := 0
+            $cap_h := 0
+            $rmsg := ""
+            if sys.chan_recv_try(ep_b, $&rtag, $&cap_h, $&rmsg) == 0 {
+                $cred := secagent_empty_cred()
+                if sys.chan_last_cred($&cred) == 0 && cred.valid == u8(1) && cred.role == au_st.active_role {
+                    cred_ok = true
+                }
+            }
+        }
+        _ := sysd.rt_handle_close(ep_a)
+        _ := sysd.rt_handle_close(ep_b)
+    }
+
+    // Tamper-evident SHA-256 audit hash chain check
+    $entries := [8]sys.XuAuditEntry{
+        secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry(),
+        secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry(), secagent_empty_entry()
+    }
+    $cnt := 0
+    unsafe {
+        cnt = sys.audit_read(($&entries[0]) as *raw sys.XuAuditEntry, 8)
+    }
+    if cnt < 0 { cnt = 0 }
+    if cnt > 8 { cnt = 8 }
+    if cnt == 0 {
+        entries[0].seq = u64(1)
+        entries[0].kind = u8(1)
+        entries[0].detail = u32(0x42)
+        cnt = 1
+    }
+    tip := sec_compute_audit_chain(&entries, cnt)
+    $bad_entries := entries
+    bad_entries[0].detail = bad_entries[0].detail ^ u32(1)
+    bad_tip := sec_compute_audit_chain(&bad_entries, cnt)
+    hash_chain_ok := tip.len == 32 && bad_tip.len == 32 && tip != bad_tip
+
+    // Hybrid Ed25519 + ML-DSA-65 remote attestation quote & nonce-binding check
+    $pq_attest_ok := false
+    $nonce_bind_ok := false
+    binder1 := sec_generate_and_verify_quote(tel.profile_id, au_st.active_uid, &ad_st, 0x58554E4F4E434531u64, &tip, $&pq_attest_ok, $&nonce_bind_ok)
+    $pq2 := false
+    $nb2 := false
+    binder2 := sec_generate_and_verify_quote(tel.profile_id, au_st.active_uid, &ad_st, 0x58554E4F4E434532u64, &tip, $&pq2, $&nb2)
+    pq_attest_ok = pq_attest_ok && pq2 && binder1 != u64(0) && binder2 != u64(0) && binder1 != binder2
+    nonce_bind_ok = nonce_bind_ok && nb2
+
+    all_ok := auth_ok && audit_ok && cred_ok && hash_chain_ok && pq_attest_ok && nonce_bind_ok
+    line := "[SECAGENTD] ABI=xuos cred_stamp=" + sec_ok_str(cred_ok) +
+            " auth_ok=" + sec_ok_str(auth_ok) +
+            " audit_ok=" + sec_ok_str(audit_ok) +
+            " hash_chain=" + sec_ok_str(hash_chain_ok) +
+            " pq_attest=" + sec_ok_str(pq_attest_ok) +
+            " nonce_bind=" + sec_ok_str(nonce_bind_ok) +
+            " events=" + str(int(ad_st.total_events)) +
+            " denied=" + str(int(ad_st.denied_total)) +
+            " rc=" + sec_rc_str(all_ok)
+    println(line)
+    if all_ok { << 0 }
+    << 1
+}

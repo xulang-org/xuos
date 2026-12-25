@@ -186,6 +186,7 @@ _boot64:
     mov $130048, %rcx              /* fallback: 127 MiB upper (128 MiB total) */
     movq $0, os_boot_auto_ui(%rip)
     movq $0, os_boot_auto_installer(%rip)
+    movq $0, os_boot_no_pid1(%rip)
     movq $0, os_boot_root_gpt(%rip)
     movq $0, os_boot_mmap_addr(%rip)
     movq $0, os_boot_mmap_len(%rip)
@@ -197,6 +198,7 @@ _boot64:
     movq $0, os_boot_fb_height(%rip)
     movq $0, os_boot_fb_bpp(%rip)
     movq $0, os_boot_fb_type(%rip)
+    movq $0, os_boot_acpi_rsdp(%rip)
     mov saved_mb_magic(%rip), %eax
     cmp $0x2BADB002, %eax
     jne .Lmb_done
@@ -311,11 +313,46 @@ _boot64:
     jne .Linst_next
 .Linst_found:
     movq $1, os_boot_auto_installer(%rip)
-    jmp .Lmb_chk_mmap
+    jmp .Lmb_chk_nopid1
 .Linst_next:
     mov %ah, %al
     inc %rsi
     jmp .Linst_scan
+.Lmb_chk_nopid1:
+    mov 16(%rdi), %esi
+    test %rsi, %rsi
+    jz .Lmb_chk_mmap
+    mov $0x20, %al
+.Lnp_scan:
+    mov (%rsi), %ah
+    test %ah, %ah
+    jz .Lmb_chk_mmap
+    cmp $0x20, %al
+    jne .Lnp_next
+    cmpb $0x6E, (%rsi)              /* 'n' */
+    jne .Lnp_next
+    cmpb $0x6F, 1(%rsi)             /* 'o' */
+    jne .Lnp_next
+    cmpb $0x70, 2(%rsi)             /* 'p' */
+    jne .Lnp_next
+    cmpb $0x69, 3(%rsi)             /* 'i' */
+    jne .Lnp_next
+    cmpb $0x64, 4(%rsi)             /* 'd' */
+    jne .Lnp_next
+    cmpb $0x31, 5(%rsi)             /* '1' */
+    jne .Lnp_next
+    movb 6(%rsi), %dl
+    test %dl, %dl
+    jz .Lnp_found
+    cmp $0x20, %dl
+    jne .Lnp_next
+.Lnp_found:
+    movq $1, os_boot_no_pid1(%rip)
+    jmp .Lmb_chk_mmap
+.Lnp_next:
+    mov %ah, %al
+    inc %rsi
+    jmp .Lnp_scan
 .Lmb_chk_mmap:
     testl $0x40, (%rdi)            /* mb_info->flags & MULTIBOOT_INFO_MEM_MAP */
     jz .Lmb_chk_mods
@@ -358,6 +395,19 @@ _boot64:
     movzbl 114(%rdi), %eax         /* mb_info->framebuffer_blue_field_position */
     movq %rax, os_boot_fb_blue_pos(%rip)
 .Lmb_done:
+    /* Capture UEFI ACPI RSDP handoff tag written at mb_info + 120 ("XUOSRSDP") / +128 (pa). */
+    mov saved_mb_magic(%rip), %eax
+    cmp $0x2BADB002, %eax
+    jne .Lmb_acpi_done
+    mov saved_mb_info(%rip), %edi
+    test %rdi, %rdi
+    jz .Lmb_acpi_done
+    movabs $0x58554F5352534450, %rax
+    cmp %rax, 120(%rdi)
+    jne .Lmb_acpi_done
+    movq 128(%rdi), %rax
+    movq %rax, os_boot_acpi_rsdp(%rip)
+.Lmb_acpi_done:
 
     /* Populate BootInfo directly in linked .bss.boot symbol os_boot_info. */
     lea os_boot_info(%rip), %rdi
@@ -574,6 +624,57 @@ enter_ring3:
     movq 144(%rdx), %rdx    /* CpuLocal.init_rdx (load last!) */
     iretq
 
+/* u64 enter_ring3_fork(u64 fork_regs_ptr, u64 cpu_local, u64 cr3_val) */
+.globl enter_ring3_fork
+enter_ring3_fork:
+    movq %rsp, 16(%rsi)
+    movq %rbp, 24(%rsi)
+    movq %rbx, 32(%rsi)
+    movq %r12, 40(%rsi)
+    movq %r13, 48(%rsi)
+    movq %r14, 56(%rsi)
+    movq %r15, 64(%rsi)
+
+    cli
+    movq %cr3, %rax
+    movq %cr4, %r8
+    testq $(1 << 17), %r8
+    jz .Lsave_kcr3_fork
+    btsq $63, %rax
+.Lsave_kcr3_fork:
+    movq %rax, 96(%rsi)
+    movq %rdx, %cr3
+
+    movw $0x1B, %ax
+    movw %ax, %ds
+    movw %ax, %es
+
+    pushq $0x1B             /* SS (User Data, RPL=3) */
+    pushq 8(%rdi)           /* RSP */
+    movq 16(%rdi), %rax     /* RFLAGS */
+    andq $0x00240ED5, %rax
+    orq  $0x202, %rax
+    pushq %rax
+    pushq $0x23             /* CS (User Code64, RPL=3) */
+    pushq 0(%rdi)           /* RIP */
+
+    movq 24(%rdi), %rbp
+    movq 32(%rdi), %rbx
+    movq 40(%rdi), %r12
+    movq 48(%rdi), %r13
+    movq 56(%rdi), %r14
+    movq 64(%rdi), %r15
+    movq 80(%rdi), %rsi
+    movq 88(%rdi), %rdx
+    movq 96(%rdi), %r8
+    movq 104(%rdi), %r9
+    movq 112(%rdi), %r10
+    movq 120(%rdi), %rax
+    xorq %rcx, %rcx
+    xorq %r11, %r11
+    movq 72(%rdi), %rdi     /* load rdi last! */
+    iretq
+
 /* MSR_IA32_LSTAR target (IF=0, DF=0 via FMASK=0x600; rcx=user_rip, r11=user_rflags) */
 .globl syscall_entry_asm
 syscall_entry_asm:
@@ -594,14 +695,32 @@ syscall_entry_asm:
     pushq %rax          /* saved syscall nr */
     movq %rsp, %gs:200  /* CpuLocal.active_syscall_frame */
 
-    /* SysV C ABI: xu_syscall_dispatch(nr=rdi, a0=rsi, a1=rdx, a2=rcx, a3=r8, a4=r9) */
-    movq %r8,  %r9
-    movq %r10, %r8
-    movq %rdx, %rcx
-    movq %rsi, %rdx
-    movq %rdi, %rsi
-    movq %rax, %rdi
+    /* Preserve user GPRs across xu_syscall_dispatch (x86-64 syscall ABI only clobbers rcx, r11, rax).
+       6 qwords (48 bytes) keep 16-byte stack alignment and preserve SyscallFrame at %gs:200. */
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %r8
+    pushq %r9
+    pushq %r10
+
+    /* Xu x64 ABI: xu_syscall_dispatch(nr=rdi, a0=rsi, a1=rdx, a2=rcx, a3=r8, a4=r9, a5=r10) */
+    movq %r9,  %r11     /* save user r9 (Linux syscall arg6 / mmap offset) */
+    movq %r8,  %r9      /* a4 = user r8 */
+    movq %r10, %r8      /* a3 = user r10 */
+    movq %r11, %r10     /* a5 = user r9 */
+    movq %rdx, %rcx     /* a2 = user rdx */
+    movq %rsi, %rdx     /* a1 = user rsi */
+    movq %rdi, %rsi     /* a0 = user rdi */
+    movq %rax, %rdi     /* nr = user rax */
     call xu_syscall_dispatch
+
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdx
+    popq %rsi
+    popq %rdi
 
     movq (%rsp), %rcx
     cmpq $60, %rcx          /* Linux SYS_EXIT */
@@ -610,9 +729,13 @@ syscall_entry_asm:
     je .Lsys_exit
     cmpq $0x2000001, %rcx   /* macOS Darwin SYS_EXIT */
     je .Lsys_exit
+    cmpq $0x2000169, %rcx   /* macOS Darwin bsdthread_terminate */
+    je .Lsys_exit
     cmpq $0x3000000, %rcx   /* XuCore Native XU_SYS_EXIT */
     je .Lsys_exit
     cmpq $0x4000001, %rcx   /* Windows Bridge ExitProcess */
+    je .Lsys_exit
+    cmpq $0x400002C, %rcx   /* Windows Bridge ExitThread */
     je .Lsys_exit
 
     cmpq $0x3000000, %rcx   /* XuCore Native & Windows Bridge syscalls return raw RAX */
@@ -629,10 +752,14 @@ syscall_entry_asm:
     xorq %rdx, %rdx
 .Lsys_ret_linux:
     movq $0, %gs:200
-    movq %gs:208, %rdi
+    movq %gs:208, %rcx
+    testq %rcx, %rcx
+    jz .Lno_sig_deliver
+    movq %rcx, %rdi
     movq $0, %gs:208
     movq %gs:216, %rsi
     movq $0, %gs:216
+.Lno_sig_deliver:
 
     addq $8, %rsp
     popq %r15
@@ -713,6 +840,27 @@ os_xsetbv:
     movq %rsi, %rdx
     shrq $32, %rdx
     xsetbv
+    ret
+
+.globl os_fxsave64
+/* void os_fxsave64(u8 *buf) */
+os_fxsave64:
+    fxsave64 (%rdi)
+    ret
+
+.globl os_fxrstor64
+/* void os_fxrstor64(u8 *buf) */
+os_fxrstor64:
+    fxrstor64 (%rdi)
+    ret
+
+.globl os_fpu_reset_default
+/* void os_fpu_reset_default(void) */
+os_fpu_reset_default:
+    fninit
+    pushq $0x1F80
+    ldmxcsr (%rsp)
+    popq %rax
     ret
 
 .globl os_xsave64
@@ -1242,6 +1390,9 @@ os_boot_auto_ui:
 .globl os_boot_auto_installer
 os_boot_auto_installer:
     .skip 8
+.globl os_boot_no_pid1
+os_boot_no_pid1:
+    .skip 8
 .globl os_boot_root_gpt
 os_boot_root_gpt:
     .skip 8
@@ -1274,6 +1425,9 @@ os_boot_fb_bpp:
     .skip 8
 .globl os_boot_fb_type
 os_boot_fb_type:
+    .skip 8
+.globl os_boot_acpi_rsdp
+os_boot_acpi_rsdp:
     .skip 8
 .globl os_boot_fb_red_pos
 os_boot_fb_red_pos:

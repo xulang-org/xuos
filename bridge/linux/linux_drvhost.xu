@@ -1,0 +1,1350 @@
+@xuos/bridge/linux
+$freestanding
+$x64
+
+// XUOS Ring-3 Linux LKM (`.ko` ELF64 ET_REL) DriverHost Translator.
+// Maps SHF_ALLOC sections into [USER_LINUXDRV_BASE, USER_LINUX_LIMIT) with strict
+// W^X permissions, resolves ELF64 relocations and kernel API imports onto
+// LINUXDRV_SYS_CLASS (0x06000000+) -> #xuos/drivers capability-scoped DriverHost
+// rules (OBJ_DRVHOST, XU_SYS_DRV_*, MMIO bounds, PCI BDF isolation, bus-direct DMA).
+
+#core/arch
+#core/mem
+#xuos/drivers
+#xuos/xkernel
+#xuos/xucore
+#xuos/hal/pmm
+#xuos/hal/x64
+kproc #xuos/proc
+
+pub const USER_LINUXDRV_TRAMP_VA = 0x0000000000400000u64
+pub const USER_LINUXDRV_DATA_VA  = 0x0000000000402000u64
+pub const USER_LINUXDRV_BASE     = 0x0000000000410000u64
+pub const USER_LINUXDRV_LIMIT    = 0x0000000000F00000u64
+
+const ELF_ET_REL = u16(1)
+const ELF_EM_X86_64 = u16(62)
+const SHT_PROGBITS = u32(1)
+const SHT_SYMTAB = u32(2)
+const SHT_RELA = u32(4)
+const SHT_NOBITS = u32(8)
+const SHF_WRITE = u64(1)
+const SHF_ALLOC = u64(2)
+const SHF_EXECINSTR = u64(4)
+const SHN_UNDEF = u16(0)
+const SHN_ABS = u16(0xFFF1)
+
+const R_X86_64_NONE  = u32(0)
+const R_X86_64_64    = u32(1)
+const R_X86_64_PC32  = u32(2)
+const R_X86_64_PLT32 = u32(4)
+const R_X86_64_32    = u32(10)
+const R_X86_64_32S   = u32(11)
+const R_X86_64_PC64  = u32(24)
+
+const LINUXDRV_FN_PRINTK       = 1
+const LINUXDRV_FN_PCI_REG      = 2
+const LINUXDRV_FN_PCI_UNREG    = 3
+const LINUXDRV_FN_PCI_ENABLE   = 4
+const LINUXDRV_FN_PCI_MASTER   = 5
+const LINUXDRV_FN_PCI_RD32     = 6
+const LINUXDRV_FN_PCI_RD16     = 7
+const LINUXDRV_FN_PCI_RD8      = 8
+const LINUXDRV_FN_PCI_WR32     = 9
+const LINUXDRV_FN_PCI_IOMAP    = 10
+const LINUXDRV_FN_IOREMAP      = 11
+const LINUXDRV_FN_IOUNMAP      = 12
+const LINUXDRV_FN_DMA_ALLOC    = 13
+const LINUXDRV_FN_DMA_FREE     = 14
+const LINUXDRV_FN_KMALLOC      = 15
+const LINUXDRV_FN_KFREE        = 16
+const LINUXDRV_FN_MISC_REG     = 17
+const LINUXDRV_FN_MISC_UNREG   = 18
+const LINUXDRV_FN_REQ_IRQ      = 19
+const LINUXDRV_FN_FREE_IRQ     = 20
+const LINUXDRV_FN_UDELAY       = 21
+const LINUXDRV_FN_REG_NETDEV   = 22
+const LINUXDRV_FN_ADD_DISK     = 23
+const LINUXDRV_FN_WAIT_EVENT   = 24
+const LINUXDRV_FN_CHAN_RECV    = 25
+const LINUXDRV_FN_CHAN_SEND    = 26
+const LINUXDRV_FN_HEARTBEAT    = 27
+const LINUXDRV_FN_DMA_IOMMU    = 28
+const LINUXDRV_FN_DMA_SYNC     = 29
+const LINUXDRV_FN_IOMMU_FAULTS = 30
+const LINUXDRV_FN_STUB         = 63
+
+const LDRV_MAX_SECS = 64
+
+@repr("C")
+struct LdrvState {
+    inited u32
+    active_host_id u16
+    active_dev_id u16
+    active_host_h i32
+    active_pml4 u64
+    pci_bdf u32
+    vendor_id u16
+    device_id u16
+    irq_vec u16
+    pad0 u16
+    bar_phys u64
+    bar_size u64
+    tramp_calls u64
+    reloc_count u64
+    pci_registered u32
+    misc_registered u32
+    last_dev_len u32
+    last_dev_name [32]u8
+}
+
+static $g_ld LdrvState
+static $g_ld_trk kproc.ForeignTrackTable
+static $g_ld_sec_va [64]u64
+static $g_ld_sec_sz [64]u64
+
+fn ld_ensure_init() {
+    unsafe {
+        if g_ld.inited == u32(0) {
+            mem.memset((($&g_ld) as *raw LdrvState) as *raw u8, u8(0), sizeof(LdrvState))
+            kproc.fdrv_track_reset(($&g_ld_trk) as *raw kproc.ForeignTrackTable)
+            g_ld.inited = u32(1)
+        }
+    }
+}
+
+fn ld_rd_u8(p *raw u8, off usize) u8 { unsafe { << *(((p as usize) + off) as *raw u8) } }
+fn ld_rd_u16(p *raw u8, off usize) u16 { unsafe { << *(((p as usize) + off) as *raw u16) } }
+fn ld_rd_u32(p *raw u8, off usize) u32 { unsafe { << *(((p as usize) + off) as *raw u32) } }
+fn ld_rd_u64(p *raw u8, off usize) u64 { unsafe { << *(((p as usize) + off) as *raw u64) } }
+fn ld_rd_i64(p *raw u8, off usize) i64 { unsafe { << *(((p as usize) + off) as *raw i64) } }
+fn ld_wr_u8(p *raw u8, off usize, v u8) { unsafe { *(((p as usize) + off) as *raw u8) = v } }
+fn ld_wr_u16(p *raw u8, off usize, v u16) { unsafe { *(((p as usize) + off) as *raw u16) = v } }
+fn ld_wr_u32(p *raw u8, off usize, v u32) { unsafe { *(((p as usize) + off) as *raw u32) = v } }
+fn ld_wr_u64(p *raw u8, off usize, v u64) { unsafe { *(((p as usize) + off) as *raw u64) = v } }
+
+fn ld_cstr_eq(p *raw u8, max_len int, lit &string) bool {
+    if (p as usize) == usize(0) || max_len <= lit.len { << false }
+    unsafe {
+        for i in 0:lit.len {
+            if *(((p as usize) + usize(i)) as *raw u8) != u8(lit[i] & 255) { << false }
+        }
+        << *(((p as usize) + usize(lit.len)) as *raw u8) == u8(0)
+    }
+}
+
+fn ld_cstr_puts(p *raw u8, max_len int) {
+    if (p as usize) == usize(0) { << }
+    unsafe {
+        $i := 0
+        while i < max_len {
+            b := *(((p as usize) + usize(i)) as *raw u8)
+            if b == u8(0) { <- }
+            x64.serial_putc(b)
+            i += 1
+        }
+    }
+}
+
+fn ld_resolve_ext_sym(name *raw u8, max_len int) u64 {
+    s_printk := "_printk"
+    s_printk2 := "printk"
+    s_pcireg := "__pci_register_driver"
+    s_pcireg2 := "pci_register_driver"
+    s_pciunreg := "pci_unregister_driver"
+    s_pcien := "pci_enable_device"
+    s_pcimst := "pci_set_master"
+    s_pcir32 := "pci_read_config_dword"
+    s_pcir16 := "pci_read_config_word"
+    s_pcir8 := "pci_read_config_byte"
+    s_pciw32 := "pci_write_config_dword"
+    s_pciio := "pci_iomap"
+    s_ioremap := "ioremap"
+    s_ioremap2 := "ioremap_nocache"
+    s_pciunmap := "pci_iounmap"
+    s_iounmap := "iounmap"
+    s_dalloc := "dma_alloc_coherent"
+    s_dfree := "dma_free_coherent"
+    s_kmalloc := "__kmalloc"
+    s_kmalloc2 := "kmalloc"
+    s_kzalloc := "kzalloc"
+    s_kfree := "kfree"
+    s_miscreg := "misc_register"
+    s_miscunreg := "misc_deregister"
+    s_reqirq := "request_irq"
+    s_reqirq2 := "request_threaded_irq"
+    s_freeirq := "free_irq"
+    s_udelay := "__const_udelay"
+    s_udelay2 := "udelay"
+    s_msleep := "msleep"
+    s_regnet := "register_netdev"
+    s_alloceth := "alloc_etherdev_mqs"
+    s_adddisk := "add_disk"
+    s_blkmq := "blk_mq_init_queue"
+    s_waitev := "xu_drv_wait_event"
+    s_crecv := "xu_drv_chan_recv"
+    s_csend := "xu_drv_chan_send"
+    s_hb := "xu_drv_heartbeat"
+    s_dmamap := "dma_map_single"
+    s_dmaiommu := "xu_drv_dma_alloc_iommu"
+    s_dmasync := "dma_sync_single_for_device"
+    s_dmasync2 := "xu_drv_dma_sync"
+    s_ifaults := "xu_drv_iommu_faults"
+    s_memcpy := "memcpy"
+    s_memset := "memset"
+    s_x86_ret := "__x86_return_thunk"
+    s_fentry := "__fentry__"
+    s_stack_fail := "__stack_chk_fail"
+
+    // Inline Ring-3 helper stubs in the RX trampoline page
+    if ld_cstr_eq(name, max_len, &s_pcireg) || ld_cstr_eq(name, max_len, &s_pcireg2) {
+        << USER_LINUXDRV_TRAMP_VA + u64(0xD00)
+    }
+    if ld_cstr_eq(name, max_len, &s_memcpy) {
+        << USER_LINUXDRV_TRAMP_VA + u64(0xC00)
+    }
+    if ld_cstr_eq(name, max_len, &s_memset) {
+        << USER_LINUXDRV_TRAMP_VA + u64(0xC40)
+    }
+    if ld_cstr_eq(name, max_len, &s_x86_ret) || ld_cstr_eq(name, max_len, &s_fentry) {
+        << USER_LINUXDRV_TRAMP_VA + u64(0xC80)
+    }
+
+    // Syscall trampolines at +fid*16
+    if ld_cstr_eq(name, max_len, &s_printk) || ld_cstr_eq(name, max_len, &s_printk2) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PRINTK * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pciunreg) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_UNREG * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pcien) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_ENABLE * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pcimst) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_MASTER * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pcir32) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_RD32 * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pcir16) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_RD16 * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pcir8) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_RD8 * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pciw32) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_WR32 * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pciio) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_PCI_IOMAP * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_ioremap) || ld_cstr_eq(name, max_len, &s_ioremap2) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_IOREMAP * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_pciunmap) || ld_cstr_eq(name, max_len, &s_iounmap) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_IOUNMAP * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_dalloc) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_DMA_ALLOC * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_dfree) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_DMA_FREE * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_kmalloc) || ld_cstr_eq(name, max_len, &s_kmalloc2) || ld_cstr_eq(name, max_len, &s_kzalloc) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_KMALLOC * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_kfree) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_KFREE * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_miscreg) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_MISC_REG * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_miscunreg) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_MISC_UNREG * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_reqirq) || ld_cstr_eq(name, max_len, &s_reqirq2) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_REQ_IRQ * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_freeirq) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_FREE_IRQ * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_udelay) || ld_cstr_eq(name, max_len, &s_udelay2) || ld_cstr_eq(name, max_len, &s_msleep) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_UDELAY * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_regnet) || ld_cstr_eq(name, max_len, &s_alloceth) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_REG_NETDEV * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_adddisk) || ld_cstr_eq(name, max_len, &s_blkmq) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_ADD_DISK * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_waitev) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_WAIT_EVENT * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_crecv) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_CHAN_RECV * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_csend) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_CHAN_SEND * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_hb) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_HEARTBEAT * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_dmamap) || ld_cstr_eq(name, max_len, &s_dmaiommu) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_DMA_IOMMU * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_dmasync) || ld_cstr_eq(name, max_len, &s_dmasync2) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_DMA_SYNC * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_ifaults) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_IOMMU_FAULTS * 16)
+    }
+    if ld_cstr_eq(name, max_len, &s_stack_fail) {
+        << USER_LINUXDRV_TRAMP_VA + u64(LINUXDRV_FN_STUB * 16)
+    }
+    << u64(0)
+}
+
+fn ld_install_tramp_page(user_pml4 u64, init_va u64, cleanup_va u64) bool {
+    frame := pmm.pmm_alloc_frame()
+    if frame == u64(0) { << false }
+    unsafe {
+        tb := frame as *raw u8
+        mem.memset(tb, u8(0xCC), 4096)
+
+        // 64 SysV-ABI syscall trampolines: mov eax, nr; mov r10, rcx; syscall; ret
+        $fid := 0
+        while fid < 64 {
+            off := usize(fid * 16)
+            nr := u32(kproc.LINUXDRV_SYS_CLASS) + u32(fid)
+            ld_wr_u8(tb, off + usize(0), u8(0xB8))
+            ld_wr_u32(tb, off + usize(1), nr)
+            ld_wr_u8(tb, off + usize(5), u8(0x49))
+            ld_wr_u8(tb, off + usize(6), u8(0x89))
+            ld_wr_u8(tb, off + usize(7), u8(0xCA))
+            ld_wr_u8(tb, off + usize(8), u8(0x0F))
+            ld_wr_u8(tb, off + usize(9), u8(0x05))
+            ld_wr_u8(tb, off + usize(10), u8(0xC3))
+            fid += 1
+        }
+
+        // +0xC00: memcpy(rdi=dst, rsi=src, rdx=n) -> rax=dst
+        $mc := usize(0xC00)
+        ld_wr_u8(tb, mc + usize(0), u8(0x48)) // mov rax, rdi
+        ld_wr_u8(tb, mc + usize(1), u8(0x89))
+        ld_wr_u8(tb, mc + usize(2), u8(0xF8))
+        ld_wr_u8(tb, mc + usize(3), u8(0x48)) // mov rcx, rdx
+        ld_wr_u8(tb, mc + usize(4), u8(0x89))
+        ld_wr_u8(tb, mc + usize(5), u8(0xD1))
+        ld_wr_u8(tb, mc + usize(6), u8(0xF3)) // rep movsb
+        ld_wr_u8(tb, mc + usize(7), u8(0xA4))
+        ld_wr_u8(tb, mc + usize(8), u8(0xC3)) // ret
+
+        // +0xC40: memset(rdi=dst, rsi=val, rdx=n) -> rax=dst
+        $ms := usize(0xC40)
+        ld_wr_u8(tb, ms + usize(0), u8(0x49)) // mov r8, rdi
+        ld_wr_u8(tb, ms + usize(1), u8(0x89))
+        ld_wr_u8(tb, ms + usize(2), u8(0xF8))
+        ld_wr_u8(tb, ms + usize(3), u8(0x89)) // mov eax, esi
+        ld_wr_u8(tb, ms + usize(4), u8(0xF0))
+        ld_wr_u8(tb, ms + usize(5), u8(0x48)) // mov rcx, rdx
+        ld_wr_u8(tb, ms + usize(6), u8(0x89))
+        ld_wr_u8(tb, ms + usize(7), u8(0xD1))
+        ld_wr_u8(tb, ms + usize(8), u8(0xF3)) // rep stosb
+        ld_wr_u8(tb, ms + usize(9), u8(0xAA))
+        ld_wr_u8(tb, ms + usize(10), u8(0x4C)) // mov rax, r8
+        ld_wr_u8(tb, ms + usize(11), u8(0x89))
+        ld_wr_u8(tb, ms + usize(12), u8(0xC0))
+        ld_wr_u8(tb, ms + usize(13), u8(0xC3)) // ret
+
+        // +0xC80: ret
+        ld_wr_u8(tb, usize(0xC80), u8(0xC3))
+
+        // +0xD00: pci_register_driver(rdi=drv, ...) Ring-3 wrapper:
+        //   mov eax, LINUXDRV_SYS_CLASS + LINUXDRV_FN_PCI_REG; syscall
+        //   test eax, eax; jnz .fail
+        //   mov r11, USER_LINUXDRV_DATA_VA + 0x200
+        //   mov rax, [r11]        ; probe_fn
+        //   test rax, rax; jz .ok
+        //   mov rdi, USER_LINUXDRV_DATA_VA
+        //   mov rsi, [r11 + 8]    ; matched_id_va
+        //   sub rsp, 8; call rax; add rsp, 8; ret
+        // .ok: xor eax, eax; .fail: ret
+        $pr := usize(0xD00)
+        ld_wr_u8(tb, pr + usize(0), u8(0xB8))
+        ld_wr_u32(tb, pr + usize(1), u32(kproc.LINUXDRV_SYS_CLASS) + u32(LINUXDRV_FN_PCI_REG))
+        ld_wr_u8(tb, pr + usize(5), u8(0x0F))
+        ld_wr_u8(tb, pr + usize(6), u8(0x05))
+        ld_wr_u8(tb, pr + usize(7), u8(0x85)) // test eax, eax
+        ld_wr_u8(tb, pr + usize(8), u8(0xC0))
+        ld_wr_u8(tb, pr + usize(9), u8(0x75)) // jnz .fail (+37 -> pr+48)
+        ld_wr_u8(tb, pr + usize(10), u8(37))
+        ld_wr_u8(tb, pr + usize(11), u8(0x49)) // mov r11, DATA_VA + 0x200
+        ld_wr_u8(tb, pr + usize(12), u8(0xBB))
+        ld_wr_u64(tb, pr + usize(13), USER_LINUXDRV_DATA_VA + u64(0x200))
+        ld_wr_u8(tb, pr + usize(21), u8(0x49)) // mov rax, [r11]
+        ld_wr_u8(tb, pr + usize(22), u8(0x8B))
+        ld_wr_u8(tb, pr + usize(23), u8(0x03))
+        ld_wr_u8(tb, pr + usize(24), u8(0x48)) // test rax, rax
+        ld_wr_u8(tb, pr + usize(25), u8(0x85))
+        ld_wr_u8(tb, pr + usize(26), u8(0xC0))
+        ld_wr_u8(tb, pr + usize(27), u8(0x74)) // jz .ok (+17 -> pr+46)
+        ld_wr_u8(tb, pr + usize(28), u8(17))
+        ld_wr_u8(tb, pr + usize(29), u8(0x48)) // mov rdi, DATA_VA
+        ld_wr_u8(tb, pr + usize(30), u8(0xBF))
+        ld_wr_u64(tb, pr + usize(31), USER_LINUXDRV_DATA_VA)
+        ld_wr_u8(tb, pr + usize(39), u8(0x49)) // mov rsi, [r11 + 8]
+        ld_wr_u8(tb, pr + usize(40), u8(0x8B))
+        ld_wr_u8(tb, pr + usize(41), u8(0x73))
+        ld_wr_u8(tb, pr + usize(42), u8(0x08))
+        ld_wr_u8(tb, pr + usize(43), u8(0xFF)) // jmp rax (tail-call preserves 16B stack align!)
+        ld_wr_u8(tb, pr + usize(44), u8(0xE0))
+        ld_wr_u8(tb, pr + usize(45), u8(0x90))
+        // .ok (pr+46): xor eax, eax
+        ld_wr_u8(tb, pr + usize(46), u8(0x31))
+        ld_wr_u8(tb, pr + usize(47), u8(0xC0))
+        // .fail (pr+48): ret
+        ld_wr_u8(tb, pr + usize(48), u8(0xC3))
+
+        // +0xE80: Ring-3 module launcher:
+        //   mov rax, init_va; call rax
+        //   mov r12d, eax
+        //   test eax, eax; jnz .exit
+        //   mov rax, cleanup_va; test rax, rax; jz .exit; call rax
+        // .exit: mov edi, r12d; mov eax, 60; syscall; hlt
+        $ln := usize(0xE80)
+        ld_wr_u8(tb, ln + usize(0), u8(0x48)) // sub rsp, 8 (align to 16B before call)
+        ld_wr_u8(tb, ln + usize(1), u8(0x83))
+        ld_wr_u8(tb, ln + usize(2), u8(0xEC))
+        ld_wr_u8(tb, ln + usize(3), u8(0x08))
+        ld_wr_u8(tb, ln + usize(4), u8(0x48)) // mov rax, init_va
+        ld_wr_u8(tb, ln + usize(5), u8(0xB8))
+        ld_wr_u64(tb, ln + usize(6), init_va)
+        ld_wr_u8(tb, ln + usize(14), u8(0xFF)) // call rax
+        ld_wr_u8(tb, ln + usize(15), u8(0xD0))
+        ld_wr_u8(tb, ln + usize(16), u8(0x41)) // mov r12d, eax
+        ld_wr_u8(tb, ln + usize(17), u8(0x89))
+        ld_wr_u8(tb, ln + usize(18), u8(0xC4))
+        ld_wr_u8(tb, ln + usize(19), u8(0x85)) // test eax, eax
+        ld_wr_u8(tb, ln + usize(20), u8(0xC0))
+        ld_wr_u8(tb, ln + usize(21), u8(0x75)) // jnz .exit (+17 -> ln+40)
+        ld_wr_u8(tb, ln + usize(22), u8(17))
+        ld_wr_u8(tb, ln + usize(23), u8(0x48)) // mov rax, cleanup_va
+        ld_wr_u8(tb, ln + usize(24), u8(0xB8))
+        ld_wr_u64(tb, ln + usize(25), cleanup_va)
+        ld_wr_u8(tb, ln + usize(33), u8(0x48)) // test rax, rax
+        ld_wr_u8(tb, ln + usize(34), u8(0x85))
+        ld_wr_u8(tb, ln + usize(35), u8(0xC0))
+        ld_wr_u8(tb, ln + usize(36), u8(0x74)) // jz .exit (+2 -> ln+40)
+        ld_wr_u8(tb, ln + usize(37), u8(2))
+        ld_wr_u8(tb, ln + usize(38), u8(0xFF)) // call rax
+        ld_wr_u8(tb, ln + usize(39), u8(0xD0))
+        // .exit (ln+40): mov edi, r12d; mov eax, 60; syscall; hlt
+        ld_wr_u8(tb, ln + usize(40), u8(0x44))
+        ld_wr_u8(tb, ln + usize(41), u8(0x89))
+        ld_wr_u8(tb, ln + usize(42), u8(0xE7))
+        ld_wr_u8(tb, ln + usize(43), u8(0xB8))
+        ld_wr_u8(tb, ln + usize(44), u8(60))
+        ld_wr_u8(tb, ln + usize(45), u8(0x00))
+        ld_wr_u8(tb, ln + usize(46), u8(0x00))
+        ld_wr_u8(tb, ln + usize(47), u8(0x00))
+        ld_wr_u8(tb, ln + usize(48), u8(0x0F))
+        ld_wr_u8(tb, ln + usize(49), u8(0x05))
+        ld_wr_u8(tb, ln + usize(50), u8(0xF4))
+    }
+    if !x64.vmm_map_page(user_pml4, USER_LINUXDRV_TRAMP_VA, frame, u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)) {
+        pmm.pmm_free_frame(frame)
+        << false
+    }
+    << true
+}
+
+fn ld_patch_u32_pa(user_pml4 u64, va u64, val u32) bool {
+    // Handles cross-page boundary safely byte-by-byte via vmm_translate
+    $bi := 0
+    while bi < 4 {
+        bva := va + u64(bi)
+        bpa := x64.vmm_translate(user_pml4, bva)
+        if bpa == u64(0) { << false }
+        unsafe { *(bpa as *raw u8) = u8((val >> u32(bi * 8)) & u32(0xFF)) }
+        bi += 1
+    }
+    << true
+}
+
+fn ld_patch_u64_pa(user_pml4 u64, va u64, val u64) bool {
+    $bi := 0
+    while bi < 8 {
+        bva := va + u64(bi)
+        bpa := x64.vmm_translate(user_pml4, bva)
+        if bpa == u64(0) { << false }
+        unsafe { *(bpa as *raw u8) = u8((val >> u64(bi * 8)) & u64(0xFF)) }
+        bi += 1
+    }
+    << true
+}
+
+pub fn load_linux_ko_elf(bin_buf *raw u8, bin_size int, user_pml4 u64, out_relocs *raw u64) bool {
+    ld_ensure_init()
+    if (bin_buf as usize) == usize(0) || bin_size < 64 || user_pml4 == u64(0) { << false }
+    if ld_rd_u32(bin_buf, usize(0)) != u32(0x464C457F) { << false }
+    if ld_rd_u8(bin_buf, usize(4)) != u8(2) { << false } // ELFCLASS64
+    if ld_rd_u16(bin_buf, usize(16)) != ELF_ET_REL { << false }
+    if ld_rd_u16(bin_buf, usize(18)) != ELF_EM_X86_64 { << false }
+
+    e_shoff := ld_rd_u64(bin_buf, usize(40))
+    e_shentsize := int(ld_rd_u16(bin_buf, usize(58)))
+    e_shnum := int(ld_rd_u16(bin_buf, usize(60)))
+    if e_shnum <= 0 || e_shnum > LDRV_MAX_SECS || e_shentsize < 64 { << false }
+    if e_shoff + u64(e_shnum * e_shentsize) > u64(bin_size) { << false }
+
+    unsafe {
+        for i in 0:LDRV_MAX_SECS {
+            g_ld_sec_va[i] = u64(0)
+            g_ld_sec_sz[i] = u64(0)
+        }
+    }
+
+    // 1. Map all SHF_ALLOC sections with strict W^X permissions
+    $next_va := USER_LINUXDRV_BASE
+    $symtab_idx := -1
+    $si := 0
+    while si < e_shnum {
+        sh := ((bin_buf as usize) + usize(int(e_shoff) + si * e_shentsize)) as *raw u8
+        sh_type := ld_rd_u32(sh, usize(4))
+        sh_flags := ld_rd_u64(sh, usize(8))
+        sh_offset := ld_rd_u64(sh, usize(24))
+        sh_size := ld_rd_u64(sh, usize(32))
+        if sh_type == SHT_SYMTAB {
+            symtab_idx = si
+        }
+        if (sh_flags & SHF_ALLOC) != u64(0) && sh_size > u64(0) {
+            is_w := (sh_flags & SHF_WRITE) != u64(0)
+            is_x := (sh_flags & SHF_EXECINSTR) != u64(0)
+            if is_w && is_x {
+                x64.serial_puts("[LINUXDRV] REJECT W+X section\n")
+                << false
+            }
+            span := ((sh_size + u64(4095)) / u64(4096)) * u64(4096)
+            if next_va + span > USER_LINUXDRV_LIMIT { << false }
+            $pte_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_USER)
+            if is_w { pte_flags = pte_flags | u64(x64.VMM_PAGE_WRITABLE) }
+            if !is_x { pte_flags = pte_flags | x64.vmm_nx_bit() }
+            $filesz := sh_size
+            if sh_type == SHT_NOBITS {
+                filesz = u64(0)
+            } else if sh_offset > u64(bin_size) || sh_size > u64(bin_size) - sh_offset {
+                << false
+            }
+            if !kproc.map_seg_pages(user_pml4, bin_buf, next_va, sh_size, sh_offset, filesz, pte_flags) {
+                << false
+            }
+            unsafe {
+                g_ld_sec_va[si] = next_va
+                g_ld_sec_sz[si] = sh_size
+            }
+            next_va += span
+        }
+        si += 1
+    }
+
+    if symtab_idx < 0 {
+        x64.serial_puts("[LINUXDRV] missing SHT_SYMTAB\n")
+        << false
+    }
+    sym_sh := ((bin_buf as usize) + usize(int(e_shoff) + symtab_idx * e_shentsize)) as *raw u8
+    sym_off := ld_rd_u64(sym_sh, usize(24))
+    sym_sz := ld_rd_u64(sym_sh, usize(32))
+    sym_link := int(ld_rd_u32(sym_sh, usize(40)))
+    sym_entsz := ld_rd_u64(sym_sh, usize(56))
+    if sym_entsz == u64(0) || sym_entsz < u64(24) || sym_link < 0 || sym_link >= e_shnum { << false }
+    if sym_off + sym_sz > u64(bin_size) { << false }
+    nsyms := int(sym_sz / sym_entsz)
+
+    str_sh := ((bin_buf as usize) + usize(int(e_shoff) + sym_link * e_shentsize)) as *raw u8
+    str_off := ld_rd_u64(str_sh, usize(24))
+    str_sz := ld_rd_u64(str_sh, usize(32))
+    if str_off + str_sz > u64(bin_size) { << false }
+    str_base := ((bin_buf as usize) + usize(int(str_off))) as *raw u8
+
+    // 2. Locate init_module & cleanup_module
+    $init_va := u64(0)
+    $cleanup_va := u64(0)
+    s_init := "init_module"
+    s_clean := "cleanup_module"
+    $syi := 0
+    while syi < nsyms {
+        se := ((bin_buf as usize) + usize(int(sym_off) + syi * int(sym_entsz))) as *raw u8
+        st_name := int(ld_rd_u32(se, usize(0)))
+        st_shndx := ld_rd_u16(se, usize(6))
+        st_value := ld_rd_u64(se, usize(8))
+        if st_name > 0 && st_name < int(str_sz) && int(st_shndx) > 0 && int(st_shndx) < e_shnum {
+            np := ((str_base as usize) + usize(st_name)) as *raw u8
+            rem := int(str_sz) - st_name
+            $sva := u64(0)
+            unsafe { sva = g_ld_sec_va[int(st_shndx)] + st_value }
+            if ld_cstr_eq(np, rem, &s_init) { init_va = sva }
+            if ld_cstr_eq(np, rem, &s_clean) { cleanup_va = sva }
+        }
+        syi += 1
+    }
+    if init_va == u64(0) {
+        x64.serial_puts("[LINUXDRV] missing init_module\n")
+        << false
+    }
+
+    // 3. Install RX trampoline page before patching relocations
+    if !ld_install_tramp_page(user_pml4, init_va, cleanup_va) { << false }
+
+    // 4. Apply all SHT_RELA relocations targeting SHF_ALLOC sections (via physical PA)
+    $relocs := u64(0)
+    $ri := 0
+    while ri < e_shnum {
+        rsh := ((bin_buf as usize) + usize(int(e_shoff) + ri * e_shentsize)) as *raw u8
+        r_type := ld_rd_u32(rsh, usize(4))
+        r_off := ld_rd_u64(rsh, usize(24))
+        r_sz := ld_rd_u64(rsh, usize(32))
+        r_info_sec := int(ld_rd_u32(rsh, usize(44))) // sh_info = target section
+        r_entsz := ld_rd_u64(rsh, usize(56))
+        if r_type == SHT_RELA && r_info_sec >= 0 && r_info_sec < e_shnum && r_entsz >= u64(24) {
+            $tgt_base := u64(0)
+            $tgt_sz := u64(0)
+            unsafe {
+                tgt_base = g_ld_sec_va[r_info_sec]
+                tgt_sz = g_ld_sec_sz[r_info_sec]
+            }
+            if r_entsz > u64(0) && tgt_base != u64(0) && r_off + r_sz <= u64(bin_size) {
+                nrel := int(r_sz / r_entsz)
+                $ei := 0
+                while ei < nrel {
+                    re := ((bin_buf as usize) + usize(int(r_off) + ei * int(r_entsz))) as *raw u8
+                    ro := ld_rd_u64(re, usize(0))
+                    rinfo := ld_rd_u64(re, usize(8))
+                    radd := ld_rd_i64(re, usize(16))
+                    sym_i := int(rinfo >> u64(32))
+                    rtype := u32(rinfo & u64(0xFFFFFFFF))
+                    if sym_i < 0 || sym_i >= nsyms || ro >= tgt_sz { << false }
+                    se := ((bin_buf as usize) + usize(int(sym_off) + sym_i * int(sym_entsz))) as *raw u8
+                    st_name := int(ld_rd_u32(se, usize(0)))
+                    st_shndx := ld_rd_u16(se, usize(6))
+                    st_value := ld_rd_u64(se, usize(8))
+                    $sym_va := u64(0)
+                    if st_shndx == SHN_UNDEF {
+                        if st_name <= 0 || st_name >= int(str_sz) { << false }
+                        np := ((str_base as usize) + usize(st_name)) as *raw u8
+                        sym_va = ld_resolve_ext_sym(np, int(str_sz) - st_name)
+                        if sym_va == u64(0) {
+                            x64.serial_puts("[LINUXDRV] unresolved symbol: ")
+                            ld_cstr_puts(np, int(str_sz) - st_name)
+                            x64.serial_puts("\n")
+                            << false
+                        }
+                    } else if st_shndx == SHN_ABS {
+                        sym_va = st_value
+                    } else if int(st_shndx) < e_shnum {
+                        unsafe {
+                            if g_ld_sec_va[int(st_shndx)] != u64(0) {
+                                sym_va = g_ld_sec_va[int(st_shndx)] + st_value
+                            } else {
+                                // Non-alloc section reference (skip harmless debug/note)
+                                ei += 1
+                                ->
+                            }
+                        }
+                    } else {
+                        << false
+                    }
+                    p_va := tgt_base + ro
+                    s_plus_a := i64(sym_va) + radd
+                    if rtype == R_X86_64_NONE {
+                        // nop
+                    } else if rtype == R_X86_64_64 {
+                        if !ld_patch_u64_pa(user_pml4, p_va, u64(s_plus_a)) { << false }
+                    } else if rtype == R_X86_64_PC32 || rtype == R_X86_64_PLT32 {
+                        rel32 := s_plus_a - i64(p_va)
+                        if !ld_patch_u32_pa(user_pml4, p_va, u32(i32(rel32))) { << false }
+                    } else if rtype == R_X86_64_32 || rtype == R_X86_64_32S {
+                        if !ld_patch_u32_pa(user_pml4, p_va, u32(i32(s_plus_a))) { << false }
+                    } else if rtype == R_X86_64_PC64 {
+                        rel64 := s_plus_a - i64(p_va)
+                        if !ld_patch_u64_pa(user_pml4, p_va, u64(rel64)) { << false }
+                    } else {
+                        x64.serial_puts("[LINUXDRV] unsupported reloc type=")
+                        x64.serial_put_dec(int(rtype))
+                        x64.serial_puts("\n")
+                        << false
+                    }
+                    relocs += u64(1)
+                    ei += 1
+                }
+            }
+        }
+        ri += 1
+    }
+
+    unsafe {
+        g_ld.reloc_count = relocs
+        if (out_relocs as usize) != usize(0) { *out_relocs = relocs }
+    }
+    << true
+}
+
+fn ld_read_pdev_bdf(pdev_uptr u64) u32 {
+    if pdev_uptr != u64(0) {
+        $bdf := u32(0)
+        unsafe {
+            if kproc.user_copy_from_user(($&bdf) as *raw u8, pdev_uptr + u64(4), usize(4)) {
+                << bdf
+            }
+        }
+    }
+    unsafe { << g_ld.pci_bdf }
+}
+
+fn ld_active_ctx(out_sl *raw kproc.ForeignResidentSlot) bool {
+    $idx := -1
+    unsafe { idx = kproc.fdrv_cur_slot_lookup(out_sl) }
+    if idx >= 0 { << true }
+    unsafe {
+        if (out_sl as usize) != usize(0) {
+            *out_sl = kproc.fdrv_empty_resident_slot()
+            (*out_sl).host_id = g_ld.active_host_id
+            (*out_sl).dev_id = g_ld.active_dev_id
+            (*out_sl).host_h = g_ld.active_host_h
+            (*out_sl).pci_bdf = g_ld.pci_bdf
+            (*out_sl).vendor_id = g_ld.vendor_id
+            (*out_sl).device_id = g_ld.device_id
+            (*out_sl).irq_vec = g_ld.irq_vec
+            (*out_sl).bar_phys = g_ld.bar_phys
+            (*out_sl).bar_size = g_ld.bar_size
+            (*out_sl).dev_kind = kproc.FDRV_DEV_RNG
+        }
+    }
+    << false
+}
+
+fn ld_trk_add(is_res bool, kind int, hh i32, pml4 u64, va u64, len u64, iova u64) bool {
+    if is_res { << kproc.fdrv_res_track_add(kind, hh, pml4, va, len, iova) }
+    unsafe {
+        if kind == 0 { << kproc.fdrv_track_add(($&g_ld_trk.pool[0]) as *raw kproc.ForeignTrackEntry, hh, pml4, va, len, iova) }
+        if kind == 1 { << kproc.fdrv_track_add(($&g_ld_trk.dma[0]) as *raw kproc.ForeignTrackEntry, hh, pml4, va, len, iova) }
+        << kproc.fdrv_track_add(($&g_ld_trk.mmio[0]) as *raw kproc.ForeignTrackEntry, hh, pml4, va, len, iova)
+    }
+}
+
+fn ld_trk_take(is_res bool, kind int, pml4 u64, va u64, out_len *raw u64) bool {
+    if is_res { << kproc.fdrv_res_track_take(kind, pml4, va, out_len) }
+    unsafe {
+        if kind == 0 { << kproc.fdrv_track_take_va(($&g_ld_trk.pool[0]) as *raw kproc.ForeignTrackEntry, pml4, va, out_len) }
+        if kind == 1 { << kproc.fdrv_track_take_va(($&g_ld_trk.dma[0]) as *raw kproc.ForeignTrackEntry, pml4, va, out_len) }
+        << kproc.fdrv_track_take_va(($&g_ld_trk.mmio[0]) as *raw kproc.ForeignTrackEntry, pml4, va, out_len)
+    }
+}
+
+pub fn linuxdrv_syscall_dispatch(nr u64, a0 u64, a1 u64, a2 u64, a3 u64, a4 u64) u64 {
+    _ := a4
+    ld_ensure_init()
+    unsafe { g_ld.tramp_calls += u64(1) }
+    fid := int(nr - kproc.LINUXDRV_SYS_CLASS)
+    $ctx := kproc.fdrv_empty_resident_slot()
+    $is_res := false
+    unsafe { is_res = ld_active_ctx(($&ctx) as *raw kproc.ForeignResidentSlot) }
+    if !is_res {
+        $sync_ok := false
+        unsafe {
+            cur_pml4 := (*kproc.cpu_local()).active_user_pml4
+            sync_ok = (cur_pml4 != u64(0) && g_ld.active_pml4 == cur_pml4 && g_ld.active_host_h > i32(0))
+        }
+        if !sync_ok {
+            xkernel.audit_record(xkernel.AUDIT_EV_PERM_DENY, u32(0xD001), 0 as *raw u8, 0)
+            << 0xFFFFFFFFFFFFFFFFu64 // -EPERM
+        }
+    }
+
+    if fid == LINUXDRV_FN_PRINTK {
+        if a0 != u64(0) {
+            $sbuf := [192]u8{}
+            $k := 0
+            unsafe {
+                if kproc.user_copy_cstr(($&sbuf[0]) as *raw u8, a0, 192, ($&k) as *raw int) {
+                    $i := 0
+                    while i < k {
+                        ch := sbuf[i]
+                        if ch == u8(37) && i + 1 < k {
+                            i += 1
+                            nxt := sbuf[i]
+                            if nxt == u8(100) || nxt == u8(117) { x64.serial_put_dec(int(a1)) }
+                            else if nxt == u8(120) || nxt == u8(112) { x64.serial_put_hex(a1) }
+                            else if nxt == u8(115) && a1 != u64(0) {
+                                $tbuf := [64]u8{}
+                                $tk := 0
+                                if kproc.user_copy_cstr(($&tbuf[0]) as *raw u8, a1, 64, ($&tk) as *raw int) {
+                                    for ti in 0:tk { x64.serial_putc(tbuf[ti]) }
+                                }
+                            } else { x64.serial_putc(nxt) }
+                        } else {
+                            x64.serial_putc(ch)
+                        }
+                        i += 1
+                    }
+                }
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_PCI_REG {
+        // struct xu_linux_pci_driver { const char *name; const struct pci_device_id *id_table; int (*probe)(void*, const void*); void (*remove)(void*); }
+        if a0 == u64(0) { << 0xFFFFFFFFFFFFFFEAu64 } // -EINVAL
+        $drv_hdr := [32]u8{}
+        if !kproc.user_copy_from_user(($&drv_hdr[0]) as *raw u8, a0, usize(32)) {
+            << 0xFFFFFFFFFFFFFFF2u64 // -EFAULT
+        }
+        id_tbl_va := ld_rd_u64(($&drv_hdr[0]) as *raw u8, usize(8))
+        probe_va := ld_rd_u64(($&drv_hdr[0]) as *raw u8, usize(16))
+        if id_tbl_va == u64(0) || probe_va == u64(0) { << 0xFFFFFFFFFFFFFFEAu64 }
+
+        $matched := false
+        $matched_id_va := u64(0)
+        $vid := ctx.vendor_id
+        $did := ctx.device_id
+        $idx := 0
+        while idx < 16 {
+            $ent := [32]u8{}
+            eva := id_tbl_va + u64(idx * 32)
+            if !kproc.user_copy_from_user(($&ent[0]) as *raw u8, eva, usize(32)) { <- }
+            ev := ld_rd_u32(($&ent[0]) as *raw u8, usize(0))
+            ed := ld_rd_u32(($&ent[0]) as *raw u8, usize(4))
+            if ev == u32(0) && ed == u32(0) { <- }
+            v_ok := (ev == u32(0xFFFFFFFF)) || (ev == u32(vid))
+            d_ok := (ed == u32(0xFFFFFFFF)) || (ed == u32(did))
+            if v_ok && d_ok {
+                matched = true
+                matched_id_va = eva
+                <-
+            }
+            idx += 1
+        }
+        if !matched { << 0xFFFFFFFFFFFFFFEDu64 } // -ENODEV
+
+        // Populate struct xu_linux_pci_dev at USER_LINUXDRV_DATA_VA
+        $pdev := [128]u8{}
+        unsafe {
+            mem.memset(($&pdev[0]) as *raw u8, u8(0), 128)
+            ld_wr_u16(($&pdev[0]) as *raw u8, usize(0), ctx.vendor_id)
+            ld_wr_u16(($&pdev[0]) as *raw u8, usize(2), ctx.device_id)
+            ld_wr_u32(($&pdev[0]) as *raw u8, usize(4), ctx.pci_bdf)
+            ld_wr_u32(($&pdev[0]) as *raw u8, usize(8), u32(ctx.irq_vec))
+            ld_wr_u64(($&pdev[0]) as *raw u8, usize(16), ctx.bar_phys)
+            ld_wr_u64(($&pdev[0]) as *raw u8, usize(64), ctx.bar_size)
+        }
+        _ := kproc.user_copy_to_user(USER_LINUXDRV_DATA_VA, ($&pdev[0]) as *raw u8, usize(128))
+        $pargs := [16]u8{}
+        ld_wr_u64(($&pargs[0]) as *raw u8, usize(0), probe_va)
+        ld_wr_u64(($&pargs[0]) as *raw u8, usize(8), matched_id_va)
+        _ := kproc.user_copy_to_user(USER_LINUXDRV_DATA_VA + u64(0x200), ($&pargs[0]) as *raw u8, usize(16))
+
+        unsafe {
+            g_ld.pci_registered += u32(1)
+            if ctx.host_id != u16(0) {
+                $pcls := drivers.DRV_CLASS_CRYPTO_RNG
+                $pchan := u32(0x811)
+                if ctx.dev_kind == kproc.FDRV_DEV_NET { pcls = drivers.DRV_CLASS_NET }
+                else if ctx.dev_kind == kproc.FDRV_DEV_BLK { pcls = drivers.DRV_CLASS_STORAGE }
+                if ctx.srv_chan_h > i32(0) { pchan = u32(ctx.srv_chan_h) }
+                pn := "linux-ko-pci"
+                _ := drivers.global_drvhost_proxy_register(ctx.host_id, pcls, pchan, &pn)
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_PCI_UNREG {
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_PCI_ENABLE || fid == LINUXDRV_FN_PCI_MASTER {
+        hh := ctx.host_h
+        if hh <= i32(0) { << 0xFFFFFFFFFFFFFFEDu64 }
+        bdf := ld_read_pdev_bdf(a0)
+        cmd := kproc.drv_sys_pci_cfg(u64(hh), u64(bdf), u64(0x04), u64(0), u64(0))
+        if cmd >= 0xFFFFFFFFFFFFF000u64 { << 0xFFFFFFFFFFFFFFF3u64 } // -EACCES
+        $bits := u64(0x0002)
+        if fid == LINUXDRV_FN_PCI_MASTER { bits = u64(0x0006) }
+        rc := kproc.drv_sys_pci_cfg(u64(hh), u64(bdf), u64(0x04), u64(1), (cmd & u64(0xFFFF)) | bits)
+        if rc >= 0xFFFFFFFFFFFFF000u64 { << 0xFFFFFFFFFFFFFFF3u64 }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_PCI_RD32 || fid == LINUXDRV_FN_PCI_RD16 || fid == LINUXDRV_FN_PCI_RD8 {
+        hh := ctx.host_h
+        if hh <= i32(0) || a2 == u64(0) { << 0xFFFFFFFFFFFFFFEAu64 }
+        bdf := ld_read_pdev_bdf(a0)
+        dw := kproc.drv_sys_pci_cfg(u64(hh), u64(bdf), a1 & u64(0xFC), u64(0), u64(0))
+        if dw >= 0xFFFFFFFFFFFFF000u64 { << 0xFFFFFFFFFFFFFFF3u64 }
+        shift := (a1 & u64(3)) * u64(8)
+        if fid == LINUXDRV_FN_PCI_RD32 {
+            $v32 := u32(dw & u64(0xFFFFFFFF))
+            unsafe { _ := kproc.user_copy_to_user(a2, ($&v32) as *raw u8, usize(4)) }
+        } else if fid == LINUXDRV_FN_PCI_RD16 {
+            $v16 := u16((dw >> shift) & u64(0xFFFF))
+            unsafe { _ := kproc.user_copy_to_user(a2, ($&v16) as *raw u8, usize(2)) }
+        } else {
+            $v8 := u8((dw >> shift) & u64(0xFF))
+            unsafe { _ := kproc.user_copy_to_user(a2, ($&v8) as *raw u8, usize(1)) }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_PCI_WR32 {
+        hh := ctx.host_h
+        if hh <= i32(0) { << 0xFFFFFFFFFFFFFFF3u64 }
+        bdf := ld_read_pdev_bdf(a0)
+        rc := kproc.drv_sys_pci_cfg(u64(hh), u64(bdf), a1, u64(1), a2)
+        if rc >= 0xFFFFFFFFFFFFF000u64 { << 0xFFFFFFFFFFFFFFF3u64 }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_PCI_IOMAP || fid == LINUXDRV_FN_IOREMAP {
+        hh := ctx.host_h
+        $phys := a0
+        $sz := a1
+        if fid == LINUXDRV_FN_PCI_IOMAP {
+            if a1 != u64(0) { << u64(0) }
+            phys = ctx.bar_phys
+            sz = a2
+            if sz == u64(0) { sz = ctx.bar_size }
+        }
+        if hh <= i32(0) || sz == u64(0) { << u64(0) }
+        va := kproc.drv_sys_map_mmio(u64(hh), phys, sz, u64(0))
+        if va >= 0xFFFFFFFFFFFFF000u64 { << u64(0) }
+        unsafe {
+            cl := kproc.cpu_local()
+            _ := ld_trk_add(is_res, 2, hh, (*cl).active_user_pml4, va, sz, phys)
+        }
+        << va
+    }
+
+    if fid == LINUXDRV_FN_IOUNMAP {
+        hh := ctx.host_h
+        $target := a0
+        if a1 != u64(0) { target = a1 }
+        unsafe {
+            cl := kproc.cpu_local()
+            pml4 := (*cl).active_user_pml4
+            $ml := u64(0)
+            if ld_trk_take(is_res, 2, pml4, a0, ($&ml) as *raw u64) {
+                _ := kproc.drv_sys_unmap_mmio(u64(hh), a0, ml)
+            } else if ld_trk_take(is_res, 2, pml4, target, ($&ml) as *raw u64) {
+                _ := kproc.drv_sys_unmap_mmio(u64(hh), target, ml)
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_DMA_ALLOC {
+        // dma_alloc_coherent(dev, size, *dma_handle, gfp)
+        hh := ctx.host_h
+        if hh <= i32(0) || a1 == u64(0) || a1 > u64(1048576) { << u64(0) }
+        $dma_flags := xkernel.DRV_DMA_FLAG_RW | xkernel.DRV_DMA_FLAG_BUS_DIRECT
+        if x64.vtd_is_available() { dma_flags = xkernel.DRV_DMA_FLAG_RW }
+        va := kproc.drv_sys_alloc_dma(u64(hh), a1, a2, dma_flags)
+        if va >= 0xFFFFFFFFFFFFF000u64 { << u64(0) }
+        $iova := u64(0)
+        if a2 != u64(0) {
+            unsafe { _ := kproc.user_copy_from_user(($&iova) as *raw u8, a2, usize(8)) }
+        }
+        unsafe {
+            cl := kproc.cpu_local()
+            aligned := ((a1 + u64(4095)) / u64(4096)) * u64(4096)
+            _ := ld_trk_add(is_res, 1, hh, (*cl).active_user_pml4, va, aligned, iova)
+        }
+        << va
+    }
+
+    if fid == LINUXDRV_FN_DMA_FREE {
+        // dma_free_coherent(dev, size, cpu_addr, dma_handle)
+        hh := ctx.host_h
+        unsafe {
+            cl := kproc.cpu_local()
+            pml4 := (*cl).active_user_pml4
+            $dl := u64(0)
+            if ld_trk_take(is_res, 1, pml4, a2, ($&dl) as *raw u64) {
+                _ := kproc.drv_sys_free_dma(u64(hh), a2, dl)
+            } else if ld_trk_take(is_res, 1, pml4, a0, ($&dl) as *raw u64) {
+                _ := kproc.drv_sys_free_dma(u64(hh), a0, dl)
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_KMALLOC {
+        if a0 == u64(0) || a0 > u64(1048576) { << u64(0) }
+        unsafe {
+            cl := kproc.cpu_local()
+            pml4 := (*cl).active_user_pml4
+            aligned := ((a0 + u64(4095)) / u64(4096)) * u64(4096)
+            va := kproc.fdrv_alloc_user_rw_pages(pml4, aligned)
+            if va != u64(0) {
+                _ := ld_trk_add(is_res, 0, ctx.host_h, pml4, va, aligned, u64(0))
+            }
+            << va
+        }
+    }
+
+    if fid == LINUXDRV_FN_KFREE {
+        if a0 != u64(0) {
+            unsafe {
+                cl := kproc.cpu_local()
+                pml4 := (*cl).active_user_pml4
+                $pl := u64(0)
+                if ld_trk_take(is_res, 0, pml4, a0, ($&pl) as *raw u64) {
+                    x64.vmm_unmap_and_free_range(pml4, a0, pl)
+                }
+            }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_MISC_REG {
+        // struct miscdevice { int minor; const char *name; ... }
+        if a0 == u64(0) { << 0xFFFFFFFFFFFFFFEAu64 }
+        $name_va := u64(0)
+        unsafe {
+            if !kproc.user_copy_from_user(($&name_va) as *raw u8, a0 + u64(8), usize(8)) { << 0xFFFFFFFFFFFFFFF2u64 }
+            if name_va != u64(0) {
+                $nb := [32]u8{}
+                $nl := 0
+                if kproc.user_copy_cstr(($&nb[0]) as *raw u8, name_va, 32, ($&nl) as *raw int) && nl > 0 {
+                    mem.memcpy(($&g_ld.last_dev_name[0]) as *raw u8, ($&nb[0]) as *raw u8, nl)
+                    g_ld.last_dev_name[nl] = u8(0)
+                    g_ld.last_dev_len = u32(nl)
+                }
+            }
+            g_ld.misc_registered += u32(1)
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_MISC_UNREG || fid == LINUXDRV_FN_FREE_IRQ {
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_REQ_IRQ {
+        hid := ctx.host_id
+        if hid == u16(0) || !drivers.global_drvhost_validate_irq(hid, u16(a0 & u64(0xFFFF))) {
+            << 0xFFFFFFFFFFFFFFF3u64
+        }
+        if is_res {
+            rc := kproc.fdrv_cur_bind_irq(u16(a0 & u64(0xFFFF)))
+            if rc != 0 { << u64(i64(rc)) }
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_UDELAY {
+        $cnt := int(a0)
+        if cnt > 4096 { cnt = 4096 }
+        $i := 0
+        while i < cnt {
+            arch.pause()
+            i += 1
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_REG_NETDEV {
+        if ctx.host_id != u16(0) {
+            $ch := u32(0x812)
+            if ctx.srv_chan_h > i32(0) { ch = u32(ctx.srv_chan_h) }
+            pn := "linux-netdev"
+            _ := drivers.global_drvhost_proxy_register(ctx.host_id, drivers.DRV_CLASS_NET, ch, &pn)
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_ADD_DISK {
+        if ctx.host_id != u16(0) {
+            $ch := u32(0x813)
+            if ctx.srv_chan_h > i32(0) { ch = u32(ctx.srv_chan_h) }
+            pn := "linux-blkdisk"
+            _ := drivers.global_drvhost_proxy_register(ctx.host_id, drivers.DRV_CLASS_STORAGE, ch, &pn)
+        }
+        << u64(0)
+    }
+
+    if fid == LINUXDRV_FN_WAIT_EVENT {
+        $ek := u32(0)
+        $es := u64(0)
+        $rc := -1
+        unsafe { rc = kproc.fdrv_cur_wait_event(a0, ($&ek) as *raw u32, ($&es) as *raw u64) }
+        if a1 != u64(0) { unsafe { _ := kproc.user_copy_to_user(a1, ($&ek) as *raw u8, usize(4)) } }
+        if a2 != u64(0) { unsafe { _ := kproc.user_copy_to_user(a2, ($&es) as *raw u8, usize(8)) } }
+        << u64(i64(rc))
+    }
+
+    if fid == LINUXDRV_FN_CHAN_RECV {
+        << u64(kproc.fdrv_cur_chan_recv(a0, a1, a2))
+    }
+
+    if fid == LINUXDRV_FN_CHAN_SEND {
+        << u64(kproc.fdrv_cur_chan_send(u32(a0), a1, a2))
+    }
+
+    if fid == LINUXDRV_FN_HEARTBEAT {
+        << u64(i64(kproc.fdrv_cur_heartbeat()))
+    }
+
+    if fid == LINUXDRV_FN_DMA_IOMMU {
+        hh := ctx.host_h
+        if hh <= i32(0) || a0 == u64(0) || a0 > u64(1048576) { << u64(0) }
+        va := kproc.drv_sys_alloc_dma(u64(hh), a0, a1, a2 & u64(3))
+        if va >= 0xFFFFFFFFFFFFF000u64 { << u64(0) }
+        $iova := u64(0)
+        if a1 != u64(0) { unsafe { _ := kproc.user_copy_from_user(($&iova) as *raw u8, a1, usize(8)) } }
+        unsafe {
+            cl := kproc.cpu_local()
+            aligned := ((a0 + u64(4095)) / u64(4096)) * u64(4096)
+            _ := ld_trk_add(is_res, 1, hh, (*cl).active_user_pml4, va, aligned, iova)
+        }
+        << va
+    }
+
+    if fid == LINUXDRV_FN_DMA_SYNC {
+        hh := ctx.host_h
+        if hh <= i32(0) { << u64(0xFFFFFFFFFFFFFFEDu64) }
+        << kproc.drv_sys_dma_sync(u64(hh), a0, a1, a2, a3)
+    }
+
+    if fid == LINUXDRV_FN_IOMMU_FAULTS {
+        << kproc.fdrv_cur_iommu_faults()
+    }
+
+    << u64(0)
+}
+
+pub fn linuxdrv_load_and_run_file(path *raw u8, path_len int) bool {
+    ld_ensure_init()
+    if (path as usize) == usize(0) || path_len <= 0 { << false }
+    if xucore.xucore_exec_guard_check_file(path, path_len) != xkernel.KERR_OK {
+        x64.serial_puts("[LINUXDRV] BLOCKED by ExecGuard\n")
+        << false
+    }
+    free_before := pmm.pmm_free_frames()
+    $bin_pa := u64(0)
+    $scratch_pages := 0
+    $fsize := 0
+    unsafe {
+        if !kproc.fdrv_read_file_pmm(path, path_len, 64, 4194304, ($&bin_pa) as *raw u64, ($&scratch_pages) as *raw int, ($&fsize) as *raw int) {
+            x64.serial_puts("[LINUXDRV] file not found\n")
+            << false
+        }
+    }
+
+    $dn := drivers.empty_device_node()
+    $tvec := u16(0x52)
+    $quiesced := false
+    unsafe { quiesced = kproc.fdrv_acquire_virtio_rng(($&dn) as *raw drivers.DeviceNode, ($&tvec) as *raw u16) }
+    if !quiesced {
+        pmm.pmm_free_contiguous(bin_pa, scratch_pages)
+        x64.serial_puts("[LINUXDRV] virtio-rng-pci not available\n")
+        << false
+    }
+
+    user_pml4 := x64.vmm_create_user_pml4()
+    data_pa := pmm.pmm_alloc_frame()
+    stack_pa := pmm.pmm_alloc_frame()
+    $relocs := u64(0)
+    $loaded := false
+    $ok := false
+    $exit_code := u64(0xFFFFFFFF)
+
+    if user_pml4 != u64(0) && data_pa != u64(0) && stack_pa != u64(0) {
+        unsafe {
+            mem.memset(data_pa as *raw u8, u8(0), 4096)
+            mem.memset(stack_pa as *raw u8, u8(0), 4096)
+        }
+        rw_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+        m_data := x64.vmm_map_page(user_pml4, USER_LINUXDRV_DATA_VA, data_pa, rw_flags)
+        m_stk := x64.vmm_map_page(user_pml4, kproc.USER_ELF_STACK_TOP - u64(4096), stack_pa, rw_flags)
+        if !m_data { pmm.pmm_free_frame(data_pa) }
+        if !m_stk { pmm.pmm_free_frame(stack_pa) }
+        if m_data && m_stk {
+            unsafe { loaded = load_linux_ko_elf(bin_pa as *raw u8, fsize, user_pml4, ($&relocs) as *raw u64) }
+            if loaded {
+                $sess := kproc.fdrv_empty_session()
+                h_name := "host-linuxdrv"
+                $sess_ok := false
+                unsafe { sess_ok = kproc.fdrv_session_begin(($&sess) as *raw kproc.ForeignDrvHostSession, &dn, &h_name, u32(95), u32(0x895), tvec) }
+                if sess_ok {
+                    unsafe {
+                        g_ld.active_host_id = sess.host_id
+                        g_ld.active_dev_id = dn.id
+                        g_ld.active_host_h = sess.host_h
+                        g_ld.active_pml4 = user_pml4
+                        g_ld.pci_bdf = dn.bus_addr
+                        g_ld.vendor_id = u16(0x1AF4)
+                        g_ld.device_id = u16(0x1044)
+                        g_ld.irq_vec = tvec
+                        g_ld.bar_phys = dn.res_base
+                        g_ld.bar_size = dn.res_size
+                        g_ld.pci_registered = u32(0)
+                        g_ld.misc_registered = u32(0)
+                        g_ld.last_dev_len = u32(0)
+                    }
+                    $fv := u64(0)
+                    unsafe { exit_code = kproc.fdrv_session_enter_ring3(user_pml4, USER_LINUXDRV_TRAMP_VA + u64(0xE80), kproc.USER_ELF_STACK_TOP - u64(8), u64(1), ($&fv) as *raw u64) }
+                    unsafe {
+                        ok = (exit_code == u64(0)) && (fv == u64(0)) && (g_ld.pci_registered > u32(0))
+                        kproc.fdrv_session_end(($&sess) as *raw kproc.ForeignDrvHostSession, user_pml4, ($&g_ld_trk) as *raw kproc.ForeignTrackTable)
+                        g_ld.active_host_h = i32(0)
+                        g_ld.active_pml4 = u64(0)
+                        g_ld.active_host_id = u16(0)
+                    }
+                }
+            }
+        }
+    } else {
+        if data_pa != u64(0) { pmm.pmm_free_frame(data_pa) }
+        if stack_pa != u64(0) { pmm.pmm_free_frame(stack_pa) }
+    }
+
+    if user_pml4 != u64(0) {
+        x64.vmm_destroy_user_pml4(user_pml4)
+    }
+    pmm.pmm_free_contiguous(bin_pa, scratch_pages)
+    kproc.fdrv_release_virtio_rng(dn.id)
+
+    leak := int(free_before) - int(pmm.pmm_free_frames())
+    x64.serial_puts("[LINUXDRV] relocs=")
+    x64.serial_put_dec(int(relocs))
+    x64.serial_puts(" wx=")
+    if loaded { x64.serial_puts("OK") } else { x64.serial_puts("FAIL") }
+    x64.serial_puts(" pci_reg=")
+    unsafe { x64.serial_put_dec(int(g_ld.pci_registered)) }
+    x64.serial_puts(" dev=")
+    unsafe {
+        if g_ld.last_dev_len > u32(0) {
+            x64.serial_put_buf(($&g_ld.last_dev_name[0]) as *raw u8, int(g_ld.last_dev_len))
+        } else {
+            x64.serial_puts("none")
+        }
+    }
+    x64.serial_puts(" leak=")
+    x64.serial_put_dec(leak)
+    x64.serial_puts(" rc=")
+    x64.serial_put_dec(int(exit_code))
+    if ok && leak == 0 {
+        x64.serial_puts(" PASS\n")
+        << true
+    }
+    x64.serial_puts(" FAIL\n")
+    << false
+}
+
+fn ld_build_pml4(bin_pa u64, fsize int) u64 {
+    user_pml4 := x64.vmm_create_user_pml4()
+    if user_pml4 == u64(0) { << u64(0) }
+    data_pa := pmm.pmm_alloc_frame()
+    stack_pa := pmm.pmm_alloc_frame()
+    if data_pa == u64(0) || stack_pa == u64(0) {
+        if data_pa != u64(0) { pmm.pmm_free_frame(data_pa) }
+        if stack_pa != u64(0) { pmm.pmm_free_frame(stack_pa) }
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+    unsafe {
+        mem.memset(data_pa as *raw u8, u8(0), 4096)
+        mem.memset(stack_pa as *raw u8, u8(0), 4096)
+    }
+    rw_flags := u64(x64.VMM_PAGE_PRESENT | x64.VMM_PAGE_WRITABLE | x64.VMM_PAGE_USER) | x64.vmm_nx_bit()
+    m_data := x64.vmm_map_page(user_pml4, USER_LINUXDRV_DATA_VA, data_pa, rw_flags)
+    m_stk := x64.vmm_map_page(user_pml4, kproc.USER_ELF_STACK_TOP - u64(4096), stack_pa, rw_flags)
+    if !m_data { pmm.pmm_free_frame(data_pa) }
+    if !m_stk { pmm.pmm_free_frame(stack_pa) }
+    $relocs := u64(0)
+    $loaded := false
+    if m_data && m_stk {
+        unsafe { loaded = load_linux_ko_elf(bin_pa as *raw u8, fsize, user_pml4, ($&relocs) as *raw u64) }
+    }
+    if !loaded {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        << u64(0)
+    }
+    << user_pml4
+}
+
+pub fn linuxdrv_spawn_resident(path *raw u8, path_len int, dev_kind u8, arm_msix bool) int {
+    ld_ensure_init()
+    if (path as usize) == usize(0) || path_len <= 0 || path_len >= 96 { << -1 }
+    if xucore.xucore_exec_guard_check_file(path, path_len) != xkernel.KERR_OK {
+        x64.serial_puts("[LINUXDRV] BLOCKED by ExecGuard\n")
+        << -1
+    }
+    // Read .ko into PMM BEFORE quiescing virtio-blk!
+    $bin_pa := u64(0)
+    $scratch_pages := 0
+    $fsize := 0
+    unsafe {
+        if !kproc.fdrv_read_file_pmm(path, path_len, 64, 4194304, ($&bin_pa) as *raw u64, ($&scratch_pages) as *raw int, ($&fsize) as *raw int) {
+            << -1
+        }
+    }
+    $dn := drivers.empty_device_node()
+    $tvec := u16(0)
+    $vid := u16(0)
+    $did := u16(0)
+    $acq := false
+    unsafe {
+        acq = kproc.fdrv_acquire_device(dev_kind, arm_msix, ($&dn) as *raw drivers.DeviceNode, ($&tvec) as *raw u16, ($&vid) as *raw u16, ($&did) as *raw u16)
+    }
+    if !acq {
+        pmm.pmm_free_contiguous(bin_pa, scratch_pages)
+        << -1
+    }
+    user_pml4 := ld_build_pml4(bin_pa, fsize)
+    pmm.pmm_free_contiguous(bin_pa, scratch_pages)
+    if user_pml4 == u64(0) {
+        kproc.fdrv_release_device(dev_kind, dn.id, dn.bus_addr, arm_msix)
+        << -1
+    }
+    slot := kproc.fdrv_resident_spawn(
+        kproc.FDRV_OS_LINUX, dev_kind, &dn, vid, did, tvec, arm_msix,
+        path, path_len, user_pml4,
+        USER_LINUXDRV_TRAMP_VA + u64(0xE80), kproc.USER_ELF_STACK_TOP - u64(8),
+        u64(1), xkernel.PERSONALITY_LINUX
+    )
+    if slot < 0 {
+        x64.vmm_destroy_user_pml4(user_pml4)
+        kproc.fdrv_release_device(dev_kind, dn.id, dn.bus_addr, arm_msix)
+        << -1
+    }
+    << slot
+}
+
+pub fn linuxdrv_respawn_slot(slot int) bool {
+    ld_ensure_init()
+    $sl := kproc.fdrv_empty_resident_slot()
+    unsafe {
+        if !kproc.fdrv_resident_get_slot(slot, ($&sl) as *raw kproc.ForeignResidentSlot) || sl.state != kproc.FDRV_STATE_CRASHED {
+            << false
+        }
+    }
+    $bin_pa := u64(0)
+    $scratch_pages := 0
+    $fsize := 0
+    unsafe {
+        if !kproc.fdrv_read_file_pmm(($&sl.path[0]) as *raw u8, sl.path_len, 64, 4194304, ($&bin_pa) as *raw u64, ($&scratch_pages) as *raw int, ($&fsize) as *raw int) {
+            << false
+        }
+    }
+    user_pml4 := ld_build_pml4(bin_pa, fsize)
+    pmm.pmm_free_contiguous(bin_pa, scratch_pages)
+    if user_pml4 == u64(0) { << false }
+    ok := kproc.fdrv_resident_respawn_slot(
+        slot, user_pml4,
+        USER_LINUXDRV_TRAMP_VA + u64(0xE80), kproc.USER_ELF_STACK_TOP - u64(8),
+        u64(1), xkernel.PERSONALITY_LINUX
+    )
+    if !ok { x64.vmm_destroy_user_pml4(user_pml4) }
+    << ok
+}

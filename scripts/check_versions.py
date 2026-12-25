@@ -98,6 +98,22 @@ def main() -> int:
         if f"Xu v{root_xu}+" not in readme and f"Xu {root_xu}" not in readme:
             errors.append(f"README.md: missing expected compiler reference 'Xu v{root_xu}+' or 'Xu {root_xu}'")
 
+    if root_ver and root_xu:
+        embedded_ver_checks = [
+            ("kmeta/mod.xu", f'kernel_ver_tag [8]u8 = "v{root_ver}"'),
+            ("arch/arm64/shell/shell_arm64.xu", f"XUOS v{root_ver} aarch64"),
+            ("arch/riscv64/shell/shell_rv64.xu", f"XUOS v{root_ver} riscv64"),
+            ("apps/installer/main.xu", f"Welcome to XUOS v{root_ver} Installation"),
+            ("site/site.json", f"XUOS v{root_ver}"),
+            (".github/workflows/release-images.yml", f'default: "{root_xu}"'),
+        ]
+        for rel_p, needle in embedded_ver_checks:
+            fp = repo_root / rel_p
+            if fp.exists():
+                content = fp.read_text(encoding="utf-8")
+                if needle not in content:
+                    errors.append(f"{rel_p}: missing expected version string {needle!r}")
+
     if args.check_tag is not None and root_ver:
         tag = args.check_tag
         if tag == "__GIT_HEAD__":

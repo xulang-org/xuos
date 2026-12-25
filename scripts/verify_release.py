@@ -34,6 +34,8 @@ def main() -> int:
         "harden_umip_pku_self_test",
         "input_session_self_test",
         "audio_daemon_self_test",
+        "p13_scale_self_test",
+        "pid1_full_self_test",
         "cmd_selftest",
     )
     leaked = [tok for tok in forbidden if tok in sym_txt]
@@ -84,6 +86,27 @@ def main() -> int:
 
             out_cat = sess.send_cmd("cat")
             must_match_regex(out_cat, r"Welcome\s+to\s+Xu\s+OS", "release_cat")
+
+            out_ag = sess.send_cmd("appguard status")
+            must_match_regex(out_ag, r"EXEC-GUARD\s+enabled=1\s+", "release_appguard")
+
+            out_pm = sess.send_cmd("perm status")
+            must_match_regex(out_pm, r"PERM-MGR\s+policies=\d+\s+", "release_perm")
+
+            out_who = sess.send_cmd("whoami")
+            must_match_regex(out_who, r"USER\s+uid=\d+\s+name=\S+\s+role=admin\s+locked=0\s+elevated=\d+", "release_whoami")
+
+            out_au = sess.send_cmd("auth status")
+            must_match_regex(out_au, r"AUTH-MGR\s+active=\S+\s+uid=\d+\s+role=admin\s+locked=0\s+elevated=\d+\s+users=\d+", "release_auth_status")
+
+            out_aud = sess.send_cmd("audit status")
+            must_match_regex(out_aud, r"AUDIT-LOG\s+total=\d+\s+denied=\d+\s+auth=\d+\s+exec=\d+\s+perm=\d+\s+quota=\d+", "release_audit_status")
+
+            out_exec = sess.send_cmd("exec /bin/hello.elf")
+            m_hello = re.search(r"\[RING3-XU\].*data=(\d+)\s+motd_bytes=(\d+)", out_exec)
+            m_exec = re.search(r"\[exec\s+exit=(-?\d+)\]", out_exec)
+            if not m_hello or int(m_hello.group(2)) <= 0 or not m_exec or int(m_exec.group(1)) != 42:
+                raise AssertionError(f"[release_ring3_exec] Expected Ring-3 hello.elf exit=42 with motd_bytes>0:\n{out_exec}")
 
             rc = sess.send_poweroff()
             if rc != 0:

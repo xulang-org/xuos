@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create or inspect a 131072-sector (64 MiB) disk.img with XuFS v3 (XUFS0030) Ping-Pong dual superblocks, 32-sector bitmap, 256x256B multi-extent inodes, persistent directories, and CRC32C checksums."""
+"""Create or inspect a 131072-sector (64 MiB) disk.img with XuFS v4 (XUFS0040) Ping-Pong dual superblocks, 32-sector bitmap, 1024x256B hierarchical directory inodes, multi-extent files, and CRC32C checksums."""
 
 from __future__ import annotations
 
@@ -10,18 +10,21 @@ import sys
 
 SECTOR_SIZE = 512
 TOTAL_SECTORS = 131072
-XUFS_MAGIC = 0x5346555830303330  # "XUFS0030" little-endian (XuFS v3)
-XUFS_VERSION = 3
+XUFS_MAGIC = 0x5346555830303430  # "XUFS0040" little-endian (XuFS v4)
+XUFS_VERSION = 4
 SUPER_SECTOR_A = 3
 SUPER_SECTOR_B = 4
 BITMAP_START = 5
 BITMAP_SECTORS = 32   # 16,384 bytes = 131,072 sector bits
 INODE_START = 37      # 5 + 32
-INODE_SECTORS = 128   # 65,536 bytes = 256 * 256-byte inodes
-MAX_INODES = 256
-MAX_NAME = 103
+INODE_SECTORS = 512   # 262,144 bytes = 1024 * 256-byte inodes
+MAX_INODES = 1024
+MAX_COMP = 95
+MAX_PATH = 255
+ROOT_INO = 0
+ROOT_PARENT = 0xFFFFFFFF
 MAX_EXTENTS = 15
-DATA_START = 165      # 37 + 128
+DATA_START = 549      # 37 + 512
 DATA_SECTORS = TOTAL_SECTORS - DATA_START
 
 FLAG_FILE = 1
@@ -30,7 +33,7 @@ FLAG_DIR = 4
 
 SUPER_PREFIX_FMT = "<QQIIIIIIIIIII"   # 60 bytes (before super_crc32c)
 SUPER_FMT = "<QQIIIIIIIIIIII"         # 64 bytes
-INODE_HDR_FMT = "<IIIIIIII104s"       # 136 bytes
+INODE_HDR_FMT = "<IIIIIIIIIHH96s"     # 136 bytes: parent_ino(u32), name_len(u16), dir_reserved(u16), name[96]
 EXTENT_FMT = "<II"                    # 8 bytes
 INODE_SIZE = 256
 
@@ -117,6 +120,9 @@ def _unpack_inode(buf: bytes, in_start: int, idx: int):
         data_crc,
         ext_cnt,
         mtime_sec,
+        parent_ino,
+        name_len,
+        _dir_reserved,
         raw_name,
     ) = struct.unpack_from(INODE_HDR_FMT, buf, base)
     exts: list[tuple[int, int]] = []
@@ -124,7 +130,25 @@ def _unpack_inode(buf: bytes, in_start: int, idx: int):
     for ei in range(min(ext_cnt, MAX_EXTENTS)):
         es, ec = struct.unpack_from(EXTENT_FMT, buf, eoff + ei * 8)
         exts.append((es, ec))
-    return used, size, start_sec, sec_cnt, flags, data_crc, ext_cnt, mtime_sec, raw_name, exts
+    comp = raw_name[: min(name_len, MAX_COMP)].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    return used, size, start_sec, sec_cnt, flags, data_crc, ext_cnt, mtime_sec, parent_ino, comp, exts
+
+
+def _build_full_path(buf: bytes, in_start: int, idx: int, max_inodes: int) -> str:
+    if idx == ROOT_INO:
+        return "/"
+    parts: list[str] = []
+    cur = idx
+    seen: set[int] = set()
+    while cur != ROOT_INO and cur != ROOT_PARENT and 0 <= cur < max_inodes and cur not in seen:
+        seen.add(cur)
+        used, _sz, _ss, _sc, _fl, _crc, _ec, _mt, pin, comp, _ex = _unpack_inode(buf, in_start, cur)
+        if used == 0:
+            break
+        parts.append(comp)
+        cur = pin
+    parts.reverse()
+    return "/" + "/".join(parts)
 
 
 def build_disk(disk_path: str, file_specs: list[tuple[str, str]]) -> None:
@@ -132,11 +156,20 @@ def build_disk(disk_path: str, file_specs: list[tuple[str, str]]) -> None:
         ("/etc/motd", b"Welcome to Xu OS (XuFS on VirtIO-Blk)!\n", FLAG_FILE),
         ("/etc/locale.conf", b"en-US\n", FLAG_FILE),
     ]
+    fixture_packed = False
     for guest_path, host_path in file_specs:
         with open(host_path, "rb") as f:
             files.append((guest_path, f.read(), FLAG_EXEC))
-
-    assert len(files) <= MAX_INODES, f"Too many files: {len(files)} > {MAX_INODES}"
+        if (
+            not fixture_packed
+            and guest_path.startswith("/apps/XuNative.xapp/bin/main-")
+            and guest_path.endswith(".xex")
+        ):
+            fix_path = host_path + ".pkgfix"
+            if os.path.exists(fix_path):
+                with open(fix_path, "rb") as ff:
+                    files.append(("/etc/pkg/xunative_fixtures.dat", ff.read(), FLAG_FILE))
+                fixture_packed = True
 
     buf = bytearray(TOTAL_SECTORS * SECTOR_SIZE)
     bitmap = bytearray(BITMAP_SECTORS * SECTOR_SIZE)
@@ -148,11 +181,59 @@ def build_disk(disk_path: str, file_specs: list[tuple[str, str]]) -> None:
     seed = b"XU-HOST-SEED-SECTOR0"
     buf[0 : len(seed)] = seed
 
-    next_sector = DATA_START
     inode_bytes = bytearray(MAX_INODES * INODE_SIZE)
-    for idx, (path, data, flags) in enumerate(files):
-        path_b = path.encode("ascii")
-        assert 0 < len(path_b) <= MAX_NAME, f"Path length out of range (1..{MAX_NAME}): {path} ({len(path_b)})"
+    next_inode = 0
+    dir_map: dict[tuple[int, str], int] = {}
+
+    def alloc_dir(parent_ino: int, comp: str) -> int:
+        nonlocal next_inode
+        if parent_ino == ROOT_PARENT and comp == "/":
+            idx = ROOT_INO
+            assert next_inode == 0
+            next_inode = 1
+        else:
+            key = (parent_ino, comp)
+            if key in dir_map:
+                return dir_map[key]
+            assert next_inode < MAX_INODES, f"Too many XuFS inodes (max={MAX_INODES}) creating {comp}"
+            idx = next_inode
+            next_inode += 1
+            dir_map[key] = idx
+        comp_b = comp.encode("ascii")
+        assert 0 < len(comp_b) <= MAX_COMP, f"Component length out of range: {comp}"
+        name_padded = comp_b + b"\x00" * (96 - len(comp_b))
+        base = idx * INODE_SIZE
+        struct.pack_into(
+            INODE_HDR_FMT,
+            inode_bytes,
+            base,
+            1, 0, 0, 0, FLAG_DIR, 0, 0, 0,
+            parent_ino, len(comp_b), 0, name_padded,
+        )
+        return idx
+
+    def ensure_parent(path_str: str) -> tuple[int, str]:
+        norm = "/" + "/".join(p for p in path_str.split("/") if p and p != ".")
+        assert 1 < len(norm) <= MAX_PATH, f"Path length out of range (2..{MAX_PATH}): {path_str} ({len(norm)})"
+        parts = norm.strip("/").split("/")
+        cur = ROOT_INO
+        for seg in parts[:-1]:
+            cur = alloc_dir(cur, seg)
+        return cur, parts[-1]
+
+    # Root inode 0 and standard top-level directories
+    alloc_dir(ROOT_PARENT, "/")
+    for base_d in ("etc", "tmp", "bin", "apps"):
+        alloc_dir(ROOT_INO, base_d)
+
+    next_sector = DATA_START
+    for path, data, flags in files:
+        parent_ino, base_name = ensure_parent(path)
+        comp_b = base_name.encode("ascii")
+        assert 0 < len(comp_b) <= MAX_COMP, f"Component length out of range (1..{MAX_COMP}): {base_name} in {path}"
+        assert next_inode < MAX_INODES, f"Too many XuFS inodes (max={MAX_INODES}) packing {path}"
+        idx = next_inode
+        next_inode += 1
         sec_cnt = max(1, (len(data) + SECTOR_SIZE - 1) // SECTOR_SIZE)
         assert next_sector + sec_cnt <= TOTAL_SECTORS, (
             f"Disk full packing {path}: {next_sector + sec_cnt} > {TOTAL_SECTORS}"
@@ -160,7 +241,7 @@ def build_disk(disk_path: str, file_specs: list[tuple[str, str]]) -> None:
         off = next_sector * SECTOR_SIZE
         buf[off : off + len(data)] = data
         _bmap_set_range(bitmap, next_sector, sec_cnt)
-        name_padded = path_b + b"\x00" * (104 - len(path_b))
+        name_padded = comp_b + b"\x00" * (96 - len(comp_b))
         file_crc = crc32c(data)
         base = idx * INODE_SIZE
         struct.pack_into(
@@ -175,14 +256,18 @@ def build_disk(disk_path: str, file_specs: list[tuple[str, str]]) -> None:
             file_crc,
             1,
             0,
+            parent_ino,
+            len(comp_b),
+            0,
             name_padded,
         )
         struct.pack_into(EXTENT_FMT, inode_bytes, base + 136, next_sector, sec_cnt)
         next_sector += sec_cnt
 
+    total_inodes_used = next_inode
     free_sectors = TOTAL_SECTORS - next_sector
-    super_raw_a = _pack_super(1, len(files), next_sector, free_sectors)
-    super_raw_b = _pack_super(2, len(files), next_sector, free_sectors)
+    super_raw_a = _pack_super(1, total_inodes_used, next_sector, free_sectors)
+    super_raw_b = _pack_super(2, total_inodes_used, next_sector, free_sectors)
     assert len(super_raw_a) == 64 and len(super_raw_b) == 64
 
     buf[SUPER_SECTOR_A * SECTOR_SIZE : SUPER_SECTOR_A * SECTOR_SIZE + 64] = super_raw_a
@@ -201,32 +286,53 @@ def read_xufs_file(disk_path: str, target_path: str) -> bytes | None:
     slot, sup = _load_latest_super(buf)
     if slot < 0 or sup is None:
         return None
-    in_start = sup[6]
-    for idx in range(MAX_INODES):
-        used, size, _start_sec, _sec_cnt, flags, data_crc, ext_cnt, _mtime, raw_name, exts = _unpack_inode(
-            buf, in_start, idx
-        )
-        if used == 0 or (flags & FLAG_DIR) != 0:
-            continue
-        name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
-        if name == target_path:
-            out = bytearray()
-            rem = size
-            for es, ec in exts[:ext_cnt]:
-                if rem <= 0:
-                    break
-                chunk_cap = ec * SECTOR_SIZE
-                take = min(rem, chunk_cap)
-                off = es * SECTOR_SIZE
-                out.extend(buf[off : off + take])
-                rem -= take
-            if len(out) != size:
-                return None
-            payload = bytes(out)
-            if crc32c(payload) != data_crc:
-                return None
-            return payload
-    return None
+    in_start, in_secs = sup[6], sup[7]
+    max_inodes = in_secs * 2
+    parts = [p for p in target_path.replace("\\", "/").split("/") if p and p != "."]
+    if not parts:
+        return None
+    cur_parent = ROOT_INO
+    target_tup = None
+    for pi, seg in enumerate(parts):
+        is_last = pi == len(parts) - 1
+        found_idx = -1
+        found_tup = None
+        for idx in range(max_inodes):
+            tup = _unpack_inode(buf, in_start, idx)
+            used, _sz, _ss, _sc, flags, _crc, _ec, _mt, pin, comp, _ex = tup
+            if used == 0 or pin != cur_parent:
+                continue
+            is_dir = (flags & FLAG_DIR) != 0
+            if is_dir == is_last:
+                continue
+            if comp == seg:
+                found_idx = idx
+                found_tup = tup
+                break
+        if found_idx < 0:
+            return None
+        if is_last:
+            target_tup = found_tup
+        else:
+            cur_parent = found_idx
+    if target_tup is None:
+        return None
+    _used, size, _start_sec, _sec_cnt, _flags, data_crc, ext_cnt, _mtime, _pin, _comp, exts = target_tup
+    out = bytearray()
+    rem = size
+    for es, ec in exts[:ext_cnt]:
+        if rem <= 0:
+            break
+        take = min(rem, ec * SECTOR_SIZE)
+        off = es * SECTOR_SIZE
+        out.extend(buf[off : off + take])
+        rem -= take
+    if len(out) != size:
+        return None
+    payload = bytes(out)
+    if crc32c(payload) != data_crc:
+        return None
+    return payload
 
 
 def print_xufs_info(disk_path: str) -> int:
@@ -234,7 +340,7 @@ def print_xufs_info(disk_path: str) -> int:
         buf = f.read()
     slot, sup = _load_latest_super(buf)
     if slot < 0 or sup is None:
-        print("invalid XuFS v3 superblock", file=sys.stderr)
+        print("invalid XuFS v4 superblock", file=sys.stderr)
         return 1
     (
         _magic,
@@ -252,19 +358,20 @@ def print_xufs_info(disk_path: str) -> int:
         free_secs,
         sup_crc,
     ) = sup
+    max_inodes = in_secs * 2
     print(
-        f"XuFS v{ver} (XUFS0030) slot={slot} gen={gen} total={total_sec} "
+        f"XuFS v{ver} (XUFS0040) slot={slot} gen={gen} total={total_sec} "
         f"bitmap={bm_start}..{bm_start + bm_secs - 1} inodes={in_start}..{in_start + in_secs - 1} "
-        f"data={d_start}..{total_sec - 1} files={fcnt}/{MAX_INODES} "
+        f"data={d_start}..{total_sec - 1} files={fcnt}/{max_inodes} "
         f"free_sectors={free_secs}/{d_secs} rover={next_free} super_crc=0x{sup_crc:08X} (OK)"
     )
-    for idx in range(MAX_INODES):
-        used, size, start_sec, sec_cnt, flags, data_crc, ext_cnt, _mtime, raw_name, _exts = _unpack_inode(
+    for idx in range(max_inodes):
+        used, size, start_sec, sec_cnt, flags, data_crc, ext_cnt, _mtime, _pin, _comp, _exts = _unpack_inode(
             buf, in_start, idx
         )
         if used == 0:
             continue
-        name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        name = _build_full_path(buf, in_start, idx, max_inodes)
         kind = "DIR " if (flags & FLAG_DIR) != 0 else "FILE"
         print(
             f"  [{idx:3d}] {kind} start={start_sec:6d} secs={sec_cnt:5d} exts={ext_cnt:2d} "

@@ -259,18 +259,19 @@ fn a64_ensure_user_page(page_va u64, for_write bool) u64 {
         if !a64_demand_page_allowed(cur, page_va) {
             << u64(0)
         }
-        frame := pmm.pmm_alloc_frame()
+        frame := pmm.pmm_alloc_user_frame()
         if frame == u64(0) {
             << u64(0)
         }
-        mem.memset(usize(frame) as *raw u8, u8(0), 4096)
+        frame_kva := a64hal.arm64_pa_to_kva(frame)
+        mem.memset(usize(frame_kva) as *raw u8, u8(0), 4096)
         rw_flags := u64(a64hal.VMM_PAGE_PRESENT | a64hal.VMM_PAGE_USER | a64hal.VMM_PAGE_WRITABLE) | a64hal.vmm_nx_bit()
         if !a64hal.vmm_map_page(l0, page_va, frame, rw_flags) {
             pmm.pmm_free_frame(frame)
             << u64(0)
         }
         a64hal.vmm_note_demand_fault()
-        << frame
+        << frame_kva
     }
 }
 
@@ -563,39 +564,69 @@ fn a64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h
     if is_xapp {
         $man_caps := u32(0)
         unsafe {
+            if xucore.xucore_exec_guard_check_bundle(($&norm_p[0]) as *raw u8, nlen, 0 as *raw u8, 0) != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+            }
             if !xucore.xucore_parse_xapp_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&man_caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
                 << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
+            }
+            if xucore.xucore_exec_guard_check_bundle(($&norm_p[0]) as *raw u8, nlen, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
             }
             if !xkernel.vfs_check_path_access(($&epath[0]) as *raw u8, elen, false) {
                 << xucore.xucore_kerr_u64(xkernel.KERR_ACCESS_DENIED)
             }
-            is_trusted_svc := xucore.xapp_bundle_is_trusted(($&norm_p[0]) as *raw u8, nlen) &&
-                              xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SVC_ADMIN)
-            if !xkernel.syscall_session_is_sandboxed() || is_trusted_svc {
-                if req_caps != u32(0) {
-                    child_caps = man_caps & req_caps
-                } else {
-                    child_caps = man_caps
-                }
-            } else {
-                child_caps = man_caps & xkernel.syscall_session_cap_mask()
-                if req_caps != u32(0) {
-                    child_caps = child_caps & req_caps
-                }
+            $parent_sb := xkernel.syscall_session_is_sandboxed()
+            $parent_caps := xkernel.syscall_session_cap_mask()
+            $eff_caps := u32(0)
+            $child_tier := xkernel.TRUST_SANDBOX_CHILD
+            prc := xucore.xucore_resolve_bundle_launch_policy(
+                ($&norm_p[0]) as *raw u8, nlen, man_caps, ($&app_id[0]) as *raw u8, app_id_len,
+                parent_sb, parent_caps,
+                (parent_caps & xkernel.XAPP_CAP_SVC_ADMIN) != u32(0),
+                (parent_caps & xkernel.XAPP_CAP_EXEC_APPROVE) != u32(0),
+                req_caps, ($&eff_caps) as *raw u32, ($&child_tier) as *raw u8
+            )
+            if prc != xkernel.KERR_OK {
+                << xucore.xucore_kerr_u64(prc)
             }
+            child_caps = eff_caps
+            a64_sched_set_next_trust_tier(child_tier)
             exec_p = ($&epath[0]) as *raw u8
             exec_len = elen
         }
     } else {
         unsafe {
-            if xkernel.syscall_session_is_sandboxed() {
-                child_caps = req_caps & xkernel.syscall_session_cap_mask()
+            if xkernel.syscall_session_get_trust_tier() == xkernel.TRUST_USER_APPROVED &&
+               !xkernel.syscall_session_has_cap(xkernel.XAPP_CAP_SPAWN) {
+                << xucore.xucore_kerr_u64(xkernel.KERR_ACCESS_DENIED)
+            }
+            $parent_sb := xkernel.syscall_session_is_sandboxed()
+            $parent_caps := xkernel.syscall_session_cap_mask()
+            if parent_sb {
+                child_caps = req_caps & parent_caps
                 xkernel.syscall_session_get_app_id(($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int)
             } else if (sflags & xkernel.PROC_SPAWN_SANDBOX) != u32(0) {
                 sb_id := "xuos.sandbox.child"
                 for si in 0:sb_id.len { app_id[si] = u8(sb_id[si] & 255) }
                 app_id[sb_id.len] = u8(0)
                 app_id_len = sb_id.len
+            }
+            $force_sb := false
+            $eff_caps := child_caps
+            $b_tier := xkernel.TRUST_KERNEL
+            $drop_id := [48]u8{}
+            $drop_len := 0
+            xucore.xucore_resolve_bare_exec_policy(
+                ($&norm_p[0]) as *raw u8, nlen, child_caps, parent_sb, parent_caps,
+                ($&force_sb) as *raw bool, ($&eff_caps) as *raw u32, ($&b_tier) as *raw u8,
+                ($&drop_id[0]) as *raw u8, ($&drop_len) as *raw int
+            )
+            if force_sb {
+                child_caps = eff_caps
+                mem.memcpy(($&app_id[0]) as *raw u8, ($&drop_id[0]) as *raw u8, drop_len + 1)
+                app_id_len = drop_len
+                a64_sched_set_next_trust_tier(b_tier)
             }
             exec_p = ($&norm_p[0]) as *raw u8
             exec_len = nlen
@@ -627,6 +658,9 @@ fn a64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h
 
     $entry := u64(0)
     $bias := u64(0)
+    if xucore.xucore_exec_guard_check_file(exec_p, exec_len) != xkernel.KERR_OK {
+        << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+    }
     child_l0 := a64_prepare_xex_from_fs(exec_p, exec_len, ($&entry) as *raw u64, ($&bias) as *raw u64)
     if child_l0 == u64(0) {
         << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
@@ -634,7 +668,13 @@ fn a64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h
 
     $affinity := xkernel.CORE_ANY
     if (sflags & xkernel.PROC_SPAWN_PIN_AP) != u32(0) && a64hal.smp_ap_is_online() {
-        affinity = u8(1)
+        nc := int(a64hal.arm64_online_cpu_count())
+        span := nc - 1
+        if span > 0 {
+            affinity = u8(1 + (int(child_ht.raw_id()) % span))
+        } else {
+            affinity = u8(1)
+        }
     }
 
     child_ht_id := child_ht.into_raw()
@@ -1042,8 +1082,40 @@ fn a64_os_sync_handler(frame *raw task.Arm64TrapFrame) {
             <<
         }
         if ec == u64(0x24) {
+            wnr := (esr >> u64(6)) & u64(1)
             dfsc := esr & u64(0x3F)
             fault_va := (*frame).far_el1 & a64hal.VMM_PA_MASK
+            // Permission fault L1..L3 on write (DFSC 0x0D..0x0F) -> Resolve Copy-on-Write page
+            if wnr == u64(1) && dfsc >= u64(0x0D) && dfsc <= u64(0x0F) && (*cur).user_l0 != u64(0) {
+                pte_p := a64hal.vmm_pte_ptr((*cur).user_l0, fault_va)
+                if (pte_p as usize) != usize(0) {
+                    old_pte := *pte_p
+                    if (old_pte & a64hal.PTE_SW_COW) != u64(0) && (old_pte & a64hal.PTE_SW_RO_LOCKED) == u64(0) {
+                        old_pa := old_pte & a64hal.VMM_PA_MASK
+                        old_kva := a64hal.arm64_pa_to_kva(old_pa)
+                        $rw_flags := u64(a64hal.VMM_PAGE_PRESENT | a64hal.VMM_PAGE_WRITABLE | a64hal.VMM_PAGE_USER)
+                        if (old_pte & a64hal.PTE_UXN) != u64(0) {
+                            rw_flags = rw_flags | a64hal.vmm_nx_bit()
+                        }
+                        if pmm.pmm_ref_count(old_kva) > u16(1) {
+                            new_pa := pmm.pmm_alloc_user_frame()
+                            if new_pa != u64(0) {
+                                new_kva := a64hal.arm64_pa_to_kva(new_pa)
+                                mem.memcpy(usize(new_kva) as *raw u8, usize(old_kva) as *raw u8, 4096)
+                                if a64hal.vmm_map_page((*cur).user_l0, fault_va, new_pa, rw_flags) {
+                                    pmm.pmm_free_frame(old_kva)
+                                    <<
+                                }
+                                pmm.pmm_free_frame(new_pa)
+                            }
+                        } else {
+                            if a64hal.vmm_map_page((*cur).user_l0, fault_va, old_kva, rw_flags) {
+                                <<
+                            }
+                        }
+                    }
+                }
+            }
             // Translation fault L0..L3 (DFSC 0x04..0x07) -> Demand page stack or VMAR anonymous region
             if dfsc >= u64(0x04) && dfsc <= u64(0x07) && a64_demand_page_allowed(cur, fault_va) {
                 if a64_ensure_user_page(fault_va, true) != u64(0) {
@@ -1113,7 +1185,7 @@ fn a64_os_sync_handler(frame *raw task.Arm64TrapFrame) {
 
 // ===== `.xex` & `.xapp` Loader (`entry_arm64`) =====
 
-fn a64_load_xex_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *raw u64, out_bias *raw u64) bool {
+fn a64_load_xex_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, require_asym bool, out_entry *raw u64, out_bias *raw u64) bool {
     $parsed := xkernel.XexParsed{
         arch: u16(0), flags: u32(0), entry_rva: u64(0), stack_pages: u32(0),
         tls_size: u32(0), tls_align: u32(0), seg_off: u32(0), seg_count: u16(0),
@@ -1124,10 +1196,8 @@ fn a64_load_xex_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *r
         if !xkernel.xex_parse_and_validate(bin_buf, bin_size, xkernel.XEX_ARCH_ARM64, ($&parsed) as *raw xkernel.XexParsed) {
             << false
         }
-        if (parsed.flags & xkernel.XEX_FLAG_SIGNED) != u32(0) {
-            if !xkernel.xex_verify_page_hashes(bin_buf, bin_size, &parsed) {
-                << false
-            }
+        if !xkernel.xex_verify_page_hashes_tier_raw(bin_buf, bin_size, ($&parsed) as *raw xkernel.XexParsed, require_asym) {
+            << false
         }
     }
     $cnt := u64(0)
@@ -1239,6 +1309,9 @@ fn a64_log_xex_fail(step int) {
 }
 
 fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias *raw u64) u64 {
+    if xucore.xucore_exec_guard_check_file(epath, elen) != xkernel.KERR_OK {
+        << u64(0)
+    }
     fsize := fs.fs_file_size(epath, elen)
     if fsize <= 128 || fsize > 16777216 {
         a64_log_xex_fail(1)
@@ -1262,7 +1335,10 @@ fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias
         pmm.pmm_free_contiguous(bin_pa, buf_pages)
         << u64(0)
     }
-    ok := a64_load_xex_into_l0(usize(bin_pa) as *raw u8, fsize, user_l0, out_entry, out_bias)
+    broot := xkernel.exec_guard_extract_xapp_root(epath, elen)
+    user_approved := xkernel.exec_guard_is_approved(epath, elen) ||
+                     (broot > 0 && xkernel.exec_guard_is_approved(epath, broot))
+    ok := a64_load_xex_into_l0(usize(bin_pa) as *raw u8, fsize, user_l0, !user_approved, out_entry, out_bias)
     pmm.pmm_free_contiguous(bin_pa, buf_pages)
     if !ok {
         a64_log_xex_fail(5)
@@ -1320,8 +1396,7 @@ fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias
         bias := *out_bias
         seed_a := a64_next_rng_step(bias | u64(1))
         seed_b := a64_next_rng_step(seed_a)
-        $nc := u32(1)
-        if a64hal.smp_ap_is_online() { nc = u32(2) }
+        nc := a64hal.arm64_online_cpu_count()
         si := usize(sif) as *raw xkernel.XexStartInfo
         (*si).magic = xkernel.XEX_START_MAGIC
         (*si).abi_version = u32(1)
@@ -1379,6 +1454,39 @@ fn a64_prepare_xex_from_fs(epath *raw u8, elen int, out_entry *raw u64, out_bias
 // xucore_parse_xapp_bundle now lives in proc/xucore_sys.xu.
 
 pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw u8, app_id_len int, msg_ptr *raw u8, msg_len int, capture_out bool) u64 {
+    << a64_exec_xex_path_caps_tier(epath, elen, cap_mask, app_id, app_id_len, msg_ptr, msg_len, capture_out, xkernel.TRUST_SYSTEM)
+}
+
+pub fn a64_exec_xex_path_caps_tier(epath *raw u8, elen int, in_cap_mask u32, in_app_id *raw u8, in_app_id_len int, msg_ptr *raw u8, msg_len int, capture_out bool, in_tier u8) u64 {
+    if xucore.xucore_exec_guard_check_file(epath, elen) != xkernel.KERR_OK {
+        << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+    }
+    $cap_mask := in_cap_mask
+    $app_id := in_app_id
+    $app_id_len := in_app_id_len
+    $trust_tier := in_tier
+    $drop_id := [48]u8{}
+    if (app_id as usize) == usize(0) || app_id_len <= 0 {
+        $force_sb := false
+        $eff_caps := in_cap_mask
+        $b_tier := xkernel.TRUST_KERNEL
+        $drop_len := 0
+        unsafe {
+            xucore.xucore_resolve_bare_exec_policy(
+                epath, elen, in_cap_mask, xkernel.syscall_session_is_sandboxed(), xkernel.syscall_session_cap_mask(),
+                ($&force_sb) as *raw bool, ($&eff_caps) as *raw u32, ($&b_tier) as *raw u8,
+                ($&drop_id[0]) as *raw u8, ($&drop_len) as *raw int
+            )
+            if force_sb {
+                cap_mask = eff_caps
+                app_id = ($&drop_id[0]) as *raw u8
+                app_id_len = drop_len
+                trust_tier = b_tier
+            } else {
+                trust_tier = xkernel.TRUST_KERNEL
+            }
+        }
+    }
     unsafe {
         next_d := g_a64_depth + 1
         if next_d < 0 || next_d >= A64_MAX_NEST {
@@ -1400,6 +1508,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
         $saved_app_id_len := 0
         xkernel.syscall_session_get_app_id(($&saved_app_id[0]) as *raw u8, ($&saved_app_id_len) as *raw int)
         saved_boot_h := xkernel.syscall_session_get_boot_h()
+        saved_trust_tier := xkernel.syscall_session_get_trust_tier()
         xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
 
         g_a64_depth = next_d
@@ -1435,7 +1544,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
             xucore.xucore_prewarm_xex_session(child_l0, usize(si_pa) as *raw xkernel.XexStartInfo)
         }
         if !xkernel.syscall_session_is_sandboxed() {
-            xkernel.syscall_session_attach(u32(0), cap_mask)
+            xkernel.syscall_session_attach(xkernel.syscall_current_ht_id(), cap_mask)
             if app_id_len > 0 {
                 xkernel.syscall_session_set_app_id(app_id, app_id_len)
             } else if saved_app_id_len > 0 {
@@ -1447,6 +1556,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
                 xkernel.syscall_session_set_app_id(($&anon_buf[0]) as *raw u8, anon_s.len)
             }
         }
+        xkernel.syscall_session_set_trust_tier(trust_tier)
 
         $prev_cap := 0
         if capture_out {
@@ -1482,6 +1592,7 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
         a64hal.arm64_write_tpidr_el0(prev_tpidr_el0)
         xkernel.syscall_session_attach(saved_ht, saved_caps)
         xkernel.syscall_session_set_boot_h(saved_boot_h)
+        xkernel.syscall_session_set_trust_tier(saved_trust_tier)
         xkernel.syscall_session_set_app_id(($&saved_app_id[0]) as *raw u8, saved_app_id_len)
         g_a64_procs[next_d].user_l0 = u64(0)
         g_a64_depth = next_d - 1
@@ -1495,6 +1606,9 @@ pub fn a64_exec_xex_path_caps(epath *raw u8, elen int, cap_mask u32, app_id *raw
 }
 
 pub fn a64_exec_xapp_raw(bundle_ptr *raw u8, bundle_len int, msg_ptr *raw u8, msg_len int, capture_out bool) u64 {
+    if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, 0 as *raw u8, 0) != xkernel.KERR_OK {
+        << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
+    }
     $epath := [112]u8{}
     $elen := 0
     $caps := u32(0)
@@ -1504,10 +1618,24 @@ pub fn a64_exec_xapp_raw(bundle_ptr *raw u8, bundle_len int, msg_ptr *raw u8, ms
         if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
             << 0xFFFFFFFFFFFFFFFFu64
         }
-        if xkernel.syscall_session_is_sandboxed() && !xucore.xapp_bundle_is_trusted(bundle_ptr, bundle_len) {
-            caps = caps & xkernel.syscall_session_cap_mask()
+        if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+            << xucore.xucore_kerr_u64(xkernel.KERR_EXEC_QUARANTINED)
         }
-        << a64_exec_xex_path_caps(($&epath[0]) as *raw u8, elen, caps, ($&app_id[0]) as *raw u8, app_id_len, msg_ptr, msg_len, capture_out)
+        $parent_sb := xkernel.syscall_session_is_sandboxed()
+        $parent_caps := xkernel.syscall_session_cap_mask()
+        $eff_caps := caps
+        $tier := xkernel.TRUST_SANDBOX_CHILD
+        prc := xucore.xucore_resolve_bundle_launch_policy(
+            bundle_ptr, bundle_len, caps, ($&app_id[0]) as *raw u8, app_id_len,
+            parent_sb, parent_caps,
+            (parent_caps & xkernel.XAPP_CAP_SVC_ADMIN) != u32(0),
+            (parent_caps & xkernel.XAPP_CAP_EXEC_APPROVE) != u32(0),
+            u32(0), ($&eff_caps) as *raw u32, ($&tier) as *raw u8
+        )
+        if prc != xkernel.KERR_OK {
+            << xucore.xucore_kerr_u64(prc)
+        }
+        << a64_exec_xex_path_caps_tier(($&epath[0]) as *raw u8, elen, eff_caps, ($&app_id[0]) as *raw u8, app_id_len, msg_ptr, msg_len, capture_out, tier)
     }
 }
 
@@ -2229,6 +2357,7 @@ pub fn proc_arm64_init() bool {
         net_tcp_io: xucore.xucore_export_net_tcp_io,
         ui_step: xucore.xucore_export_ui_step
     })
+    xkernel.register_highmem_ops(pmm.pmm_alloc_user_frame, a64hal.arm64_pa_to_kva)
     xkernel.hal_register_vmar_ctl(xucore.xucore_export_vmar_ctl)
     xkernel.hal_register_vmar_ctl_for(xucore.xucore_export_vmar_ctl_for)
     xkernel.hal_register_current_aspace(a64_arch_active_aspace)

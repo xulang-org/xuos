@@ -1,0 +1,231 @@
+@xuos/xkernel
+$freestanding
+
+// Tamper-Proof Kernel Security Audit Ring (Append-Only from Userspace).
+// Captures authentication events, ExecGuard quarantines/approvals, PermMgr
+// escalations/spoofs/revocations, VFS secret/isolation/noexec denials,
+// cross-user PROC_KILL denials, and resource quota hits.
+// Userspace may only READ via XU_SYS_AUDIT_CTL with XAPP_CAP_AUDIT_READ + ADMIN.
+
+#core/mem
+#core/sync
+
+pub const AUDIT_RING_CAP = 32
+const AUDIT_SUBJ_MAX = 31
+
+static $g_audit_lock sync.IrqSpinlock
+static $g_audit_ring [AUDIT_RING_CAP]XuAuditEntry
+static $g_audit_head u32 = u32(0)
+static $g_audit_count u32 = u32(0)
+static $g_audit_next_seq u64 = u64(1)
+static $g_audit_total u64 = u64(0)
+static $g_audit_denied u64 = u64(0)
+static $g_audit_auth u64 = u64(0)
+static $g_audit_exec u64 = u64(0)
+static $g_audit_perm u64 = u64(0)
+static $g_audit_quota u64 = u64(0)
+
+struct AuditSnapshot {
+    head u32
+    count u32
+    next_seq u64
+    total u64
+    denied u64
+    auth u64
+    exec u64
+    perm u64
+    quota u64
+    ring [2048]u8
+}
+
+pub fn audit_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_audit_ring[0]) as *raw XuAuditEntry) as *raw u8, u8(0), AUDIT_RING_CAP * sizeof(XuAuditEntry))
+        g_audit_head = u32(0)
+        g_audit_count = u32(0)
+        g_audit_next_seq = u64(1)
+        g_audit_total = u64(0)
+        g_audit_denied = u64(0)
+        g_audit_auth = u64(0)
+        g_audit_exec = u64(0)
+        g_audit_perm = u64(0)
+        g_audit_quota = u64(0)
+        g_audit_lock = sync.irq_spinlock_new()
+    }
+}
+
+fn audit_is_denied_kind(kind u8) bool {
+    if kind == AUDIT_EV_AUTH_FAIL { << true }
+    if kind == AUDIT_EV_AUTH_LOCKOUT { << true }
+    if kind == AUDIT_EV_EXEC_BLOCK { << true }
+    if kind == AUDIT_EV_NOEXEC_DENY { << true }
+    if kind == AUDIT_EV_PERM_DENY { << true }
+    if kind == AUDIT_EV_VFS_DENY { << true }
+    if kind == AUDIT_EV_PROC_KILL_DENY { << true }
+    if kind == AUDIT_EV_QUOTA_HIT { << true }
+    << false
+}
+
+fn audit_is_auth_kind(kind u8) bool {
+    << kind >= AUDIT_EV_AUTH_OK && kind <= AUDIT_EV_AUTH_LOCK
+}
+
+fn audit_is_exec_kind(kind u8) bool {
+    << kind == AUDIT_EV_EXEC_BLOCK || kind == AUDIT_EV_EXEC_ALLOW || kind == AUDIT_EV_NOEXEC_DENY
+}
+
+fn audit_is_perm_kind(kind u8) bool {
+    << kind == AUDIT_EV_PERM_GRANT || kind == AUDIT_EV_PERM_REVOKE || kind == AUDIT_EV_PERM_DENY
+}
+
+pub fn audit_record(kind u8, detail u32, subj *raw u8, slen int) {
+    tick := hal_ticks()
+    uid := syscall_session_effective_uid()
+    pid := syscall_session_effective_pid()
+    role := syscall_session_effective_role()
+    tier := syscall_session_get_trust_tier()
+    $clen := slen
+    if clen < 0 || (subj as usize) == usize(0) { clen = 0 }
+    if clen > AUDIT_SUBJ_MAX { clen = AUDIT_SUBJ_MAX }
+    unsafe {
+        _g := g_audit_lock.acquire()
+        idx := int(g_audit_head % u32(AUDIT_RING_CAP))
+        ent_u := (($&g_audit_ring[idx]) as *raw XuAuditEntry) as usize
+        mem.memset(ent_u as *raw u8, u8(0), sizeof(XuAuditEntry))
+        g_audit_ring[idx].seq = g_audit_next_seq
+        g_audit_next_seq += u64(1)
+        g_audit_ring[idx].tick = tick
+        g_audit_ring[idx].kind = kind
+        g_audit_ring[idx].role = role
+        g_audit_ring[idx].trust_tier = tier
+        g_audit_ring[idx].subject_len = u8(clen)
+        g_audit_ring[idx].uid = uid
+        g_audit_ring[idx].pid = pid
+        g_audit_ring[idx].detail = detail
+        if clen > 0 {
+            sp := (ent_u + usize(offsetof(XuAuditEntry, subject))) as *raw u8
+            mem.memcpy(sp, subj, clen)
+        }
+        g_audit_head = (g_audit_head + u32(1)) % u32(AUDIT_RING_CAP)
+        if g_audit_count < u32(AUDIT_RING_CAP) {
+            g_audit_count += u32(1)
+        }
+        g_audit_total += u64(1)
+        if audit_is_denied_kind(kind) { g_audit_denied += u64(1) }
+        if audit_is_auth_kind(kind) { g_audit_auth += u64(1) }
+        if audit_is_exec_kind(kind) { g_audit_exec += u64(1) }
+        if audit_is_perm_kind(kind) { g_audit_perm += u64(1) }
+        if kind == AUDIT_EV_QUOTA_HIT { g_audit_quota += u64(1) }
+    }
+}
+
+pub fn audit_get_status(out *raw XuAuditStatus) {
+    if (out as usize) == usize(0) { << }
+    unsafe {
+        _g := g_audit_lock.acquire()
+        (*out).total_events = g_audit_total
+        (*out).denied_total = g_audit_denied
+        (*out).auth_events = g_audit_auth
+        (*out).exec_events = g_audit_exec
+        (*out).perm_events = g_audit_perm
+        (*out).quota_events = g_audit_quota
+    }
+}
+
+pub fn audit_read_recent(out *raw XuAuditEntry, max_cnt int) int {
+    if (out as usize) == usize(0) || max_cnt <= 0 { << 0 }
+    $written := 0
+    unsafe {
+        _g := g_audit_lock.acquire()
+        $n := int(g_audit_count)
+        if n > max_cnt { n = max_cnt }
+        $i := 0
+        while i < n {
+            idx := int((g_audit_head + u32(AUDIT_RING_CAP) - u32(1) - u32(i)) % u32(AUDIT_RING_CAP))
+            dst := ((out as usize) + usize(i * sizeof(XuAuditEntry))) as *raw XuAuditEntry
+            src := ($&g_audit_ring[idx]) as *raw XuAuditEntry
+            mem.memcpy(dst as *raw u8, src as *raw u8, sizeof(XuAuditEntry))
+            written += 1
+            i += 1
+        }
+    }
+    << written
+}
+
+fn audit_save_snapshot(snap *raw AuditSnapshot) {
+    if (snap as usize) == usize(0) { << }
+    unsafe {
+        _g := g_audit_lock.acquire()
+        (*snap).head = g_audit_head
+        (*snap).count = g_audit_count
+        (*snap).next_seq = g_audit_next_seq
+        (*snap).total = g_audit_total
+        (*snap).denied = g_audit_denied
+        (*snap).auth = g_audit_auth
+        (*snap).exec = g_audit_exec
+        (*snap).perm = g_audit_perm
+        (*snap).quota = g_audit_quota
+        dst := (((snap as usize) + usize(offsetof(AuditSnapshot, ring))) as *raw u8)
+        mem.memcpy(dst, (($&g_audit_ring[0]) as *raw XuAuditEntry) as *raw u8, AUDIT_RING_CAP * sizeof(XuAuditEntry))
+    }
+}
+
+fn audit_restore_snapshot(snap *raw AuditSnapshot) {
+    if (snap as usize) == usize(0) { << }
+    unsafe {
+        _g := g_audit_lock.acquire()
+        g_audit_head = (*snap).head
+        g_audit_count = (*snap).count
+        g_audit_next_seq = (*snap).next_seq
+        g_audit_total = (*snap).total
+        g_audit_denied = (*snap).denied
+        g_audit_auth = (*snap).auth
+        g_audit_exec = (*snap).exec
+        g_audit_perm = (*snap).perm
+        g_audit_quota = (*snap).quota
+        src := (((snap as usize) + usize(offsetof(AuditSnapshot, ring))) as *raw u8)
+        mem.memcpy((($&g_audit_ring[0]) as *raw XuAuditEntry) as *raw u8, src, AUDIT_RING_CAP * sizeof(XuAuditEntry))
+    }
+}
+
+pub fn audit_self_test() bool {
+    $ok := true
+    $snap := AuditSnapshot{
+        head: u32(0), count: u32(0), next_seq: u64(0),
+        total: u64(0), denied: u64(0), auth: u64(0), exec: u64(0), perm: u64(0), quota: u64(0),
+        ring: [2048]u8{}
+    }
+    unsafe {
+        audit_save_snapshot(($&snap) as *raw AuditSnapshot)
+        audit_subsystem_reset()
+        $sbuf := [4]u8{u8(116), u8(101), u8(115), u8(116)}
+        $i := 0
+        while i < 40 {
+            $k := AUDIT_EV_AUTH_OK
+            if i == 37 { k = AUDIT_EV_NOEXEC_DENY }
+            if i == 38 { k = AUDIT_EV_QUOTA_HIT }
+            if i == 39 { k = AUDIT_EV_PERM_DENY }
+            audit_record(k, u32(i), ($&sbuf[0]) as *raw u8, 4)
+            i += 1
+        }
+        $st := XuAuditStatus{
+            total_events: u64(0), denied_total: u64(0), auth_events: u64(0),
+            exec_events: u64(0), perm_events: u64(0), quota_events: u64(0)
+        }
+        audit_get_status(($&st) as *raw XuAuditStatus)
+        if st.total_events != u64(40) { ok = false }
+        if st.denied_total != u64(3) { ok = false }
+        if st.auth_events != u64(37) { ok = false }
+        if st.exec_events != u64(1) { ok = false }
+        if st.quota_events != u64(1) { ok = false }
+        if st.perm_events != u64(1) { ok = false }
+        $recs := [4]XuAuditEntry{}
+        got := audit_read_recent(($&recs[0]) as *raw XuAuditEntry, 4)
+        if got != 4 { ok = false }
+        if recs[0].seq != u64(40) || recs[0].kind != AUDIT_EV_PERM_DENY { ok = false }
+        if recs[1].seq != u64(39) || recs[1].kind != AUDIT_EV_QUOTA_HIT { ok = false }
+        if recs[2].seq != u64(38) || recs[2].kind != AUDIT_EV_NOEXEC_DENY { ok = false }
+        audit_restore_snapshot(($&snap) as *raw AuditSnapshot)
+    }
+    << ok
+}

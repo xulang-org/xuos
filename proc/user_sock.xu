@@ -1,0 +1,2483 @@
+@xuos/proc
+$freestanding
+$x64
+
+#core/arch
+#core/fmt
+#core/mem
+#core/sync
+#core/task
+#xuos/drivers
+#xuos/xkernel
+#xuos/hal
+#xuos/hal/pmm
+#xuos/kconfig
+#xuos/fs
+#xuos/net
+vnet #xuos/drivers/net
+entropy #xuos/drivers/entropy
+audio #xuos/drivers/audio
+#xuos/xucore
+#xuos/drivers/display
+v9p #xuos/drivers/fs
+drv_in #xuos/drivers/input
+#xuos/drivers/storage
+#xuos/hal/x64
+
+
+const USOCK_RING = 8192
+const USOCK_MASK = 8191
+
+@repr("C")
+struct EventFdSlot {
+    used u8
+    pad0 u8
+    refs u16
+    flags u32
+    counter u64
+}
+
+@repr("C")
+
+@repr("C")
+struct UnixSockPair {
+    used u8
+    is_inet u8
+    refs_a u16
+    refs_b u16
+    flags u16
+    ab_head u16
+    ab_tail u16
+    ab_count u16
+    ba_head u16
+    ba_tail u16
+    ba_count u16
+    ab_fd_head u8
+    ab_fd_tail u8
+    ab_fd_cnt u8
+    pad_f0 u8
+    ba_fd_head u8
+    ba_fd_tail u8
+    ba_fd_cnt u8
+    pad_f1 u8
+    local_port u16
+    peer_port u16
+    local_ip u32
+    peer_ip u32
+    pid_a u32
+    pid_b u32
+    ab_fds [8]UfdEntry
+    ba_fds [8]UfdEntry
+    ab_buf [8192]u8
+    ba_buf [8192]u8
+}
+
+@repr("C")
+struct InetListener {
+    used u8
+    state u8 // 0=unbound, 1=bound, 2=listening
+    refs u16
+    port u16 // host byte order
+    pending_head u8
+    pending_cnt u8
+    bind_ip u32 // network byte order (127.0.0.1 = 0x0100007F)
+    flags u32
+    pending [8]u8
+}
+
+@repr("C")
+struct UnixListener {
+    used u8
+    state u8 // 0=unbound, 1=bound, 2=listening
+    refs u16
+    path_len u16
+    pending_head u8
+    pending_cnt u8
+    flags u32
+    pad0 u32
+    path [64]u8
+    pending [8]u8
+}
+
+@repr("C")
+struct EpollInst {
+    used u8
+    pad0 u8
+    refs u16
+    count int
+    fds [32]i32
+    events [32]u32
+    data [32]u64
+}
+
+@repr("C")
+struct TimerFdSlot {
+    used u8
+    pad0 u8
+    refs u16
+    flags u32
+    clockid u32
+    pad1 u32
+    interval_ms u64
+    next_tick u64
+}
+
+static $g_efd_lock sync.IrqSpinlock
+static $g_efds [16]EventFdSlot
+
+static $g_usocks [16]UnixSockPair
+static $g_ulisten [8]UnixListener
+static $g_inet_listen [8]InetListener
+static $g_ext_tcp_used [8]u8
+static $g_ext_tcp_refs [8]u16
+static $g_ext_tcp_ip [8]u32
+static $g_ext_tcp_port [8]u16
+static $g_ext_tcp_netd_sid [8]u16
+static $g_ext_udp_used [8]u8
+static $g_ext_udp_refs [8]u16
+static $g_ext_udp_peer_ip [8]u32
+static $g_ext_udp_peer_port [8]u16
+static $g_ext_udp_bind_ip [8]u32
+static $g_ext_udp_bind_port [8]u16
+static $g_ext_udp_netd_port [8]u16
+
+fn netd_k_wr_u32(p *raw u8, off int, v u32) {
+    wr_le_u32(p, off, v)
+}
+fn netd_k_wr_u16(p *raw u8, off int, v u16) {
+    unsafe {
+        *(((p as usize) + usize(off)) as *raw u8) = u8(v & u16(255))
+        *(((p as usize) + usize(off + 1)) as *raw u8) = u8((v >> u16(8)) & u16(255))
+    }
+}
+fn netd_k_rd_u16(p *raw u8, off int) u16 {
+    unsafe {
+        << u16(*(((p as usize) + usize(off)) as *raw u8)) |
+           (u16(*(((p as usize) + usize(off + 1)) as *raw u8)) << u16(8))
+    }
+}
+fn netd_k_rd_u32(p *raw u8, off int) u32 {
+    unsafe {
+        << u32(*(((p as usize) + usize(off)) as *raw u8)) |
+           (u32(*(((p as usize) + usize(off + 1)) as *raw u8)) << u32(8)) |
+           (u32(*(((p as usize) + usize(off + 2)) as *raw u8)) << u32(16)) |
+           (u32(*(((p as usize) + usize(off + 3)) as *raw u8)) << u32(24))
+    }
+}
+
+fn netd_k_rpc(op u8, seq u32, dst_ip u32, dst_port u16, aux u16, arg0 u32, arg1 u32, pay *raw u8, pay_len int, cap_kind u8, cap_rights u8, cap_id u32, out_rep128 *raw u8) bool {
+    svc := "org.xulang.netd"
+    $cli_ep := u32(0)
+    $conn_ok := false
+    unsafe { conn_ok = fsurf_svc_connect(&svc, ($&cli_ep) as *raw u32) }
+    if !conn_ok {
+        if cap_kind != u8(0) && cap_id != u32(0) { fsurf_release_cap(cap_kind, cap_id) }
+        << false
+    }
+    $tx := [128]u8{}
+    $ok := false
+    unsafe {
+        tp := ($&tx[0]) as *raw u8
+        mem.memset(tp, u8(0), 128)
+        netd_k_wr_u32(tp, 0, u32(0x4E455444))
+        tx[4] = u8(1)
+        tx[5] = op
+        tx[6] = u8(0)
+        $plen := pay_len
+        if plen < 0 { plen = 0 }
+        if plen > 96 { plen = 96 }
+        tx[7] = u8(plen)
+        netd_k_wr_u32(tp, 8, seq)
+        netd_k_wr_u32(tp, 12, dst_ip)
+        netd_k_wr_u16(tp, 16, dst_port)
+        netd_k_wr_u16(tp, 18, aux)
+        netd_k_wr_u32(tp, 20, arg0)
+        netd_k_wr_u32(tp, 24, arg1)
+        if plen > 0 && (pay as usize) != usize(0) {
+            mem.memcpy(((tp as usize) + usize(32)) as *raw u8, pay, plen)
+        }
+        crc := xkernel.xunp_wire_crc32c(tp, 128)
+        netd_k_wr_u32(tp, 28, crc)
+        if xkernel.chan_send_cap_raw(cli_ep, seq, tp, 128, cap_kind, cap_rights, cap_id) != xkernel.KERR_OK {
+            if cap_kind != u8(0) && cap_id != u32(0) { fsurf_release_cap(cap_kind, cap_id) }
+            xkernel.chan_release_ep(cli_ep)
+            << false
+        }
+        $rlen := 0
+        if fsurf_recv_reply(cli_ep, out_rep128, 128, 1500, ($&rlen) as *raw int) && rlen == 128 {
+            if netd_k_rd_u32(out_rep128, 0) == u32(0x4E455444) && *(((out_rep128 as usize) + usize(6)) as *raw u8) == u8(0) {
+                ok = true
+            }
+        }
+    }
+    xkernel.chan_release_ep(cli_ep)
+    << ok
+}
+
+fn netd_k_tcp_open(dst_ip_host u32, dst_port u16, out_sid *raw u16) bool {
+    $rep := [128]u8{}
+    unsafe {
+        if netd_k_rpc(u8(14), u32(14), dst_ip_host, dst_port, u16(0), u32(0), u32(0), 0 as *raw u8, 0, u8(0), u8(0), u32(0), ($&rep[0]) as *raw u8) {
+            sid := netd_k_rd_u16(($&rep[0]) as *raw u8, 18)
+            if sid != u16(0) {
+                *out_sid = sid
+                << true
+            }
+        }
+    }
+    << false
+}
+
+pub fn netd_k_tcp_write(sid u16, src *raw u8, n int) int {
+    if sid == u16(0) || n <= 0 || n > 4096 { << -1 }
+    $vmo := xkernel.vmo_create(1)
+    if !vmo.is_valid() { << -1 }
+    vid := vmo.into_raw()
+    pa := xkernel.vmo_ensure_unique_page(vid, 0)
+    if pa == u64(0) {
+        xkernel.vmo_release_id(vid)
+        << -1
+    }
+    unsafe {
+        mem.memset(pa as *raw u8, u8(0), 4096)
+        mem.memcpy(pa as *raw u8, src, n)
+        $rep := [128]u8{}
+        ro_r := xkernel.RIGHT_READ | xkernel.RIGHT_MAP | xkernel.RIGHT_TRANSFER
+        if netd_k_rpc(u8(15), u32(15), u32(0), u16(0), sid, u32(1), u32(n), 0 as *raw u8, 0, xkernel.OBJ_VMO, ro_r, vid, ($&rep[0]) as *raw u8) {
+            << int(netd_k_rd_u32(($&rep[0]) as *raw u8, 20))
+        }
+    }
+    << -1
+}
+
+fn netd_k_tcp_read(sid u16, dst *raw u8, max_n int) int {
+    if sid == u16(0) || max_n <= 0 { << 0 }
+    $req := max_n
+    if req > 4096 { req = 4096 }
+    $vmo := xkernel.vmo_create(1)
+    if !vmo.is_valid() { << -1 }
+    vid := vmo.into_raw()
+    pa := xkernel.vmo_ensure_unique_page(vid, 0)
+    if pa == u64(0) {
+        xkernel.vmo_release_id(vid)
+        << -1
+    }
+    if !xkernel.vmo_retain_id(vid) {
+        xkernel.vmo_release_id(vid)
+        << -1
+    }
+    unsafe {
+        $rep := [128]u8{}
+        rw_r := xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_MAP | xkernel.RIGHT_TRANSFER
+        if !netd_k_rpc(u8(16), u32(16), u32(0), u16(0), sid, u32(1), u32(req), 0 as *raw u8, 0, xkernel.OBJ_VMO, rw_r, vid, ($&rep[0]) as *raw u8) {
+            xkernel.vmo_release_id(vid)
+            << -1
+        }
+        got := int(netd_k_rd_u32(($&rep[0]) as *raw u8, 20))
+        eof_fl := netd_k_rd_u16(($&rep[0]) as *raw u8, 18) != u16(0)
+        if got > 0 && got <= req {
+            mem.memcpy(dst, pa as *raw u8, got)
+            xkernel.vmo_release_id(vid)
+            << got
+        }
+        xkernel.vmo_release_id(vid)
+        if eof_fl { << 0 }
+    }
+    << xkernel.KERR_WOULD_BLOCK
+}
+
+pub fn netd_k_tcp_close(sid u16) {
+    if sid == u16(0) { << }
+    $rep := [128]u8{}
+    unsafe {
+        _ := netd_k_rpc(u8(17), u32(17), u32(0), u16(0), sid, u32(0), u32(0), 0 as *raw u8, 0, u8(0), u8(0), u32(0), ($&rep[0]) as *raw u8)
+    }
+}
+
+fn netd_k_udp_sendto(dst_ip_host u32, dst_port u16, lport u16, src *raw u8, n int, out_lport *raw u16) int {
+    if n < 0 || n > 1472 { << -1 }
+    $vmo := xkernel.vmo_create(1)
+    if !vmo.is_valid() { << -1 }
+    vid := vmo.into_raw()
+    pa := xkernel.vmo_ensure_unique_page(vid, 0)
+    if pa == u64(0) {
+        xkernel.vmo_release_id(vid)
+        << -1
+    }
+    unsafe {
+        mem.memset(pa as *raw u8, u8(0), 4096)
+        if n > 0 { mem.memcpy(pa as *raw u8, src, n) }
+        $rep := [128]u8{}
+        ro_r := xkernel.RIGHT_READ | xkernel.RIGHT_MAP | xkernel.RIGHT_TRANSFER
+        if netd_k_rpc(u8(18), u32(18), dst_ip_host, dst_port, lport, u32(1), u32(n), 0 as *raw u8, 0, xkernel.OBJ_VMO, ro_r, vid, ($&rep[0]) as *raw u8) {
+            *out_lport = netd_k_rd_u16(($&rep[0]) as *raw u8, 18)
+            << int(netd_k_rd_u32(($&rep[0]) as *raw u8, 20))
+        }
+    }
+    << -1
+}
+
+fn netd_k_udp_recvfrom(match_port u16, dst *raw u8, max_n int, out_src_ip_host *raw u32, out_src_port *raw u16) int {
+    if max_n <= 0 { << 0 }
+    $req := max_n
+    if req > 1472 { req = 1472 }
+    $vmo := xkernel.vmo_create(1)
+    if !vmo.is_valid() { << -1 }
+    vid := vmo.into_raw()
+    pa := xkernel.vmo_ensure_unique_page(vid, 0)
+    if pa == u64(0) {
+        xkernel.vmo_release_id(vid)
+        << -1
+    }
+    if !xkernel.vmo_retain_id(vid) {
+        xkernel.vmo_release_id(vid)
+        << -1
+    }
+    unsafe {
+        $rep := [128]u8{}
+        rw_r := xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_MAP | xkernel.RIGHT_TRANSFER
+        if !netd_k_rpc(u8(19), u32(19), u32(0), u16(0), match_port, u32(1), u32(req), 0 as *raw u8, 0, xkernel.OBJ_VMO, rw_r, vid, ($&rep[0]) as *raw u8) {
+            xkernel.vmo_release_id(vid)
+            << -1
+        }
+        has_pkt := netd_k_rd_u16(($&rep[0]) as *raw u8, 18) != u16(0)
+        got := int(netd_k_rd_u32(($&rep[0]) as *raw u8, 20))
+        if has_pkt && got >= 0 && got <= req {
+            if got > 0 { mem.memcpy(dst, pa as *raw u8, got) }
+            *out_src_ip_host = netd_k_rd_u32(($&rep[0]) as *raw u8, 12)
+            *out_src_port = netd_k_rd_u16(($&rep[0]) as *raw u8, 16)
+            xkernel.vmo_release_id(vid)
+            << got
+        }
+        xkernel.vmo_release_id(vid)
+    }
+    << xkernel.KERR_WOULD_BLOCK
+}
+
+fn ufd_ip_swap32(v u32) u32 {
+    << ((v & u32(0xFF)) << u32(24)) |
+       (((v >> u32(8)) & u32(0xFF)) << u32(16)) |
+       (((v >> u32(16)) & u32(0xFF)) << u32(8)) |
+       ((v >> u32(24)) & u32(0xFF))
+}
+static $g_epolls [8]EpollInst
+static $g_tfds [16]TimerFdSlot
+
+pub fn sys_eventfd2_impl(initval u64, flags u64) u64 {
+    unsafe {
+        $slot := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $i := 0
+            while i < 16 {
+                if g_efds[i].used == u8(0) {
+                    g_efds[i] = EventFdSlot{used: u8(1), pad0: u8(0), refs: u16(1), flags: u32(flags), counter: initval}
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 } // -EMFILE
+        fd := ufd_alloc_fd()
+        if fd < 0 {
+            _g := g_efd_lock.acquire()
+            g_efds[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_EVENTFD), slot: u8(slot), pad: u16(0), flags: u32(flags), off: 0}
+        << u64(fd)
+    }
+}
+
+
+pub fn sys_socketpair_impl(domain u64, stype u64, proto u64, sv_ptr u64) u64 {
+    _ := proto
+    if domain != u64(1) { // AF_UNIX
+        << 0xFFFFFFFFFFFFFF9Fu64 // -EAFNOSUPPORT
+    }
+    if !user_range_ok(sv_ptr, u64(8), u64(8)) {
+        << 0xFFFFFFFFFFFFFFF2u64
+    }
+    unsafe {
+        $slot := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $i := 0
+            while i < 16 {
+                if g_usocks[i].used == u8(0) {
+                    mem.memset((($&g_usocks[i]) as *raw u8), u8(0), sizeof(UnixSockPair))
+                    g_usocks[i].used = u8(1)
+                    g_usocks[i].refs_a = u16(1)
+                    g_usocks[i].refs_b = u16(1)
+                    g_usocks[i].flags = u16(stype & u64(0xFFFF))
+                    cpid := proc_current_pid()
+                    g_usocks[i].pid_a = cpid
+                    g_usocks[i].pid_b = cpid
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+        fd0 := ufd_alloc_fd()
+        if fd0 < 0 {
+            _g := g_efd_lock.acquire()
+            g_usocks[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd0] = UfdEntry{kind: u8(UFD_UNIX_A), slot: u8(slot), pad: u16(0), flags: u32(stype), off: 0}
+        fd1 := ufd_alloc_fd()
+        if fd1 < 0 {
+            ps.ufd_table[fd0] = UfdEntry{kind: u8(UFD_NONE), slot: u8(0), pad: u16(0), flags: u32(0), off: 0}
+            _g := g_efd_lock.acquire()
+            g_usocks[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps.ufd_table[fd1] = UfdEntry{kind: u8(UFD_UNIX_B), slot: u8(slot), pad: u16(0), flags: u32(stype), off: 0}
+        $pair := [2]i32{i32(fd0), i32(fd1)}
+        if !user_copy_to_user(sv_ptr, ($&pair[0]) as *raw u8, usize(8)) {
+            ufd_close_one(fd0)
+            ufd_close_one(fd1)
+            << 0xFFFFFFFFFFFFFFF2u64
+        }
+    }
+    << u64(0)
+}
+
+pub fn sys_epoll_create1_impl(flags u64) u64 {
+    unsafe {
+        $slot := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $i := 0
+            while i < 8 {
+                if g_epolls[i].used == u8(0) {
+                    mem.memset((($&g_epolls[i]) as *raw u8), u8(0), sizeof(EpollInst))
+                    g_epolls[i].used = u8(1)
+                    g_epolls[i].refs = u16(1)
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+        fd := ufd_alloc_fd()
+        if fd < 0 {
+            _g := g_efd_lock.acquire()
+            g_epolls[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_EPOLL), slot: u8(slot), pad: u16(0), flags: u32(flags), off: 0}
+        << u64(fd)
+    }
+}
+
+pub fn sys_epoll_ctl_impl(epfd u64, op u64, fd u64, ev_ptr u64) u64 {
+    ep_i := int(epfd)
+    t_i := int(fd)
+    if ep_i < 3 || ep_i >= UFD_CAP || t_i < 0 || t_i >= UFD_CAP {
+        << 0xFFFFFFFFFFFFFFF7u64 // -EBADF
+    }
+    $ev_mask := u32(0)
+    $ev_data := u64(0)
+    if op != u64(2) { // not EPOLL_CTL_DEL
+        if !user_read_range_ok(ev_ptr, u64(12), u64(12)) {
+            << 0xFFFFFFFFFFFFFFF2u64
+        }
+        $raw_ev := [12]u8{}
+        unsafe {
+            if !user_copy_from_user(($&raw_ev[0]) as *raw u8, ev_ptr, usize(12)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            ev_mask = u32(raw_ev[0]) | (u32(raw_ev[1]) << u32(8)) | (u32(raw_ev[2]) << u32(16)) | (u32(raw_ev[3]) << u32(24))
+            ev_data = u64(raw_ev[4]) | (u64(raw_ev[5]) << u64(8)) | (u64(raw_ev[6]) << u64(16)) | (u64(raw_ev[7]) << u64(24)) | (u64(raw_ev[8]) << u64(32)) | (u64(raw_ev[9]) << u64(40)) | (u64(raw_ev[10]) << u64(48)) | (u64(raw_ev[11]) << u64(56))
+        }
+    }
+    unsafe {
+        ps := user_proc_state()
+        if int((*ps).ufd_table[ep_i].kind) != UFD_EPOLL {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        slot := int((*ps).ufd_table[ep_i].slot)
+        if slot < 0 || slot >= 8 { << 0xFFFFFFFFFFFFFFEAu64 }
+        _g := g_efd_lock.acquire()
+        if g_epolls[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+        $found := -1
+        $i := 0
+        while i < g_epolls[slot].count {
+            if int(g_epolls[slot].fds[i]) == t_i {
+                found = i
+                <-
+            }
+            i += 1
+        }
+        if op == u64(1) { // EPOLL_CTL_ADD
+            if found >= 0 { << 0xFFFFFFFFFFFFFFEFu64 } // -EEXIST
+            if g_epolls[slot].count >= 32 { << 0xFFFFFFFFFFFFFFE4u64 } // -ENOSPC
+            idx := g_epolls[slot].count
+            g_epolls[slot].fds[idx] = i32(t_i)
+            g_epolls[slot].events[idx] = ev_mask
+            g_epolls[slot].data[idx] = ev_data
+            g_epolls[slot].count += 1
+            << u64(0)
+        } else if op == u64(2) { // EPOLL_CTL_DEL
+            if found < 0 { << 0xFFFFFFFFFFFFFFFEu64 } // -ENOENT
+            last := g_epolls[slot].count - 1
+            g_epolls[slot].fds[found] = g_epolls[slot].fds[last]
+            g_epolls[slot].events[found] = g_epolls[slot].events[last]
+            g_epolls[slot].data[found] = g_epolls[slot].data[last]
+            g_epolls[slot].count = last
+            << u64(0)
+        } else if op == u64(3) { // EPOLL_CTL_MOD
+            if found < 0 { << 0xFFFFFFFFFFFFFFFEu64 }
+            g_epolls[slot].events[found] = ev_mask
+            g_epolls[slot].data[found] = ev_data
+            << u64(0)
+        }
+    }
+    << 0xFFFFFFFFFFFFFFEAu64
+}
+
+fn ufd_poll_ready_mask(fdi int) u32 {
+    $mask := u32(0)
+    if fdi == VFD_INPUT {
+        if drv_in.input_has_events() { mask = mask | u32(1) }
+        << mask
+    }
+    if fdi < 3 || fdi >= UFD_CAP { << u32(0) }
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
+        if kind == UFD_PIPE_R && slot >= 0 && slot < USER_MAX_PIPES {
+            up := user_pipe_at(slot)
+            if int((*up).count) > 0 { mask = mask | u32(1) }
+            if (*up).writers == u16(0) { mask = mask | u32(0x10) }
+        } else if kind == UFD_PIPE_W && slot >= 0 && slot < USER_MAX_PIPES {
+            up := user_pipe_at(slot)
+            if int((*up).count) < USER_PIPE_BUF_BYTES { mask = mask | u32(4) }
+            if (*up).readers == u16(0) { mask = mask | u32(0x10) }
+        } else if kind == UFD_EVENTFD && slot >= 0 && slot < 16 {
+            _g := g_efd_lock.acquire()
+            if g_efds[slot].used != u8(0) {
+                if g_efds[slot].counter > u64(0) { mask = mask | u32(1) }
+                if g_efds[slot].counter < 0xFFFFFFFFFFFFFFFEu64 { mask = mask | u32(4) }
+            }
+        } else if kind == UFD_UNIX_A && slot >= 0 && slot < 16 {
+            _g := g_efd_lock.acquire()
+            if g_usocks[slot].used != u8(0) {
+                if int(g_usocks[slot].ba_count) > 0 { mask = mask | u32(1) }
+                if int(g_usocks[slot].ab_count) < USOCK_RING { mask = mask | u32(4) }
+                if g_usocks[slot].refs_b == u16(0) { mask = mask | u32(0x10) }
+            }
+        } else if kind == UFD_UNIX_B && slot >= 0 && slot < 16 {
+            _g := g_efd_lock.acquire()
+            if g_usocks[slot].used != u8(0) {
+                if int(g_usocks[slot].ab_count) > 0 { mask = mask | u32(1) }
+                if int(g_usocks[slot].ba_count) < USOCK_RING { mask = mask | u32(4) }
+                if g_usocks[slot].refs_a == u16(0) { mask = mask | u32(0x10) }
+            }
+        } else if kind == UFD_MEMFD {
+            mask = u32(5) // EPOLLIN | EPOLLOUT
+        } else if kind == UFD_UNIX_LISTEN && slot >= 0 && slot < 8 {
+            _g := g_efd_lock.acquire()
+            if g_ulisten[slot].used != u8(0) && g_ulisten[slot].pending_cnt > u8(0) {
+                mask = mask | u32(1) // EPOLLIN
+            }
+        } else if kind == UFD_INET_LISTEN && slot >= 0 && slot < 8 {
+            _g := g_efd_lock.acquire()
+            if g_inet_listen[slot].used != u8(0) && g_inet_listen[slot].pending_cnt > u8(0) {
+                mask = mask | u32(1) // EPOLLIN
+            }
+        } else if kind == UFD_INET_EXT && slot >= 0 && slot < 8 {
+            $is_used := false
+            $netd_sid := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                is_used = g_ext_tcp_used[slot] != u8(0)
+                netd_sid = g_ext_tcp_netd_sid[slot]
+            }
+            if is_used {
+                if netd_sid != u16(0) {
+                    mask = u32(1) | u32(4)
+                } else {
+                    $aux := u32(0)
+                    rmask := net.net_tcp_poll_snapshot(($&aux) as *raw u32)
+                    if (rmask & (1 << slot)) != 0 { mask = mask | u32(1) }
+                    if (aux & u32(1 << slot)) != u32(0) { mask = mask | u32(4) }
+                    if ((aux >> u32(16)) & u32(1 << slot)) != u32(0) { mask = mask | u32(0x10) }
+                }
+            }
+        } else if kind == UFD_INET_UDP && slot >= 0 && slot < 8 {
+            $is_used := false
+            $netd_port := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                is_used = g_ext_udp_used[slot] != u8(0)
+                netd_port = g_ext_udp_netd_port[slot]
+            }
+            if is_used {
+                mask = u32(4) // POLLOUT
+                if netd_port == u16(0) && xkernel.net_master_allows_ht(xkernel.syscall_current_ht_id()) {
+                    $aux := u32(0)
+                    rmask := net.net_tcp_poll_snapshot(($&aux) as *raw u32)
+                    if (rmask & (1 << (20 + slot))) != 0 { mask = mask | u32(1) }
+                }
+            }
+        } else if kind == UFD_DSP {
+            mask = u32(4) // POLLOUT
+        } else if kind == UFD_TIMERFD && slot >= 0 && slot < 16 {
+            _g := g_efd_lock.acquire()
+            if g_tfds[slot].used != u8(0) && g_tfds[slot].next_tick != u64(0) && x64.trap_ticks() >= g_tfds[slot].next_tick {
+                mask = mask | u32(1) // EPOLLIN
+            }
+        }
+    }
+    << mask
+}
+
+pub fn sys_epoll_wait_impl(epfd u64, events_ptr u64, maxevents u64, timeout u64) u64 {
+    ep_i := int(epfd)
+    $max_e := int(maxevents)
+    if ep_i < 3 || ep_i >= UFD_CAP || max_e <= 0 {
+        << 0xFFFFFFFFFFFFFFEAu64
+    }
+    if max_e > 32 { max_e = 32 }
+    if !user_range_ok(events_ptr, u64(max_e * 12), u64(384)) {
+        << 0xFFFFFFFFFFFFFFF2u64
+    }
+    $ep_slot := -1
+    unsafe {
+        ps := user_proc_state()
+        if int((*ps).ufd_table[ep_i].kind) != UFD_EPOLL {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        ep_slot = int((*ps).ufd_table[ep_i].slot)
+    }
+    if ep_slot < 0 || ep_slot >= 8 { << 0xFFFFFFFFFFFFFFEAu64 }
+    $t_ms := i64(i32(timeout))
+    $deadline := x64.trap_ticks()
+    if t_ms > i64(0) {
+        if t_ms > i64(60000) { t_ms = i64(60000) }
+        deadline = x64.trap_ticks() + u64(t_ms)
+    }
+    while true {
+        $out_ev := [384]u8{}
+        $ready := 0
+        unsafe {
+            $kcode := u64(0)
+            if xkernel.proc_take_kill(proc_current_pid(), ($&kcode) as *raw u64) {
+                << 0xFFFFFFFFFFFFFFFCu64 // -EINTR
+            }
+            $fds := [32]i32{}
+            $evs := [32]u32{}
+            $dts := [32]u64{}
+            $cnt := 0
+            if true {
+                _g := g_efd_lock.acquire()
+                if g_epolls[ep_slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+                cnt = g_epolls[ep_slot].count
+                $ci := 0
+                while ci < cnt {
+                    fds[ci] = g_epolls[ep_slot].fds[ci]
+                    evs[ci] = g_epolls[ep_slot].events[ci]
+                    dts[ci] = g_epolls[ep_slot].data[ci]
+                    ci += 1
+                }
+            }
+            $i := 0
+            while i < cnt && ready < max_e {
+                rm := ufd_poll_ready_mask(int(fds[i]))
+                hit := rm & (evs[i] | u32(0x18)) // EPOLLERR | EPOLLHUP always reported
+                if hit != u32(0) {
+                    off := ready * 12
+                    out_ev[off] = u8(hit & u32(0xFF))
+                    out_ev[off + 1] = u8((hit >> u32(8)) & u32(0xFF))
+                    out_ev[off + 2] = u8((hit >> u32(16)) & u32(0xFF))
+                    out_ev[off + 3] = u8((hit >> u32(24)) & u32(0xFF))
+                    dv := dts[i]
+                    out_ev[off + 4] = u8(dv & u64(0xFF))
+                    out_ev[off + 5] = u8((dv >> u64(8)) & u64(0xFF))
+                    out_ev[off + 6] = u8((dv >> u64(16)) & u64(0xFF))
+                    out_ev[off + 7] = u8((dv >> u64(24)) & u64(0xFF))
+                    out_ev[off + 8] = u8((dv >> u64(32)) & u64(0xFF))
+                    out_ev[off + 9] = u8((dv >> u64(40)) & u64(0xFF))
+                    out_ev[off + 10] = u8((dv >> u64(48)) & u64(0xFF))
+                    out_ev[off + 11] = u8((dv >> u64(56)) & u64(0xFF))
+                    ready += 1
+                }
+                i += 1
+            }
+            if ready > 0 {
+                if !user_copy_to_user(events_ptr, ($&out_ev[0]) as *raw u8, usize(ready * 12)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                << u64(ready)
+            }
+        }
+        if t_ms == i64(0) || (t_ms > i64(0) && x64.trap_ticks() >= deadline) {
+            << u64(0)
+        }
+        proc_yield_tick()
+    }
+    << u64(0)
+}
+
+fn ufd_parse_sockaddr_un(addr_ptr u64, addrlen u64, out_buf *raw u8, out_len *raw int) bool {
+    if addr_ptr == u64(0) || addrlen < u64(3) || addrlen > u64(110) {
+        << false
+    }
+    if !user_read_range_ok(addr_ptr, addrlen, u64(110)) {
+        << false
+    }
+    $raw := [112]u8{}
+    unsafe {
+        if !user_copy_from_user(($&raw[0]) as *raw u8, addr_ptr, usize(addrlen)) {
+            << false
+        }
+        fam := u16(raw[0]) | (u16(raw[1]) << u16(8))
+        if fam != u16(1) && raw[1] != u8(1) { << false } // AF_UNIX (Linux or Darwin)
+        $plen := int(addrlen) - 2
+        if plen > 63 { plen = 63 }
+        if raw[2] == u8(0) {
+            // Abstract namespace socket: preserve leading NUL byte
+            $i := 0
+            while i < plen {
+                *(((out_buf as usize) + usize(i)) as *raw u8) = raw[2 + i]
+                i += 1
+            }
+            *(((out_buf as usize) + usize(plen)) as *raw u8) = u8(0)
+            *out_len = plen
+            << plen > 1
+        }
+        $n := 0
+        while n < plen && raw[2 + n] != u8(0) {
+            *(((out_buf as usize) + usize(n)) as *raw u8) = raw[2 + n]
+            n += 1
+        }
+        *(((out_buf as usize) + usize(n)) as *raw u8) = u8(0)
+        *out_len = n
+        << n > 0
+    }
+}
+
+fn unix_path_eq(slot int, p *raw u8, plen int) bool {
+    if slot < 0 || slot >= 8 || plen <= 0 || plen > 63 { << false }
+    unsafe {
+        if int(g_ulisten[slot].path_len) != plen { << false }
+        $i := 0
+        while i < plen {
+            if g_ulisten[slot].path[i] != *(((p as usize) + usize(i)) as *raw u8) { << false }
+            i += 1
+        }
+    }
+    << true
+}
+
+pub fn unix_unlink_path(path *raw u8, plen int) bool {
+    if (path as usize) == usize(0) || plen <= 0 || plen > 63 { << false }
+    $found := false
+    unsafe {
+        _g := g_efd_lock.acquire()
+        $i := 0
+        while i < 8 {
+            if g_ulisten[i].used != u8(0) && g_ulisten[i].state != u8(0) && unix_path_eq(i, path, plen) {
+                g_ulisten[i].state = u8(0)
+                g_ulisten[i].path_len = u16(0)
+                found = true
+            }
+            i += 1
+        }
+    }
+    << found
+}
+
+fn ufd_parse_sockaddr_in(addr_ptr u64, addrlen u64, out_ip *raw u32, out_port *raw u16) bool {
+    if addr_ptr == u64(0) || addrlen < u64(16) { << false }
+    if !user_read_range_ok(addr_ptr, u64(16), u64(128)) { << false }
+    $raw := [16]u8{}
+    unsafe {
+        if !user_copy_from_user(($&raw[0]) as *raw u8, addr_ptr, usize(16)) { << false }
+        fam := u16(raw[0]) | (u16(raw[1]) << u16(8))
+        if fam != u16(2) && !(raw[1] == u8(2) && (raw[0] == u8(0) || raw[0] == u8(16))) { << false } // AF_INET (Linux/Win/Darwin)
+        *out_port = (u16(raw[2]) << u16(8)) | u16(raw[3])
+        *out_ip = rd_le_u32(&raw[0], 4)
+    }
+    << true
+}
+
+fn ufd_write_sockaddr_in(addr_ptr u64, addrlen_ptr u64, ip u32, port u16) {
+    if addr_ptr == u64(0) || addrlen_ptr == u64(0) { << }
+    if !user_range_ok(addrlen_ptr, u64(4), u64(4)) { << }
+    unsafe {
+        $ulen := u32(0)
+        if !user_copy_from_user(($&ulen) as *raw u8, addrlen_ptr, usize(4)) { << }
+        $sa := [16]u8{}
+        if (*cpu_local()).guest_abi == u64(2) {
+            sa[0] = u8(16)
+            sa[1] = u8(2)
+        } else {
+            sa[0] = u8(2)
+            sa[1] = u8(0)
+        }
+        sa[2] = u8((port >> u16(8)) & u16(0xFF))
+        sa[3] = u8(port & u16(0xFF))
+        wr_le_u32(($&sa[0]) as *raw u8, 4, ip)
+        $cp := int(ulen)
+        if cp > 16 { cp = 16 }
+        if cp > 0 && user_range_ok(addr_ptr, u64(cp), u64(128)) {
+            _ := user_copy_to_user(addr_ptr, ($&sa[0]) as *raw u8, usize(cp))
+        }
+        $nlen := u32(16)
+        _ := user_copy_to_user(addrlen_ptr, ($&nlen) as *raw u8, usize(4))
+    }
+}
+
+pub fn sys_socket_impl(domain u64, stype u64, proto u64) u64 {
+    _ := proto
+    if domain != u64(1) && domain != u64(2) { << 0xFFFFFFFFFFFFFF9Fu64 } // -EAFNOSUPPORT
+    if domain == u64(2) && !user_require_cap(xkernel.XAPP_CAP_NET) {
+        << 0xFFFFFFFFFFFFFFF3u64 // -EACCES
+    }
+    base_type := stype & u64(0xFF)
+    if domain == u64(2) && base_type == u64(2) { // AF_INET SOCK_DGRAM
+        $fd_flags := u32(0)
+        if (stype & u64(0x800)) != u64(0) { fd_flags = fd_flags | u32(0x800) }
+        if (stype & u64(0x80000)) != u64(0) { fd_flags = fd_flags | u32(0x80000) }
+        unsafe {
+            $slot := -1
+            if true {
+                _g := g_efd_lock.acquire()
+                $i := 0
+                while i < 8 {
+                    if g_ext_udp_used[i] == u8(0) {
+                        g_ext_udp_used[i] = u8(1)
+                        g_ext_udp_refs[i] = u16(1)
+                        g_ext_udp_peer_ip[i] = u32(0)
+                        g_ext_udp_peer_port[i] = u16(0)
+                        g_ext_udp_bind_ip[i] = u32(0)
+                        g_ext_udp_bind_port[i] = u16(0)
+                        slot = i
+                        <-
+                    }
+                    i += 1
+                }
+            }
+            if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+            fd := ufd_alloc_fd()
+            if fd < 0 {
+                _g := g_efd_lock.acquire()
+                g_ext_udp_used[slot] = u8(0)
+                g_ext_udp_refs[slot] = u16(0)
+                << 0xFFFFFFFFFFFFFFE8u64
+            }
+            ps := user_proc_state() as $&UserProcState
+            ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_INET_UDP), slot: u8(slot), pad: u16(0), flags: fd_flags, off: 0}
+            << u64(fd)
+        }
+    }
+    if base_type != u64(1) { << 0xFFFFFFFFFFFFFFA2u64 } // -EPROTONOSUPPORT
+    $fd_flags := u32(0)
+    if (stype & u64(0x800)) != u64(0) { fd_flags = fd_flags | u32(0x800) }
+    if (stype & u64(0x80000)) != u64(0) { fd_flags = fd_flags | u32(0x80000) }
+    unsafe {
+        if domain == u64(2) { // AF_INET
+            $slot := -1
+            if true {
+                _g := g_efd_lock.acquire()
+                $i := 0
+                while i < 8 {
+                    if g_inet_listen[i].used == u8(0) {
+                        mem.memset(($&g_inet_listen[i]) as *raw u8, u8(0), sizeof(InetListener))
+                        g_inet_listen[i].used = u8(1)
+                        g_inet_listen[i].state = u8(0)
+                        g_inet_listen[i].refs = u16(1)
+                        g_inet_listen[i].flags = fd_flags
+                        slot = i
+                        <-
+                    }
+                    i += 1
+                }
+            }
+            if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+            fd := ufd_alloc_fd()
+            if fd < 0 {
+                _g := g_efd_lock.acquire()
+                g_inet_listen[slot].used = u8(0)
+                << 0xFFFFFFFFFFFFFFE8u64
+            }
+            ps := user_proc_state() as $&UserProcState
+            ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_INET_LISTEN), slot: u8(slot), pad: u16(0), flags: fd_flags, off: 0}
+            << u64(fd)
+        }
+        $slot := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $i := 0
+            while i < 8 {
+                if g_ulisten[i].used == u8(0) {
+                    mem.memset(($&g_ulisten[i]) as *raw u8, u8(0), sizeof(UnixListener))
+                    g_ulisten[i].used = u8(1)
+                    g_ulisten[i].state = u8(0)
+                    g_ulisten[i].refs = u16(1)
+                    g_ulisten[i].flags = fd_flags
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 } // -EMFILE
+        fd := ufd_alloc_fd()
+        if fd < 0 {
+            _g := g_efd_lock.acquire()
+            g_ulisten[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_UNIX_LISTEN), slot: u8(slot), pad: u16(0), flags: fd_flags, off: 0}
+        << u64(fd)
+    }
+}
+
+pub fn sys_bind_impl(fd u64, addr_ptr u64, addrlen u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
+        if kind == UFD_INET_UDP {
+            if !user_require_cap(xkernel.XAPP_CAP_NET) { << 0xFFFFFFFFFFFFFFF3u64 }
+            if slot < 0 || slot >= 8 { << 0xFFFFFFFFFFFFFFF7u64 }
+            $ip := u32(0)
+            $port := u16(0)
+            if !ufd_parse_sockaddr_in(addr_ptr, addrlen, ($&ip) as *raw u32, ($&port) as *raw u16) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            if !xkernel.net_master_allows_ht(xkernel.syscall_current_ht_id()) {
+                _g := g_efd_lock.acquire()
+                $use_p := port
+                if use_p == u16(0) { use_p = u16(49200 + slot) }
+                g_ext_udp_bind_ip[slot] = ip
+                g_ext_udp_bind_port[slot] = use_p
+                g_ext_udp_netd_port[slot] = use_p
+                << u64(0)
+            }
+            brc := net.net_udp_slot_bind(slot, ufd_ip_swap32(ip), int(port))
+            if brc < 0 {
+                << 0xFFFFFFFFFFFFFF9Eu64 // -EADDRINUSE
+            }
+            _g := g_efd_lock.acquire()
+            g_ext_udp_bind_ip[slot] = ip
+            g_ext_udp_bind_port[slot] = u16(brc)
+            g_ext_udp_netd_port[slot] = u16(0)
+            << u64(0)
+        }
+        if kind == UFD_INET_LISTEN {
+            if !user_require_cap(xkernel.XAPP_CAP_NET) { << 0xFFFFFFFFFFFFFFF3u64 }
+            if slot < 0 || slot >= 8 { << 0xFFFFFFFFFFFFFFF7u64 }
+            $ip := u32(0)
+            $port := u16(0)
+            if !ufd_parse_sockaddr_in(addr_ptr, addrlen, ($&ip) as *raw u32, ($&port) as *raw u16) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            if port == u16(0) { port = u16(49152 + slot) }
+            _g := g_efd_lock.acquire()
+            if g_inet_listen[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+            $i := 0
+            while i < 8 {
+                if i != slot && g_inet_listen[i].used != u8(0) && g_inet_listen[i].state != u8(0) && g_inet_listen[i].port == port {
+                    << 0xFFFFFFFFFFFFFF9Eu64 // -EADDRINUSE
+                }
+                i += 1
+            }
+            g_inet_listen[slot].bind_ip = ip
+            g_inet_listen[slot].port = port
+            g_inet_listen[slot].state = u8(1)
+            << u64(0)
+        }
+        if kind != UFD_UNIX_LISTEN { << 0xFFFFFFFFFFFFFFA8u64 }
+        $pbuf := [64]u8{}
+        $plen := 0
+        if !ufd_parse_sockaddr_un(addr_ptr, addrlen, ($&pbuf[0]) as *raw u8, ($&plen) as *raw int) {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        if slot < 0 || slot >= 8 { << 0xFFFFFFFFFFFFFFF7u64 }
+        _g := g_efd_lock.acquire()
+        if g_ulisten[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+        $i := 0
+        while i < 8 {
+            if i != slot && g_ulisten[i].used != u8(0) && g_ulisten[i].state != u8(0) && unix_path_eq(i, ($&pbuf[0]) as *raw u8, plen) {
+                << 0xFFFFFFFFFFFFFF9Eu64 // -EADDRINUSE (-98)
+            }
+            i += 1
+        }
+        $k := 0
+        while k < plen {
+            g_ulisten[slot].path[k] = pbuf[k]
+            k += 1
+        }
+        g_ulisten[slot].path[plen] = u8(0)
+        g_ulisten[slot].path_len = u16(plen)
+        g_ulisten[slot].state = u8(1)
+    }
+    << u64(0)
+}
+
+pub fn sys_listen_impl(fd u64, backlog u64) u64 {
+    _ := backlog
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
+        if slot < 0 || slot >= 8 { << 0xFFFFFFFFFFFFFFF7u64 }
+        if kind == UFD_INET_LISTEN {
+            _g := g_efd_lock.acquire()
+            if g_inet_listen[slot].used == u8(0) || g_inet_listen[slot].state == u8(0) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            g_inet_listen[slot].state = u8(2)
+            << u64(0)
+        }
+        if kind != UFD_UNIX_LISTEN { << 0xFFFFFFFFFFFFFFA8u64 }
+        _g := g_efd_lock.acquire()
+        if g_ulisten[slot].used == u8(0) || g_ulisten[slot].state == u8(0) {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        g_ulisten[slot].state = u8(2)
+    }
+    << u64(0)
+}
+
+fn ufd_fmt_u32_dec(v u32, dst *raw u8, pos int) int {
+    $tmp := [12]u8{}
+    $n := 0
+    $x := v
+    if x == u32(0) {
+        tmp[0] = u8(48)
+        n = 1
+    } else {
+        while x > u32(0) && n < 12 {
+            tmp[n] = u8(48) + u8(x % u32(10))
+            x = x / u32(10)
+            n += 1
+        }
+    }
+    $k := 0
+    unsafe {
+        while k < n {
+            *(((dst as usize) + usize(pos + k)) as *raw u8) = tmp[n - 1 - k]
+            k += 1
+        }
+    }
+    << pos + n
+}
+
+fn ufd_fmt_ipv4_port(ip_net u32, port u16, dst *raw u8) int {
+    $p := 0
+    unsafe {
+        p = ufd_fmt_u32_dec(ip_net & u32(0xFF), dst, p)
+        *(((dst as usize) + usize(p)) as *raw u8) = u8(46)
+        p += 1
+        p = ufd_fmt_u32_dec((ip_net >> u32(8)) & u32(0xFF), dst, p)
+        *(((dst as usize) + usize(p)) as *raw u8) = u8(46)
+        p += 1
+        p = ufd_fmt_u32_dec((ip_net >> u32(16)) & u32(0xFF), dst, p)
+        *(((dst as usize) + usize(p)) as *raw u8) = u8(46)
+        p += 1
+        p = ufd_fmt_u32_dec((ip_net >> u32(24)) & u32(0xFF), dst, p)
+        *(((dst as usize) + usize(p)) as *raw u8) = u8(58)
+        p += 1
+        p = ufd_fmt_u32_dec(u32(port), dst, p)
+        *(((dst as usize) + usize(p)) as *raw u8) = u8(0)
+    }
+    << p
+}
+
+pub fn sys_connect_impl(fd u64, addr_ptr u64, addrlen u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    unsafe {
+        ps := user_proc_state() as $&UserProcState
+        kind := int(ps.ufd_table[fdi].kind)
+        old_lslot := int(ps.ufd_table[fdi].slot)
+        cur_flags := ps.ufd_table[fdi].flags
+        if kind == UFD_INET_UDP {
+            if !user_require_cap(xkernel.XAPP_CAP_NET) { << 0xFFFFFFFFFFFFFFF3u64 }
+            if old_lslot < 0 || old_lslot >= 8 { << 0xFFFFFFFFFFFFFFF7u64 }
+            $dst_ip := u32(0)
+            $dst_port := u16(0)
+            if !ufd_parse_sockaddr_in(addr_ptr, addrlen, ($&dst_ip) as *raw u32, ($&dst_port) as *raw u16) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            $need_bind := false
+            if true {
+                _g := g_efd_lock.acquire()
+                need_bind = g_ext_udp_bind_port[old_lslot] == u16(0)
+            }
+            $bound_p := u16(0)
+            if need_bind {
+                if !xkernel.net_master_allows_ht(xkernel.syscall_current_ht_id()) {
+                    bound_p = u16(49200 + old_lslot)
+                    _g := g_efd_lock.acquire()
+                    g_ext_udp_netd_port[old_lslot] = bound_p
+                } else {
+                    brc := net.net_udp_slot_bind(old_lslot, u32(0), 0)
+                    if brc >= 0 { bound_p = u16(brc) }
+                }
+            }
+            _g := g_efd_lock.acquire()
+            if bound_p != u16(0) { g_ext_udp_bind_port[old_lslot] = bound_p }
+            g_ext_udp_peer_ip[old_lslot] = dst_ip
+            g_ext_udp_peer_port[old_lslot] = dst_port
+            << u64(0)
+        }
+        if kind == UFD_INET_LISTEN {
+            if !user_require_cap(xkernel.XAPP_CAP_NET) { << 0xFFFFFFFFFFFFFFF3u64 }
+            $dst_ip := u32(0)
+            $dst_port := u16(0)
+            if !ufd_parse_sockaddr_in(addr_ptr, addrlen, ($&dst_ip) as *raw u32, ($&dst_port) as *raw u16) {
+                << 0xFFFFFFFFFFFFFFEAu64
+            }
+            $sp := -1
+            $found_local := false
+            if true {
+                _g := g_efd_lock.acquire()
+                $li := -1
+                $i := 0
+                while i < 8 {
+                    bip := g_inet_listen[i].bind_ip
+                    if g_inet_listen[i].used != u8(0) && g_inet_listen[i].state == u8(2) &&
+                       g_inet_listen[i].port == dst_port &&
+                       (bip == u32(0) || bip == dst_ip || dst_ip == u32(0x0100007F) || bip == u32(0x0100007F)) {
+                        li = i
+                        <-
+                    }
+                    i += 1
+                }
+                if li >= 0 {
+                    found_local = true
+                    if int(g_inet_listen[li].pending_cnt) >= 8 { << 0xFFFFFFFFFFFFFFF5u64 }
+                    $j := 0
+                    while j < 16 {
+                        if g_usocks[j].used == u8(0) {
+                            mem.memset(($&g_usocks[j]) as *raw u8, u8(0), sizeof(UnixSockPair))
+                            g_usocks[j].used = u8(1)
+                            g_usocks[j].is_inet = u8(1)
+                            g_usocks[j].refs_a = u16(1)
+                            g_usocks[j].refs_b = u16(1)
+                            g_usocks[j].flags = u16(cur_flags & u32(0xFFFF))
+                            g_usocks[j].local_port = u16(50000 + j)
+                            g_usocks[j].peer_port = dst_port
+                            g_usocks[j].local_ip = dst_ip
+                            g_usocks[j].peer_ip = dst_ip
+                            g_usocks[j].pid_b = proc_current_pid()
+                            sp = j
+                            <-
+                        }
+                        j += 1
+                    }
+                    if sp < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+                    tail := (int(g_inet_listen[li].pending_head) + int(g_inet_listen[li].pending_cnt)) & 7
+                    g_inet_listen[li].pending[tail] = u8(sp)
+                    g_inet_listen[li].pending_cnt += u8(1)
+                    if old_lslot >= 0 && old_lslot < 8 && g_inet_listen[old_lslot].used != u8(0) {
+                        if g_inet_listen[old_lslot].refs > u16(0) { g_inet_listen[old_lslot].refs -= u16(1) }
+                        if g_inet_listen[old_lslot].refs == u16(0) { g_inet_listen[old_lslot].used = u8(0) }
+                    }
+                }
+            }
+            if found_local {
+                ps.ufd_table[fdi] = UfdEntry{kind: u8(UFD_UNIX_B), slot: u8(sp), pad: u16(0), flags: cur_flags, off: 0}
+                << u64(0)
+            }
+            // External IPv4 TCP over VirtIO-Net (net.net_tcp_slot_open)
+            if (dst_ip & u32(0xFF)) == u32(127) || dst_ip == u32(0) {
+                << 0xFFFFFFFFFFFFFF91u64 // -ECONNREFUSED
+            }
+            $use_netd := !xkernel.net_master_allows_ht(xkernel.syscall_current_ht_id())
+            $es := -1
+            if true {
+                _g := g_efd_lock.acquire()
+                $ei := 0
+                while ei < 8 {
+                    if g_ext_tcp_used[ei] == u8(0) {
+                        g_ext_tcp_used[ei] = u8(1)
+                        g_ext_tcp_refs[ei] = u16(1)
+                        g_ext_tcp_ip[ei] = dst_ip
+                        g_ext_tcp_port[ei] = dst_port
+                        g_ext_tcp_netd_sid[ei] = u16(0)
+                        es = ei
+                        <-
+                    }
+                    ei += 1
+                }
+            }
+            if es < 0 { << 0xFFFFFFFFFFFFFFE8u64 } // -EMFILE
+            if use_netd {
+                $sid := u16(0)
+                if !netd_k_tcp_open(ufd_ip_swap32(dst_ip), dst_port, ($&sid) as *raw u16) || sid == u16(0) {
+                    _g := g_efd_lock.acquire()
+                    g_ext_tcp_used[es] = u8(0)
+                    g_ext_tcp_refs[es] = u16(0)
+                    g_ext_tcp_netd_sid[es] = u16(0)
+                    << 0xFFFFFFFFFFFFFF91u64 // -ECONNREFUSED
+                }
+                if true {
+                    _g := g_efd_lock.acquire()
+                    g_ext_tcp_netd_sid[es] = sid
+                    if old_lslot >= 0 && old_lslot < 8 && g_inet_listen[old_lslot].used != u8(0) {
+                        if g_inet_listen[old_lslot].refs > u16(0) { g_inet_listen[old_lslot].refs -= u16(1) }
+                        if g_inet_listen[old_lslot].refs == u16(0) { g_inet_listen[old_lslot].used = u8(0) }
+                    }
+                }
+                ps.ufd_table[fdi] = UfdEntry{kind: u8(UFD_INET_EXT), slot: u8(es), pad: u16(0), flags: cur_flags, off: 0}
+                << u64(0)
+            }
+            $spec := [32]u8{}
+            slen := ufd_fmt_ipv4_port(dst_ip, dst_port, ($&spec[0]) as *raw u8)
+            $res_ip := u32(0)
+            rc := net.net_tcp_slot_open(es, ($&spec[0]) as *raw u8, slen, ($&res_ip) as *raw u32)
+            if rc < 0 {
+                _g := g_efd_lock.acquire()
+                g_ext_tcp_used[es] = u8(0)
+                g_ext_tcp_refs[es] = u16(0)
+                << 0xFFFFFFFFFFFFFF91u64 // -ECONNREFUSED
+            }
+            if true {
+                _g := g_efd_lock.acquire()
+                if old_lslot >= 0 && old_lslot < 8 && g_inet_listen[old_lslot].used != u8(0) {
+                    if g_inet_listen[old_lslot].refs > u16(0) { g_inet_listen[old_lslot].refs -= u16(1) }
+                    if g_inet_listen[old_lslot].refs == u16(0) { g_inet_listen[old_lslot].used = u8(0) }
+                }
+            }
+            ps.ufd_table[fdi] = UfdEntry{kind: u8(UFD_INET_EXT), slot: u8(es), pad: u16(0), flags: cur_flags, off: 0}
+            << u64(0)
+        }
+        if kind != UFD_UNIX_LISTEN { << 0xFFFFFFFFFFFFFFA8u64 }
+        $pbuf := [64]u8{}
+        $plen := 0
+        if !ufd_parse_sockaddr_un(addr_ptr, addrlen, ($&pbuf[0]) as *raw u8, ($&plen) as *raw int) {
+            << 0xFFFFFFFFFFFFFFEAu64
+        }
+        $sp := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $li := -1
+            $i := 0
+            while i < 8 {
+                if g_ulisten[i].used != u8(0) && g_ulisten[i].state == u8(2) && unix_path_eq(i, ($&pbuf[0]) as *raw u8, plen) {
+                    li = i
+                    <-
+                }
+                i += 1
+            }
+            if li < 0 { << 0xFFFFFFFFFFFFFF91u64 } // -ECONNREFUSED (-111)
+            if int(g_ulisten[li].pending_cnt) >= 8 { << 0xFFFFFFFFFFFFFFF5u64 } // -EAGAIN
+            $j := 0
+            while j < 16 {
+                if g_usocks[j].used == u8(0) {
+                    mem.memset(($&g_usocks[j]) as *raw u8, u8(0), sizeof(UnixSockPair))
+                    g_usocks[j].used = u8(1)
+                    g_usocks[j].refs_a = u16(1)
+                    g_usocks[j].refs_b = u16(1)
+                    g_usocks[j].flags = u16(cur_flags & u32(0xFFFF))
+                    g_usocks[j].pid_b = proc_current_pid()
+                    sp = j
+                    <-
+                }
+                j += 1
+            }
+            if sp < 0 { << 0xFFFFFFFFFFFFFFE8u64 } // -EMFILE
+            tail := (int(g_ulisten[li].pending_head) + int(g_ulisten[li].pending_cnt)) & 7
+            g_ulisten[li].pending[tail] = u8(sp)
+            g_ulisten[li].pending_cnt += u8(1)
+            if old_lslot >= 0 && old_lslot < 8 && g_ulisten[old_lslot].used != u8(0) {
+                if g_ulisten[old_lslot].refs > u16(0) { g_ulisten[old_lslot].refs -= u16(1) }
+                if g_ulisten[old_lslot].refs == u16(0) { g_ulisten[old_lslot].used = u8(0) }
+            }
+        }
+        ps.ufd_table[fdi] = UfdEntry{kind: u8(UFD_UNIX_B), slot: u8(sp), pad: u16(0), flags: cur_flags, off: 0}
+    }
+    << u64(0)
+}
+
+pub fn sys_accept4_impl(fd u64, addr_ptr u64, addrlen_ptr u64, flags u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    $lslot := -1
+    $nb := false
+    $is_inet := false
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        if kind != UFD_UNIX_LISTEN && kind != UFD_INET_LISTEN { << 0xFFFFFFFFFFFFFFA8u64 }
+        is_inet = (kind == UFD_INET_LISTEN)
+        lslot = int((*ps).ufd_table[fdi].slot)
+        nb = ((*ps).ufd_table[fdi].flags & u32(0x800)) != u32(0)
+    }
+    if lslot < 0 || lslot >= 8 { << 0xFFFFFFFFFFFFFFF7u64 }
+    deadline := x64.trap_ticks() + u64(10000)
+    while true {
+        $sp := -1
+        $pip := u32(0)
+        $pport := u16(0)
+        unsafe {
+            if true {
+                _g := g_efd_lock.acquire()
+                if is_inet {
+                    if g_inet_listen[lslot].used == u8(0) || g_inet_listen[lslot].state != u8(2) {
+                        << 0xFFFFFFFFFFFFFFEAu64
+                    }
+                    if g_inet_listen[lslot].pending_cnt > u8(0) {
+                        h := int(g_inet_listen[lslot].pending_head)
+                        sp = int(g_inet_listen[lslot].pending[h])
+                        g_inet_listen[lslot].pending_head = u8((h + 1) & 7)
+                        g_inet_listen[lslot].pending_cnt -= u8(1)
+                        if sp >= 0 && sp < 16 {
+                            g_usocks[sp].pid_a = proc_current_pid()
+                            pip = g_usocks[sp].local_ip
+                            pport = g_usocks[sp].local_port
+                        }
+                    }
+                } else {
+                    if g_ulisten[lslot].used == u8(0) || g_ulisten[lslot].state != u8(2) {
+                        << 0xFFFFFFFFFFFFFFEAu64
+                    }
+                    if g_ulisten[lslot].pending_cnt > u8(0) {
+                        h := int(g_ulisten[lslot].pending_head)
+                        sp = int(g_ulisten[lslot].pending[h])
+                        g_ulisten[lslot].pending_head = u8((h + 1) & 7)
+                        g_ulisten[lslot].pending_cnt -= u8(1)
+                        if sp >= 0 && sp < 16 {
+                            g_usocks[sp].pid_a = proc_current_pid()
+                        }
+                    }
+                }
+            }
+            if sp >= 0 {
+                nfd := ufd_alloc_fd()
+                if nfd < 0 {
+                    _g := g_efd_lock.acquire()
+                    if g_usocks[sp].refs_a > u16(0) { g_usocks[sp].refs_a -= u16(1) }
+                    if g_usocks[sp].refs_a == u16(0) && g_usocks[sp].refs_b == u16(0) { g_usocks[sp].used = u8(0) }
+                    << 0xFFFFFFFFFFFFFFE8u64
+                }
+                $nfl := u32(0)
+                if (flags & u64(0x800)) != u64(0) { nfl = nfl | u32(0x800) }
+                if (flags & u64(0x80000)) != u64(0) { nfl = nfl | u32(0x80000) }
+                ps := user_proc_state() as $&UserProcState
+                ps.ufd_table[nfd] = UfdEntry{kind: u8(UFD_UNIX_A), slot: u8(sp), pad: u16(0), flags: nfl, off: 0}
+                if is_inet {
+                    ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, pip, pport)
+                } else if addr_ptr != u64(0) && addrlen_ptr != u64(0) && user_range_ok(addrlen_ptr, u64(4), u64(4)) {
+                    $zlen := u32(2)
+                    if user_range_ok(addr_ptr, u64(2), u64(2)) {
+                        $fam := u16(1)
+                        _ := user_copy_to_user(addr_ptr, ($&fam) as *raw u8, usize(2))
+                    }
+                    _ := user_copy_to_user(addrlen_ptr, ($&zlen) as *raw u8, usize(4))
+                }
+                << u64(nfd)
+            }
+        }
+        if nb { << 0xFFFFFFFFFFFFFFF5u64 }
+        if x64.trap_ticks() >= deadline { << 0xFFFFFFFFFFFFFFF5u64 }
+        proc_yield_tick()
+    }
+    << 0xFFFFFFFFFFFFFFF5u64
+}
+
+fn usock_write_bytes(slot int, is_a bool, src *raw u8, chunk int) i64 {
+    unsafe {
+        _fg := g_efd_lock.acquire()
+        if g_usocks[slot].used == u8(0) { << i64(-9) } // -EBADF
+        if is_a && g_usocks[slot].refs_b == u16(0) { << i64(-32) } // -EPIPE
+        if !is_a && g_usocks[slot].refs_a == u16(0) { << i64(-32) }
+        $ci := 0
+        while ci < chunk {
+            b := *(((src as usize) + usize(ci)) as *raw u8)
+            if is_a {
+                if int(g_usocks[slot].ab_count) >= USOCK_RING { <- }
+                t := int(g_usocks[slot].ab_tail)
+                g_usocks[slot].ab_buf[t] = b
+                g_usocks[slot].ab_tail = u16((t + 1) & USOCK_MASK)
+                g_usocks[slot].ab_count += u16(1)
+            } else {
+                if int(g_usocks[slot].ba_count) >= USOCK_RING { <- }
+                t := int(g_usocks[slot].ba_tail)
+                g_usocks[slot].ba_buf[t] = b
+                g_usocks[slot].ba_tail = u16((t + 1) & USOCK_MASK)
+                g_usocks[slot].ba_count += u16(1)
+            }
+            ci += 1
+        }
+        << i64(ci)
+    }
+}
+
+fn usock_read_bytes(slot int, is_a bool, dst *raw u8, want_max int, out_eof *raw bool) i64 {
+    unsafe {
+        _fg := g_efd_lock.acquire()
+        if g_usocks[slot].used == u8(0) { << i64(-9) }
+        $cnt := 0
+        if is_a { cnt = int(g_usocks[slot].ba_count) } else { cnt = int(g_usocks[slot].ab_count) }
+        if cnt == 0 {
+            if is_a && g_usocks[slot].refs_b == u16(0) { *out_eof = true }
+            if !is_a && g_usocks[slot].refs_a == u16(0) { *out_eof = true }
+            << i64(0)
+        }
+        $want := want_max
+        if want > cnt { want = cnt }
+        $ci := 0
+        while ci < want {
+            if is_a {
+                h := int(g_usocks[slot].ba_head)
+                *(((dst as usize) + usize(ci)) as *raw u8) = g_usocks[slot].ba_buf[h]
+                g_usocks[slot].ba_head = u16((h + 1) & USOCK_MASK)
+                g_usocks[slot].ba_count -= u16(1)
+            } else {
+                h := int(g_usocks[slot].ab_head)
+                *(((dst as usize) + usize(ci)) as *raw u8) = g_usocks[slot].ab_buf[h]
+                g_usocks[slot].ab_head = u16((h + 1) & USOCK_MASK)
+                g_usocks[slot].ab_count -= u16(1)
+            }
+            ci += 1
+        }
+        << i64(want)
+    }
+}
+
+fn rd_le_u32(b &u8, off int) u32 {
+    unsafe {
+        bp := (&b) as *raw u8
+        << u32(*(bp + off)) | (u32(*(bp + off + 1)) << u32(8)) | (u32(*(bp + off + 2)) << u32(16)) | (u32(*(bp + off + 3)) << u32(24))
+    }
+}
+
+fn rd_le_u64(b &u8, off int) u64 {
+    lo := u64(rd_le_u32(b, off))
+    hi := u64(rd_le_u32(b, off + 4))
+    << lo | (hi << u64(32))
+}
+
+fn wr_le_u32(b *raw u8, off int, v u32) {
+    unsafe {
+        *(b + off)     = u8(v & u32(0xFF))
+        *(b + off + 1) = u8((v >> u32(8)) & u32(0xFF))
+        *(b + off + 2) = u8((v >> u32(16)) & u32(0xFF))
+        *(b + off + 3) = u8((v >> u32(24)) & u32(0xFF))
+    }
+}
+
+fn wr_le_u64(b *raw u8, off int, v u64) {
+    wr_le_u32(b, off, u32(v & u64(0xFFFFFFFF)))
+    wr_le_u32(b, off + 4, u32((v >> u64(32)) & u64(0xFFFFFFFF)))
+}
+
+pub fn sys_sendmsg_impl(fd u64, msg_ptr u64, flags u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    if !user_read_range_ok(msg_ptr, u64(56), u64(56)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    $slot := -1
+    $is_a := false
+    $nb := false
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        if kind != UFD_UNIX_A && kind != UFD_UNIX_B { << 0xFFFFFFFFFFFFFFA8u64 }
+        slot = int((*ps).ufd_table[fdi].slot)
+        is_a = (kind == UFD_UNIX_A)
+        nb = ((*ps).ufd_table[fdi].flags & u32(0x800)) != u32(0) || (flags & u64(0x40)) != u64(0)
+    }
+    if slot < 0 || slot >= 16 { << 0xFFFFFFFFFFFFFFF7u64 }
+    $mh := [56]u8{}
+    unsafe {
+        if !user_copy_from_user(($&mh[0]) as *raw u8, msg_ptr, usize(56)) { << 0xFFFFFFFFFFFFFFF2u64 }
+        iov_ptr := rd_le_u64(&mh[0], 16)
+        iov_cnt := rd_le_u64(&mh[0], 24)
+        ctrl_ptr := rd_le_u64(&mh[0], 32)
+        ctrl_len := rd_le_u64(&mh[0], 40)
+
+        // 1. Extract SCM_RIGHTS ancillary FDs if present
+        if ctrl_ptr != u64(0) && ctrl_len >= u64(16) && ctrl_len <= u64(256) {
+            if !user_read_range_ok(ctrl_ptr, ctrl_len, u64(256)) { << 0xFFFFFFFFFFFFFFF2u64 }
+            $cbuf := [256]u8{}
+            if !user_copy_from_user(($&cbuf[0]) as *raw u8, ctrl_ptr, usize(ctrl_len)) { << 0xFFFFFFFFFFFFFFF2u64 }
+            $off := 0
+            while off + 16 <= int(ctrl_len) {
+                c_len := int(rd_le_u64(&cbuf[0], off))
+                c_lvl := int(i32(rd_le_u32(&cbuf[0], off + 8)))
+                c_typ := int(i32(rd_le_u32(&cbuf[0], off + 12)))
+                if c_len < 16 || off + c_len > int(ctrl_len) { <- }
+                if c_lvl == 1 && c_typ == 1 { // SOL_SOCKET, SCM_RIGHTS
+                    nfd := (c_len - 16) / 4
+                    $fi := 0
+                    while fi < nfd {
+                        sfd := int(i32(rd_le_u32(&cbuf[0], off + 16 + fi * 4)))
+                        if sfd >= 3 && sfd < UFD_CAP {
+                            ps := user_proc_state()
+                            if (*ps).ufd_table[sfd].kind != u8(UFD_NONE) {
+                                ent := (*ps).ufd_table[sfd]
+                                ufd_add_ref(&ent)
+                                $pushed := false
+                                if true {
+                                    _fg := g_efd_lock.acquire()
+                                    if g_usocks[slot].used != u8(0) {
+                                        if is_a && g_usocks[slot].ab_fd_cnt < u8(8) {
+                                            ti := int(g_usocks[slot].ab_fd_tail)
+                                            g_usocks[slot].ab_fds[ti] = ent
+                                            g_usocks[slot].ab_fd_tail = u8((ti + 1) & 7)
+                                            g_usocks[slot].ab_fd_cnt += u8(1)
+                                            pushed = true
+                                        } else if !is_a && g_usocks[slot].ba_fd_cnt < u8(8) {
+                                            ti := int(g_usocks[slot].ba_fd_tail)
+                                            g_usocks[slot].ba_fds[ti] = ent
+                                            g_usocks[slot].ba_fd_tail = u8((ti + 1) & 7)
+                                            g_usocks[slot].ba_fd_cnt += u8(1)
+                                            pushed = true
+                                        }
+                                    }
+                                }
+                                if !pushed {
+                                    ufd_release_entry(&ent)
+                                }
+                            }
+                        }
+                        fi += 1
+                    }
+                }
+                step := (c_len + 7) & -8
+                if step <= 0 { <- }
+                off += step
+            }
+        }
+
+        // 2. Write payload iovecs
+        $total := u64(0)
+        $ic := int(iov_cnt)
+        if ic > 16 { ic = 16 }
+        $ii := 0
+        $kbuf := [256]u8{}
+        $deadline := x64.trap_ticks() + u64(5000)
+        while ii < ic {
+            $iv := [16]u8{}
+            if !user_copy_from_user(($&iv[0]) as *raw u8, iov_ptr + u64(ii * 16), usize(16)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            bp := rd_le_u64(&iv[0], 0)
+            bl := rd_le_u64(&iv[0], 8)
+            $done := u64(0)
+            while done < bl {
+                $chunk := int(bl - done)
+                if chunk > 256 { chunk = 256 }
+                if !user_copy_from_user(($&kbuf[0]) as *raw u8, bp + done, usize(chunk)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                wr := usock_write_bytes(slot, is_a, ($&kbuf[0]) as *raw u8, chunk)
+                if wr < i64(0) {
+                    if total > u64(0) { << total }
+                    << u64(wr)
+                }
+                if wr == i64(0) {
+                    if total > u64(0) { << total }
+                    if nb || x64.trap_ticks() >= deadline { << 0xFFFFFFFFFFFFFFF5u64 }
+                    proc_yield_tick()
+                    ->
+                }
+                done += u64(wr)
+                total += u64(wr)
+                if wr < i64(chunk) {
+                    << total
+                }
+            }
+            ii += 1
+        }
+        << total
+    }
+}
+
+pub fn sys_recvmsg_impl(fd u64, msg_ptr u64, flags u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    if !user_range_ok(msg_ptr, u64(56), u64(56)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    $slot := -1
+    $is_a := false
+    $nb := false
+    $cmsg_cloexec := (flags & u64(0x40000000)) != u64(0)
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        if kind != UFD_UNIX_A && kind != UFD_UNIX_B { << 0xFFFFFFFFFFFFFFA8u64 }
+        slot = int((*ps).ufd_table[fdi].slot)
+        is_a = (kind == UFD_UNIX_A)
+        nb = ((*ps).ufd_table[fdi].flags & u32(0x800)) != u32(0) || (flags & u64(0x40)) != u64(0)
+    }
+    if slot < 0 || slot >= 16 { << 0xFFFFFFFFFFFFFFF7u64 }
+    $mh := [56]u8{}
+    unsafe {
+        if !user_copy_from_user(($&mh[0]) as *raw u8, msg_ptr, usize(56)) { << 0xFFFFFFFFFFFFFFF2u64 }
+        iov_ptr := rd_le_u64(&mh[0], 16)
+        iov_cnt := rd_le_u64(&mh[0], 24)
+        ctrl_ptr := rd_le_u64(&mh[0], 32)
+        ctrl_len := rd_le_u64(&mh[0], 40)
+
+        // Read payload from peer (blocking briefly if empty and no FDs waiting)
+        $total := u64(0)
+        $ic := int(iov_cnt)
+        if ic > 16 { ic = 16 }
+        $kbuf := [256]u8{}
+        deadline := x64.trap_ticks() + u64(5000)
+        $first_wait := true
+        while first_wait {
+            first_wait = false
+            $has_any := false
+            $eof := false
+            if true {
+                _fg := g_efd_lock.acquire()
+                if g_usocks[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+                if is_a {
+                    has_any = (int(g_usocks[slot].ba_count) > 0) || (g_usocks[slot].ba_fd_cnt > u8(0))
+                    if !has_any && g_usocks[slot].refs_b == u16(0) { eof = true }
+                } else {
+                    has_any = (int(g_usocks[slot].ab_count) > 0) || (g_usocks[slot].ab_fd_cnt > u8(0))
+                    if !has_any && g_usocks[slot].refs_a == u16(0) { eof = true }
+                }
+            }
+            if !has_any && !eof {
+                if nb { << 0xFFFFFFFFFFFFFFF5u64 }
+                if x64.trap_ticks() >= deadline { << 0xFFFFFFFFFFFFFFF5u64 }
+                proc_yield_tick()
+                first_wait = true
+            }
+        }
+        $ii := 0
+        while ii < ic {
+            $iv := [16]u8{}
+            if !user_copy_from_user(($&iv[0]) as *raw u8, iov_ptr + u64(ii * 16), usize(16)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            bp := rd_le_u64(&iv[0], 0)
+            bl := rd_le_u64(&iv[0], 8)
+            $done := u64(0)
+            while done < bl {
+                $chunk := int(bl - done)
+                if chunk > 256 { chunk = 256 }
+                $eof := false
+                rn := usock_read_bytes(slot, is_a, ($&kbuf[0]) as *raw u8, chunk, ($&eof) as *raw bool)
+                if rn <= i64(0) {
+                    ii = ic
+                    <-
+                }
+                if !user_copy_to_user(bp + done, ($&kbuf[0]) as *raw u8, usize(rn)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                done += u64(rn)
+                total += u64(rn)
+                if rn < i64(chunk) {
+                    ii = ic
+                    <-
+                }
+            }
+            ii += 1
+        }
+
+        // Pop any queued SCM_RIGHTS FDs into receiver's fd table and msg_control
+        $out_ctrl_len := u64(0)
+        if ctrl_ptr != u64(0) && ctrl_len >= u64(20) {
+            max_fds := int((ctrl_len - u64(16)) / u64(4))
+            $cap_fds := max_fds
+            if cap_fds > 8 { cap_fds = 8 }
+            $pop_ents := [8]UfdEntry{}
+            $pop_cnt := 0
+            if true {
+                _fg := g_efd_lock.acquire()
+                while pop_cnt < cap_fds {
+                    if is_a {
+                        if g_usocks[slot].ba_fd_cnt == u8(0) { <- }
+                        hi := int(g_usocks[slot].ba_fd_head)
+                        pop_ents[pop_cnt] = g_usocks[slot].ba_fds[hi]
+                        g_usocks[slot].ba_fd_head = u8((hi + 1) & 7)
+                        g_usocks[slot].ba_fd_cnt -= u8(1)
+                    } else {
+                        if g_usocks[slot].ab_fd_cnt == u8(0) { <- }
+                        hi := int(g_usocks[slot].ab_fd_head)
+                        pop_ents[pop_cnt] = g_usocks[slot].ab_fds[hi]
+                        g_usocks[slot].ab_fd_head = u8((hi + 1) & 7)
+                        g_usocks[slot].ab_fd_cnt -= u8(1)
+                    }
+                    pop_cnt += 1
+                }
+            }
+            if pop_cnt > 0 {
+                $cbuf := [64]u8{}
+                ps := user_proc_state() as $&UserProcState
+                $inst := 0
+                $pi := 0
+                while pi < pop_cnt {
+                    rfd := ufd_alloc_fd()
+                    if rfd >= 0 {
+                        ps.ufd_table[rfd] = pop_ents[pi]
+                        if cmsg_cloexec {
+                            ps.ufd_table[rfd].flags = ps.ufd_table[rfd].flags | u32(0x80000)
+                        }
+                        wr_le_u32(($&cbuf[0]) as *raw u8, 16 + inst * 4, u32(rfd))
+                        inst += 1
+                    } else {
+                        ufd_release_entry(&pop_ents[pi])
+                    }
+                    pi += 1
+                }
+                if inst > 0 {
+                    cmsg_bytes := u64(16 + inst * 4)
+                    $aligned_cmsg := (cmsg_bytes + u64(7)) & 0xFFFFFFFFFFFFFFF8u64
+                    if aligned_cmsg > ctrl_len { aligned_cmsg = cmsg_bytes }
+                    wr_le_u64(($&cbuf[0]) as *raw u8, 0, cmsg_bytes)
+                    wr_le_u32(($&cbuf[0]) as *raw u8, 8, u32(1))  // SOL_SOCKET
+                    wr_le_u32(($&cbuf[0]) as *raw u8, 12, u32(1)) // SCM_RIGHTS
+                    if !user_copy_to_user(ctrl_ptr, ($&cbuf[0]) as *raw u8, usize(aligned_cmsg)) {
+                        << 0xFFFFFFFFFFFFFFF2u64
+                    }
+                    out_ctrl_len = aligned_cmsg
+                }
+            }
+        }
+        wr_le_u64(($&mh[0]) as *raw u8, 40, out_ctrl_len)
+        wr_le_u32(($&mh[0]) as *raw u8, 48, u32(0))
+        _ := user_copy_to_user(msg_ptr + u64(40), ($&mh[40]) as *raw u8, usize(16))
+        << total
+    }
+}
+
+pub fn sys_poll_impl(fds_ptr u64, nfds u64, timeout u64) u64 {
+    $n := int(nfds)
+    if n < 0 || n > 32 { << 0xFFFFFFFFFFFFFFEAu64 }
+    if n > 0 && !user_range_ok(fds_ptr, u64(n * 8), u64(256)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    $t_ms := i64(i32(timeout))
+    $deadline := x64.trap_ticks()
+    if t_ms > i64(0) {
+        if t_ms > i64(60000) { t_ms = i64(60000) }
+        deadline = x64.trap_ticks() + u64(t_ms)
+    }
+    while true {
+        $pbuf := [256]u8{}
+        $ready := 0
+        unsafe {
+            $kcode := u64(0)
+            if xkernel.proc_take_kill(proc_current_pid(), ($&kcode) as *raw u64) {
+                << 0xFFFFFFFFFFFFFFFCu64 // -EINTR
+            }
+            if n > 0 && !user_copy_from_user(($&pbuf[0]) as *raw u8, fds_ptr, usize(n * 8)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            $i := 0
+            while i < n {
+                off := i * 8
+                fdi := int(i32(rd_le_u32(&pbuf[0], off)))
+                ev := u32(pbuf[off + 4]) | (u32(pbuf[off + 5]) << u32(8))
+                $rev := u32(0)
+                if fdi >= 0 {
+                    rm := ufd_poll_ready_mask(fdi)
+                    rev = rm & (ev | u32(0x18))
+                }
+                pbuf[off + 6] = u8(rev & u32(0xFF))
+                pbuf[off + 7] = u8((rev >> u32(8)) & u32(0xFF))
+                if rev != u32(0) { ready += 1 }
+                i += 1
+            }
+            if ready > 0 || t_ms == i64(0) || (t_ms > i64(0) && x64.trap_ticks() >= deadline) {
+                if n > 0 && !user_copy_to_user(fds_ptr, ($&pbuf[0]) as *raw u8, usize(n * 8)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                << u64(ready)
+            }
+        }
+        proc_yield_tick()
+    }
+    << u64(0)
+}
+
+
+pub fn sys_timerfd_create_impl(clockid u64, flags u64) u64 {
+    unsafe {
+        $slot := -1
+        if true {
+            _g := g_efd_lock.acquire()
+            $i := 0
+            while i < 16 {
+                if g_tfds[i].used == u8(0) {
+                    g_tfds[i] = TimerFdSlot{used: u8(1), pad0: u8(0), refs: u16(1), flags: u32(flags), clockid: u32(clockid), pad1: u32(0), interval_ms: u64(0), next_tick: u64(0)}
+                    slot = i
+                    <-
+                }
+                i += 1
+            }
+        }
+        if slot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
+        fd := ufd_alloc_fd()
+        if fd < 0 {
+            _g := g_efd_lock.acquire()
+            g_tfds[slot].used = u8(0)
+            << 0xFFFFFFFFFFFFFFE8u64
+        }
+        ps := user_proc_state() as $&UserProcState
+        ps.ufd_table[fd] = UfdEntry{kind: u8(UFD_TIMERFD), slot: u8(slot), pad: u16(0), flags: u32(flags), off: 0}
+        << u64(fd)
+    }
+}
+
+pub fn sys_timerfd_settime_impl(fd u64, flags u64, new_ptr u64, old_ptr u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    if !user_read_range_ok(new_ptr, u64(32), u64(32)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    $nb := [32]u8{}
+    unsafe {
+        if !user_copy_from_user(($&nb[0]) as *raw u8, new_ptr, usize(32)) { << 0xFFFFFFFFFFFFFFF2u64 }
+        isec := i64(rd_le_u64(&nb[0], 0))
+        insec := i64(rd_le_u64(&nb[0], 8))
+        vsec := i64(rd_le_u64(&nb[0], 16))
+        vnsec := i64(rd_le_u64(&nb[0], 24))
+        $int_ms := u64(0)
+        if isec > i64(0) || insec > i64(0) {
+            int_ms = u64(isec * i64(1000) + insec / i64(1000000))
+            if int_ms == u64(0) { int_ms = u64(1) }
+        }
+        $val_ms := u64(0)
+        if vsec > i64(0) || vnsec > i64(0) {
+            val_ms = u64(vsec * i64(1000) + (vnsec + i64(999999)) / i64(1000000))
+            if val_ms == u64(0) { val_ms = u64(1) }
+        }
+        ps := user_proc_state()
+        if int((*ps).ufd_table[fdi].kind) != UFD_TIMERFD { << 0xFFFFFFFFFFFFFFEAu64 }
+        slot := int((*ps).ufd_table[fdi].slot)
+        if slot < 0 || slot >= 16 { << 0xFFFFFFFFFFFFFFF7u64 }
+        $ob := [32]u8{}
+        now := x64.trap_ticks()
+        is_abs := (flags & u64(1)) != u64(0)
+        $rsec := u64(0)
+        $rsub := u64(0)
+        if is_abs {
+            x64.rtc_unix_clock(($&rsec) as *raw u64, ($&rsub) as *raw u64)
+        }
+        if true {
+            _g := g_efd_lock.acquire()
+            if g_tfds[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+            old_int := g_tfds[slot].interval_ms
+            $old_rem := u64(0)
+            if g_tfds[slot].next_tick > now { old_rem = g_tfds[slot].next_tick - now }
+            wr_le_u64(($&ob[0]) as *raw u8, 0, old_int / u64(1000))
+            wr_le_u64(($&ob[0]) as *raw u8, 8, (old_int % u64(1000)) * u64(1000000))
+            wr_le_u64(($&ob[0]) as *raw u8, 16, old_rem / u64(1000))
+            wr_le_u64(($&ob[0]) as *raw u8, 24, (old_rem % u64(1000)) * u64(1000000))
+            g_tfds[slot].interval_ms = int_ms
+            if val_ms == u64(0) {
+                g_tfds[slot].next_tick = u64(0)
+            } else if is_abs {
+                if g_tfds[slot].clockid == u32(0) {
+                    rt_now_ms := rsec * u64(1000) + rsub
+                    if val_ms <= rt_now_ms {
+                        g_tfds[slot].next_tick = now
+                    } else {
+                        g_tfds[slot].next_tick = now + (val_ms - rt_now_ms)
+                    }
+                } else {
+                    g_tfds[slot].next_tick = val_ms
+                }
+            } else {
+                g_tfds[slot].next_tick = now + val_ms
+            }
+        }
+        if old_ptr != u64(0) && user_range_ok(old_ptr, u64(32), u64(32)) {
+            _ := user_copy_to_user(old_ptr, ($&ob[0]) as *raw u8, usize(32))
+        }
+    }
+    << u64(0)
+}
+
+pub fn sys_timerfd_gettime_impl(fd u64, cur_ptr u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    if !user_range_ok(cur_ptr, u64(32), u64(32)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    unsafe {
+        ps := user_proc_state()
+        if int((*ps).ufd_table[fdi].kind) != UFD_TIMERFD { << 0xFFFFFFFFFFFFFFEAu64 }
+        slot := int((*ps).ufd_table[fdi].slot)
+        if slot < 0 || slot >= 16 { << 0xFFFFFFFFFFFFFFF7u64 }
+        $ob := [32]u8{}
+        now := x64.trap_ticks()
+        if true {
+            _g := g_efd_lock.acquire()
+            if g_tfds[slot].used == u8(0) { << 0xFFFFFFFFFFFFFFF7u64 }
+            old_int := g_tfds[slot].interval_ms
+            $old_rem := u64(0)
+            if g_tfds[slot].next_tick > now { old_rem = g_tfds[slot].next_tick - now }
+            wr_le_u64(($&ob[0]) as *raw u8, 0, old_int / u64(1000))
+            wr_le_u64(($&ob[0]) as *raw u8, 8, (old_int % u64(1000)) * u64(1000000))
+            wr_le_u64(($&ob[0]) as *raw u8, 16, old_rem / u64(1000))
+            wr_le_u64(($&ob[0]) as *raw u8, 24, (old_rem % u64(1000)) * u64(1000000))
+        }
+        if !user_copy_to_user(cur_ptr, ($&ob[0]) as *raw u8, usize(32)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    }
+    << u64(0)
+}
+
+
+fn ufd_inet_ext_recv(slot int, buf u64, len u64, nb bool, peek bool) u64 {
+    if len == u64(0) { << u64(0) }
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        $kbuf := [1024]u8{}
+        kp := ($&kbuf[0]) as *raw u8
+        $req := int(len)
+        if req > 16384 { req = 16384 }
+        if peek && req > 1024 { req = 1024 }
+        $netd_sid := u16(0)
+        if true {
+            _g := g_efd_lock.acquire()
+            netd_sid = g_ext_tcp_netd_sid[slot]
+        }
+        $done := 0
+        deadline := x64.trap_ticks() + u64(10000)
+        while done < req {
+            $chunk := req - done
+            if chunk > 1024 { chunk = 1024 }
+            $got := 0
+            if netd_sid != u16(0) {
+                got = netd_k_tcp_read(netd_sid, kp, chunk)
+            } else {
+                got = net.net_tcp_slot_read_nb(slot, kp, chunk, peek)
+            }
+            if got == xkernel.KERR_WOULD_BLOCK {
+                if done > 0 { <- }
+                if nb || x64.trap_ticks() >= deadline {
+                    << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+                }
+                proc_yield_tick()
+                ->
+            }
+            if got < 0 {
+                if done > 0 { <- }
+                << 0xFFFFFFFFFFFFFFFBu64
+            }
+            if got == 0 { <- }
+            dst_va := buf + u64(done)
+            $pva := dst_va - (dst_va & u64(0xFFF))
+            pend := dst_va + u64(got)
+            while pva < pend {
+                if pml4 != u64(0) && x64.vmm_translate(pml4, pva) == u64(0) {
+                    _ := user_handle_demand_pf(pva, u64(0))
+                }
+                pva += u64(4096)
+            }
+            if !user_copy_to_user(dst_va, kp, usize(got)) {
+                << 0xFFFFFFFFFFFFFFF2u64
+            }
+            done += got
+            if peek || got < chunk { <- }
+        }
+        << u64(done)
+    }
+}
+
+fn ufd_inet_udp_recv(slot int, buf u64, len u64, nb bool, addr_ptr u64, addrlen_ptr u64) u64 {
+    unsafe {
+        cl := cpu_local()
+        pml4 := (*cl).active_user_pml4
+        $kbuf := [1472]u8{}
+        kp := ($&kbuf[0]) as *raw u8
+        $req := int(len)
+        if req > 1472 { req = 1472 }
+        $netd_port := u16(0)
+        if true {
+            _g := g_efd_lock.acquire()
+            netd_port = g_ext_udp_netd_port[slot]
+        }
+        $pip_host := u32(0)
+        $pport := u16(0)
+        deadline := x64.trap_ticks() + u64(3000)
+        while true {
+            $got := 0
+            if netd_port != u16(0) || !xkernel.net_master_allows_ht(xkernel.syscall_current_ht_id()) {
+                got = netd_k_udp_recvfrom(netd_port, kp, req, ($&pip_host) as *raw u32, ($&pport) as *raw u16)
+            } else {
+                got = net.net_udp_slot_recvfrom(slot, kp, req, ($&pip_host) as *raw u32, ($&pport) as *raw u16)
+            }
+            if got == xkernel.KERR_WOULD_BLOCK {
+                if nb || x64.trap_ticks() >= deadline {
+                    << 0xFFFFFFFFFFFFFFF5u64 // -EAGAIN
+                }
+                proc_yield_tick()
+                ->
+            }
+            if got < 0 {
+                << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+            }
+            if got > 0 {
+                $pva := buf - (buf & u64(0xFFF))
+                pend := buf + u64(got)
+                while pva < pend {
+                    if pml4 != u64(0) && x64.vmm_translate(pml4, pva) == u64(0) {
+                        _ := user_handle_demand_pf(pva, u64(0))
+                    }
+                    pva += u64(4096)
+                }
+                if !user_copy_to_user(buf, kp, usize(got)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+            }
+            if addr_ptr != u64(0) && addrlen_ptr != u64(0) {
+                ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, ufd_ip_swap32(pip_host), pport)
+            }
+            << u64(got)
+        }
+    }
+    << 0xFFFFFFFFFFFFFFF5u64
+}
+
+pub fn sys_sendto_impl(fd u64, buf u64, len u64, flags u64, addr_ptr u64, addrlen u64) u64 {
+    fdi := int(fd)
+    if fdi >= 3 && fdi < UFD_CAP {
+        unsafe {
+            ps := user_proc_state()
+            kind := int((*ps).ufd_table[fdi].kind)
+            slot := int((*ps).ufd_table[fdi].slot)
+            if kind == UFD_INET_UDP && slot >= 0 && slot < 8 {
+                if !user_require_cap(xkernel.XAPP_CAP_NET) { << 0xFFFFFFFFFFFFFFF3u64 }
+                $dst_ip := u32(0)
+                $dst_port := u16(0)
+                if addr_ptr != u64(0) && addrlen >= u64(16) {
+                    if !ufd_parse_sockaddr_in(addr_ptr, addrlen, ($&dst_ip) as *raw u32, ($&dst_port) as *raw u16) {
+                        << 0xFFFFFFFFFFFFFFEAu64
+                    }
+                } else {
+                    _g := g_efd_lock.acquire()
+                    dst_ip = g_ext_udp_peer_ip[slot]
+                    dst_port = g_ext_udp_peer_port[slot]
+                }
+                if dst_port == u16(0) {
+                    << 0xFFFFFFFFFFFFFFA7u64 // -EDESTADDRREQ
+                }
+                if len > u64(1472) {
+                    << 0xFFFFFFFFFFFFFFA6u64 // -EMSGSIZE
+                }
+                $kbuf := [1472]u8{}
+                kp := ($&kbuf[0]) as *raw u8
+                if len > u64(0) && !user_copy_from_user(kp, buf, usize(len)) {
+                    << 0xFFFFFFFFFFFFFFF2u64
+                }
+                if !xkernel.net_master_allows_ht(xkernel.syscall_current_ht_id()) {
+                    $lport := u16(0)
+                    if true {
+                        _g := g_efd_lock.acquire()
+                        lport = g_ext_udp_netd_port[slot]
+                    }
+                    $out_lp := u16(0)
+                    rc := netd_k_udp_sendto(ufd_ip_swap32(dst_ip), dst_port, lport, kp, int(len), ($&out_lp) as *raw u16)
+                    if rc < 0 { << 0xFFFFFFFFFFFFFFFBu64 }
+                    if out_lp != u16(0) {
+                        _g := g_efd_lock.acquire()
+                        g_ext_udp_netd_port[slot] = out_lp
+                        if g_ext_udp_bind_port[slot] == u16(0) {
+                            g_ext_udp_bind_port[slot] = out_lp
+                        }
+                    }
+                    << u64(rc)
+                }
+                rc := net.net_udp_slot_sendto(slot, ufd_ip_swap32(dst_ip), int(dst_port), kp, int(len))
+                if rc < 0 {
+                    << 0xFFFFFFFFFFFFFFFBu64 // -EIO
+                }
+                lp := net.net_udp_slot_local_port(slot)
+                if lp != u16(0) {
+                    _g := g_efd_lock.acquire()
+                    if g_ext_udp_bind_port[slot] == u16(0) {
+                        g_ext_udp_bind_port[slot] = lp
+                    }
+                }
+                << u64(rc)
+            }
+            if (flags & u64(0x40)) != u64(0) && (kind == UFD_UNIX_A || kind == UFD_UNIX_B) && slot >= 0 && slot < 16 {
+                is_a := kind == UFD_UNIX_A
+                $kbuf := [256]u8{}
+                kp := ($&kbuf[0]) as *raw u8
+                $to_wr := int(len)
+                if to_wr > 65536 { to_wr = 65536 }
+                $done := 0
+                while done < to_wr {
+                    $chunk := to_wr - done
+                    if chunk > 256 { chunk = 256 }
+                    if !user_copy_from_user(kp, buf + u64(done), usize(chunk)) { << 0xFFFFFFFFFFFFFFF2u64 }
+                    wr := usock_write_bytes(slot, is_a, kp, chunk)
+                    if wr < i64(0) {
+                        if done > 0 { << u64(done) }
+                        << u64(wr)
+                    }
+                    if wr == i64(0) {
+                        if done > 0 { << u64(done) }
+                        << 0xFFFFFFFFFFFFFFF5u64
+                    }
+                    done += int(wr)
+                    if wr < i64(chunk) { <- }
+                }
+                << u64(done)
+            }
+        }
+    }
+    << sys_write_fd(fd, buf, len)
+}
+
+pub fn sys_recvfrom_impl(fd u64, buf u64, len u64, flags u64, addr_ptr u64, addrlen_ptr u64) u64 {
+    fdi := int(fd)
+    if fdi >= 3 && fdi < UFD_CAP {
+        unsafe {
+            ps := user_proc_state()
+            kind := int((*ps).ufd_table[fdi].kind)
+            slot := int((*ps).ufd_table[fdi].slot)
+            if kind == UFD_INET_EXT && slot >= 0 && slot < 8 {
+                nb := (((*ps).ufd_table[fdi].flags & u32(0x800)) != u32(0)) || ((flags & u64(0x40)) != u64(0))
+                peek := (flags & u64(2)) != u64(0)
+                rc := ufd_inet_ext_recv(slot, buf, len, nb, peek)
+                if rc < 0xFFFFFFFFFFFFF000u64 && addr_ptr != u64(0) && addrlen_ptr != u64(0) {
+                    $pip := u32(0)
+                    $pport := u16(0)
+                    if true {
+                        _g := g_efd_lock.acquire()
+                        pip = g_ext_tcp_ip[slot]
+                        pport = g_ext_tcp_port[slot]
+                    }
+                    ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, pip, pport)
+                }
+                << rc
+            }
+            if kind == UFD_INET_UDP && slot >= 0 && slot < 8 {
+                nb := (((*ps).ufd_table[fdi].flags & u32(0x800)) != u32(0)) || ((flags & u64(0x40)) != u64(0))
+                << ufd_inet_udp_recv(slot, buf, len, nb, addr_ptr, addrlen_ptr)
+            }
+            if (kind == UFD_UNIX_A || kind == UFD_UNIX_B) && slot >= 0 && slot < 16 {
+                is_a := kind == UFD_UNIX_A
+                $is_in := false
+                $pip := u32(0)
+                $pport := u16(0)
+                if true {
+                    _fg := g_efd_lock.acquire()
+                    if g_usocks[slot].is_inet != u8(0) {
+                        is_in = true
+                        if is_a {
+                            pip = g_usocks[slot].local_ip
+                            pport = g_usocks[slot].local_port
+                        } else {
+                            pip = g_usocks[slot].peer_ip
+                            pport = g_usocks[slot].peer_port
+                        }
+                    }
+                }
+                $rc := u64(0)
+                if (flags & u64(0x40)) != u64(0) {
+                    $req := int(len)
+                    if req > USOCK_RING { req = USOCK_RING }
+                    $total := 0
+                    $eof := false
+                    while total < req {
+                        $kbuf := [256]u8{}
+                        $want := req - total
+                        if want > 256 { want = 256 }
+                        rn := usock_read_bytes(slot, is_a, ($&kbuf[0]) as *raw u8, want, ($&eof) as *raw bool)
+                        if rn < i64(0) { << u64(rn) }
+                        if rn == i64(0) { <- }
+                        if !user_copy_to_user(buf + u64(total), ($&kbuf[0]) as *raw u8, usize(rn)) { << 0xFFFFFFFFFFFFFFF2u64 }
+                        total += int(rn)
+                        if rn < i64(want) { <- }
+                    }
+                    if total == 0 && !eof { << 0xFFFFFFFFFFFFFFF5u64 }
+                    rc = u64(total)
+                } else {
+                    rc = sys_read_fd(fd, buf, len)
+                }
+                if rc < 0xFFFFFFFFFFFFF000u64 && is_in && addr_ptr != u64(0) && addrlen_ptr != u64(0) {
+                    ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, pip, pport)
+                }
+                << rc
+            }
+        }
+    }
+    << sys_read_fd(fd, buf, len)
+}
+
+pub fn sys_getsockname_impl(fd u64, addr_ptr u64, addrlen_ptr u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    if !user_range_ok(addrlen_ptr, u64(4), u64(4)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
+        if kind == UFD_INET_LISTEN && slot >= 0 && slot < 8 {
+            $ip := u32(0)
+            $pt := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                ip = g_inet_listen[slot].bind_ip
+                pt = g_inet_listen[slot].port
+            }
+            ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, ip, pt)
+            << u64(0)
+        }
+        if kind == UFD_INET_EXT && slot >= 0 && slot < 8 {
+            ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, u32(0), u16(50000 + slot))
+            << u64(0)
+        }
+        if kind == UFD_INET_UDP && slot >= 0 && slot < 8 {
+            $bip := u32(0)
+            $bpt := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                bip = g_ext_udp_bind_ip[slot]
+                bpt = g_ext_udp_bind_port[slot]
+            }
+            if bpt == u16(0) {
+                bpt = net.net_udp_slot_local_port(slot)
+            }
+            ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, bip, bpt)
+            << u64(0)
+        }
+        if (kind == UFD_UNIX_A || kind == UFD_UNIX_B) && slot >= 0 && slot < 16 {
+            $is_in := false
+            $ip := u32(0)
+            $pt := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                if g_usocks[slot].is_inet != u8(0) {
+                    is_in = true
+                    if kind == UFD_UNIX_A {
+                        ip = g_usocks[slot].peer_ip
+                        pt = g_usocks[slot].peer_port
+                    } else {
+                        ip = g_usocks[slot].local_ip
+                        pt = g_usocks[slot].local_port
+                    }
+                }
+            }
+            if is_in {
+                ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, ip, pt)
+                << u64(0)
+            }
+            $fam := u16(1)
+            $zlen := u32(2)
+            if addr_ptr != u64(0) && user_range_ok(addr_ptr, u64(2), u64(2)) {
+                _ := user_copy_to_user(addr_ptr, ($&fam) as *raw u8, usize(2))
+            }
+            _ := user_copy_to_user(addrlen_ptr, ($&zlen) as *raw u8, usize(4))
+            << u64(0)
+        }
+        if kind == UFD_UNIX_LISTEN && slot >= 0 && slot < 8 {
+            $sa := [68]u8{}
+            $plen := 0
+            if true {
+                _g := g_efd_lock.acquire()
+                plen = int(g_ulisten[slot].path_len)
+                if plen > 63 { plen = 63 }
+                $i := 0
+                while i < plen {
+                    sa[2 + i] = g_ulisten[slot].path[i]
+                    i += 1
+                }
+            }
+            sa[0] = u8(1)
+            sa[1] = u8(0)
+            $total := u32(2 + plen)
+            if plen > 0 { total += u32(1) }
+            $ulen := u32(0)
+            _ := user_copy_from_user(($&ulen) as *raw u8, addrlen_ptr, usize(4))
+            $cp := int(total)
+            if u32(cp) > ulen { cp = int(ulen) }
+            if addr_ptr != u64(0) && cp > 0 && user_range_ok(addr_ptr, u64(cp), u64(68)) {
+                _ := user_copy_to_user(addr_ptr, ($&sa[0]) as *raw u8, usize(cp))
+            }
+            _ := user_copy_to_user(addrlen_ptr, ($&total) as *raw u8, usize(4))
+            << u64(0)
+        }
+    }
+    << 0xFFFFFFFFFFFFFFA8u64 // -ENOTSOCK
+}
+
+pub fn sys_getpeername_impl(fd u64, addr_ptr u64, addrlen_ptr u64) u64 {
+    fdi := int(fd)
+    if fdi < 3 || fdi >= UFD_CAP { << 0xFFFFFFFFFFFFFFF7u64 }
+    if !user_range_ok(addrlen_ptr, u64(4), u64(4)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    unsafe {
+        ps := user_proc_state()
+        kind := int((*ps).ufd_table[fdi].kind)
+        slot := int((*ps).ufd_table[fdi].slot)
+        if kind == UFD_INET_EXT && slot >= 0 && slot < 8 {
+            $ip := u32(0)
+            $pt := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                ip = g_ext_tcp_ip[slot]
+                pt = g_ext_tcp_port[slot]
+            }
+            ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, ip, pt)
+            << u64(0)
+        }
+        if kind == UFD_INET_UDP && slot >= 0 && slot < 8 {
+            $ip := u32(0)
+            $pt := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                ip = g_ext_udp_peer_ip[slot]
+                pt = g_ext_udp_peer_port[slot]
+            }
+            if pt == u16(0) {
+                << 0xFFFFFFFFFFFFFF95u64 // -ENOTCONN
+            }
+            ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, ip, pt)
+            << u64(0)
+        }
+        if (kind == UFD_UNIX_A || kind == UFD_UNIX_B) && slot >= 0 && slot < 16 {
+            $is_in := false
+            $ip := u32(0)
+            $pt := u16(0)
+            if true {
+                _g := g_efd_lock.acquire()
+                if g_usocks[slot].is_inet != u8(0) {
+                    is_in = true
+                    if kind == UFD_UNIX_A {
+                        ip = g_usocks[slot].local_ip
+                        pt = g_usocks[slot].local_port
+                    } else {
+                        ip = g_usocks[slot].peer_ip
+                        pt = g_usocks[slot].peer_port
+                    }
+                }
+            }
+            if is_in {
+                ufd_write_sockaddr_in(addr_ptr, addrlen_ptr, ip, pt)
+                << u64(0)
+            }
+            $fam := u16(1)
+            $zlen := u32(2)
+            if addr_ptr != u64(0) && user_range_ok(addr_ptr, u64(2), u64(2)) {
+                _ := user_copy_to_user(addr_ptr, ($&fam) as *raw u8, usize(2))
+            }
+            _ := user_copy_to_user(addrlen_ptr, ($&zlen) as *raw u8, usize(4))
+            << u64(0)
+        }
+    }
+    << 0xFFFFFFFFFFFFFF95u64 // -ENOTCONN
+}
+
+pub fn sys_getsockopt_impl(fd u64, level u64, optname u64, optval u64, optlen_ptr u64) u64 {
+    if optlen_ptr == u64(0) || !user_range_ok(optlen_ptr, u64(4), u64(4)) {
+        << 0xFFFFFFFFFFFFFFF2u64
+    }
+    $olen := u32(0)
+    unsafe {
+        if !user_copy_from_user(($&olen) as *raw u8, optlen_ptr, usize(4)) {
+            << 0xFFFFFFFFFFFFFFF2u64
+        }
+        if level == u64(1) { // SOL_SOCKET
+            if optname == u64(17) { // SO_PEERCRED
+                if olen >= u32(12) && optval != u64(0) && user_range_ok(optval, u64(12), u64(12)) {
+                    $ppid := proc_current_pid()
+                    fdi := int(fd)
+                    if fdi >= 3 && fdi < UFD_CAP {
+                        ps := user_proc_state()
+                        kind := int((*ps).ufd_table[fdi].kind)
+                        slot := int((*ps).ufd_table[fdi].slot)
+                        if (kind == UFD_UNIX_A || kind == UFD_UNIX_B) && slot >= 0 && slot < 16 {
+                            _g := g_efd_lock.acquire()
+                            if kind == UFD_UNIX_A && g_usocks[slot].pid_b != u32(0) { ppid = g_usocks[slot].pid_b }
+                            else if kind == UFD_UNIX_B && g_usocks[slot].pid_a != u32(0) { ppid = g_usocks[slot].pid_a }
+                        }
+                    }
+                    $cred := [3]u32{ppid, u32(0), u32(0)}
+                    _ := user_copy_to_user(optval, ($&cred[0]) as *raw u8, usize(12))
+                    $wlen := u32(12)
+                    _ := user_copy_to_user(optlen_ptr, ($&wlen) as *raw u8, usize(4))
+                }
+                << u64(0)
+            }
+            if optname == u64(3) { // SO_TYPE
+                if olen >= u32(4) && optval != u64(0) && user_range_ok(optval, u64(4), u64(4)) {
+                    $tv := i32(1)
+                    fdi := int(fd)
+                    if fdi >= 3 && fdi < UFD_CAP {
+                        ps := user_proc_state()
+                        if int((*ps).ufd_table[fdi].kind) == UFD_INET_UDP {
+                            tv = i32(2) // SOCK_DGRAM
+                        }
+                    }
+                    _ := user_copy_to_user(optval, ($&tv) as *raw u8, usize(4))
+                    $wlen := u32(4)
+                    _ := user_copy_to_user(optlen_ptr, ($&wlen) as *raw u8, usize(4))
+                }
+                << u64(0)
+            }
+            if optname == u64(4) { // SO_ERROR
+                if olen >= u32(4) && optval != u64(0) && user_range_ok(optval, u64(4), u64(4)) {
+                    $zv := i32(0)
+                    _ := user_copy_to_user(optval, ($&zv) as *raw u8, usize(4))
+                    $wlen := u32(4)
+                    _ := user_copy_to_user(optlen_ptr, ($&wlen) as *raw u8, usize(4))
+                }
+                << u64(0)
+            }
+            if optname == u64(30) { // SO_ACCEPTCONN
+                $ac := i32(0)
+                fdi := int(fd)
+                if fdi >= 3 && fdi < UFD_CAP {
+                    ps := user_proc_state()
+                    kind := int((*ps).ufd_table[fdi].kind)
+                    slot := int((*ps).ufd_table[fdi].slot)
+                    _g := g_efd_lock.acquire()
+                    if kind == UFD_UNIX_LISTEN && slot >= 0 && slot < 8 && g_ulisten[slot].state == u8(2) { ac = i32(1) }
+                    else if kind == UFD_INET_LISTEN && slot >= 0 && slot < 8 && g_inet_listen[slot].state == u8(2) { ac = i32(1) }
+                }
+                if olen >= u32(4) && optval != u64(0) && user_range_ok(optval, u64(4), u64(4)) {
+                    _ := user_copy_to_user(optval, ($&ac) as *raw u8, usize(4))
+                    $wlen := u32(4)
+                    _ := user_copy_to_user(optlen_ptr, ($&wlen) as *raw u8, usize(4))
+                }
+                << u64(0)
+            }
+        }
+        if optval != u64(0) && olen >= u32(4) && user_range_ok(optval, u64(4), u64(4)) {
+            $zv := i32(0)
+            _ := user_copy_to_user(optval, ($&zv) as *raw u8, usize(4))
+            $wlen := u32(4)
+            _ := user_copy_to_user(optlen_ptr, ($&wlen) as *raw u8, usize(4))
+        }
+    }
+    << u64(0)
+}
+
+
+pub fn sys_ppoll_impl(fds_ptr u64, nfds u64, tmo_ptr u64, sigmask u64) u64 {
+    _ := sigmask
+    if tmo_ptr == u64(0) {
+        << sys_poll_impl(fds_ptr, nfds, u64(0xFFFFFFFF))
+    }
+    if !user_read_range_ok(tmo_ptr, u64(16), u64(16)) { << 0xFFFFFFFFFFFFFFF2u64 }
+    $ts := [16]u8{}
+    unsafe {
+        if !user_copy_from_user(($&ts[0]) as *raw u8, tmo_ptr, usize(16)) { << 0xFFFFFFFFFFFFFFF2u64 }
+        sec := i64(rd_le_u64(&ts[0], 0))
+        nsec := i64(rd_le_u64(&ts[0], 8))
+        $ms := sec * i64(1000) + nsec / i64(1000000)
+        if ms < i64(0) { ms = i64(0) }
+        if ms > i64(60000) { ms = i64(60000) }
+        << sys_poll_impl(fds_ptr, nfds, u64(ms))
+    }
+}
+
+

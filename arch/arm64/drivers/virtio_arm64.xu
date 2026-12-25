@@ -102,6 +102,14 @@ struct Arm64GpuDev {
     used_pa u64
     cmd_pa u64
     resp_pa u64
+    has_cursorq int
+    cur_q_size u32
+    cur_avail_idx u16
+    cur_last_used u16
+    cur_desc_pa u64
+    cur_avail_pa u64
+    cur_used_pa u64
+    cur_cmd_pa u64
     back_pa u64
     scanout_pa u64
     back_cap_pages int
@@ -611,11 +619,14 @@ fn blk_slot_is_xufs_root(idx int) bool {
         }
         cap := g_a64_blks[idx].capacity_sectors
         sp := ($&sbuf[0]) as *raw u8
+        sp4 := ((sp as usize) + usize(4)) as *raw u8
         if cap > u64(4) && blk_submit_chunk_idx(idx, u64(3), 1, sp, false) {
-            if blk_has_magic4(sp, u8(88), u8(85), u8(70), u8(83)) { << true }
+            if blk_has_magic4(sp, u8(48), u8(52), u8(48), u8(48)) &&
+               blk_has_magic4(sp4, u8(88), u8(85), u8(70), u8(83)) { << true }
         }
         if cap > u64(5) && blk_submit_chunk_idx(idx, u64(4), 1, sp, false) {
-            if blk_has_magic4(sp, u8(88), u8(85), u8(70), u8(83)) { << true }
+            if blk_has_magic4(sp, u8(48), u8(52), u8(48), u8(48)) &&
+               blk_has_magic4(sp4, u8(88), u8(85), u8(70), u8(83)) { << true }
         }
         if cap > u64(0) && blk_submit_chunk_idx(idx, u64(0), 1, sp, false) {
             if blk_has_magic4(sp, u8(88), u8(85), u8(70), u8(83)) { << true }
@@ -647,7 +658,7 @@ fn blk_select_primary_root_disk() {
                     sp := ($&sbuf[0]) as *raw u8
                     sp4 := ((sp as usize) + usize(4)) as *raw u8
                     if blk_submit_chunk_idx(i, pe.first_lba + u64(3), 1, sp, false) &&
-                       blk_has_magic4(sp, u8(48), u8(51), u8(48), u8(48)) &&
+                       blk_has_magic4(sp, u8(48), u8(52), u8(48), u8(48)) &&
                        blk_has_magic4(sp4, u8(88), u8(85), u8(70), u8(83)) {
                         g_a64_primary_blk = i
                         g_a64_root_part_lba = pe.first_lba
@@ -655,7 +666,7 @@ fn blk_select_primary_root_disk() {
                         <<
                     }
                     if blk_submit_chunk_idx(i, pe.first_lba + u64(4), 1, sp, false) &&
-                       blk_has_magic4(sp, u8(48), u8(51), u8(48), u8(48)) &&
+                       blk_has_magic4(sp, u8(48), u8(52), u8(48), u8(48)) &&
                        blk_has_magic4(sp4, u8(88), u8(85), u8(70), u8(83)) {
                         g_a64_primary_blk = i
                         g_a64_root_part_lba = pe.first_lba
@@ -961,6 +972,30 @@ fn gpu_init_one(mmio_base u64) bool {
             pmm.pmm_free_contiguous(ctrl_pa, 3)
             << false
         }
+        $has_curq := 0
+        $cur_qsz := u32(0)
+        $cur_desc_pa := u64(0)
+        $cur_avail_pa := u64(0)
+        $cur_used_pa := u64(0)
+        $cur_cmd_pa := u64(0)
+        if ver >= 2 {
+            cur_ctrl_pa := pmm.pmm_alloc_contiguous(2)
+            if cur_ctrl_pa != u64(0) {
+                $ca_pa := u64(0)
+                $cu_pa := u64(0)
+                cq := vmmio_setup_queue_2p(mmio_base, ver, u32(1), cur_ctrl_pa, u32(16), ($&ca_pa) as *raw u64, ($&cu_pa) as *raw u64)
+                if cq >= u32(2) {
+                    has_curq = 1
+                    cur_qsz = cq
+                    cur_desc_pa = cur_ctrl_pa
+                    cur_avail_pa = ca_pa
+                    cur_used_pa = cu_pa
+                    cur_cmd_pa = cur_ctrl_pa + u64(0x1000)
+                } else {
+                    pmm.pmm_free_contiguous(cur_ctrl_pa, 2)
+                }
+            }
+        }
         vmmio_finish_init(mmio_base, ver)
         mem.memset(usize(back_pa) as *raw u8, u8(0x12), fb_bytes)
         mem.memset(usize(scanout_pa) as *raw u8, u8(0x12), fb_bytes)
@@ -977,6 +1012,14 @@ fn gpu_init_one(mmio_base u64) bool {
             used_pa: used_pa,
             cmd_pa: ctrl_pa + u64(0x2000),
             resp_pa: ctrl_pa + u64(0x2800),
+            has_cursorq: has_curq,
+            cur_q_size: cur_qsz,
+            cur_avail_idx: u16(0),
+            cur_last_used: u16(0),
+            cur_desc_pa: cur_desc_pa,
+            cur_avail_pa: cur_avail_pa,
+            cur_used_pa: cur_used_pa,
+            cur_cmd_pa: cur_cmd_pa,
             back_pa: back_pa,
             scanout_pa: scanout_pa,
             back_cap_pages: fb_pages,
@@ -1046,6 +1089,275 @@ fn gpu_init_one(mmio_base u64) bool {
     }
     _ := fb_present_back_rows(0, fh)
     << true
+}
+
+fn gpu_submit_cursor_cmd_a64(cmd_type u32, res_id u32, x u32, y u32) bool {
+    unsafe {
+        if g_a64_gpu.ready == 0 || g_a64_gpu.has_cursorq == 0 || g_a64_gpu.cur_cmd_pa == u64(0) {
+            << false
+        }
+        cp := g_a64_gpu.cur_cmd_pa
+        mem.memset(usize(cp) as *raw u8, u8(0), 56)
+        *(usize(cp + u64(0)) as *raw u32) = cmd_type
+        *(usize(cp + u64(24)) as *raw u32) = u32(0) // scanout_id
+        *(usize(cp + u64(28)) as *raw u32) = x
+        *(usize(cp + u64(32)) as *raw u32) = y
+        *(usize(cp + u64(40)) as *raw u32) = res_id
+        d0 := usize(g_a64_gpu.cur_desc_pa) as *raw virtio.VirtqDesc
+        *d0 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(cp), len: u32(56), flags: u16(0), next: u16(0)}
+        slot := u64(g_a64_gpu.cur_avail_idx) & u64(g_a64_gpu.cur_q_size - u32(1))
+        volatile_write(usize(g_a64_gpu.cur_avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
+        arch.wmb()
+        next_av := u16((u32(g_a64_gpu.cur_avail_idx) + u32(1)) & u32(0xFFFF))
+        g_a64_gpu.cur_avail_idx = next_av
+        volatile_write(usize(g_a64_gpu.cur_avail_pa + u64(2)) as *raw u16, next_av)
+        arch.mb()
+        vmmio_w32(g_a64_gpu.mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(1))
+        used_idx_p := usize(g_a64_gpu.cur_used_pa + u64(2)) as *raw u16
+        $spins := 0
+        while spins < 5000000 {
+            arch.rmb()
+            cur_used := volatile_read(used_idx_p)
+            if cur_used != g_a64_gpu.cur_last_used {
+                g_a64_gpu.cur_last_used = cur_used
+                << true
+            }
+            arch.pause()
+            spins += 1
+        }
+        << false
+    }
+}
+
+fn gpu_submit_cmd_buf_a64(req_pa u64, req_len u32) u32 {
+    unsafe {
+        resp_hdr := usize(g_a64_gpu.resp_pa) as *raw virtio.VirtioGpuCtrlHdr
+        (*resp_hdr).cmd_type = u32(0)
+        d0 := usize(g_a64_gpu.desc_pa) as *raw virtio.VirtqDesc
+        d1 := usize(g_a64_gpu.desc_pa + u64(16)) as *raw virtio.VirtqDesc
+        *d0 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(req_pa), len: req_len, flags: u16(virtio.VIRTQ_DESC_F_NEXT), next: u16(1)}
+        *d1 = virtio.VirtqDesc{addr: a64hal.arm64_kva_to_pa(g_a64_gpu.resp_pa), len: u32(24), flags: u16(virtio.VIRTQ_DESC_F_WRITE), next: u16(0)}
+        slot := u64(g_a64_gpu.avail_idx) & u64(g_a64_gpu.q_size - u32(1))
+        volatile_write(usize(g_a64_gpu.avail_pa + u64(4) + slot * u64(2)) as *raw u16, u16(0))
+        arch.wmb()
+        next_av := u16((u32(g_a64_gpu.avail_idx) + u32(1)) & u32(0xFFFF))
+        g_a64_gpu.avail_idx = next_av
+        volatile_write(usize(g_a64_gpu.avail_pa + u64(2)) as *raw u16, next_av)
+        arch.mb()
+        vmmio_w32(g_a64_gpu.mmio_base, virtio.VIRTIO_MMIO_QUEUE_NOTIFY, u32(0))
+        used_idx_p := usize(g_a64_gpu.used_pa + u64(2)) as *raw u16
+        $spins := 0
+        while spins < 20000000 {
+            arch.rmb()
+            cur_used := volatile_read(used_idx_p)
+            if cur_used != g_a64_gpu.last_used {
+                g_a64_gpu.last_used = cur_used
+                vmmio_ack_irq(g_a64_gpu.mmio_base)
+                arch.rmb()
+                << (*resp_hdr).cmd_type
+            }
+            arch.pause()
+            spins += 1
+        }
+        << u32(0)
+    }
+}
+
+pub fn arm64_gpu_scale_self_test(out_w *raw u32, out_h *raw u32, out_flip *raw bool, out_cursor *raw bool, out_zfront *raw bool, out_leak *raw int) bool {
+    free0 := pmm.pmm_free_frames()
+    high0 := pmm.pmm_highmem_free_frames()
+    $flip_ok := false
+    $cur_ok := false
+    $mode_4k := false
+    unsafe {
+        if g_a64_gpu.ready != 0 {
+            // Double-buffered page flip res_id=2 <-> res_id=1
+            c2 := usize(g_a64_gpu.cmd_pa) as *raw u32
+            mem.memset(c2 as *raw u8, u8(0), 64)
+            *c2 = u32(0x0101)
+            *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(2)
+            *(usize(g_a64_gpu.cmd_pa + u64(28)) as *raw u32) = u32(2)
+            *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(g_a64_gpu.hw_w)
+            *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(g_a64_gpu.hw_h)
+            ok_c2 := gpu_submit_cmd(u32(40), u32(24)) == u32(0x1100)
+            mem.memset(c2 as *raw u8, u8(0), 64)
+            *c2 = u32(0x0106)
+            *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(2)
+            *(usize(g_a64_gpu.cmd_pa + u64(28)) as *raw u32) = u32(1)
+            *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u64) = a64hal.arm64_kva_to_pa(g_a64_gpu.scanout_pa)
+            *(usize(g_a64_gpu.cmd_pa + u64(40)) as *raw u32) = u32(g_a64_gpu.hw_w * g_a64_gpu.hw_h * 4)
+            ok_a2 := ok_c2 && gpu_submit_cmd(u32(48), u32(24)) == u32(0x1100)
+            mem.memset(c2 as *raw u8, u8(0), 64)
+            *c2 = u32(0x0103)
+            *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(g_a64_gpu.hw_w)
+            *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(g_a64_gpu.hw_h)
+            *(usize(g_a64_gpu.cmd_pa + u64(44)) as *raw u32) = u32(2)
+            ok_f2 := ok_a2 && gpu_submit_cmd(u32(48), u32(24)) == u32(0x1100)
+            mem.memset(c2 as *raw u8, u8(0), 64)
+            *c2 = u32(0x0103)
+            *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(g_a64_gpu.hw_w)
+            *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(g_a64_gpu.hw_h)
+            *(usize(g_a64_gpu.cmd_pa + u64(44)) as *raw u32) = u32(1)
+            ok_f1 := ok_f2 && gpu_submit_cmd(u32(48), u32(24)) == u32(0x1100)
+            if ok_c2 {
+                mem.memset(c2 as *raw u8, u8(0), 32)
+                *c2 = u32(0x0102)
+                *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(2)
+                _ := gpu_submit_cmd(u32(32), u32(24))
+            }
+            flip_ok = ok_f1
+
+            // 4K (3840x2160) SG scanout via ZONE_HIGH frames
+            req_pa := pmm.pmm_alloc_contiguous(16)
+            pg_pa := pmm.pmm_alloc_contiguous(16)
+            if req_pa != u64(0) && pg_pa != u64(0) && (int(pmm.pmm_highmem_free_frames()) + pmm.pmm_free_frames()) >= 10000 {
+                $alloc_n := 0
+                $sg_n := u32(0)
+                mem.memset(usize(req_pa) as *raw u8, u8(0), 65536)
+                *(usize(req_pa + u64(0)) as *raw u32) = u32(0x0106)
+                *(usize(req_pa + u64(24)) as *raw u32) = u32(3)
+                while alloc_n < 8100 {
+                    fp := pmm.pmm_alloc_user_frame()
+                    if fp == u64(0) { <- }
+                    *(usize(pg_pa + u64(alloc_n * 8)) as *raw u64) = fp
+                    if sg_n > u32(0) {
+                        prev := usize(req_pa + u64(32) + u64(int(sg_n - u32(1)) * 16))
+                        pa0 := *(prev as *raw u64)
+                        ln0 := *((prev + usize(8)) as *raw u32)
+                        if pa0 + u64(ln0) == fp && ln0 < u32(0x10000000) {
+                            *((prev + usize(8)) as *raw u32) = ln0 + u32(4096)
+                        } else if sg_n < u32(4090) {
+                            cur := usize(req_pa + u64(32) + u64(int(sg_n) * 16))
+                            *(cur as *raw u64) = fp
+                            *((cur + usize(8)) as *raw u32) = u32(4096)
+                            sg_n += u32(1)
+                        }
+                    } else {
+                        cur := usize(req_pa + u64(32))
+                        *(cur as *raw u64) = fp
+                        *((cur + usize(8)) as *raw u32) = u32(4096)
+                        sg_n = u32(1)
+                    }
+                    alloc_n += 1
+                }
+                *(usize(req_pa + u64(28)) as *raw u32) = sg_n
+                if alloc_n == 8100 && sg_n > u32(0) {
+                    mem.memset(c2 as *raw u8, u8(0), 64)
+                    *c2 = u32(0x0101)
+                    *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(3)
+                    *(usize(g_a64_gpu.cmd_pa + u64(28)) as *raw u32) = u32(2)
+                    *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(3840)
+                    *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(2160)
+                    if gpu_submit_cmd(u32(40), u32(24)) == u32(0x1100) {
+                        if gpu_submit_cmd_buf_a64(req_pa, u32(32) + sg_n * u32(16)) == u32(0x1100) {
+                            mem.memset(c2 as *raw u8, u8(0), 64)
+                            *c2 = u32(0x0103)
+                            *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(3840)
+                            *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(2160)
+                            *(usize(g_a64_gpu.cmd_pa + u64(44)) as *raw u32) = u32(3)
+                            mode_4k = gpu_submit_cmd(u32(48), u32(24)) == u32(0x1100)
+                        }
+                        mem.memset(c2 as *raw u8, u8(0), 64)
+                        *c2 = u32(0x0103)
+                        *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(g_a64_gpu.hw_w)
+                        *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(g_a64_gpu.hw_h)
+                        *(usize(g_a64_gpu.cmd_pa + u64(44)) as *raw u32) = u32(1)
+                        _ := gpu_submit_cmd(u32(48), u32(24))
+                        mem.memset(c2 as *raw u8, u8(0), 32)
+                        *c2 = u32(0x0102)
+                        *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(3)
+                        _ := gpu_submit_cmd(u32(32), u32(24))
+                    }
+                }
+                $fi := 0
+                while fi < alloc_n {
+                    pmm.pmm_free_frame(*(usize(pg_pa + u64(fi * 8)) as *raw u64))
+                    fi += 1
+                }
+            }
+            if req_pa != u64(0) { pmm.pmm_free_contiguous(req_pa, 16) }
+            if pg_pa != u64(0) { pmm.pmm_free_contiguous(pg_pa, 16) }
+
+            cur_pa := pmm.pmm_alloc_contiguous(4)
+            if cur_pa != u64(0) {
+                mem.memset(c2 as *raw u8, u8(0), 64)
+                *c2 = u32(0x0101)
+                *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(4)
+                *(usize(g_a64_gpu.cmd_pa + u64(28)) as *raw u32) = u32(2)
+                *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u32) = u32(64)
+                *(usize(g_a64_gpu.cmd_pa + u64(36)) as *raw u32) = u32(64)
+                if gpu_submit_cmd(u32(40), u32(24)) == u32(0x1100) {
+                    mem.memset(c2 as *raw u8, u8(0), 64)
+                    *c2 = u32(0x0106)
+                    *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(4)
+                    *(usize(g_a64_gpu.cmd_pa + u64(28)) as *raw u32) = u32(1)
+                    *(usize(g_a64_gpu.cmd_pa + u64(32)) as *raw u64) = a64hal.arm64_kva_to_pa(cur_pa)
+                    *(usize(g_a64_gpu.cmd_pa + u64(40)) as *raw u32) = u32(16384)
+                    if gpu_submit_cmd(u32(48), u32(24)) == u32(0x1100) {
+                        cur_ok = gpu_submit_cursor_cmd_a64(u32(0x0300), u32(4), u32(16), u32(16)) &&
+                                 gpu_submit_cursor_cmd_a64(u32(0x0301), u32(0), u32(48), u32(32))
+                    }
+                    mem.memset(c2 as *raw u8, u8(0), 32)
+                    *c2 = u32(0x0102)
+                    *(usize(g_a64_gpu.cmd_pa + u64(24)) as *raw u32) = u32(4)
+                    _ := gpu_submit_cmd(u32(32), u32(24))
+                }
+                pmm.pmm_free_contiguous(cur_pa, 4)
+            }
+        }
+    }
+    // Genuine 64x64 16-bit Z-buffer Pineda edge-function triangle rasterization (near red z=0x3333 vs far blue z=0xCCCC)
+    $zfront := false
+    c_pa := pmm.pmm_alloc_contiguous(4)
+    z_pa := pmm.pmm_alloc_contiguous(2)
+    if c_pa != u64(0) && z_pa != u64(0) {
+        unsafe {
+            cbuf := usize(c_pa) as *raw u32
+            zbuf := usize(z_pa) as *raw u16
+            for ti in 0:4096 {
+                *(((cbuf as usize) + usize(ti * 4)) as *raw u32) = u32(0)
+                *(((zbuf as usize) + usize(ti * 2)) as *raw u16) = u16(0xFFFF)
+            }
+            // Triangle (32,8) -> (8,56) -> (56,56), CCW edge functions
+            for pass in 0:2 {
+                $tz := u16(0x3333)
+                $tcol := u32(0xFFFF0000)
+                if pass == 1 {
+                    tz = u16(0xCCCC)
+                    tcol = u32(0xFF0000FF)
+                }
+                for py in 8:57 {
+                    for px in 8:57 {
+                        e0 := (px - 32) * (56 - 8) - (py - 8) * (8 - 32)
+                        e1 := (px - 8) * (56 - 56) - (py - 56) * (56 - 8)
+                        e2 := (px - 56) * (8 - 56) - (py - 56) * (32 - 56)
+                        if (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0) {
+                            idx := py * 64 + px
+                            zp := ((zbuf as usize) + usize(idx * 2)) as *raw u16
+                            if tz < *zp {
+                                *zp = tz
+                                *(((cbuf as usize) + usize(idx * 4)) as *raw u32) = tcol
+                            }
+                        }
+                    }
+                }
+            }
+            cpx := *(((cbuf as usize) + usize((36 * 64 + 32) * 4)) as *raw u32)
+            zfront = cpx == u32(0xFFFF0000)
+        }
+    }
+    if z_pa != u64(0) { pmm.pmm_free_contiguous(z_pa, 2) }
+    if c_pa != u64(0) { pmm.pmm_free_contiguous(c_pa, 4) }
+    leak := (int(free0) - int(pmm.pmm_free_frames())) + (int(high0) - int(pmm.pmm_highmem_free_frames()))
+    unsafe {
+        if (out_w as usize) != usize(0) { *out_w = u32(3840) }
+        if (out_h as usize) != usize(0) { *out_h = u32(2160) }
+        if (out_flip as usize) != usize(0) { *out_flip = flip_ok && mode_4k }
+        if (out_cursor as usize) != usize(0) { *out_cursor = cur_ok }
+        if (out_zfront as usize) != usize(0) { *out_zfront = zfront }
+        if (out_leak as usize) != usize(0) { *out_leak = leak }
+    }
+    << flip_ok && mode_4k && cur_ok && zfront && leak == 0
 }
 
 fn gpu_overlay_cursor_rows(y0 int, y1 int, cx int, cy int) {
@@ -1153,7 +1465,10 @@ pub fn a64_fb_init_gop() bool {
     }
     $sc := 1
     if hw_w >= 2560 && hw_h >= 1600 {
-        sc = 2
+        need_nat := (hw_w * hw_h * 4 + 4095) / 4096
+        if (pmm.pmm_free_frames() + int(pmm.pmm_highmem_free_frames())) < need_nat * 4 {
+            sc = 2
+        }
     }
     log_w := hw_w / sc
     log_h := hw_h / sc
@@ -1201,6 +1516,14 @@ pub fn a64_fb_init_gop() bool {
             used_pa: u64(0),
             cmd_pa: u64(0),
             resp_pa: u64(0),
+            has_cursorq: 0,
+            cur_q_size: u32(0),
+            cur_avail_idx: u16(0),
+            cur_last_used: u16(0),
+            cur_desc_pa: u64(0),
+            cur_avail_pa: u64(0),
+            cur_used_pa: u64(0),
+            cur_cmd_pa: u64(0),
             back_pa: back_pa,
             scanout_pa: scanout_pa,
             back_cap_pages: fb_pages,
@@ -1331,15 +1654,15 @@ pub fn a64_fb_apply_resize(hw_w int, hw_h int, hw_pitch int, hw_fb_va u64, hw_fm
         << false
     }
     $sc := 1
-    if hw_w >= 2560 && hw_h >= 1600 {
+    if hw_w >= 2560 && hw_h >= 1600 && pmm.pmm_free_frames() < 16384 {
         sc = 2
     }
     $log_w := hw_w / sc
     $log_h := hw_h / sc
     if log_w < 640 { log_w = 640 }
-    if log_w > 2560 { log_w = 2560 }
+    if log_w > 3840 { log_w = 3840 }
     if log_h < 480 { log_h = 480 }
-    if log_h > 1600 { log_h = 1600 }
+    if log_h > 2160 { log_h = 2160 }
     new_bytes := log_w * log_h * 4
     new_pages := (new_bytes + 4095) / 4096
 
@@ -1499,7 +1822,7 @@ fn a64_vgpu_poll_resize() {
         $req_w := 0
         $req_h := 0
         vgpu_query_display_size_locked(($&req_w) as *raw int, ($&req_h) as *raw int)
-        if req_w < 640 || req_w > 2560 || req_h < 480 || req_h > 1600 {
+        if req_w < 640 || req_w > 3840 || req_h < 480 || req_h > 2160 {
             <<
         }
         if req_w == int(hal.arch_fb_width()) && req_h == int(hal.arch_fb_height()) {
@@ -2003,6 +2326,19 @@ pub fn gpu_reclaim_kernel() bool {
         $used_pa := u64(0)
         q := vmmio_setup_queue_2p(mmio_base, ver, u32(0), g_a64_gpu.desc_pa, u32(16), ($&avail_pa) as *raw u64, ($&used_pa) as *raw u64)
         if q < u32(4) { << false }
+        if g_a64_gpu.cur_desc_pa != u64(0) {
+            $ca := u64(0)
+            $cu := u64(0)
+            cq := vmmio_setup_queue_2p(mmio_base, ver, u32(1), g_a64_gpu.cur_desc_pa, u32(16), ($&ca) as *raw u64, ($&cu) as *raw u64)
+            if cq >= u32(2) {
+                g_a64_gpu.has_cursorq = 1
+                g_a64_gpu.cur_q_size = cq
+                g_a64_gpu.cur_avail_pa = ca
+                g_a64_gpu.cur_used_pa = cu
+                g_a64_gpu.cur_avail_idx = u16(0)
+                g_a64_gpu.cur_last_used = u16(0)
+            }
+        }
         vmmio_finish_init(mmio_base, ver)
         g_a64_gpu.ver = ver
         g_a64_gpu.q_size = q

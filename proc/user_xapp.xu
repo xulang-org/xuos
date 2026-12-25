@@ -19,7 +19,7 @@ pub fn user_last_nested_syscalls() u64 {
     }
 }
 
-pub fn load_xex_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64, out_load_bias *raw u64) bool {
+pub fn load_xex_binary_tier(bin_buf *raw u8, bin_size int, user_pml4 u64, require_asym bool, out_entry *raw u64, out_load_bias *raw u64) bool {
     $parsed := xkernel.XexParsed{
         arch: u16(0), flags: u32(0), entry_rva: u64(0), stack_pages: u32(0),
         tls_size: u32(0), tls_align: u32(0), seg_off: u32(0), seg_count: u16(0),
@@ -28,6 +28,12 @@ pub fn load_xex_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
     }
     unsafe {
         if !xkernel.xex_parse_and_validate(bin_buf, bin_size, xkernel.XEX_ARCH_X86_64, ($&parsed) as *raw xkernel.XexParsed) {
+            << false
+        }
+        // Verify offline-signed Ed25519 XexSigTrailer BEFORE mapping any segment pages.
+        // TRUST_SYSTEM / embedded binaries pass require_asym=true; only ExecGuard-approved
+        // TRUST_USER_APPROVED developer binaries (e.g. /bin/xu output) may omit the trailer.
+        if !xkernel.xex_verify_asym_sig_raw(bin_buf, bin_size, ($&parsed) as *raw xkernel.XexParsed, require_asym) {
             << false
         }
     }
@@ -143,7 +149,7 @@ pub fn load_xex_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
             << false
         }
         unsafe {
-            *(pa as *raw u64) = load_bias + rel.addend
+            *(x64.vmm_phys_to_hhdm(pa) as *raw u64) = load_bias + rel.addend
         }
         ri += 1
     }
@@ -177,6 +183,10 @@ pub fn load_xex_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *
     << true
 }
 
+pub fn load_xex_binary(bin_buf *raw u8, bin_size int, user_pml4 u64, out_entry *raw u64, out_load_bias *raw u64) bool {
+    << load_xex_binary_tier(bin_buf, bin_size, user_pml4, true, out_entry, out_load_bias)
+}
+
 
 pub fn user_load_locale_conf() {
     p := "/etc/locale.conf"
@@ -205,7 +215,9 @@ pub fn user_save_locale_conf() {
         n := xkernel.syscall_locale_get_raw(($&lbuf[0]) as *raw u8, 15)
         if n > 0 {
             lbuf[n] = u8(10)
+            xkernel.exec_guard_push_kernel_ctx()
             _ := fs.fs_write(($&pbuf[0]) as *raw u8, p.len, ($&lbuf[0]) as *raw u8, n + 1)
+            xkernel.exec_guard_pop_user_ctx()
         }
     }
 }
@@ -257,7 +269,17 @@ pub fn user_run_xapp_raw(bundle_ptr *raw u8, bundle_len int) u64 {
         if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
             << 0xFFFFFFFFFFFFFFFFu64
         }
-        << user_run_binary_caps(($&epath[0]) as *raw u8, elen, caps, ($&app_id[0]) as *raw u8, app_id_len)
+        $eff_caps := caps
+        $tier := xkernel.TRUST_SYSTEM
+        prc := xucore.xucore_resolve_bundle_launch_policy(
+            bundle_ptr, bundle_len, caps, ($&app_id[0]) as *raw u8, app_id_len,
+            false, u32(0), true, true, u32(0),
+            ($&eff_caps) as *raw u32, ($&tier) as *raw u8
+        )
+        if prc != xkernel.KERR_OK {
+            << u64(i64(prc))
+        }
+        << user_run_binary_caps_tier(($&epath[0]) as *raw u8, elen, eff_caps, ($&app_id[0]) as *raw u8, app_id_len, tier)
     }
 }
 
@@ -287,6 +309,9 @@ fn xapp_apply_id(app_id *raw u8, app_id_len int, saved_id *raw u8, saved_id_len 
 }
 
 pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *raw u8, msg_len int, from_ring3 bool, capture_out bool) u64 {
+    if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, 0 as *raw u8, 0) != xkernel.KERR_OK {
+        << u64(i64(xkernel.KERR_EXEC_QUARANTINED))
+    }
     $epath := [112]u8{}
     $elen := 0
     $cap_mask := u32(0)
@@ -295,6 +320,9 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
     unsafe {
         if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&cap_mask) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
             << 0xFFFFFFFFFFFFFFFFu64
+        }
+        if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+            << u64(i64(xkernel.KERR_EXEC_QUARANTINED))
         }
         $entry := u64(0)
         $abi := u64(0)
@@ -311,9 +339,21 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
             << 0xFFFFFFFFFFFFFFFFu64
         }
         saved_aid_ptr := ((ctx as usize) + usize(offsetof(ProcContext, saved_app_id))) as *raw u8
-        if (*ctx).saved_app_id_len > 0 && !xucore.xapp_bundle_is_trusted(bundle_ptr, bundle_len) {
-            cap_mask = cap_mask & (*ctx).saved_caps
+        $eff_caps := cap_mask
+        $trust_tier := xkernel.TRUST_SANDBOX_CHILD
+        prc := xucore.xucore_resolve_bundle_launch_policy(
+            bundle_ptr, bundle_len, cap_mask, ($&app_id[0]) as *raw u8, app_id_len,
+            (*ctx).saved_app_id_len > 0, (*ctx).saved_caps,
+            ((*ctx).saved_caps & xkernel.XAPP_CAP_SVC_ADMIN) != u32(0),
+            ((*ctx).saved_caps & xkernel.XAPP_CAP_EXEC_APPROVE) != u32(0),
+            u32(0), ($&eff_caps) as *raw u32, ($&trust_tier) as *raw u8
+        )
+        if prc != xkernel.KERR_OK {
+            proc_ctx_pop(ctx, i64(prc), true)
+            x64.vmm_destroy_user_pml4(child_pml4)
+            << u64(i64(prc))
         }
+        cap_mask = eff_caps
 
         x64.harden_reset_pkru()
         $peer_ep := u32(0)
@@ -325,7 +365,7 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
                 $caps_arr := [16]u64{}
                 if xkernel.syscall_session_seed_xex_ipc(cap_mask, msg_ptr, msg_len, ($&boot_h) as *raw u64, ($&caps_arr[0]) as *raw u64, ($&cap_cnt) as *raw u32, ($&peer_ep) as *raw u32) {
                     xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, saved_aid_ptr, (*ctx).saved_app_id_len)
-                    si := si_pa as *raw xkernel.XexStartInfo
+                    si := x64.vmm_phys_to_hhdm(si_pa) as *raw xkernel.XexStartInfo
                     (*si).pid = (*ctx).pid
                     (*si).bootstrap_chan_h = boot_h
                     (*si).cap_count = cap_cnt
@@ -334,9 +374,10 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
             }
         }
         if !xkernel.syscall_session_is_sandboxed() {
-            xkernel.syscall_session_attach(u32(0), cap_mask)
+            xkernel.syscall_session_attach(xkernel.syscall_current_ht_id(), cap_mask)
             xapp_apply_id(($&app_id[0]) as *raw u8, app_id_len, saved_aid_ptr, (*ctx).saved_app_id_len)
         }
+        xkernel.syscall_session_set_trust_tier(trust_tier)
 
         cl := cpu_local()
         (*cl).ui_smoke_mode = (*ctx).saved_cl.ui_smoke_mode
@@ -344,7 +385,7 @@ pub fn user_exec_xapp_nested_msg(bundle_ptr *raw u8, bundle_len int, msg_ptr *ra
         if abi == u64(4) {
             si_pw := x64.vmm_translate(child_pml4, USER_XEX_STARTINFO_VA)
             if si_pw != u64(0) {
-                xucore.xucore_prewarm_xex_session(child_pml4, si_pw as *raw xkernel.XexStartInfo)
+                xucore.xucore_prewarm_xex_session(child_pml4, x64.vmm_phys_to_hhdm(si_pw) as *raw xkernel.XexStartInfo)
             }
         }
 

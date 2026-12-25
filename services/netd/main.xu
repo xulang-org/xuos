@@ -5,8 +5,807 @@
 #xuos/xunp
 #xuos/netstack
 
+const NETD_MAX_TCP_STREAMS = 8
+const NETD_TCP_RX_CAP = 16384
+const NETD_MAX_UDP_QUEUE = 4
+const NETD_OOO_SLOTS = 4
+const NETD_OOO_SEG_CAP = 1024
+
 static $g_netd_tx [1600]u8
 static $g_netd_rx [1600]u8
+
+struct NetdTcpStream {
+    active bool
+    eof bool
+    rst bool
+    loopback bool
+    dst_ip u32
+    local_port u16
+    dst_port u16
+    local_seq u32
+    peer_seq u32
+    rx_head int
+    rx_len int
+    rx_buf [16384]u8
+    ooo_used [4]u8
+    ooo_fin [4]u8
+    ooo_seq [4]u32
+    ooo_len [4]u16
+    ooo_data [4][1024]u8
+}
+
+struct NetdUdpPkt {
+    valid bool
+    local_port u16
+    src_ip u32
+    src_port u16
+    len int
+    data [1472]u8
+}
+
+static $g_netd_streams [8]NetdTcpStream
+static $g_netd_udp_q [4]NetdUdpPkt
+static $g_netd_udp_next int = 0
+static $g_netd_udp_port_seq u16 = u16(0)
+
+fn netd_stream_push_rx_bytes(idx int, src_off int, ooo_slot int, n int) int {
+    if n <= 0 { << 0 }
+    unsafe {
+        avail := NETD_TCP_RX_CAP - g_netd_streams[idx].rx_len
+        $take := n
+        if take > avail { take = avail }
+        for i in 0:take {
+            pos := (g_netd_streams[idx].rx_head + g_netd_streams[idx].rx_len + i) & (NETD_TCP_RX_CAP - 1)
+            g_netd_streams[idx].rx_buf[pos] = g_netd_streams[idx].ooo_data[ooo_slot][src_off + i]
+        }
+        g_netd_streams[idx].rx_len += take
+        << take
+    }
+}
+
+fn netd_stream_drain_ooo(idx int) {
+    unsafe {
+        for _ in 0:NETD_OOO_SLOTS {
+            $prog := false
+            for k in 0:NETD_OOO_SLOTS {
+                if g_netd_streams[idx].ooo_used[k] != u8(0) {
+                    oseq := g_netd_streams[idx].ooo_seq[k]
+                    olen := int(g_netd_streams[idx].ooo_len[k])
+                    if oseq == g_netd_streams[idx].peer_seq {
+                        got := netd_stream_push_rx_bytes(idx, 0, k, olen)
+                        g_netd_streams[idx].peer_seq += u32(got)
+                        if got == olen {
+                            if g_netd_streams[idx].ooo_fin[k] != u8(0) {
+                                g_netd_streams[idx].peer_seq += u32(1)
+                                g_netd_streams[idx].eof = true
+                            }
+                            g_netd_streams[idx].ooo_used[k] = u8(0)
+                            prog = true
+                        }
+                    } else {
+                        back := g_netd_streams[idx].peer_seq - oseq
+                        if back > u32(0) && back < u32(0x40000000) {
+                            if u32(olen) > back {
+                                skip := int(back)
+                                rem := olen - skip
+                                got := netd_stream_push_rx_bytes(idx, skip, k, rem)
+                                g_netd_streams[idx].peer_seq += u32(got)
+                                if got == rem {
+                                    if g_netd_streams[idx].ooo_fin[k] != u8(0) {
+                                        g_netd_streams[idx].peer_seq += u32(1)
+                                        g_netd_streams[idx].eof = true
+                                    }
+                                    g_netd_streams[idx].ooo_used[k] = u8(0)
+                                    prog = true
+                                }
+                            } else {
+                                g_netd_streams[idx].ooo_used[k] = u8(0)
+                            }
+                        }
+                    }
+                }
+            }
+            if !prog { <- }
+        }
+    }
+}
+
+fn netd_stream_push_rx(idx int, src u64, n int) int {
+    if n <= 0 { << 0 }
+    unsafe {
+        $avail := NETD_TCP_RX_CAP - g_netd_streams[idx].rx_len
+        $take := n
+        if take > avail { take = avail }
+        $i := 0
+        while i < take {
+            pos := (g_netd_streams[idx].rx_head + g_netd_streams[idx].rx_len + i) & (NETD_TCP_RX_CAP - 1)
+            g_netd_streams[idx].rx_buf[pos] = netstack.wire_rd8(src, i)
+            i += 1
+        }
+        g_netd_streams[idx].rx_len += take
+        << take
+    }
+}
+
+fn netd_stream_pop_rx(idx int, dst u64, max_n int) int {
+    if max_n <= 0 { << 0 }
+    unsafe {
+        $take := g_netd_streams[idx].rx_len
+        if take > max_n { take = max_n }
+        $i := 0
+        while i < take {
+            pos := (g_netd_streams[idx].rx_head + i) & (NETD_TCP_RX_CAP - 1)
+            netstack.wire_wr8(dst, i, g_netd_streams[idx].rx_buf[pos])
+            i += 1
+        }
+        g_netd_streams[idx].rx_head = (g_netd_streams[idx].rx_head + take) & (NETD_TCP_RX_CAP - 1)
+        g_netd_streams[idx].rx_len -= take
+        << take
+    }
+}
+
+fn netd_udp_q_push(local_port u16, src_ip u32, src_port u16, pay u64, plen int) {
+    if plen < 0 || plen > 1472 { << }
+    unsafe {
+        $slot := g_netd_udp_next & 3
+        for k in 0:NETD_MAX_UDP_QUEUE {
+            if !g_netd_udp_q[k].valid {
+                slot = k
+                <-
+            }
+        }
+        g_netd_udp_next = (slot + 1) & 3
+        g_netd_udp_q[slot].valid = true
+        g_netd_udp_q[slot].local_port = local_port
+        g_netd_udp_q[slot].src_ip = src_ip
+        g_netd_udp_q[slot].src_port = src_port
+        g_netd_udp_q[slot].len = plen
+        for i in 0:plen {
+            g_netd_udp_q[slot].data[i] = netstack.wire_rd8(pay, i)
+        }
+    }
+}
+
+fn netd_udp_q_pop(match_port u16, out_ip $&u32, out_port $&u16, dst u64, cap int) int {
+    unsafe {
+        for k in 0:NETD_MAX_UDP_QUEUE {
+            if g_netd_udp_q[k].valid && (match_port == u16(0) || g_netd_udp_q[k].local_port == match_port) {
+                $take := g_netd_udp_q[k].len
+                if take > cap { take = cap }
+                for i in 0:take {
+                    netstack.wire_wr8(dst, i, g_netd_udp_q[k].data[i])
+                }
+                *out_ip = g_netd_udp_q[k].src_ip
+                *out_port = g_netd_udp_q[k].src_port
+                g_netd_udp_q[k].valid = false
+                << take
+            }
+        }
+    }
+    << -1
+}
+
+fn netd_demux_one_frame(st $&netstack.NetStackState, rx_ptr u64, n int, tx_ptr u64) {
+    if n < 34 || st.backend == sys.NET_BACKEND_NONE { << }
+    if netstack.wire_rd_be16(rx_ptr, 12) != netstack.ETH_TYPE_IPV4 { << }
+    ver_ihl := netstack.wire_rd8(rx_ptr, 14)
+    if (ver_ihl >> u8(4)) != u8(4) { << }
+    ihl := int(ver_ihl & u8(0x0F)) * 4
+    ip_total := int(netstack.wire_rd_be16(rx_ptr, 16))
+    if ihl < 20 || ip_total < ihl + 8 || 14 + ip_total > n { << }
+    proto := netstack.wire_rd8(rx_ptr, 23)
+    src_ip := netstack.wire_rd_be32(rx_ptr, 26)
+    dst_ip := netstack.wire_rd_be32(rx_ptr, 30)
+    if dst_ip != st.guest_ip && dst_ip != netstack.NET_GUEST_IP { << }
+
+    if proto == netstack.IP_PROTO_TCP && ip_total >= ihl + 20 {
+        toff := 14 + ihl
+        sp := netstack.wire_rd_be16(rx_ptr, toff)
+        dp := netstack.wire_rd_be16(rx_ptr, toff + 2)
+        $seg := netstack.TcpRxSeg{flags: u8(0), pad0: u8(0), src_port: u16(0), seq: u32(0), ack: u32(0), pay_off: 0, pay_len: 0}
+        unsafe {
+            for i in 0:NETD_MAX_TCP_STREAMS {
+                if g_netd_streams[i].active && !g_netd_streams[i].loopback &&
+                   g_netd_streams[i].dst_ip == src_ip &&
+                   g_netd_streams[i].dst_port == sp &&
+                   g_netd_streams[i].local_port == dp {
+                    if netstack.wire_parse_tcp_frame(rx_ptr, n, src_ip, dst_ip, sp, dp, $&seg) {
+                        if (seg.flags & netstack.TCP_RST) != u8(0) {
+                            g_netd_streams[i].rst = true
+                            g_netd_streams[i].eof = true
+                        }
+                        $send_ack := false
+                        if seg.pay_len > 0 {
+                            if seg.seq == g_netd_streams[i].peer_seq {
+                                pushed := netd_stream_push_rx(i, rx_ptr + u64(seg.pay_off), seg.pay_len)
+                                if pushed == seg.pay_len {
+                                    g_netd_streams[i].peer_seq += u32(pushed)
+                                    if (seg.flags & netstack.TCP_FIN) != u8(0) {
+                                        g_netd_streams[i].peer_seq += u32(1)
+                                        g_netd_streams[i].eof = true
+                                    }
+                                }
+                                netd_stream_drain_ooo(i)
+                                send_ack = true
+                            } else {
+                                back := g_netd_streams[i].peer_seq - seg.seq
+                                if back > u32(0) && back < u32(0x40000000) {
+                                    if u32(seg.pay_len) > back {
+                                        skip := int(back)
+                                        tail_n := seg.pay_len - skip
+                                        pushed := netd_stream_push_rx(i, rx_ptr + u64(seg.pay_off + skip), tail_n)
+                                        g_netd_streams[i].peer_seq += u32(pushed)
+                                        if pushed == tail_n && (seg.flags & netstack.TCP_FIN) != u8(0) {
+                                            g_netd_streams[i].peer_seq += u32(1)
+                                            g_netd_streams[i].eof = true
+                                        }
+                                        netd_stream_drain_ooo(i)
+                                    }
+                                    send_ack = true
+                                } else {
+                                    gap := seg.seq - g_netd_streams[i].peer_seq
+                                    if gap > u32(0) && gap < u32(32768) && seg.pay_len <= NETD_OOO_SEG_CAP {
+                                        $dup_k := -1
+                                        $free_k := -1
+                                        for ok in 0:NETD_OOO_SLOTS {
+                                            if g_netd_streams[i].ooo_used[ok] != u8(0) && g_netd_streams[i].ooo_seq[ok] == seg.seq {
+                                                dup_k = ok
+                                            } else if g_netd_streams[i].ooo_used[ok] == u8(0) && free_k < 0 {
+                                                free_k = ok
+                                            }
+                                        }
+                                        if dup_k < 0 && free_k >= 0 {
+                                            for bi in 0:seg.pay_len {
+                                                g_netd_streams[i].ooo_data[free_k][bi] = netstack.wire_rd8(rx_ptr + u64(seg.pay_off), bi)
+                                            }
+                                            g_netd_streams[i].ooo_seq[free_k] = seg.seq
+                                            g_netd_streams[i].ooo_len[free_k] = u16(seg.pay_len)
+                                            if (seg.flags & netstack.TCP_FIN) != u8(0) {
+                                                g_netd_streams[i].ooo_fin[free_k] = u8(1)
+                                            } else {
+                                                g_netd_streams[i].ooo_fin[free_k] = u8(0)
+                                            }
+                                            g_netd_streams[i].ooo_used[free_k] = u8(1)
+                                        }
+                                    }
+                                    // RFC 5681 §4.2: immediate dup-ACK for OOO segment
+                                    send_ack = true
+                                }
+                            }
+                        } else if (seg.flags & netstack.TCP_FIN) != u8(0) {
+                            if seg.seq == g_netd_streams[i].peer_seq {
+                                g_netd_streams[i].peer_seq += u32(1)
+                            }
+                            g_netd_streams[i].eof = true
+                            send_ack = true
+                        }
+                        if send_ack && st.gw_ok {
+                            a_len := netstack.wire_build_tcp_frame(tx_ptr, &st.mac, &st.gw_mac, dst_ip, src_ip,
+                                                                   dp, sp, g_netd_streams[i].local_seq, g_netd_streams[i].peer_seq,
+                                                                   netstack.TCP_ACK, st.ip_id, u64(0), 0)
+                            st.ip_id += u16(1)
+                            if a_len > 0 { _ := netstack.rt_net_ctl_tx_frame(tx_ptr, a_len) }
+                        }
+                    }
+                    <-
+                }
+            }
+        }
+    } else if proto == netstack.IP_PROTO_UDP && ip_total >= ihl + 8 {
+        uoff := 14 + ihl
+        sp := netstack.wire_rd_be16(rx_ptr, uoff)
+        dp := netstack.wire_rd_be16(rx_ptr, uoff + 2)
+        udp_len := int(netstack.wire_rd_be16(rx_ptr, uoff + 4))
+        if udp_len >= 8 && ihl + udp_len <= ip_total {
+            netd_udp_q_push(dp, src_ip, sp, rx_ptr + u64(uoff + 8), udp_len - 8)
+        }
+    }
+}
+
+fn netd_poll_and_demux_rx(st $&netstack.NetStackState, tx_ptr u64, rx_ptr u64, max_frames int) {
+    if st.backend == sys.NET_BACKEND_NONE { << }
+    $k := 0
+    while k < max_frames {
+        n := netstack.rt_net_ctl_rx_frame(rx_ptr, 1600)
+        if n <= 0 { <- }
+        netd_demux_one_frame(st, rx_ptr, n, tx_ptr)
+        k += 1
+    }
+}
+
+fn netd_parse_ipv4_str(s &string, out_ip $&u32) bool {
+    *out_ip = u32(0)
+    $parts := [4]u32{}
+    $pi := 0
+    $cur := u32(0)
+    $has_d := false
+    for i in 0:s.len {
+        ch := s[i] & 255
+        if ch >= 48 && ch <= 57 {
+            cur = cur * u32(10) + u32(ch - 48)
+            if cur > u32(255) { << false }
+            has_d = true
+        } else if ch == 46 {
+            if !has_d || pi >= 3 { << false }
+            parts[pi] = cur
+            pi += 1
+            cur = u32(0)
+            has_d = false
+        } else {
+            << false
+        }
+    }
+    if !has_d || pi != 3 { << false }
+    parts[3] = cur
+    *out_ip = (parts[0] << u32(24)) | (parts[1] << u32(16)) | (parts[2] << u32(8)) | parts[3]
+    << true
+}
+
+fn netd_parse_host_port_payload(pay &[96]u8, pay_len int, def_ip u32, def_port u16, out_host $&string, out_port $&u16) {
+    _ := def_ip
+    *out_host = ""
+    *out_port = def_port
+    if pay_len <= 0 || pay_len > 90 { << }
+    $colon := -1
+    for i in 0:pay_len {
+        if pay[i] == u8(58) { colon = i }
+    }
+    $hlen := pay_len
+    if colon > 0 { hlen = colon }
+    $hstr := make_string(hlen)
+    for i in 0:hlen { hstr[i] = int(pay[i]) }
+    *out_host = hstr
+    if colon > 0 && colon + 1 < pay_len {
+        $pv := 0
+        $ok := true
+        for j in (colon + 1):pay_len {
+            ch := int(pay[j])
+            if ch < 48 || ch > 57 {
+                ok = false
+                <-
+            }
+            pv = pv * 10 + (ch - 48)
+            if pv > 65535 {
+                ok = false
+                <-
+            }
+        }
+        if ok && pv > 0 { *out_port = u16(pv) }
+    }
+}
+
+fn netd_alloc_tcp_slot() int {
+    unsafe {
+        for i in 0:NETD_MAX_TCP_STREAMS {
+            if !g_netd_streams[i].active {
+                g_netd_streams[i].active = true
+                g_netd_streams[i].eof = false
+                g_netd_streams[i].rst = false
+                g_netd_streams[i].loopback = false
+                g_netd_streams[i].rx_head = 0
+                g_netd_streams[i].rx_len = 0
+                for ok in 0:NETD_OOO_SLOTS {
+                    g_netd_streams[i].ooo_used[ok] = u8(0)
+                    g_netd_streams[i].ooo_fin[ok] = u8(0)
+                }
+                << i
+            }
+        }
+    }
+    << -1
+}
+
+fn netd_sock_tcp_open_handle(st $&netstack.NetStackState, req &netstack.NetdMsg, rep $&netstack.NetdMsg, pkt_tx u64, pkt_rx u64) {
+    $dst_ip := req.dst_ip
+    $dst_port := req.dst_port
+    if req.pay_len > u8(0) {
+        $hstr := ""
+        netd_parse_host_port_payload(&req.payload, int(req.pay_len), dst_ip, dst_port, $&hstr, $&dst_port)
+        if dst_ip == u32(0) && hstr.len > 0 {
+            if hstr == "localhost" || hstr == "loopback.xuos.local" || hstr == "self.xuos.local" {
+                dst_ip = u32(0x7F000001)
+            } else if hstr == "gateway" || hstr == "gateway.xuos.local" {
+                dst_ip = st.gw_ip
+            } else if !netd_parse_ipv4_str(&hstr, $&dst_ip) {
+                $rip := u32(0)
+                $rttl := u32(0)
+                $cached := false
+                if netstack.netstack_dns_resolve(st, &hstr, pkt_tx, pkt_rx, $&rip, $&rttl, $&cached) {
+                    dst_ip = rip
+                }
+            }
+        }
+    }
+    if dst_ip == u32(0) || dst_port == u16(0) {
+        rep.status = netstack.NETD_ERR_BAD_FRAME
+        <<
+    }
+    slot := netd_alloc_tcp_slot()
+    if slot < 0 {
+        rep.status = netstack.NETD_ERR_IO
+        <<
+    }
+    if st.backend == sys.NET_BACKEND_NONE {
+        unsafe {
+            g_netd_streams[slot].loopback = true
+            g_netd_streams[slot].dst_ip = dst_ip
+            g_netd_streams[slot].dst_port = dst_port
+            g_netd_streams[slot].local_port = u16(52000 + slot)
+        }
+        rep.aux = u16(slot + 1)
+        rep.arg0 = dst_ip
+        <<
+    }
+    if !netstack.netstack_resolve_arp(st, pkt_tx, pkt_rx) {
+        unsafe { g_netd_streams[slot].active = false }
+        rep.status = netstack.NETD_ERR_IO
+        <<
+    }
+    now_clk := netstack.rt_clock_now()
+    st.port_seq += u16(1)
+    lport := u16(48000 + int((now_clk + u64(st.port_seq) * u64(29)) & u64(0x1FFF)))
+    $local_seq := u32(0x42000000) + u32(st.port_seq) * u32(65536) + u32(now_clk & u64(0xFFFF))
+    $peer_seq := u32(0)
+    $seg := netstack.TcpRxSeg{flags: u8(0), pad0: u8(0), src_port: u16(0), seq: u32(0), ack: u32(0), pay_off: 0, pay_len: 0}
+    $syn_ok := false
+    $syn_rst := false
+    $syn_try := 0
+    while syn_try < 2 && !syn_ok && !syn_rst {
+        syn_len := netstack.wire_build_tcp_frame(pkt_tx, &st.mac, &st.gw_mac, st.guest_ip, dst_ip,
+                                                 lport, dst_port, local_seq, u32(0), netstack.TCP_SYN,
+                                                 st.ip_id, u64(0), 0)
+        st.ip_id += u16(1)
+        if syn_len > 0 && netstack.rt_net_ctl_tx_frame(pkt_tx, syn_len) > 0 {
+            $t := 0
+            while t < 120 && !syn_ok && !syn_rst {
+                $sp := 0
+                while sp < 128 {
+                    n := netstack.rt_net_ctl_rx_frame(pkt_rx, 1600)
+                    if n <= 0 { <- }
+                    if netstack.wire_parse_tcp_frame(pkt_rx, n, dst_ip, st.guest_ip, dst_port, lport, $&seg) {
+                        if (seg.flags & netstack.TCP_RST) != u8(0) {
+                            syn_rst = true
+                            <-
+                        }
+                        if (seg.flags & (netstack.TCP_SYN | netstack.TCP_ACK)) == (netstack.TCP_SYN | netstack.TCP_ACK) &&
+                           seg.ack == local_seq + u32(1) {
+                            peer_seq = seg.seq + u32(1)
+                            syn_ok = true
+                            <-
+                        }
+                    } else {
+                        netd_demux_one_frame(st, pkt_rx, n, pkt_tx)
+                    }
+                    sp += 1
+                }
+                if !syn_ok && !syn_rst { netstack.rt_sleep_tick() }
+                t += 1
+            }
+        }
+        syn_try += 1
+    }
+    if !syn_ok {
+        unsafe { g_netd_streams[slot].active = false }
+        rep.status = netstack.NETD_ERR_IO
+        <<
+    }
+    local_seq += u32(1)
+    ack_len := netstack.wire_build_tcp_frame(pkt_tx, &st.mac, &st.gw_mac, st.guest_ip, dst_ip,
+                                             lport, dst_port, local_seq, peer_seq, netstack.TCP_ACK,
+                                             st.ip_id, u64(0), 0)
+    st.ip_id += u16(1)
+    if ack_len > 0 { _ := netstack.rt_net_ctl_tx_frame(pkt_tx, ack_len) }
+    unsafe {
+        g_netd_streams[slot].dst_ip = dst_ip
+        g_netd_streams[slot].dst_port = dst_port
+        g_netd_streams[slot].local_port = lport
+        g_netd_streams[slot].local_seq = local_seq
+        g_netd_streams[slot].peer_seq = peer_seq
+    }
+    rep.aux = u16(slot + 1)
+    rep.arg0 = dst_ip
+}
+
+fn netd_sock_tcp_write_handle(st $&netstack.NetStackState, req &netstack.NetdMsg, rcap int, rep $&netstack.NetdMsg, pkt_tx u64, pkt_rx u64) {
+    slot := int(req.aux) - 1
+    if slot < 0 || slot >= NETD_MAX_TCP_STREAMS {
+        rep.status = netstack.NETD_ERR_BAD_FRAME
+        <<
+    }
+    unsafe {
+        if !g_netd_streams[slot].active {
+            rep.status = netstack.NETD_ERR_IO
+            <<
+        }
+        $src_ptr := u64(0)
+        $src_len := 0
+        $va_ro := u64(0)
+        $vpages := 0
+        if rcap > 0 {
+            vpages = int(req.arg0)
+            src_len = int(req.arg1)
+            if vpages <= 0 || vpages > 64 || src_len < 0 || src_len > vpages * 4096 {
+                rep.status = netstack.NETD_ERR_BAD_FRAME
+                <<
+            }
+            va_ro = netstack.rt_vmo_map(rcap, vpages, false)
+            if va_ro == u64(0) {
+                rep.status = netstack.NETD_ERR_DENIED
+                <<
+            }
+            src_ptr = va_ro
+        } else {
+            src_len = int(req.pay_len)
+            if src_len < 0 || src_len > netstack.NETD_MAX_PAYLOAD {
+                rep.status = netstack.NETD_ERR_BAD_FRAME
+                <<
+            }
+            src_ptr = ((&req.payload[0]) as *raw u8) as u64
+        }
+        if g_netd_streams[slot].loopback {
+            pushed := netd_stream_push_rx(slot, src_ptr, src_len)
+            if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(vpages * 4096)) }
+            rep.arg0 = u32(pushed)
+            <<
+        }
+        $sent := 0
+        $seg := netstack.TcpRxSeg{flags: u8(0), pad0: u8(0), src_port: u16(0), seq: u32(0), ack: u32(0), pay_off: 0, pay_len: 0}
+        dst_ip := g_netd_streams[slot].dst_ip
+        dst_port := g_netd_streams[slot].dst_port
+        lport := g_netd_streams[slot].local_port
+        while sent < src_len && !g_netd_streams[slot].rst {
+            $chunk := src_len - sent
+            if chunk > 1400 { chunk = 1400 }
+            cur_seq := g_netd_streams[slot].local_seq
+            target_ack := cur_seq + u32(chunk)
+            $acked := false
+            $tries := 0
+            while tries < 3 && !acked && !g_netd_streams[slot].rst {
+                flen := netstack.wire_build_tcp_frame(pkt_tx, &st.mac, &st.gw_mac, st.guest_ip, dst_ip,
+                                                      lport, dst_port, cur_seq, g_netd_streams[slot].peer_seq,
+                                                      netstack.TCP_PSH | netstack.TCP_ACK, st.ip_id,
+                                                      src_ptr + u64(sent), chunk)
+                st.ip_id += u16(1)
+                if flen > 0 && netstack.rt_net_ctl_tx_frame(pkt_tx, flen) > 0 {
+                    $t := 0
+                    while t < 80 && !acked && !g_netd_streams[slot].rst {
+                        $sp := 0
+                        while sp < 128 {
+                            n := netstack.rt_net_ctl_rx_frame(pkt_rx, 1600)
+                            if n <= 0 { <- }
+                            if netstack.wire_parse_tcp_frame(pkt_rx, n, dst_ip, st.guest_ip, dst_port, lport, $&seg) {
+                                if (seg.flags & netstack.TCP_RST) != u8(0) {
+                                    g_netd_streams[slot].rst = true
+                                    g_netd_streams[slot].eof = true
+                                    <-
+                                }
+                                if (seg.flags & netstack.TCP_ACK) != u8(0) && i32(seg.ack - target_ack) >= i32(0) {
+                                    acked = true
+                                }
+                                if seg.pay_len > 0 && seg.seq == g_netd_streams[slot].peer_seq {
+                                    pushed := netd_stream_push_rx(slot, pkt_rx + u64(seg.pay_off), seg.pay_len)
+                                    if pushed == seg.pay_len {
+                                        g_netd_streams[slot].peer_seq += u32(pushed)
+                                    }
+                                    a_len := netstack.wire_build_tcp_frame(pkt_tx, &st.mac, &st.gw_mac, st.guest_ip, dst_ip,
+                                                                           lport, dst_port, target_ack, g_netd_streams[slot].peer_seq,
+                                                                           netstack.TCP_ACK, st.ip_id, u64(0), 0)
+                                    st.ip_id += u16(1)
+                                    if a_len > 0 { _ := netstack.rt_net_ctl_tx_frame(pkt_tx, a_len) }
+                                }
+                                if (seg.flags & netstack.TCP_FIN) != u8(0) {
+                                    if seg.seq + u32(seg.pay_len) == g_netd_streams[slot].peer_seq {
+                                        g_netd_streams[slot].peer_seq += u32(1)
+                                    }
+                                    g_netd_streams[slot].eof = true
+                                }
+                            } else {
+                                netd_demux_one_frame(st, pkt_rx, n, pkt_tx)
+                            }
+                            sp += 1
+                        }
+                        if !acked && !g_netd_streams[slot].rst { netstack.rt_sleep_tick() }
+                        t += 1
+                    }
+                }
+                tries += 1
+            }
+            if !acked { <- }
+            g_netd_streams[slot].local_seq = target_ack
+            sent += chunk
+        }
+        if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(vpages * 4096)) }
+        if sent == 0 && src_len > 0 {
+            rep.status = netstack.NETD_ERR_IO
+        } else {
+            rep.arg0 = u32(sent)
+        }
+    }
+}
+
+fn netd_sock_tcp_read_handle(st $&netstack.NetStackState, req &netstack.NetdMsg, rcap int, rep $&netstack.NetdMsg, pkt_tx u64, pkt_rx u64) {
+    slot := int(req.aux) - 1
+    if slot < 0 || slot >= NETD_MAX_TCP_STREAMS {
+        rep.status = netstack.NETD_ERR_BAD_FRAME
+        <<
+    }
+    unsafe {
+        if !g_netd_streams[slot].active {
+            rep.status = netstack.NETD_ERR_IO
+            <<
+        }
+        $t := 0
+        while t < 8 && g_netd_streams[slot].rx_len == 0 && !g_netd_streams[slot].eof && !g_netd_streams[slot].rst {
+            netd_poll_and_demux_rx(st, pkt_tx, pkt_rx, 32)
+            if g_netd_streams[slot].rx_len > 0 || g_netd_streams[slot].eof || g_netd_streams[slot].rst { <- }
+            netstack.rt_sleep_tick()
+            t += 1
+        }
+        $dst_ptr := u64(0)
+        $max_b := int(req.arg1)
+        $va_rw := u64(0)
+        $vpages := 0
+        if rcap > 0 {
+            vpages = int(req.arg0)
+            if vpages <= 0 || vpages > 64 || max_b < 0 || max_b > vpages * 4096 {
+                rep.status = netstack.NETD_ERR_BAD_FRAME
+                <<
+            }
+            va_rw = netstack.rt_vmo_map(rcap, vpages, true)
+            if va_rw == u64(0) {
+                rep.status = netstack.NETD_ERR_DENIED
+                <<
+            }
+            dst_ptr = va_rw
+        } else {
+            if max_b <= 0 || max_b > netstack.NETD_MAX_PAYLOAD { max_b = netstack.NETD_MAX_PAYLOAD }
+            dst_ptr = (($&rep.payload[0]) as *raw u8) as u64
+        }
+        got := netd_stream_pop_rx(slot, dst_ptr, max_b)
+        if va_rw != u64(0) {
+            _ := netstack.rt_vmar_free(va_rw, u64(vpages * 4096))
+        } else {
+            rep.pay_len = u8(got)
+        }
+        rep.arg0 = u32(got)
+        if (g_netd_streams[slot].eof || g_netd_streams[slot].rst) && g_netd_streams[slot].rx_len == 0 {
+            rep.aux = u16(1)
+        } else {
+            rep.aux = u16(0)
+        }
+    }
+}
+
+fn netd_sock_tcp_close_handle(st $&netstack.NetStackState, req &netstack.NetdMsg, rep $&netstack.NetdMsg, pkt_tx u64) {
+    slot := int(req.aux) - 1
+    if slot < 0 || slot >= NETD_MAX_TCP_STREAMS {
+        rep.status = netstack.NETD_ERR_BAD_FRAME
+        <<
+    }
+    unsafe {
+        if g_netd_streams[slot].active && !g_netd_streams[slot].loopback && !g_netd_streams[slot].rst && st.backend != sys.NET_BACKEND_NONE && st.gw_ok {
+            flen := netstack.wire_build_tcp_frame(pkt_tx, &st.mac, &st.gw_mac, st.guest_ip, g_netd_streams[slot].dst_ip,
+                                                  g_netd_streams[slot].local_port, g_netd_streams[slot].dst_port,
+                                                  g_netd_streams[slot].local_seq, g_netd_streams[slot].peer_seq,
+                                                  netstack.TCP_FIN | netstack.TCP_ACK, st.ip_id, u64(0), 0)
+            st.ip_id += u16(1)
+            if flen > 0 { _ := netstack.rt_net_ctl_tx_frame(pkt_tx, flen) }
+        }
+        g_netd_streams[slot].active = false
+        g_netd_streams[slot].eof = false
+        g_netd_streams[slot].rst = false
+        g_netd_streams[slot].rx_head = 0
+        g_netd_streams[slot].rx_len = 0
+        for ok in 0:NETD_OOO_SLOTS {
+            g_netd_streams[slot].ooo_used[ok] = u8(0)
+            g_netd_streams[slot].ooo_fin[ok] = u8(0)
+        }
+    }
+    rep.status = netstack.NETD_OK
+}
+
+fn netd_sock_udp_sendto_handle(st $&netstack.NetStackState, req &netstack.NetdMsg, rcap int, rep $&netstack.NetdMsg, pkt_tx u64, pkt_rx u64) {
+    if req.dst_ip == u32(0) || req.dst_port == u16(0) {
+        rep.status = netstack.NETD_ERR_BAD_FRAME
+        <<
+    }
+    $lport := req.aux
+    if lport == u16(0) {
+        unsafe {
+            g_netd_udp_port_seq += u16(1)
+            lport = u16(49000 + int(g_netd_udp_port_seq & u16(0x0FFF)))
+        }
+    }
+    $src_ptr := u64(0)
+    $src_len := 0
+    $va_ro := u64(0)
+    $vpages := 0
+    unsafe {
+        if rcap > 0 {
+            vpages = int(req.arg0)
+            src_len = int(req.arg1)
+            if vpages <= 0 || vpages > 4 || src_len < 0 || src_len > 1472 || src_len > vpages * 4096 {
+                rep.status = netstack.NETD_ERR_BAD_FRAME
+                <<
+            }
+            va_ro = netstack.rt_vmo_map(rcap, vpages, false)
+            if va_ro == u64(0) {
+                rep.status = netstack.NETD_ERR_DENIED
+                <<
+            }
+            src_ptr = va_ro
+        } else {
+            src_len = int(req.pay_len)
+            if src_len < 0 || src_len > netstack.NETD_MAX_PAYLOAD {
+                rep.status = netstack.NETD_ERR_BAD_FRAME
+                <<
+            }
+            src_ptr = ((&req.payload[0]) as *raw u8) as u64
+        }
+        if st.backend == sys.NET_BACKEND_NONE {
+            netd_udp_q_push(lport, req.dst_ip, req.dst_port, src_ptr, src_len)
+            if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(vpages * 4096)) }
+            rep.aux = lport
+            rep.arg0 = u32(src_len)
+            <<
+        }
+        if !netstack.netstack_resolve_arp(st, pkt_tx, pkt_rx) {
+            if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(vpages * 4096)) }
+            rep.status = netstack.NETD_ERR_IO
+            <<
+        }
+        flen := netstack.wire_build_udp_frame(pkt_tx, &st.mac, &st.gw_mac, st.guest_ip, req.dst_ip,
+                                              lport, req.dst_port, st.ip_id, src_ptr, src_len)
+        st.ip_id += u16(1)
+        if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(vpages * 4096)) }
+        if flen <= 0 || netstack.rt_net_ctl_tx_frame(pkt_tx, flen) <= 0 {
+            rep.status = netstack.NETD_ERR_IO
+            <<
+        }
+        rep.aux = lport
+        rep.arg0 = u32(src_len)
+    }
+}
+
+fn netd_sock_udp_recvfrom_handle(st $&netstack.NetStackState, req &netstack.NetdMsg, rcap int, rep $&netstack.NetdMsg, pkt_tx u64, pkt_rx u64) {
+    netd_poll_and_demux_rx(st, pkt_tx, pkt_rx, 32)
+    $dst_ptr := u64(0)
+    $cap := int(req.arg1)
+    $va_rw := u64(0)
+    $vpages := 0
+    unsafe {
+        if rcap > 0 {
+            vpages = int(req.arg0)
+            if vpages <= 0 || vpages > 4 || cap < 0 || cap > vpages * 4096 {
+                rep.status = netstack.NETD_ERR_BAD_FRAME
+                <<
+            }
+            va_rw = netstack.rt_vmo_map(rcap, vpages, true)
+            if va_rw == u64(0) {
+                rep.status = netstack.NETD_ERR_DENIED
+                <<
+            }
+            dst_ptr = va_rw
+        } else {
+            if cap <= 0 || cap > netstack.NETD_MAX_PAYLOAD { cap = netstack.NETD_MAX_PAYLOAD }
+            dst_ptr = (($&rep.payload[0]) as *raw u8) as u64
+        }
+        $src_ip := u32(0)
+        $src_port := u16(0)
+        got := netd_udp_q_pop(req.aux, $&src_ip, $&src_port, dst_ptr, cap)
+        if va_rw != u64(0) { _ := netstack.rt_vmar_free(va_rw, u64(vpages * 4096)) }
+        if got < 0 {
+            rep.arg0 = u32(0)
+            rep.aux = u16(0)
+        } else {
+            rep.dst_ip = src_ip
+            rep.dst_port = src_port
+            rep.arg0 = u32(got)
+            rep.aux = u16(1)
+            if rcap <= 0 { rep.pay_len = u8(got) }
+        }
+    }
+}
 
 fn ok_str(v bool) string {
     if v { << "OK" }
@@ -114,7 +913,6 @@ fn netd_serve_loop() int {
                     while t < 300 {
                         crc := netstack.rt_chan_recv_bytes(cli_h, $&rtag, $&rcap, rptr, netstack.NETD_MSG_BYTES, $&rlen)
                         if crc == 0 {
-                            if rcap > 0 { _ := netstack.rt_handle_close(rcap) }
                             got_msg = true
                             <-
                         }
@@ -230,6 +1028,108 @@ fn netd_serve_loop() int {
                                         rep.status = netstack.NETD_ERR_IO
                                     }
                                 }
+                            } else if req.op == netstack.NETD_OP_SEND_RO_VMO {
+                                pages := int(req.arg0)
+                                blen := int(req.arg1)
+                                if rcap <= 0 || pages <= 0 || pages > 64 || blen <= 0 || blen > pages * 4096 {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    va_rw := netstack.rt_vmo_map(rcap, pages, true)
+                                    if va_rw != u64(0) {
+                                        _ := netstack.rt_vmar_free(va_rw, u64(pages * 4096))
+                                        rep.status = netstack.NETD_ERR_DENIED
+                                    } else {
+                                        va_ro := netstack.rt_vmo_map(rcap, pages, false)
+                                        if va_ro == u64(0) {
+                                            rep.status = netstack.NETD_ERR_DENIED
+                                        } else {
+                                            crc := netstack.netd_crc32c_raw(va_ro, blen)
+                                            $guest_ip6 := [16]u8{}
+                                            $gw_ip6 := [16]u8{}
+                                            $gw_mac := [6]u8{u8(0x52), u8(0x55), u8(0x0A), u8(0x00), u8(0x02), u8(0x02)}
+                                            if st.gw_ok {
+                                                for mi in 0:6 { gw_mac[mi] = st.gw_mac[mi] }
+                                            }
+                                            netstack.wire_ipv6_eui64_link_local(&st.mac, $&guest_ip6)
+                                            gw_ip6[0] = u8(0xFE)
+                                            gw_ip6[1] = u8(0x80)
+                                            gw_ip6[15] = u8(0x02)
+                                            $off := 0
+                                            $segs := u32(0)
+                                            while off < blen {
+                                                $chunk := blen - off
+                                                if chunk > 1200 { chunk = 1200 }
+                                                fl := netstack.wire_build_udpv6_frame(pkt_tx, &gw_mac, &st.mac, &guest_ip6, &gw_ip6, u16(5359), req.dst_port, va_ro + u64(off), chunk)
+                                                if fl > 0 && st.backend != sys.NET_BACKEND_NONE {
+                                                    _ := netstack.rt_net_ctl_tx_frame(pkt_tx, fl)
+                                                }
+                                                off += chunk
+                                                segs += u32(1)
+                                            }
+                                            _ := netstack.rt_vmar_free(va_ro, u64(pages * 4096))
+                                            rep.arg0 = crc
+                                            rep.arg1 = segs
+                                            rep.aux = u16(1)
+                                        }
+                                    }
+                                }
+                            } else if req.op == netstack.NETD_OP_IPV6_NDP_LOOP {
+                                plen := int(req.pay_len)
+                                if plen <= 0 || plen > netstack.NETD_MAX_PAYLOAD {
+                                    rep.status = netstack.NETD_ERR_BAD_FRAME
+                                } else {
+                                    for i in 0:plen { pay_tx[i] = req.payload[i] }
+                                    $got6 := 0
+                                    $tamper6 := false
+                                    if netstack.netstack_ipv6_ndp_udp_loop($&st, ptx, plen, prx, netstack.NETD_MAX_PAYLOAD, $&got6, $&tamper6, pkt_tx, pkt_rx) && got6 == plen {
+                                        if tamper6 { rep.aux = u16(1) }
+                                        _ := netstack.netd_msg_set_payload($&rep, prx, got6)
+                                    } else {
+                                        rep.status = netstack.NETD_ERR_IO
+                                    }
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_TCPV6_XUNP_LOOP {
+                                if netstack.netstack_tcpv6_xunp_loop($&st, req.seq, pkt_tx, pkt_rx) {
+                                    rep.aux = u16(1)
+                                } else {
+                                    rep.status = netstack.NETD_ERR_IO
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_XUNP_SEC_V6 {
+                                if netstack.netstack_xunp_sec_ipv6_loop($&st, req.seq, pkt_tx, pkt_rx) {
+                                    rep.aux = u16(1)
+                                } else {
+                                    rep.status = netstack.NETD_ERR_IO
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_TLS13_XUNP_LOOP {
+                                if netstack.netstack_tls13_xunp_loop($&st, req.seq, pkt_tx, pkt_rx) {
+                                    rep.aux = u16(1)
+                                } else {
+                                    rep.status = netstack.NETD_ERR_IO
+                                }
+                                _ := netstack.rt_net_ctl_query($&ninfo)
+                                rep.arg0 = u32(ninfo.tx_frames)
+                                rep.arg1 = u32(ninfo.rx_frames)
+                            } else if req.op == netstack.NETD_OP_SOCK_TCP_OPEN {
+                                netd_sock_tcp_open_handle($&st, &req, $&rep, pkt_tx, pkt_rx)
+                            } else if req.op == netstack.NETD_OP_SOCK_TCP_WRITE {
+                                netd_sock_tcp_write_handle($&st, &req, rcap, $&rep, pkt_tx, pkt_rx)
+                            } else if req.op == netstack.NETD_OP_SOCK_TCP_READ {
+                                netd_sock_tcp_read_handle($&st, &req, rcap, $&rep, pkt_tx, pkt_rx)
+                            } else if req.op == netstack.NETD_OP_SOCK_TCP_CLOSE {
+                                netd_sock_tcp_close_handle($&st, &req, $&rep, pkt_tx)
+                            } else if req.op == netstack.NETD_OP_SOCK_UDP_SENDTO {
+                                netd_sock_udp_sendto_handle($&st, &req, rcap, $&rep, pkt_tx, pkt_rx)
+                            } else if req.op == netstack.NETD_OP_SOCK_UDP_RECVFROM {
+                                netd_sock_udp_recvfrom_handle($&st, &req, rcap, $&rep, pkt_tx, pkt_rx)
                             } else {
                                 rep.status = netstack.NETD_ERR
                             }
@@ -237,6 +1137,7 @@ fn netd_serve_loop() int {
                             _ := netstack.rt_chan_send_bytes(cli_h, rtag, tptr, netstack.NETD_MSG_BYTES, 0)
                         }
                     }
+                    if rcap > 0 { _ := netstack.rt_handle_close(rcap) }
                 }
                 _ := netstack.rt_handle_close(cli_h)
             }
@@ -272,6 +1173,11 @@ fn netd_smoke_check() int {
     $tcp_ok := false
     $udp_ok := false
     $sec_xunp_ok := false
+    $ipv6_ndp_ok := false
+    $tcpv6_ok := false
+    $sec_v6_ok := false
+    $tls13_ok := false
+    $ro_vmo_ok := false
     $tamper_ok := false
 
     $cf_tx := [96]u8{}
@@ -373,6 +1279,84 @@ fn netd_smoke_check() int {
                     sec_xunp_ok = true
                 }
             }
+
+            // RFC 8200 / RFC 4443 / RFC 4861 IPv6 + NDP + ICMPv6 + UDPv6 self-test
+            $got6 := 0
+            $t6_ok := false
+            if slen_sec > 0 && netstack.netstack_ipv6_ndp_udp_loop($&st, cf_tx_p, slen_sec, cf_rx_p, 96, $&got6, $&t6_ok, pkt_tx, pkt_rx) && got6 == slen_sec && t6_ok {
+                ipv6_ndp_ok = true
+            }
+            // RFC 8200 §8.1 / RFC 9293 TCPv6 3-way handshake + XUNP echo + tamper rejection
+            tcpv6_ok = netstack.netstack_tcpv6_xunp_loop($&st, u32(7), pkt_tx, pkt_rx)
+            // XUNP-SEC v2: HKDF KeyUpdate ratchet + RFC 6479 64-pkt window + UDPv6 PQ tunnel
+            sec_v6_ok = netstack.netstack_xunp_sec_ipv6_loop($&st, u32(9), pkt_tx, pkt_rx)
+            // RFC 8446 TLS 1.3 wire handshake + XUNP app_data + KeyUpdate + tamper rejection
+            tls13_ok = netstack.netstack_tls13_xunp_loop($&st, u32(11), pkt_tx, pkt_rx)
+
+            // Wave 18: persistent multi-stream TCP socket RPC handlers (XuNetD data plane)
+            $sock_ok := false
+            $s_open_req := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_OPEN, netstack.NETD_OK, u32(91), netstack.NET_SLIRP_ECHO_IP, netstack.NET_SLIRP_ECHO_PORT)
+            $s_open_rep := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_OPEN, netstack.NETD_OK, u32(91), u32(0), u16(0))
+            netd_sock_tcp_open_handle($&st, &s_open_req, $&s_open_rep, pkt_tx, pkt_rx)
+            if s_open_rep.status == netstack.NETD_OK && s_open_rep.aux != u16(0) {
+                sid := s_open_rep.aux
+                $s_wr_req := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_WRITE, netstack.NETD_OK, u32(92), u32(0), u16(0))
+                s_wr_req.aux = sid
+                _ := netstack.netd_msg_set_payload($&s_wr_req, cf_tx_p, clen)
+                $s_wr_rep := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_WRITE, netstack.NETD_OK, u32(92), u32(0), u16(0))
+                netd_sock_tcp_write_handle($&st, &s_wr_req, 0, $&s_wr_rep, pkt_tx, pkt_rx)
+                $got_s_tot := 0
+                $s_match := s_wr_rep.status == netstack.NETD_OK && int(s_wr_rep.arg0) == clen
+                $sr_try := 0
+                while s_match && got_s_tot < clen && sr_try < 25 {
+                    $s_rd_req := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_READ, netstack.NETD_OK, u32(93), u32(0), u16(0))
+                    s_rd_req.aux = sid
+                    s_rd_req.arg1 = u32(clen - got_s_tot)
+                    $s_rd_rep := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_READ, netstack.NETD_OK, u32(93), u32(0), u16(0))
+                    netd_sock_tcp_read_handle($&st, &s_rd_req, 0, $&s_rd_rep, pkt_tx, pkt_rx)
+                    if s_rd_rep.status != netstack.NETD_OK {
+                        s_match = false
+                        <-
+                    }
+                    gn := int(s_rd_rep.arg0)
+                    for mi in 0:gn {
+                        if s_rd_rep.payload[mi] != cf_tx[got_s_tot + mi] { s_match = false }
+                    }
+                    got_s_tot += gn
+                    sr_try += 1
+                }
+                sock_ok = s_match && got_s_tot == clen
+                $s_cl_req := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_CLOSE, netstack.NETD_OK, u32(94), u32(0), u16(0))
+                s_cl_req.aux = sid
+                $s_cl_rep := netstack.netd_msg_init(netstack.NETD_OP_SOCK_TCP_CLOSE, netstack.NETD_OK, u32(94), u32(0), u16(0))
+                netd_sock_tcp_close_handle($&st, &s_cl_req, $&s_cl_rep, pkt_tx)
+            }
+            tcp_ok = tcp_ok && sock_ok
+        }
+
+        // Zero-copy read-only VMO attenuation & CRC-32C check (2 pages)
+        vh := netstack.rt_vmo_create(2)
+        if vh > 0 {
+            va_rw := netstack.rt_vmo_map(vh, 2, true)
+            if va_rw != u64(0) {
+                for bi in 0:6000 {
+                    *(usize(va_rw + u64(bi)) as *raw u8) = u8((bi * 131 + 17) & 255)
+                }
+                exp_crc := netstack.netd_crc32c_raw(va_rw, 6000)
+                _ := netstack.rt_vmar_free(va_rw, u64(8192))
+                ro_h := netstack.rt_handle_dup(vh, int(sys.RIGHT_READ | sys.RIGHT_MAP))
+                if ro_h > 0 {
+                    va_deny := netstack.rt_vmo_map(ro_h, 2, true)
+                    va_ro := netstack.rt_vmo_map(ro_h, 2, false)
+                    if va_deny == u64(0) && va_ro != u64(0) {
+                        ro_vmo_ok = netstack.netd_crc32c_raw(va_ro, 6000) == exp_crc
+                    }
+                    if va_deny != u64(0) { _ := netstack.rt_vmar_free(va_deny, u64(8192)) }
+                    if va_ro != u64(0) { _ := netstack.rt_vmar_free(va_ro, u64(8192)) }
+                    _ := netstack.rt_handle_close(ro_h)
+                }
+            }
+            _ := netstack.rt_handle_close(vh)
         }
     }
 
@@ -389,7 +1373,7 @@ fn netd_smoke_check() int {
     rel_clean := netstack.rt_net_ctl_query($&after_info) == 0 && after_info.master_ht == u32(0)
 
     master_ok := acq_ok && query_ok && mac_ok && rel_ok && rel_clean
-    all_ok := master_ok && arp_ok && icmp_ok && dhcp_ok && dns_ok && tcp_ok && udp_ok && sec_xunp_ok && tamper_ok
+    all_ok := master_ok && arp_ok && icmp_ok && dhcp_ok && dns_ok && tcp_ok && udp_ok && sec_xunp_ok && ipv6_ndp_ok && tcpv6_ok && sec_v6_ok && tls13_ok && ro_vmo_ok && tamper_ok
 
     line := "[NETD] ABI=xuos profile=" + prof_name +
             " backend=" + backend_name(ninfo.backend) +
@@ -400,6 +1384,11 @@ fn netd_smoke_check() int {
             " tcp_xunp=" + ok_str(tcp_ok) +
             " udp_xunp=" + ok_str(udp_ok) +
             " sec_xunp=" + ok_str(sec_xunp_ok) +
+            " ipv6_ndp=" + ok_str(ipv6_ndp_ok) +
+            " tcpv6_xunp=" + ok_str(tcpv6_ok) +
+            " sec_v6=" + ok_str(sec_v6_ok) +
+            " tls13=" + ok_str(tls13_ok) +
+            " ro_vmo=" + ok_str(ro_vmo_ok) +
             " tamper_reject=" + ok_str(tamper_ok) +
             " master=" + ok_str(master_ok) +
             " tx=" + str(int(stats_info.tx_frames)) +

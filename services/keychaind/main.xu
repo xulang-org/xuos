@@ -1,0 +1,581 @@
+@main
+
+#crypto/chacha20poly1305
+#crypto/hkdf
+#crypto/rand
+#crypto/sha256
+#xuos/sys
+#xuos/sysd
+
+// Zero-Network System Keychain Daemon (`org.xulang.keychaind`, v3 / "XKV3").
+// Persists a monotonic-nonce, multi-entry encrypted vault in
+// `/data/apps/org.xulang.keychaind/vault.dat`:
+//   - Header (40B): magic "XKV3", epoch (u32), next_nonce (u64),
+//                   vault_salt (16B CSPRNG), entry_count (u32), min_valid_epoch (u32).
+//   - Directory (32 x 240B = 7680B): keyed by (uid, app_hash, key_name) with
+//     HKDF-SHA256(vault_salt, uid, app_hash, epoch) + ChaCha20-Poly1305 AEAD.
+// Never resets (epoch, next_nonce) on restart and never clobbers sibling keys.
+
+const KC_MAX_LEN = 96
+const KC_TAG_LEN = 16
+const KC_MAX_ENTRIES = 32
+const KC_KEY_CAP = 48
+const KC_BLOB_CAP = 160
+const KC_MAGIC_V3 = u32(0x584B5633) // "XKV3"
+const KC_HDR_LEN = 40
+const KC_REC_LEN = 240
+const KC_VAULT_BYTES = 7720 // 40 + 32 * 240
+
+struct KcEntry {
+    used u8
+    key_len u8
+    blob_len u16
+    uid u32
+    app_hash u32
+    rec_epoch u32
+    rec_nonce u64
+    key_name [48]u8
+    blob [160]u8
+}
+
+struct KcVault {
+    epoch u32
+    min_valid_epoch u32
+    next_nonce u64
+    salt [16]u8
+    entries [32]KcEntry
+}
+
+fn kc_ok_str(b bool) string {
+    if b { << "OK" }
+    << "FAIL"
+}
+
+fn kc_rc_str(b bool) string {
+    if b { << "0" }
+    << "1"
+}
+
+fn kc_be32_str(v u32) string {
+    $s := make_string(4)
+    s[0] = int((v >> u32(24)) & u32(0xFF))
+    s[1] = int((v >> u32(16)) & u32(0xFF))
+    s[2] = int((v >> u32(8)) & u32(0xFF))
+    s[3] = int(v & u32(0xFF))
+    << s
+}
+
+fn kc_be64_str(v u64) string {
+    << kc_be32_str(u32(v >> u64(32))) + kc_be32_str(u32(v & u64(0xFFFFFFFF)))
+}
+
+fn kc_wr_be16_raw(p *raw u8, off int, v u16) {
+    unsafe {
+        *(((p as usize) + usize(off + 0)) as *raw u8) = u8((v >> u16(8)) & u16(0xFF))
+        *(((p as usize) + usize(off + 1)) as *raw u8) = u8(v & u16(0xFF))
+    }
+}
+
+fn kc_rd_be16_raw(p *raw u8, off int) u16 {
+    unsafe {
+        b0 := u16(*(((p as usize) + usize(off + 0)) as *raw u8))
+        b1 := u16(*(((p as usize) + usize(off + 1)) as *raw u8))
+        << (b0 << u16(8)) | b1
+    }
+}
+
+fn kc_wr_be32_raw(p *raw u8, off int, v u32) {
+    unsafe {
+        *(((p as usize) + usize(off + 0)) as *raw u8) = u8((v >> u32(24)) & u32(0xFF))
+        *(((p as usize) + usize(off + 1)) as *raw u8) = u8((v >> u32(16)) & u32(0xFF))
+        *(((p as usize) + usize(off + 2)) as *raw u8) = u8((v >> u32(8)) & u32(0xFF))
+        *(((p as usize) + usize(off + 3)) as *raw u8) = u8(v & u32(0xFF))
+    }
+}
+
+fn kc_rd_be32_raw(p *raw u8, off int) u32 {
+    unsafe {
+        b0 := u32(*(((p as usize) + usize(off + 0)) as *raw u8))
+        b1 := u32(*(((p as usize) + usize(off + 1)) as *raw u8))
+        b2 := u32(*(((p as usize) + usize(off + 2)) as *raw u8))
+        b3 := u32(*(((p as usize) + usize(off + 3)) as *raw u8))
+        << (b0 << u32(24)) | (b1 << u32(16)) | (b2 << u32(8)) | b3
+    }
+}
+
+fn kc_wr_be64_raw(p *raw u8, off int, v u64) {
+    kc_wr_be32_raw(p, off, u32(v >> u64(32)))
+    kc_wr_be32_raw(p, off + 4, u32(v & u64(0xFFFFFFFF)))
+}
+
+fn kc_rd_be64_raw(p *raw u8, off int) u64 {
+    hi := u64(kc_rd_be32_raw(p, off))
+    lo := u64(kc_rd_be32_raw(p, off + 4))
+    << (hi << u64(32)) | lo
+}
+
+fn kc_salt_str(salt &[16]u8) string {
+    $s := make_string(16)
+    for i in 0:16 { s[i] = int(salt[i]) }
+    << s
+}
+
+fn kc_derive_subkey(salt & [16]u8, uid u32, app_hash u32, epoch u32, key_name &string) string {
+    ikm := "XUKC-ROOT-V3:" + kc_salt_str(salt)
+    hsalt := kc_be32_str(KC_MAGIC_V3) + kc_salt_str(salt) + kc_be32_str(uid) + kc_be32_str(app_hash) + kc_be32_str(epoch)
+    info := "xuos.keychaind.v3:" + *key_name
+    << hkdf.key(&ikm, &hsalt, &info, 32) >>> (err) {
+        _ := err
+        << ""
+    }
+}
+
+fn kc_nonce12(epoch u32, nonce u64) string {
+    << kc_be32_str(epoch) + kc_be64_str(nonce)
+}
+
+fn kc_aad(salt & [16]u8, uid u32, app_hash u32, epoch u32, nonce u64, key_name &string) string {
+    << kc_be32_str(KC_MAGIC_V3) + kc_salt_str(salt) + kc_be32_str(uid) + kc_be32_str(app_hash) + kc_be32_str(epoch) + kc_be64_str(nonce) + ":" + *key_name
+}
+
+fn kc_seal_v3(salt & [16]u8, uid u32, app_hash u32, epoch u32, key_name &string, nonce u64, plain &string) string {
+    if plain.len <= 0 || plain.len > KC_MAX_LEN { << "" }
+    subkey := kc_derive_subkey(salt, uid, app_hash, epoch, key_name)
+    if subkey.len != 32 { << "" }
+    n12 := kc_nonce12(epoch, nonce)
+    aad := kc_aad(salt, uid, app_hash, epoch, nonce, key_name)
+    aead := chacha20poly1305.new(&subkey) >>> (err) {
+        _ := err
+        << ""
+    }
+    sealed := aead.seal(&n12, plain, &aad) >>> (err) {
+        _ := err
+        << ""
+    }
+    if sealed.len != plain.len + KC_TAG_LEN { << "" }
+    << sealed
+}
+
+fn kc_open_v3(salt & [16]u8, uid u32, app_hash u32, epoch u32, key_name &string, nonce u64, sealed &string, out_ok $&bool) string {
+    *out_ok = false
+    if sealed.len <= KC_TAG_LEN || sealed.len > KC_MAX_LEN + KC_TAG_LEN { << "" }
+    subkey := kc_derive_subkey(salt, uid, app_hash, epoch, key_name)
+    if subkey.len != 32 { << "" }
+    n12 := kc_nonce12(epoch, nonce)
+    aad := kc_aad(salt, uid, app_hash, epoch, nonce, key_name)
+    aead := chacha20poly1305.new(&subkey) >>> (err) {
+        _ := err
+        << ""
+    }
+    pt := aead.open(&n12, sealed, &aad) >>> (err) {
+        _ := err
+        << ""
+    }
+    *out_ok = true
+    << pt
+}
+
+fn kc_gen_salt() [16]u8 {
+    $out := [16]u8{}
+    $rb := rand.read(16) >>> (err) {
+        _ := err
+        << out
+    }
+    clk := sys.sys_clock_now()
+    seed_in := "XKV3-SALT:" + rb + kc_be64_str(clk)
+    dig := sha256.sum256_bytes(seed_in)
+    for i in 0:16 {
+        if i < dig.len {
+            out[i] = u8(dig[i] & 255)
+        } else {
+            out[i] = u8((clk >> u64((i & 7) * 8)) & u64(255))
+        }
+    }
+    << out
+}
+
+fn kc_empty_entry() KcEntry {
+    << KcEntry{
+        used: u8(0), key_len: u8(0), blob_len: u16(0),
+        uid: u32(0), app_hash: u32(0), rec_epoch: u32(0), rec_nonce: u64(0),
+        key_name: [48]u8{}, blob: [160]u8{}
+    }
+}
+
+fn kc_vault_init(v $&KcVault) {
+    v.epoch = u32(1)
+    v.min_valid_epoch = u32(1)
+    v.next_nonce = u64(1)
+    v.salt = kc_gen_salt()
+    for i in 0:KC_MAX_ENTRIES {
+        v.entries[i] = kc_empty_entry()
+    }
+}
+
+fn kc_entry_key_eq(e &KcEntry, key_name &string) bool {
+    if int(e.key_len) != key_name.len { << false }
+    for i in 0:key_name.len {
+        if e.key_name[i] != u8(key_name[i] & 255) { << false }
+    }
+    << true
+}
+
+fn kc_vault_count(v &KcVault) u32 {
+    $c := u32(0)
+    for i in 0:KC_MAX_ENTRIES {
+        if v.entries[i].used != u8(0) { c += u32(1) }
+    }
+    << c
+}
+
+fn kc_vault_save(path &string, v &KcVault) bool {
+    $buf := [7720]u8{}
+    unsafe {
+        bp := ($&buf[0]) as *raw u8
+        kc_wr_be32_raw(bp, 0, KC_MAGIC_V3)
+        kc_wr_be32_raw(bp, 4, v.epoch)
+        kc_wr_be64_raw(bp, 8, v.next_nonce)
+        for si in 0:16 { buf[16 + si] = v.salt[si] }
+        kc_wr_be32_raw(bp, 32, kc_vault_count(v))
+        kc_wr_be32_raw(bp, 36, v.min_valid_epoch)
+        for i in 0:KC_MAX_ENTRIES {
+            off := KC_HDR_LEN + i * KC_REC_LEN
+            buf[off + 0] = v.entries[i].used
+            buf[off + 1] = v.entries[i].key_len
+            kc_wr_be16_raw(bp, off + 2, v.entries[i].blob_len)
+            kc_wr_be32_raw(bp, off + 4, v.entries[i].uid)
+            kc_wr_be32_raw(bp, off + 8, v.entries[i].app_hash)
+            kc_wr_be32_raw(bp, off + 12, v.entries[i].rec_epoch)
+            kc_wr_be64_raw(bp, off + 16, v.entries[i].rec_nonce)
+            kc_wr_be64_raw(bp, off + 24, u64(0))
+            for ki in 0:KC_KEY_CAP { buf[off + 32 + ki] = v.entries[i].key_name[ki] }
+            for bi in 0:KC_BLOB_CAP { buf[off + 80 + bi] = v.entries[i].blob[bi] }
+        }
+        vh := sys.vnode_open(path, sys.VNODE_OPEN_READ | sys.VNODE_OPEN_WRITE | sys.VNODE_OPEN_CREATE | sys.VNODE_OPEN_TRUNC, u64(0))
+        if vh <= 0 { << false }
+        wr := sys.vnode_write_bytes(vh, u64(0), bp as u64, KC_VAULT_BYTES)
+        _ := sysd.rt_handle_close(vh)
+        << wr == KC_VAULT_BYTES
+    }
+}
+
+fn kc_vault_load(path &string, v $&KcVault) bool {
+    kc_vault_init(v)
+    vh := sys.vnode_open(path, sys.VNODE_OPEN_READ, u64(0))
+    if vh <= 0 { << false }
+    $buf := [7720]u8{}
+    $rd := 0
+    unsafe {
+        rd = sys.vnode_read_bytes(vh, u64(0), (($&buf[0]) as *raw u8) as u64, KC_VAULT_BYTES)
+    }
+    _ := sysd.rt_handle_close(vh)
+    if rd != KC_VAULT_BYTES { << false }
+    unsafe {
+        bp := ($&buf[0]) as *raw u8
+        if kc_rd_be32_raw(bp, 0) != KC_MAGIC_V3 { << false }
+        ep := kc_rd_be32_raw(bp, 4)
+        nn := kc_rd_be64_raw(bp, 8)
+        mve := kc_rd_be32_raw(bp, 36)
+        if ep == u32(0) { << false }
+        v.epoch = ep
+        if mve == u32(0) { v.min_valid_epoch = ep } else { v.min_valid_epoch = mve }
+        // Advance next_nonce by +1 on every reload so restarts NEVER reuse (key, nonce).
+        v.next_nonce = nn + u64(1)
+        for si in 0:16 { v.salt[si] = buf[16 + si] }
+        for i in 0:KC_MAX_ENTRIES {
+            off := KC_HDR_LEN + i * KC_REC_LEN
+            used := buf[off + 0]
+            klen := int(buf[off + 1])
+            blen := int(kc_rd_be16_raw(bp, off + 2))
+            if used != u8(0) && klen > 0 && klen <= KC_KEY_CAP && blen > KC_TAG_LEN && blen <= KC_BLOB_CAP {
+                v.entries[i].used = u8(1)
+                v.entries[i].key_len = u8(klen)
+                v.entries[i].blob_len = u16(blen)
+                v.entries[i].uid = kc_rd_be32_raw(bp, off + 4)
+                v.entries[i].app_hash = kc_rd_be32_raw(bp, off + 8)
+                v.entries[i].rec_epoch = kc_rd_be32_raw(bp, off + 12)
+                v.entries[i].rec_nonce = kc_rd_be64_raw(bp, off + 16)
+                for ki in 0:KC_KEY_CAP { v.entries[i].key_name[ki] = buf[off + 32 + ki] }
+                for bi in 0:KC_BLOB_CAP { v.entries[i].blob[bi] = buf[off + 80 + bi] }
+            }
+        }
+    }
+    << true
+}
+
+fn kc_vault_put(path &string, v $&KcVault, uid u32, app_hash u32, key_name &string, plain &string, persist bool) int {
+    if key_name.len <= 0 || key_name.len > KC_KEY_CAP { << 0 }
+    if plain.len <= 0 || plain.len > KC_MAX_LEN { << 0 }
+    $slot := -1
+    $free_slot := -1
+    for i in 0:KC_MAX_ENTRIES {
+        if v.entries[i].used == u8(0) {
+            if free_slot < 0 { free_slot = i }
+        } else if v.entries[i].uid == uid && v.entries[i].app_hash == app_hash && kc_entry_key_eq(&v.entries[i], key_name) {
+            slot = i
+            <-
+        }
+    }
+    if slot < 0 { slot = free_slot }
+    if slot < 0 { << 0 }
+
+    nonce := v.next_nonce
+    v.next_nonce = nonce + u64(1)
+    sealed := kc_seal_v3(&v.salt, uid, app_hash, v.epoch, key_name, nonce, plain)
+    if sealed.len <= KC_TAG_LEN || sealed.len > KC_BLOB_CAP { << 0 }
+
+    v.entries[slot] = kc_empty_entry()
+    v.entries[slot].used = u8(1)
+    v.entries[slot].key_len = u8(key_name.len)
+    v.entries[slot].blob_len = u16(sealed.len)
+    v.entries[slot].uid = uid
+    v.entries[slot].app_hash = app_hash
+    v.entries[slot].rec_epoch = v.epoch
+    v.entries[slot].rec_nonce = nonce
+    for ki in 0:key_name.len {
+        v.entries[slot].key_name[ki] = u8(key_name[ki] & 255)
+    }
+    for bi in 0:sealed.len {
+        v.entries[slot].blob[bi] = u8(sealed[bi] & 255)
+    }
+    if persist {
+        if !kc_vault_save(path, v) { << 0 }
+    }
+    << sealed.len
+}
+
+fn kc_vault_get(v &KcVault, uid u32, app_hash u32, key_name &string, out_ok $&bool) string {
+    *out_ok = false
+    for i in 0:KC_MAX_ENTRIES {
+        if v.entries[i].used != u8(0) &&
+           v.entries[i].uid == uid &&
+           v.entries[i].app_hash == app_hash &&
+           kc_entry_key_eq(&v.entries[i], key_name) {
+            if v.entries[i].rec_epoch < v.min_valid_epoch {
+                << ""
+            }
+            blen := int(v.entries[i].blob_len)
+            $ct := make_string(blen)
+            for bi in 0:blen {
+                ct[bi] = int(v.entries[i].blob[bi])
+            }
+            << kc_open_v3(&v.salt, uid, app_hash, v.entries[i].rec_epoch, key_name, v.entries[i].rec_nonce, &ct, out_ok)
+        }
+    }
+    << ""
+}
+
+fn kc_vault_rotate(path &string, v $&KcVault, persist bool) u32 {
+    v.epoch = v.epoch + u32(1)
+    v.min_valid_epoch = v.epoch
+    if persist {
+        _ := kc_vault_save(path, v)
+    }
+    << v.epoch
+}
+
+fn kc_serve_loop() int {
+    raw := sysd.rt_profile_telemetry()
+    tel := sysd.parse_sys_telemetry(&raw)
+    svc_name := "org.xulang.keychaind"
+    acc_h := sysd.rt_svc_register(&svc_name, sys.XAPP_SURF_ALL, sys.XAPP_CAP_VFS_RO)
+    if acc_h <= 0 { << 10 }
+    ws_h := sysd.rt_waitset_create()
+    if ws_h <= 0 {
+        _ := sysd.rt_svc_unregister(&svc_name)
+        _ := sysd.rt_handle_close(acc_h)
+        << 11
+    }
+    _ := sysd.rt_waitset_bind(ws_h, acc_h, sys.SIG_READABLE, u64(1))
+    $own_pid := u32(0)
+    $qinfo := sys.XuSvcInfo{
+        owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+        state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+    }
+    if sysd.rt_svc_query(&svc_name, $&qinfo) == 0 {
+        own_pid = qinfo.owner_pid
+    }
+    vault_path := "/data/apps/org.xulang.keychaind/vault.dat"
+    $vault := KcVault{
+        epoch: u32(1), min_valid_epoch: u32(1), next_nonce: u64(1),
+        salt: [16]u8{}, entries: [32]KcEntry{}
+    }
+    _ := kc_vault_load(&vault_path, $&vault)
+
+    while true {
+        $bt := u64(0)
+        bcmd := sysd.rt_bootstrap_recv($&bt)
+        if bcmd == "STOP" { <- }
+        $ev := sys.WaitEvent{key: u64(0), signals: u32(0), pending: u32(0)}
+        wrc := sysd.rt_waitset_wait(ws_h, $&ev, u64(5))
+        if wrc == sys.KERR_CANCELED {
+            <-
+        }
+        if wrc > 0 {
+            $ctag := 0
+            $cli_h := 0
+            $cid := ""
+            if sysd.rt_chan_recv_try(acc_h, $&ctag, $&cli_h, $&cid) == 0 && cli_h > 0 {
+                $rtag := 0
+                $req := sysd.SysdMsg{
+                    magic: u32(0), version: u32(0), op: u8(0), profile_id: u8(0),
+                    seq: u16(0), arg0: u64(0), arg1: u64(0), crc32c: u32(0)
+                }
+                if sysd.rt_sysd_recv_msg(cli_h, $&rtag, $&req, 100) {
+                    $cred := sys.XuSenderCred{
+                        pid: u32(0), uid: u32(0), cap_mask: u32(0), app_id_hash: u32(0),
+                        role: u8(0), trust_tier: u8(0), valid: u8(0), pad0: u8(0), seq: u64(0)
+                    }
+                    $uid := u32(0)
+                    $app_h := u32(0)
+                    $rval := u64(0)
+                    if sys.chan_last_cred($&cred) == 0 && cred.valid == u8(1) {
+                        uid = cred.uid
+                        app_h = cred.app_id_hash
+                        rval = (u64(cred.uid) << u64(32)) | u64(cred.app_id_hash)
+                    }
+                    kname := "slot." + str(int(req.arg0 & u64(0xFFFF)))
+                    if req.op == u8(2) {
+                        // PUT: insert/update entry in multi-entry XKV3 vault without clobbering siblings
+                        plain := kc_be64_str(req.arg1)
+                        slen := kc_vault_put(&vault_path, $&vault, uid, app_h, &kname, &plain, true)
+                        rval = u64(slen)
+                    } else if req.op == u8(3) {
+                        // GET: lookup exact (uid, app_hash, key_name) and AEAD-verify
+                        $open_ok := false
+                        pt := kc_vault_get(&vault, uid, app_h, &kname, $&open_ok)
+                        rval = u64(0)
+                        if open_ok && pt.len == 8 {
+                            unsafe {
+                                pd := (&pt) as *raw u64
+                                pp := (*pd) as *raw u8
+                                rval = kc_rd_be64_raw(pp, 0)
+                            }
+                        }
+                    } else if req.op == u8(4) {
+                        // ROTATE: increment & persist epoch + min_valid_epoch immediately
+                        rval = u64(kc_vault_rotate(&vault_path, $&vault, true))
+                    }
+                    rep := sysd.SysdMsg{
+                        magic: sysd.SYSD_MAGIC,
+                        version: sysd.SYSD_PROTO_VERSION,
+                        op: req.op,
+                        profile_id: tel.profile_id,
+                        seq: req.seq,
+                        arg0: u64(own_pid),
+                        arg1: rval,
+                        crc32c: u32(0)
+                    }
+                    _ := sysd.rt_sysd_send_msg(cli_h, rtag, &rep)
+                }
+                _ := sysd.rt_handle_close(cli_h)
+            }
+        }
+    }
+    _ := sysd.rt_svc_unregister(&svc_name)
+    _ := sysd.rt_handle_close(acc_h)
+    _ := sysd.rt_handle_close(ws_h)
+    << 0
+}
+
+fn main() int {
+    $btag := u64(0)
+    bmsg := sysd.rt_bootstrap_recv($&btag)
+    if bmsg == "SERVE" {
+        << kc_serve_loop()
+    }
+
+    secret := "xu-keychain-token-2026"
+    secret2 := "xu-wifi-psk-v3-2026"
+    kname := "oauth.token"
+    kname2 := "wifi.psk"
+    salt := kc_gen_salt()
+    epoch1 := u32(1)
+    epoch2 := u32(2)
+    nonce1 := u64(0x42)
+
+    sealed1 := kc_seal_v3(&salt, u32(1001), u32(0xAAAA1111), epoch1, &kname, nonce1, &secret)
+    $open_ok := false
+    pt1 := kc_open_v3(&salt, u32(1001), u32(0xAAAA1111), epoch1, &kname, nonce1, &sealed1, $&open_ok)
+    not_plain := sealed1.len == secret.len + KC_TAG_LEN && sealed1[0:secret.len] != secret
+    enc_ok := not_plain && open_ok && pt1 == secret
+
+    // Cross-app & cross-uid isolation
+    $ok_app := false
+    _ := kc_open_v3(&salt, u32(1001), u32(0xBBBB2222), epoch1, &kname, nonce1, &sealed1, $&ok_app)
+    iso_app := !ok_app
+    $ok_uid := false
+    _ := kc_open_v3(&salt, u32(1002), u32(0xAAAA1111), epoch1, &kname, nonce1, &sealed1, $&ok_uid)
+    iso_uid := !ok_uid
+
+    // 1-bit ciphertext/tag tamper rejection
+    $bad := sealed1 + ""
+    if bad.len > 4 { bad[2] = (bad[2] & 255) ^ 1 }
+    $ok_tamper := false
+    _ := kc_open_v3(&salt, u32(1001), u32(0xAAAA1111), epoch1, &kname, nonce1, &bad, $&ok_tamper)
+    tamper_ok := !ok_tamper
+
+    // Epoch rotation isolation
+    $ok_old_ep := false
+    _ := kc_open_v3(&salt, u32(1001), u32(0xAAAA1111), epoch2, &kname, nonce1, &sealed1, $&ok_old_ep)
+    sealed2 := kc_seal_v3(&salt, u32(1001), u32(0xAAAA1111), epoch2, &kname, nonce1 + u64(1), &secret)
+    $ok_ep2 := false
+    pt2 := kc_open_v3(&salt, u32(1001), u32(0xAAAA1111), epoch2, &kname, nonce1 + u64(1), &sealed2, $&ok_ep2)
+    $epoch_rot_ok := !ok_old_ep && ok_ep2 && pt2 == secret && sealed2 != sealed1
+
+    hkdf_aead_ok := enc_ok && iso_app && iso_uid && tamper_ok
+
+    // Persistent multi-entry "XKV3" vault test:
+    //  - Two distinct keys for the same (uid, app_hash) coexist without clobbering
+    //  - Monotonic (epoch, next_nonce) survives reload across restart
+    vpath := "/data/apps/org.xulang.keychaind/vault.dat"
+    $v1 := KcVault{
+        epoch: u32(1), min_valid_epoch: u32(1), next_nonce: u64(1),
+        salt: [16]u8{}, entries: [32]KcEntry{}
+    }
+    kc_vault_init($&v1)
+    put1 := kc_vault_put(&vpath, $&v1, u32(1001), u32(0xAAAA1111), &kname, &secret, true)
+    put2 := kc_vault_put(&vpath, $&v1, u32(1001), u32(0xAAAA1111), &kname2, &secret2, true)
+    n_before_reload := v1.next_nonce
+
+    $v2 := KcVault{
+        epoch: u32(1), min_valid_epoch: u32(1), next_nonce: u64(1),
+        salt: [16]u8{}, entries: [32]KcEntry{}
+    }
+    loaded := kc_vault_load(&vpath, $&v2)
+    $g1_ok := false
+    $g2_ok := false
+    g1 := kc_vault_get(&v2, u32(1001), u32(0xAAAA1111), &kname, $&g1_ok)
+    g2 := kc_vault_get(&v2, u32(1001), u32(0xAAAA1111), &kname2, $&g2_ok)
+    $g_cross_ok := false
+    _ := kc_vault_get(&v2, u32(1002), u32(0xAAAA1111), &kname, $&g_cross_ok)
+    persist_ok := put1 > 0 && put2 > 0 && loaded && g1_ok && g1 == secret
+    multi_key_ok := loaded && g1_ok && g1 == secret && g2_ok && g2 == secret2 && !g_cross_ok
+    nonce_mono_ok := loaded && v2.next_nonce > n_before_reload
+
+    // Verify rotate persists min_valid_epoch and invalidates pre-rotation ciphertext
+    _ := kc_vault_rotate(&vpath, $&v2, true)
+    $v3 := KcVault{
+        epoch: u32(1), min_valid_epoch: u32(1), next_nonce: u64(1),
+        salt: [16]u8{}, entries: [32]KcEntry{}
+    }
+    loaded3 := kc_vault_load(&vpath, $&v3)
+    $g_stale_ok := false
+    _ := kc_vault_get(&v3, u32(1001), u32(0xAAAA1111), &kname, $&g_stale_ok)
+    epoch_rot_ok = epoch_rot_ok && loaded3 && v3.epoch == u32(2) && !g_stale_ok
+
+    all_ok := enc_ok && iso_app && iso_uid && tamper_ok && hkdf_aead_ok && epoch_rot_ok && persist_ok && multi_key_ok && nonce_mono_ok
+    line := "[KEYCHAIND] ABI=xuos enc_mac=" + kc_ok_str(enc_ok) +
+            " iso_app=" + kc_ok_str(iso_app) +
+            " iso_uid=" + kc_ok_str(iso_uid) +
+            " tamper_reject=" + kc_ok_str(tamper_ok) +
+            " persist=" + kc_ok_str(persist_ok) +
+            " hkdf_aead=" + kc_ok_str(hkdf_aead_ok) +
+            " epoch_rot=" + kc_ok_str(epoch_rot_ok) +
+            " multi_key=" + kc_ok_str(multi_key_ok) +
+            " nonce_mono=" + kc_ok_str(nonce_mono_ok) +
+            " rc=" + kc_rc_str(all_ok)
+    println(line)
+    if all_ok { << 0 }
+    << 1
+}

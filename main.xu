@@ -11,8 +11,10 @@ $freestanding
 #xuos/kconfig
 #xuos/drivers/audio
 #xuos/drivers/board_x64
+#xuos/drivers/bus
 #xuos/drivers/display
 #xuos/drivers/entropy
+#xuos/bridge/linux
 #xuos/bridge/macos
 #xuos/bridge/windows
 kproc #xuos/proc
@@ -52,6 +54,18 @@ fn main_shell_entry() {
 fn main_mach_trap_adapter(args *raw kproc.BridgeCallArgs) u64 {
     unsafe {
         << macos.mach_trap_dispatch((*args).nr, (*args).a0, (*args).a1, (*args).a2, (*args).a3, (*args).a4)
+    }
+}
+
+fn main_macdrv_syscall_adapter(args *raw kproc.BridgeCallArgs) u64 {
+    unsafe {
+        << macos.macdrv_syscall_dispatch((*args).nr, (*args).a0, (*args).a1, (*args).a2, (*args).a3, (*args).a4)
+    }
+}
+
+fn main_linuxdrv_syscall_adapter(args *raw kproc.BridgeCallArgs) u64 {
+    unsafe {
+        << linux.linuxdrv_syscall_dispatch((*args).nr, (*args).a0, (*args).a1, (*args).a2, (*args).a3, (*args).a4)
     }
 }
 
@@ -99,6 +113,16 @@ fn x64_fb_sync_cursor() {
 }
 
 fn x64_input_poll_hw() {
+    if !bus.xhci_hid_is_ready() { << }
+    $rep := [8]u8{}
+    $n := 0
+    while n < 8 {
+        $got := false
+        unsafe { got = bus.xhci_hid_poll_report(($&rep[0]) as *raw u8) }
+        if !got { <- }
+        unsafe { drv_in.input_inject_usb_kbd_report(($&rep[0]) as *raw u8) }
+        n += 1
+    }
 }
 
 fn x64_rng_fill_bytes(dst *raw u8, len int) int {
@@ -344,6 +368,7 @@ fn arch_x64_init_platform() {
         op_serial_put_buf: x64.serial_put_buf,
         op_map_mmio_span: x64_map_mmio_span
     })
+    hal.arch_register_unix_seconds_fn(x64.rtc_unix_seconds)
 }
 
 fn main() int {
@@ -411,8 +436,21 @@ fn main() int {
         x64.serial_puts("[BOOT] FATAL: VMM initialization failed.\n")
         x64.kernel_halt_forever()
     }
+    x64.vmm_init_highmem()
+    hal.arch_register_hhdm_ops(x64.vmm_phys_to_hhdm, x64.vmm_kva_to_pa)
+    xkernel.register_highmem_ops(pmm.pmm_alloc_user_frame, x64.vmm_phys_to_hhdm)
+    total_ram_bytes := u64(pmm.pmm_total_frames()) * u64(4096)
+    xkernel.blkfs_bcache_configure_ram(total_ram_bytes)
+    fs.fs_pcache_configure_highmem()
     x64.serial_puts("[BOOT] VMM 4-level paging active, CR3=")
     x64.serial_put_hex(x64.vmm_kernel_pml4())
+    x64.serial_puts("\n")
+    x64.serial_puts("[BOOT] VMM HHDM (PML4[256]) + KMMIO (PML4[510]) ready")
+    if x64.x64_highmem_total_frames() > u64(0) {
+        x64.serial_puts(" highmem_4g+=")
+        x64.serial_put_dec(int(x64.x64_highmem_total_frames()))
+        x64.serial_puts("f")
+    }
     x64.serial_puts("\n")
 
     if x64.apic_ioapic_init() {
@@ -505,8 +543,17 @@ fn main() int {
         v9p_ok: false, nvme_ok: false, ahci_ok: false, rng_ok: false
     }
     board_x64.board_x64_discover_and_probe(pd_root, pd_pcie, pd_disp, pd_vio, $&bids)
+    if x64.vtd_init() {
+        x64.serial_puts("[BOOT] Intel VT-d hardware IOMMU active (DRHD=")
+        x64.serial_put_hex(x64.vtd_drhd_base())
+        x64.serial_puts(").\n")
+    }
     x64.idt_register_kbd_fallback(drv_in.input_on_kbd_irq)
     x64.idt_register_mouse_fallback(main_mouse_irq_fallback)
+    drv_in.input_register_hw_poll_hook(x64_input_poll_hw)
+    if bus.xhci_hid_init() && bus.xhci_hid_is_ready() {
+        x64.serial_puts("[BOOT] xHCI USB HID Boot Keyboard active.\n")
+    }
     xkernel.input_master_configure(xkernel.INPUT_BACKEND_PS2_HID)
 
     if bids.fb_ok {
@@ -656,13 +703,18 @@ fn main() int {
         kq_poll_raw: macos.kqueue_poll_events_raw,
         fmt_mach_proc: macos.mach_format_proc,
         fmt_iokit_proc: macos.iokit_format_proc,
-        fmt_oslog_proc: macos.oslog_format_proc
+        fmt_oslog_proc: macos.oslog_format_proc,
+        macdrv_syscall: main_macdrv_syscall_adapter
+    })
+    kproc.proc_register_linux_bridge(kproc.LinuxBridgeOps{
+        linuxdrv_syscall: main_linuxdrv_syscall_adapter
     })
     kproc.proc_register_windows_bridge(kproc.WindowsBridgeOps{
         win_syscall: main_win_syscall_adapter,
         windrv_syscall: main_windrv_syscall_adapter,
         load_pe: windows.load_pe_binary,
-        nt_env_init: windows.nt_env_ensure_init
+        nt_env_init: windows.nt_env_ensure_init,
+        cleanup_pe_pml4: windows.win_mod_cleanup_pml4
     })
     kproc.proc_register_diag_hook(3, vnet.net_self_test)
     if kconfig.KERNEL_DIAG {
@@ -700,6 +752,12 @@ fn main() int {
         x64.serial_put_dec(wb_tid)
     }
     x64.serial_puts("\n")
+
+    if x64.smp_boot_all_aps() {
+        x64.serial_puts("[BOOT] SMP AP cores online: ")
+        x64.serial_put_dec(int(x64.smp_online_cpu_count()))
+        x64.serial_puts("\n")
+    }
 
     x64.serial_puts("[BOOT] Enabling interrupts and starting preemptive scheduler...\n")
     kproc.sched_start(main_shell_entry)

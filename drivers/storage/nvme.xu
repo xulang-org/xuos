@@ -27,7 +27,8 @@ const NVME_REG_ACQ = 0x30
 const NVME_DB_BASE = 0x1000
 
 const NVME_Q_DEPTH = 16
-const NVME_DMA_PAGES = 5
+const NVME_DMA_PAGES = 21
+const NVME_BOUNCE_SECS = 128
 const NVME_SQE_SIZE = 64
 const NVME_CQE_SIZE = 16
 const NVME_POLL_MAX = 5000000
@@ -85,6 +86,7 @@ pub struct NvmeState {
     pub ready u64
     pub bar0 u64
     pub dma_base u64
+    pub prp_list_pa u64
     pub bounce_buf u64
     pub dstrd u32
     pub block_size u32
@@ -362,7 +364,8 @@ pub fn nvme_init() bool {
     acq_pa := dma_phys + u64(4096)
     iosq_pa := dma_phys + u64(2 * 4096)
     iocq_pa := dma_phys + u64(3 * 4096)
-    bounce_pa := dma_phys + u64(4 * 4096)
+    prp_list_pa := dma_phys + u64(4 * 4096)
+    bounce_pa := dma_phys + u64(5 * 4096)
 
     // Program Admin Queue Attributes and base addresses
     aqa := (u32(q_depth - 1) << u32(16)) | u32(q_depth - 1)
@@ -480,6 +483,7 @@ pub fn nvme_init() bool {
             ready: u64(1),
             bar0: bar0_phys,
             dma_base: dma_phys,
+            prp_list_pa: prp_list_pa,
             bounce_buf: bounce_pa,
             dstrd: dstrd,
             block_size: block_size,
@@ -539,41 +543,71 @@ pub fn nvme_block_size() u32 {
     }
 }
 
-fn nvme_rw_sector(is_write bool, lba u64, buf *raw u8) bool {
-    if (buf as usize) == usize(0) {
+fn nvme_rw_sectors(is_write bool, lba u64, count int, buf *raw u8) bool {
+    if (buf as usize) == usize(0) || count <= 0 {
         << false
     }
     unsafe {
         guard := nvme_state.lock.acquire()
-        if nvme_state.ready == u64(0) || lba >= nvme_state.nsze ||
+        if nvme_state.ready == u64(0) || lba >= nvme_state.nsze || u64(count) > (nvme_state.nsze - lba) ||
            nvme_state.bar0 == u64(0) || nvme_state.bounce_buf == u64(0) {
             << false
         }
-        bounce := nvme_state.bounce_buf as *raw u8
-        if is_write {
-            mem.memcpy(bounce, buf, 512)
-        }
-        $cmd := nvme_empty_sqe()
-        if is_write {
-            cmd.cdw0 = u32(NVME_IO_WRITE)
-        } else {
-            cmd.cdw0 = u32(NVME_IO_READ)
-        }
-        cmd.nsid = u32(1)
-        cmd.prp1 = nvme_state.bounce_buf
-        cmd.cdw10 = u32(lba & u64(0xFFFFFFFF))
-        cmd.cdw11 = u32(lba >> u64(32))
-        cmd.cdw12 = u32(0) // 1 logical block (NLB is 0-based)
         $saved_cr3 := u64(0)
         switched := storage_enter_kernel_mmio_cr3(($&saved_cr3) as *raw u64)
-        ok := nvme_submit_and_wait(nvme_state.bar0, (&nvme_state.io_q) as *raw NvmeQueue, (&cmd) as *raw NvmeSqe)
-        storage_leave_kernel_mmio_cr3(switched, saved_cr3)
-        if ok && !is_write {
-            arch.rmb()
-            mem.memcpy(buf, bounce, 512)
+        bounce := nvme_state.bounce_buf as *raw u8
+        $done := 0
+        $ok := true
+        while done < count {
+            $chunk := count - done
+            if chunk > NVME_BOUNCE_SECS { chunk = NVME_BOUNCE_SECS }
+            nbytes := chunk * 512
+            cur_lba := lba + u64(done)
+            bp := ((buf as usize) + usize(done * 512)) as *raw u8
+            if is_write {
+                mem.memcpy(bounce, bp, nbytes)
+            }
+            $cmd := nvme_empty_sqe()
+            if is_write {
+                cmd.cdw0 = u32(NVME_IO_WRITE)
+            } else {
+                cmd.cdw0 = u32(NVME_IO_READ)
+            }
+            cmd.nsid = u32(1)
+            cmd.prp1 = nvme_state.bounce_buf
+            if chunk > 16 {
+                num_pages := (nbytes + 4095) / 4096
+                prp_arr := nvme_state.prp_list_pa as *raw u64
+                $pi := 0
+                while pi < (num_pages - 1) && pi < 512 {
+                    *(((prp_arr as usize) + usize(pi * 8)) as *raw u64) = nvme_state.bounce_buf + u64((pi + 1) * 4096)
+                    pi += 1
+                }
+                arch.wmb()
+                cmd.prp2 = nvme_state.prp_list_pa
+            } else if chunk > 8 {
+                cmd.prp2 = nvme_state.bounce_buf + u64(4096)
+            }
+            cmd.cdw10 = u32(cur_lba & u64(0xFFFFFFFF))
+            cmd.cdw11 = u32(cur_lba >> u64(32))
+            cmd.cdw12 = u32(chunk - 1)
+            if !nvme_submit_and_wait(nvme_state.bar0, (&nvme_state.io_q) as *raw NvmeQueue, (&cmd) as *raw NvmeSqe) {
+                ok = false
+                <-
+            }
+            if !is_write {
+                arch.rmb()
+                mem.memcpy(bp, bounce, nbytes)
+            }
+            done += chunk
         }
+        storage_leave_kernel_mmio_cr3(switched, saved_cr3)
         << ok
     }
+}
+
+fn nvme_rw_sector(is_write bool, lba u64, buf *raw u8) bool {
+    << nvme_rw_sectors(is_write, lba, 1, buf)
 }
 
 pub fn nvme_read_sector(lba u64, buf *raw u8) bool {
@@ -586,34 +620,14 @@ pub fn nvme_write_sector(lba u64, buf *raw u8) bool {
 
 fn nvme_blk_read_cb(dev_id u32, lba u64, count int, dst *raw u8) int {
     _ := dev_id
-    if count <= 0 || (dst as usize) == usize(0) {
-        << 0
-    }
-    $s := 0
-    while s < count {
-        p := ((dst as usize) + usize(s * 512)) as *raw u8
-        if !nvme_read_sector(lba + u64(s), p) {
-            << 0
-        }
-        s += 1
-    }
-    << 1
+    if nvme_rw_sectors(false, lba, count, dst) { << 1 }
+    << 0
 }
 
 fn nvme_blk_write_cb(dev_id u32, lba u64, count int, src *raw u8) int {
     _ := dev_id
-    if count <= 0 || (src as usize) == usize(0) {
-        << 0
-    }
-    $s := 0
-    while s < count {
-        p := ((src as usize) + usize(s * 512)) as *raw u8
-        if !nvme_write_sector(lba + u64(s), p) {
-            << 0
-        }
-        s += 1
-    }
-    << 1
+    if nvme_rw_sectors(true, lba, count, src) { << 1 }
+    << 0
 }
 
 pub fn nvme_has_controller() bool {

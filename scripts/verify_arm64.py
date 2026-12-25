@@ -577,7 +577,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "virtio-net-device,netdev=n0",
         ]
         try:
-            completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(90))
+            completed = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(90))
         except subprocess.TimeoutExpired as exc:
             for w in workers:
                 w.stop()
@@ -654,7 +654,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 min_ints={"h1": 1},
             )
         must_parse_kv(out, "DESKTOP-COMP", "arm64_desktop_comp", eq={"work_area": "1280x708", "insets": "28/64", "snap_crc": "OK", "tamper_reject": "OK"})
-        must_parse_kv(out, "DISPLAYD", "arm64_displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
+        must_parse_kv(out, "DISPLAYD", "arm64_displayd", eq={"ABI": "xuos", "wire": "OK", "snap_crc": "OK", "tamper_reject": "OK", "master": "OK", "fence": "OK", "vmo_blit": "OK", "alpha_blend": "OK"}, eq_ints={"proto": 1, "surfaces": 3, "hit_id": 3, "zcfb": 1}, min_ints={"dirty_px": 1, "h1": 1, "h2": 1})
         must_parse_kv(out, "EMBEDDED-HMI", "arm64_embedded_hmi", eq={"ABI": "xuos", "scanout": "strip_dma", "panel": "480x320", "focus_wrap": "OK", "modal_trap": "OK"}, eq_ints={"strip_rows": 32, "sram_kib": 60, "zcfb": 1}, min_ints={"strips": 20, "h1": 1, "h2": 1})
         must_parse_kv(out, "XUINSTALLER", "arm64_xuinstaller", eq={"ABI": "xuos", "arch": "arm64"}, eq_ints={"zcfb": 1, "ninp": 1, "nnet": 1, "nvfs": 1}, min_ints={"h1": 1, "h2": 1})
         must_parse_kv(out, "PROFILE-ISO", "arm64_profile_iso", eq={"desktop_deny_mobile": "OK"})
@@ -665,7 +665,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
         must_parse_kv(out, "LIFECYCLED", "arm64_lifecycled", eq={"ABI": "xuos", "profile": "desktop", "mode": "advisory", "pinned_safe": "OK", "audio_kept": "OK", "emb_static": "OK"}, eq_ints={"frozen": 0, "evicted": 0}, min_ints={"xapps": 10, "free_kib": 1})
         must_parse_kv(out, "POWERD", "arm64_powerd", eq={"ABI": "xuos", "profile": "desktop", "cap_power": "OK", "wl_block": "OK", "sleep": "s3", "emb_sleep": "wfi_retention"}, eq_ints={"opp_nom": 3200, "opp_therm": 1800})
         must_parse_kv(out, "PORTALD", "arm64_portald", eq={"ABI": "xuos", "profile": "desktop", "grant": "session", "vnode_ro_read": "OK", "write_deny": "OK", "re_dup_deny": "OK", "etc_rw_deny": "OK", "chan_xfer": "OK", "bg_cam_deny": "OK", "emb_static": "OK"})
-        must_parse_kv(out, "PKGD", "arm64_pkgd", eq={"id": "org.xulang.pkgd", "sha256": "ok", "sig": "ok", "vfs_cap": "ok", "crash_cap": "ok"})
+        must_parse_kv(out, "PKGD", "arm64_pkgd", eq={"id": "org.xulang.pkgd", "sha256": "ok", "sig": "ok", "ed25519": "ok", "mldsa65": "ok", "vfs_cap": "ok", "crash_cap": "ok", "anti_rollback": "ok"})
         must_parse_kv(
             out,
             "NETD",
@@ -681,10 +681,45 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "tcp_xunp": "OK",
                 "udp_xunp": "OK",
                 "sec_xunp": "OK",
+                "ipv6_ndp": "OK",
+                "tcpv6_xunp": "OK",
+                "sec_v6": "OK",
+                "tls13": "OK",
+                "ro_vmo": "OK",
                 "tamper_reject": "OK",
                 "master": "OK",
             },
             min_ints={"tx": 4, "rx": 4},
+        )
+        must_parse_kv(
+            out,
+            "A64-TLS13",
+            "arm64_tls13",
+            eq={
+                "rfc8446": "OK",
+                "x25519": "OK",
+                "chacha20_poly1305": "OK",
+                "aes_128_gcm": "OK",
+                "x509_san": "OK",
+                "key_update": "OK",
+                "tamper_reject": "OK",
+                "rsa_pss": "OK",
+                "hrr_p256": "OK",
+                "rfc5280_bc": "OK",
+            },
+            eq_ints={"webpki_roots": 6, "leak": 0},
+        )
+        must_parse_kv(
+            out,
+            "TCP-WINDOW",
+            "arm64_tcp_window",
+            eq={
+                "fast_retx": "OK",
+                "rto_backoff": "OK",
+                "rwnd_flow": "OK",
+                "ooo_4seg": "OK",
+            },
+            eq_ints={"tx_ring": 8, "leak": 0},
         )
         m_sysd = must_match_regex(out, r"XUOS-ARM64\s+SYSD\s+\((\d+)/(\d+)\):\s+PASS", "arm64_sysd")
         if (int(m_sysd.group(1)), int(m_sysd.group(2))) != (6, 6):
@@ -784,6 +819,9 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "fence_ro_deny": "OK",
                 "crash_abort": "OK",
                 "master_release": "OK",
+                "dirty_clip": "OK",
+                "cursor_plane": "OK",
+                "alpha_blend": "OK",
             },
             eq_ints={"distinct_pids": 3},
             min_ints={"presents": 4},
@@ -804,6 +842,12 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             eq={
                 "install": "ok",
                 "tamper_reject": "ok",
+                "ed25519": "ok",
+                "mldsa65": "ok",
+                "key_rot": "ok",
+                "crl_reject": "ok",
+                "anti_rollback": "ok",
+                "app_aead": "ok",
                 "appdata_persist": "ok",
                 "dump_cap_deny": "ok",
                 "remove": "ok",
@@ -836,6 +880,11 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "tcp_xunp": "OK",
                 "udp_xunp": "OK",
                 "sec_xunp": "OK",
+                "ipv6_ndp": "OK",
+                "tcpv6_xunp": "OK",
+                "sec_v6": "OK",
+                "tls13": "OK",
+                "zc_vmo": "OK",
                 "tamper_reject": "OK",
                 "crash_reclaim": "OK",
                 "restart": "OK",
@@ -891,6 +940,8 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "crc_tamper": "OK",
                 "master": "OK",
                 "hw_pcm": "OK",
+                "stream_ctl": "OK",
+                "ring_pan": "OK",
                 "release": "OK",
             },
         )
@@ -908,6 +959,8 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "vol_ctl": "OK",
                 "sat_mix": "OK",
                 "hw_hash": "OK",
+                "stream_ctl": "OK",
+                "ring_pan": "OK",
                 "master_release": "OK",
             },
             eq_ints={"distinct_pids": 3, "rc": 0},
@@ -921,11 +974,119 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             eq_ints={"leak": 0},
             min_ints={"syscalls": 20},
         )
+        must_parse_kv(
+            out,
+            "PID1-FULL",
+            "arm64_pid1_full",
+            eq={
+                "ABI": "xuos",
+                "profile": "desktop",
+                "comp_client": "OK",
+                "chacha_input": "OK",
+                "keychain": "OK",
+                "secagent": "OK",
+                "pq_attest": "OK",
+                "pwr_gov": "OK",
+                "jetsam_coord": "OK",
+                "respawn": "OK",
+                "master_release": "OK",
+            },
+            eq_ints={"daemons": 10, "distinct_pids": 10, "masters": 4, "rc": 0},
+        )
+        must_parse_kv(
+            out,
+            "A64-PID1",
+            "arm64_pid1",
+            eq={"live": "OK", "reclaim": "OK"},
+            eq_ints={"leak": 0, "rc": 0},
+            min_ints={"syscalls": 40},
+        )
 
         m_lc = must_match_regex(out, r"XUOS-ARM64\s+LIVE-CLUSTERS\s+\((\d+)/(\d+)\):\s+PASS", "arm64_live_clusters")
-        if (int(m_lc.group(1)), int(m_lc.group(2))) != (6, 6):
-            raise AssertionError(f"[arm64_live_clusters] Expected 6/6 live clusters, got {m_lc.groups()}")
+        if (int(m_lc.group(1)), int(m_lc.group(2))) != (7, 7):
+            raise AssertionError(f"[arm64_live_clusters] Expected 7/7 live clusters, got {m_lc.groups()}")
 
+        must_parse_kv(
+            out,
+            "A64-P13-SCALE",
+            "arm64_p13_scale",
+            eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK", "xufs_dir_v4": "OK"},
+            eq_ints={
+                "hts": 40,
+                "slots": 48,
+                "vmo_l1_pages": 3072,
+                "vmo_l2_pages": 8200,
+                "xufs_large_bytes": 2621440,
+                "leak": 0,
+            },
+        )
+
+        must_parse_kv(
+            out,
+            "EXEC-GUARD-E2E",
+            "arm64_execguard",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 10, "passed": 10},
+            min_ints={"blocked": 4, "approved": 2, "requarantined": 2},
+        )
+        must_parse_kv(
+            out,
+            "PERM-E2E",
+            "arm64_perm",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 10, "passed": 10, "leak": 0},
+            min_ints={"esc_blocked": 1, "spoofs_blocked": 1, "revokes": 1, "self_drops": 1},
+        )
+        must_parse_kv(
+            out,
+            "AUTH-E2E",
+            "arm64_auth",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 12, "passed": 12, "leak": 0},
+            min_ints={"logins": 3, "lockouts": 1, "elevations": 1},
+        )
+        must_parse_kv(
+            out,
+            "SECAGENTD",
+            "arm64_secagentd",
+            eq={
+                "ABI": "xuos",
+                "cred_stamp": "OK",
+                "auth_ok": "OK",
+                "audit_ok": "OK",
+                "hash_chain": "OK",
+                "pq_attest": "OK",
+                "nonce_bind": "OK",
+            },
+            eq_ints={"rc": 0},
+        )
+        must_parse_kv(
+            out,
+            "KEYCHAIND",
+            "arm64_keychaind",
+            eq={
+                "ABI": "xuos",
+                "enc_mac": "OK",
+                "iso_app": "OK",
+                "iso_uid": "OK",
+                "tamper_reject": "OK",
+                "persist": "OK",
+                "hkdf_aead": "OK",
+                "epoch_rot": "OK",
+                "multi_key": "OK",
+                "nonce_mono": "OK",
+            },
+            eq_ints={"rc": 0},
+        )
+        must_parse_kv(
+            out,
+            "SECGOV-E2E",
+            "arm64_secgov",
+            eq={"status": "PASS"},
+            eq_ints={"tests": 12, "passed": 12, "leak": 0},
+            min_ints={"audit_events": 4, "denied": 4, "quota_hits": 2},
+        )
+        must_match_regex(out, r"\[PCC-GATE\]\s+PASS", "arm64_pcc_gate")
         must_parse_kv(
             out,
             "A64-SECHARDEN",

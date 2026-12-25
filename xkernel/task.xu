@@ -11,8 +11,8 @@ $freestanding
 #core/mem
 #core/sync
 
-pub const XTASK_MAX = 64
 pub const XTASK_NO_DEADLINE = 0xFFFFFFFFFFFFFFFFu64
+const XTASK_SAVE_PAGES = XTASK_MAX / 64
 
 // Task lifecycle states
 pub const XTASK_UNUSED = u8(0)
@@ -34,6 +34,7 @@ pub const PRIO_INTERACTIVE = u8(3)
 
 pub const XTASK_DEFAULT_QUANTUM = u16(10)
 pub const XTASK_USER_QUANTUM = u16(3)
+pub const XTASK_WS_CPUS = 64
 
 @repr("C")
 struct XuTaskSlot {
@@ -56,7 +57,7 @@ struct XuTaskSlot {
 }
 
 static_assert(sizeof(XuTaskSlot) == 64, "XuTaskSlot layout mismatch")
-static_assert(sizeof([XTASK_MAX]XuTaskSlot) == 4096, "XuTaskSlot table must fit in 1 page")
+static_assert(sizeof([XTASK_MAX]XuTaskSlot) == (XTASK_MAX / 64) * 4096, "XuTaskSlot table must be page-aligned")
 
 static $g_xtask_lock sync.IrqSpinlock
 static $g_xtasks [XTASK_MAX]XuTaskSlot
@@ -68,13 +69,73 @@ static $g_ready_prio_mask u8 = u8(0)
 static $g_next_wake_tick u64 = XTASK_NO_DEADLINE
 static $g_xtask_selftest_pause u8 = u8(0)
 static $g_xtask_saved_active u8 = u8(0)
-static $g_xtask_saved_pa u64 = u64(0)
+static $g_xtask_saved_pas [XTASK_SAVE_PAGES]u64
 static $g_xtask_saved_next_tid u32 = u32(1)
 static $g_xtask_saved_rr [4]int
 static $g_xtask_saved_count u32 = u32(0)
 static $g_xtask_saved_wakes u64 = u64(0)
 static $g_xtask_saved_mask u8 = u8(0)
 static $g_xtask_saved_wake_tick u64 = XTASK_NO_DEADLINE
+
+static $g_cpu_ws_rq [XTASK_WS_CPUS]sync.ChaseLevDeque64
+
+pub fn xtask_ws_reset() {
+    unsafe {
+        $i := 0
+        while i < XTASK_WS_CPUS {
+            g_cpu_ws_rq[i].reset()
+            i += 1
+        }
+    }
+}
+
+pub fn xtask_ws_enqueue(cpu_id u8, tid u32) bool {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS || tid == u32(0) {
+        << false
+    }
+    unsafe {
+        << g_cpu_ws_rq[idx].try_push(u64(tid))
+    }
+}
+
+pub fn xtask_ws_pop_local(cpu_id u8) u32 {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS {
+        << u32(0)
+    }
+    $val := u64(0)
+    unsafe {
+        if g_cpu_ws_rq[idx].try_pop($&val) {
+            << u32(val)
+        }
+    }
+    << u32(0)
+}
+
+pub fn xtask_ws_steal(cpu_id u8) u32 {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS {
+        << u32(0)
+    }
+    $val := u64(0)
+    unsafe {
+        if g_cpu_ws_rq[idx].try_steal($&val) {
+            << u32(val)
+        }
+    }
+    << u32(0)
+}
+
+pub fn xtask_ws_count(cpu_id u8) int {
+    idx := int(cpu_id)
+    if idx < 0 || idx >= XTASK_WS_CPUS {
+        << 0
+    }
+    unsafe {
+        << g_cpu_ws_rq[idx].approx_len()
+    }
+}
 
 fn mark_prio_ready_locked(prio u8) {
     if prio <= PRIO_INTERACTIVE {
@@ -544,40 +605,55 @@ pub fn xtask_sleep_until(tid u32, wake_tick u64) int {
 }
 
 fn xtask_wake_expired_locked(now_tick u64) int {
+    $cur_now := now_tick
     unsafe {
+        now_p := ($&cur_now) as *raw u64
         // O(1) Tickless fastpath: skip 64-slot scan when earliest deadline has not arrived!
-        if now_tick < g_next_wake_tick {
+        if *now_p < g_next_wake_tick {
             << 0
         }
+        base := (($&g_xtasks[0]) as *raw XuTaskSlot) as usize
         $woken := 0
+        $woke_mask := u8(0)
         $min_next := XTASK_NO_DEADLINE
         $i := 0
         while i < XTASK_MAX {
-            st := g_xtasks[i].state
-            wt := g_xtasks[i].wake_tick
+            slot := (base + usize(i * sizeof(XuTaskSlot))) as *raw XuTaskSlot
+            st := (*slot).state
+            wt := (*slot).wake_tick
             if st == XTASK_BLOCKED_SLEEP {
-                if now_tick >= wt {
-                    g_xtasks[i].state = XTASK_READY
-                    g_xtasks[i].wake_tick = u64(0)
-                    mark_prio_ready_locked(g_xtasks[i].priority)
+                if *now_p >= wt {
+                    (*slot).state = XTASK_READY
+                    (*slot).wake_tick = u64(0)
+                    prio := (*slot).priority
+                    if prio <= PRIO_INTERACTIVE {
+                        woke_mask = woke_mask | (u8(1) << prio)
+                    }
                     woken += 1
-                    g_xtask_total_wakes += u64(1)
                 } else if wt < min_next {
                     min_next = wt
                 }
             } else if st == XTASK_BLOCKED_WAIT && wt != u64(0) {
-                if now_tick >= wt {
-                    g_xtasks[i].state = XTASK_READY
-                    g_xtasks[i].wait_chan_ep = u32(0)
-                    g_xtasks[i].wake_tick = u64(0)
-                    mark_prio_ready_locked(g_xtasks[i].priority)
+                if *now_p >= wt {
+                    (*slot).state = XTASK_READY
+                    (*slot).wait_chan_ep = u32(0)
+                    (*slot).wake_tick = u64(0)
+                    prio := (*slot).priority
+                    if prio <= PRIO_INTERACTIVE {
+                        woke_mask = woke_mask | (u8(1) << prio)
+                    }
                     woken += 1
-                    g_xtask_total_wakes += u64(1)
                 } else if wt < min_next {
                     min_next = wt
                 }
             }
             i += 1
+        }
+        if woke_mask != u8(0) {
+            g_ready_prio_mask = g_ready_prio_mask | woke_mask
+        }
+        if woken > 0 {
+            g_xtask_total_wakes += u64(woken)
         }
         g_next_wake_tick = min_next
         << woken
@@ -608,9 +684,20 @@ pub fn xtask_on_tick_irq(now_tick u64) int {
 
 /// Saves and clears live xtask state before running isolated `xupm_self_test()`.
 pub fn xtask_selftest_save() bool {
-    pa := hal_alloc_frame()
-    if pa == u64(0) {
-        << false
+    $pas := [XTASK_SAVE_PAGES]u64{}
+    $ai := 0
+    while ai < XTASK_SAVE_PAGES {
+        p := hal_alloc_frame()
+        if p == u64(0) {
+            $fi := 0
+            while fi < ai {
+                hal_free_frame(pas[fi])
+                fi += 1
+            }
+            << false
+        }
+        pas[ai] = p
+        ai += 1
     }
     $dup := false
     unsafe {
@@ -619,10 +706,15 @@ pub fn xtask_selftest_save() bool {
             if g_xtask_saved_active != u8(0) {
                 dup = true
             } else {
-                mem.memcpy(pa as *raw u8,
-                           (($&g_xtasks[0]) as *raw XuTaskSlot) as *raw u8,
-                           sizeof([XTASK_MAX]XuTaskSlot))
-                g_xtask_saved_pa = pa
+                src_base := (($&g_xtasks[0]) as *raw XuTaskSlot) as usize
+                $pi := 0
+                while pi < XTASK_SAVE_PAGES {
+                    mem.memcpy(pas[pi] as *raw u8,
+                               (src_base + usize(pi * 4096)) as *raw u8,
+                               4096)
+                    g_xtask_saved_pas[pi] = pas[pi]
+                    pi += 1
+                }
                 g_xtask_saved_next_tid = g_next_tid
                 for i in 0:4 {
                     g_xtask_saved_rr[i] = g_rr_cursor[i]
@@ -643,11 +735,16 @@ pub fn xtask_selftest_save() bool {
                 g_xtask_total_wakes = u64(0)
                 g_ready_prio_mask = u8(0)
                 g_next_wake_tick = XTASK_NO_DEADLINE
+                xtask_ws_reset()
             }
         }
     }
     if dup {
-        hal_free_frame(pa)
+        $fi := 0
+        while fi < XTASK_SAVE_PAGES {
+            hal_free_frame(pas[fi])
+            fi += 1
+        }
         << false
     }
     << true
@@ -655,18 +752,25 @@ pub fn xtask_selftest_save() bool {
 
 /// Restores live xtask state after `xupm_self_test()`.
 pub fn xtask_selftest_restore() {
-    $pa_to_free := u64(0)
+    $free_pas := [XTASK_SAVE_PAGES]u64{}
+    $free_cnt := 0
     unsafe {
         if true {
             _g := g_xtask_lock.acquire()
             if g_xtask_saved_active != u8(0) {
-                if g_xtask_saved_pa != u64(0) {
-                    mem.memcpy((($&g_xtasks[0]) as *raw XuTaskSlot) as *raw u8,
-                               g_xtask_saved_pa as *raw u8,
-                               sizeof([XTASK_MAX]XuTaskSlot))
-                    pa_to_free = g_xtask_saved_pa
+                dst_base := (($&g_xtasks[0]) as *raw XuTaskSlot) as usize
+                $pi := 0
+                while pi < XTASK_SAVE_PAGES {
+                    if g_xtask_saved_pas[pi] != u64(0) {
+                        mem.memcpy((dst_base + usize(pi * 4096)) as *raw u8,
+                                   g_xtask_saved_pas[pi] as *raw u8,
+                                   4096)
+                        free_pas[free_cnt] = g_xtask_saved_pas[pi]
+                        free_cnt += 1
+                    }
+                    g_xtask_saved_pas[pi] = u64(0)
+                    pi += 1
                 }
-                g_xtask_saved_pa = u64(0)
                 g_next_tid = g_xtask_saved_next_tid
                 for i in 0:4 {
                     g_rr_cursor[i] = g_xtask_saved_rr[i]
@@ -675,13 +779,16 @@ pub fn xtask_selftest_restore() {
                 g_xtask_total_wakes = g_xtask_saved_wakes
                 g_ready_prio_mask = g_xtask_saved_mask
                 g_next_wake_tick = g_xtask_saved_wake_tick
+                xtask_ws_reset()
                 g_xtask_saved_active = u8(0)
                 g_xtask_selftest_pause = u8(0)
             }
         }
     }
-    if pa_to_free != u64(0) {
-        hal_free_frame(pa_to_free)
+    $fi := 0
+    while fi < free_cnt {
+        hal_free_frame(free_pas[fi])
+        fi += 1
     }
 }
 

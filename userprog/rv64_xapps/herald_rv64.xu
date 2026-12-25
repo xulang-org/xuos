@@ -1,0 +1,308 @@
+@main
+$riscv64
+$freestanding
+
+// PID-1 Cluster Supervisor (`XuHerald.xapp`) for RISC-V 64.
+// Spawns all 10 supervised daemons across Hart 0 & Hart 1, verifies distinct PIDs
+// and ServiceBus registrations, executes cross-process RPCs (incl. XuNetD NetMaster),
+// performs crash/respawn recovery on XuPowerD, and runs graceful STOP + PROC_WAIT teardown.
+
+#core/arch
+
+const NUM_DAEMONS = 10
+
+static $g_proc_hs [NUM_DAEMONS]u64
+static $g_boot_hs [NUM_DAEMONS]u64
+static $g_pids    [NUM_DAEMONS]u32
+static $g_path [64]u8
+static $g_svc  [64]u8
+static $g_msg  [32]u8
+static $g_rep  [32]u8
+static $g_meta [3]u64
+static $g_cp   [2]i32
+static $g_ev   [4]WaitEvU
+
+fn daemon_bundle(idx int) string {
+    if idx == 0 { << "/apps/XuPowerD.xapp" }
+    if idx == 1 { << "/apps/XuPortalD.xapp" }
+    if idx == 2 { << "/apps/XuLifecycleD.xapp" }
+    if idx == 3 { << "/apps/XuDisplayD.xapp" }
+    if idx == 4 { << "/apps/XuXunpD.xapp" }
+    if idx == 5 { << "/apps/XuPkgD.xapp" }
+    if idx == 6 { << "/apps/XuNetD.xapp" }
+    if idx == 7 { << "/apps/XuAudioD.xapp" }
+    if idx == 8 { << "/apps/XuSecAgentD.xapp" }
+    << "/apps/XuKeychainD.xapp"
+}
+
+fn daemon_svc(idx int) string {
+    if idx == 0 { << "org.xulang.powerd" }
+    if idx == 1 { << "org.xulang.portald" }
+    if idx == 2 { << "org.xulang.lifecycled" }
+    if idx == 3 { << "org.xulang.displayd" }
+    if idx == 4 { << "org.xulang.xunpd" }
+    if idx == 5 { << "org.xulang.pkgd" }
+    if idx == 6 { << "org.xulang.netd" }
+    if idx == 7 { << "org.xulang.audiod" }
+    if idx == 8 { << "org.xulang.secagentd" }
+    << "org.xulang.keychaind"
+}
+
+fn spawn_one(idx int, out_ph *raw u64, out_bh *raw u64, out_pid *raw u32) bool {
+    unsafe {
+        if arch.syscall1(XU_SYS_CHAN_CREATE, (($&g_cp[0]) as *raw i32) as u64) != u64(0) {
+            << false
+        }
+        p_h := u64(g_cp[0])
+        c_h := u64(g_cp[1])
+        scmd := "SERVE"
+        sl := rv_copy_str(($&g_msg[0]) as *raw u8, &scmd)
+        if rv_chan_send(p_h, u64(0x58424F4F), ($&g_msg[0]) as *raw u8, sl, u64(0)) != u64(0) {
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, p_h)
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, c_h)
+            << false
+        }
+        bs := daemon_bundle(idx)
+        bl := rv_copy_str(($&g_path[0]) as *raw u8, &bs)
+        ph := rv_proc_spawn(($&g_path[0]) as *raw u8, bl, c_h)
+        if ph == u64(0) || ph >= 0xFFFFFFFFFFFF0000u64 {
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, p_h)
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, c_h)
+            << false
+        }
+        $pi := ProcInfoU{
+            pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+            kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+            cap_refs: u32(0), pad1: u32(0)
+        }
+        if arch.syscall2(XU_SYS_PROC_INFO, ph, (($&pi) as *raw ProcInfoU) as u64) != u64(0) || pi.pid == u32(0) {
+            _ := arch.syscall2(XU_SYS_PROC_KILL, ph, 0xFFFFFFFFFFFFFFF7u64)
+            _ := arch.syscall3(XU_SYS_PROC_WAIT, ph, u64(0), u64(200))
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, ph)
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, p_h)
+            << false
+        }
+        *out_ph = ph
+        *out_bh = p_h
+        *out_pid = pi.pid
+        << true
+    }
+}
+
+fn wait_svc_pid(idx int, want_pid u32) bool {
+    sn := daemon_svc(idx)
+    unsafe {
+        sl := rv_copy_str(($&g_svc[0]) as *raw u8, &sn)
+        $q := SvcInfoU{
+            owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+            state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+        }
+        $t := 0
+        while t < 300 {
+            if rv_svc_query(($&g_svc[0]) as *raw u8, sl, ($&q) as *raw SvcInfoU) == u64(0) &&
+               q.state == u8(1) && q.owner_pid == want_pid {
+                << true
+            }
+            rv_sleep_ms(u64(10))
+            t += 1
+        }
+    }
+    << false
+}
+
+fn rpc_ping_daemon(idx int, want_pid u32) bool {
+    sn := daemon_svc(idx)
+    unsafe {
+        sl := rv_copy_str(($&g_svc[0]) as *raw u8, &sn)
+        ch := rv_svc_connect(($&g_svc[0]) as *raw u8, sl, u32(idx + 1))
+        if ch == u64(0) || ch >= 0xFFFFFFFFFFFF0000u64 { << false }
+        pstr := "PING"
+        pl := rv_copy_str(($&g_msg[0]) as *raw u8, &pstr)
+        $ok := false
+        if rv_chan_send(ch, u64(idx + 100), ($&g_msg[0]) as *raw u8, pl, u64(0)) == u64(0) {
+            $t := 0
+            while t < 200 {
+                rrc := rv_chan_recv(ch, ($&g_rep[0]) as *raw u8, 32, ($&g_meta[0]) as *raw u64)
+                if rrc == u64(0) && g_meta[1] == u64(16) {
+                    rp := (($&g_rep[0]) as *raw u8) as *raw u32
+                    magic := *(((rp as usize) + usize(0)) as *raw u32)
+                    rpid := *(((rp as usize) + usize(4)) as *raw u32)
+                    rdid := *(((rp as usize) + usize(8)) as *raw u32)
+                    rnet := *(((rp as usize) + usize(12)) as *raw u32)
+                    ok = magic == u32(0x52564F4B) && rpid == want_pid && rdid == u32(idx + 1) && rnet == u32(1)
+                    <-
+                }
+                if rrc != KERR_WOULD_BLOCK { <- }
+                rv_sleep_ms(u64(10))
+                t += 1
+            }
+        }
+        _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, ch)
+        << ok
+    }
+}
+
+fn cleanup_all_daemons(ws_h u64) {
+    stop_s := "STOP"
+    unsafe {
+        st_l := rv_copy_str(($&g_msg[0]) as *raw u8, &stop_s)
+        for i in 0:NUM_DAEMONS {
+            if g_boot_hs[i] != u64(0) {
+                _ := rv_chan_send(g_boot_hs[i], u64(0x58535450), ($&g_msg[0]) as *raw u8, st_l, u64(0))
+            }
+        }
+        for i in 0:NUM_DAEMONS {
+            if g_proc_hs[i] != u64(0) {
+                $ec := u64(0)
+                if arch.syscall3(XU_SYS_PROC_WAIT, g_proc_hs[i], (($&ec) as *raw u64) as u64, u64(200)) != u64(0) {
+                    _ := arch.syscall2(XU_SYS_PROC_KILL, g_proc_hs[i], 0xFFFFFFFFFFFFFFF7u64)
+                    _ := arch.syscall3(XU_SYS_PROC_WAIT, g_proc_hs[i], (($&ec) as *raw u64) as u64, u64(200))
+                }
+                _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, g_proc_hs[i])
+                g_proc_hs[i] = u64(0)
+            }
+            if g_boot_hs[i] != u64(0) {
+                _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, g_boot_hs[i])
+                g_boot_hs[i] = u64(0)
+            }
+            g_pids[i] = u32(0)
+        }
+        if ws_h != u64(0) {
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, ws_h)
+        }
+    }
+}
+
+@export("_start")
+@noreturn
+pub fn herald_start(start_info_ptr u64) {
+    unsafe {
+        if start_info_ptr == u64(0) { rv_exit(u64(1)) }
+        si := start_info_ptr as *raw XexStartInfoU
+        if (*si).magic != XEX_START_MAGIC { rv_exit(u64(2)) }
+
+        ws_h := arch.syscall1(XU_SYS_WAITSET_CREATE, u64(0))
+        if ws_h == u64(0) || ws_h >= 0xFFFFFFFFFFFF0000u64 { rv_exit(u64(3)) }
+
+        $started := 0
+        for i in 0:NUM_DAEMONS {
+            $ph := u64(0)
+            $bh := u64(0)
+            $pid := u32(0)
+            if spawn_one(i, ($&ph) as *raw u64, ($&bh) as *raw u64, ($&pid) as *raw u32) {
+                g_proc_hs[i] = ph
+                g_boot_hs[i] = bh
+                g_pids[i] = pid
+                started += 1
+                _ := rv_waitset_bind(ws_h, ph, SIG_PROC_EXITED, u64(200 + i))
+            }
+        }
+        if started != NUM_DAEMONS {
+            cleanup_all_daemons(ws_h)
+            rv_exit(u64(10))
+        }
+
+        // Check 10 distinct PIDs
+        for i in 0:NUM_DAEMONS {
+            $j := 0
+            while j < i {
+                if g_pids[j] == g_pids[i] {
+                    cleanup_all_daemons(ws_h)
+                    rv_exit(u64(11))
+                }
+                j += 1
+            }
+        }
+
+        // Wait for all 10 ServiceBus registrations
+        for i in 0:NUM_DAEMONS {
+            if !wait_svc_pid(i, g_pids[i]) {
+                cleanup_all_daemons(ws_h)
+                rv_exit(u64(20 + i))
+            }
+        }
+
+        // Execute cross-process RPC against all 10 daemons
+        for i in 0:NUM_DAEMONS {
+            if !rpc_ping_daemon(i, g_pids[i]) {
+                cleanup_all_daemons(ws_h)
+                rv_exit(u64(40 + i))
+            }
+        }
+
+        // Crash & respawn recovery test on XuPowerD (index 0)
+        old_pid := g_pids[0]
+        _ := arch.syscall2(XU_SYS_PROC_KILL, g_proc_hs[0], 0xFFFFFFFFFFFFFFF7u64)
+        $saw_exit := false
+        $wt := 0
+        while wt < 10 && !saw_exit {
+            wrc := rv_waitset_wait(ws_h, ($&g_ev[0]) as *raw WaitEvU, 4, u64(50))
+            if wrc > u64(0) && wrc < 0xFFFFFFFFFFFF0000u64 && g_ev[0].key == u64(200) && (g_ev[0].signals & SIG_PROC_EXITED) != u32(0) {
+                saw_exit = true
+            }
+            wt += 1
+        }
+        $kec := u64(0)
+        _ := arch.syscall3(XU_SYS_PROC_WAIT, g_proc_hs[0], (($&kec) as *raw u64) as u64, u64(200))
+        _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, g_proc_hs[0])
+        _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, g_boot_hs[0])
+        g_proc_hs[0] = u64(0)
+        g_boot_hs[0] = u64(0)
+        g_pids[0] = u32(0)
+        if !saw_exit {
+            cleanup_all_daemons(ws_h)
+            rv_exit(u64(60))
+        }
+
+        s0 := daemon_svc(0)
+        s0l := rv_copy_str(($&g_svc[0]) as *raw u8, &s0)
+        $qa := SvcInfoU{
+            owner_pid: u32(0), profile_mask: u32(0), req_caps: u32(0), connects: u32(0),
+            state: u8(0), pad0: u8(0), pad1: u16(0), reserved: u32(0)
+        }
+        if rv_svc_query(($&g_svc[0]) as *raw u8, s0l, ($&qa) as *raw SvcInfoU) != KERR_NOT_FOUND {
+            cleanup_all_daemons(ws_h)
+            rv_exit(u64(61))
+        }
+
+        $nph := u64(0)
+        $nbh := u64(0)
+        $npid := u32(0)
+        if !spawn_one(0, ($&nph) as *raw u64, ($&nbh) as *raw u64, ($&npid) as *raw u32) || npid == u32(0) || npid == old_pid {
+            cleanup_all_daemons(ws_h)
+            rv_exit(u64(62))
+        }
+        g_proc_hs[0] = nph
+        g_boot_hs[0] = nbh
+        g_pids[0] = npid
+        if !wait_svc_pid(0, npid) || !rpc_ping_daemon(0, npid) {
+            cleanup_all_daemons(ws_h)
+            rv_exit(u64(63))
+        }
+
+        // Graceful shutdown via bootstrap STOP + PROC_WAIT across all 10 daemons
+        stop_s := "STOP"
+        st_l := rv_copy_str(($&g_msg[0]) as *raw u8, &stop_s)
+        for i in 0:NUM_DAEMONS {
+            _ := rv_chan_send(g_boot_hs[i], u64(0x58535450), ($&g_msg[0]) as *raw u8, st_l, u64(0))
+        }
+        $clean := 0
+        for i in 0:NUM_DAEMONS {
+            $ec := u64(99)
+            if arch.syscall3(XU_SYS_PROC_WAIT, g_proc_hs[i], (($&ec) as *raw u64) as u64, u64(400)) == u64(0) && ec == u64(0) {
+                clean += 1
+            } else {
+                _ := arch.syscall2(XU_SYS_PROC_KILL, g_proc_hs[i], 0xFFFFFFFFFFFFFFF7u64)
+                _ := arch.syscall3(XU_SYS_PROC_WAIT, g_proc_hs[i], (($&ec) as *raw u64) as u64, u64(200))
+            }
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, g_proc_hs[i])
+            _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, g_boot_hs[i])
+        }
+        _ := arch.syscall1(XU_SYS_HANDLE_CLOSE, ws_h)
+        if clean != NUM_DAEMONS { rv_exit(u64(70)) }
+        rv_exit(u64(0))
+    }
+    while true { arch.pause() }
+}
+
+fn main() int { << 0 }

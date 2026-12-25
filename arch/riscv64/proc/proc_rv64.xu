@@ -1,0 +1,1821 @@
+@xuos/arch/riscv64/proc
+$riscv64
+$freestanding
+
+// RISC-V 64 Process / HAL Registration / XuCore Capability Syscall Bridge & U-Mode Test.
+
+#core/arch
+#core/mem
+#core/mmu
+#core/sync
+#core/task
+#xuos/drivers
+#xuos/fs
+#xuos/hal
+#xuos/hal/pmm
+#xuos/kconfig
+#xuos/xkernel
+#xuos/xucore
+rv64hal #xuos/arch/riscv64/hal
+rv64drv #xuos/arch/riscv64/drivers
+
+const RV64_MAX_ASYNC_PROCS = 32
+
+static $g_active_user_root [rv64hal.MAX_HARTS]u64
+static $g_vmar_next [rv64hal.MAX_HARTS]u64
+static $g_vmar_lock sync.IrqSpinlock
+static $g_umode_syscalls u64 = u64(0)
+static $g_umode_rejected_kptr u64 = u64(0)
+static $g_umode_cow_parent_pa u64 = u64(0)
+static $g_umode_cow_va u64 = u64(0)
+static $g_guest_linux_mode [rv64hal.MAX_HARTS]int
+static $g_saved_aspace_satp [rv64hal.MAX_HARTS]u64
+static $g_rv64_aslr_seq u64 = u64(1)
+static $g_rv64_spawn_cpu u32 = u32(0)
+
+// Async multi-process `.xapp` spawn descriptor pool
+struct Rv64AsyncProc {
+    used u8
+    pad0 u8
+    pad1 u16
+    pid u32
+    ht_id u32
+    boot_chan_h u32
+    cap_vmo_h u32
+    tid int
+    xex_len int
+    xex_pages int
+    xex_pa u64
+    cap_mask u32
+    app_id_len u32
+    app_id [48]u8
+}
+static $g_rv64_aprocs [RV64_MAX_ASYNC_PROCS]Rv64AsyncProc
+static $g_rv64_aproc_lock sync.IrqSpinlock
+
+pub fn rv64_vmar_next_get() u64 {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << rv64hal.RV64_USER_MMAP_BASE }
+    unsafe {
+        v := g_vmar_next[cidx]
+        if v == u64(0) { << rv64hal.RV64_USER_MMAP_BASE }
+        << v
+    }
+}
+
+pub fn rv64_vmar_next_set(v u64) {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << }
+    unsafe {
+        if v == u64(0) {
+            g_vmar_next[cidx] = rv64hal.RV64_USER_MMAP_BASE
+        } else {
+            g_vmar_next[cidx] = v
+        }
+    }
+}
+
+fn rv64_hal_log_buf(buf *raw u8, len int) {
+    rv64hal.serial_put_buf(buf, len)
+}
+
+fn rv64_hal_log_u64(v u64) {
+    rv64hal.serial_put_u64(v)
+}
+
+fn rv64_noop_void() {}
+fn rv64_noop_i32(v int) { _ := v }
+fn rv64_noop_map_mmio(pa u64, sz u64) bool {
+    _ := pa
+    _ := sz
+    << true
+}
+fn rv64_false() bool { << false }
+fn rv64_zero_u64() u64 { << u64(0) }
+fn rv64_zero_i64_u64(v u64) i64 {
+    _ := v
+    << i64(0)
+}
+fn rv64_false_rows(y0 int, y1 int) bool {
+    _ := y0
+    _ := y1
+    << false
+}
+fn rv64_zero_rw(p *raw u8, n int) int {
+    _ := p
+    _ := n
+    << 0
+}
+fn rv64_zero_buf(p u64, n int) int {
+    _ := p
+    _ := n
+    << 0
+}
+fn rv64_zero_ctl(a int, b int) int {
+    _ := a
+    _ := b
+    << 0
+}
+fn rv64_zero_spawn(a *raw hal.ArchSpawnXappArgs) u64 {
+    _ := a
+    << 0xFFFFFFFFFFFFFFFFu64
+}
+fn rv64_zero_exec(p *raw u8, n int) u64 {
+    _ := p
+    _ := n
+    << 0xFFFFFFFFFFFFFFFFu64
+}
+fn rv64_zero_diag(id int) u64 {
+    _ := id
+    << 0xFFFFFFFFFFFFFFFFu64
+}
+fn rv64_zero_tel(a u64, b u64, c u64) u64 {
+    _ := a
+    _ := b
+    _ := c
+    << u64(0)
+}
+fn rv64_noop_u8(b u8) { _ := b }
+fn rv64_set_cwd(p *raw u8, n int) bool {
+    _ := p
+    _ := n
+    << false
+}
+fn rv64_noop_u8_fn(b u8) { _ := b }
+
+fn rv64_active_aspace() u64 {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << u64(0) }
+    unsafe { << g_active_user_root[cidx] }
+}
+
+fn rv64_set_active_user_root_unlocked(root u64) {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << }
+    unsafe { g_active_user_root[cidx] = root }
+}
+
+fn rv64_set_active_user_root(root u64, mmap_base u64) {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << }
+    unsafe {
+        _g := g_vmar_lock.acquire()
+        g_active_user_root[cidx] = root
+        if mmap_base != u64(0) {
+            g_vmar_next[cidx] = mmap_base
+        }
+    }
+}
+
+fn rv64_get_guest_linux_mode() int {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << 0 }
+    unsafe { << g_guest_linux_mode[cidx] }
+}
+
+fn rv64_set_guest_linux_mode(on int) {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << }
+    unsafe { g_guest_linux_mode[cidx] = on }
+}
+
+fn rv64_user_range_ok_root(root u64, addr u64, len u64, need_write bool) bool {
+    if root == u64(0) { << false }
+    if addr < rv64hal.RV64_USER_PIE_BASE || addr >= 0x0000004000000000u64 { << false }
+    if len == u64(0) { << true }
+    if len > 0x0000004000000000u64 - addr { << false }
+    end := addr + len
+    $cur := addr & 0xFFFFFFFFFFFFF000u64
+    while cur < end {
+        $pte := rv64hal.vmm_get_pte(root, cur)
+        if (pte & mmu.RV64_PTE_V) == u64(0) {
+            if !rv64_demand_fault_handler(cur) { << false }
+            pte = rv64hal.vmm_get_pte(root, cur)
+        }
+        if (pte & (mmu.RV64_PTE_V | mmu.RV64_PTE_U)) != (mmu.RV64_PTE_V | mmu.RV64_PTE_U) {
+            << false
+        }
+        if need_write && (pte & (mmu.RV64_PTE_W | rv64hal.PTE_RSW_COW)) == u64(0) {
+            << false
+        }
+        cur += u64(4096)
+    }
+    << true
+}
+
+fn rv64_user_range_ok(root u64, addr u64, len u64) bool {
+    << rv64_user_range_ok_root(root, addr, len, true)
+}
+
+fn rv64_user_read_range_ok(root u64, addr u64, len u64) bool {
+    << rv64_user_range_ok_root(root, addr, len, false)
+}
+
+fn rv64_hal_user_range_ok(addr u64, len u64, max_len u64) bool {
+    if len > max_len { << false }
+    << rv64_user_range_ok(rv64_active_aspace(), addr, len)
+}
+
+fn rv64_fb_set_cursor_shape_cb(shape int) {
+    _ := rv64drv.rv64_fb_set_cursor_shape(shape)
+}
+
+fn rv64_fb_sync_cursor_cb() {
+    rv64drv.rv64_fb_sync_cursor(0, 0)
+}
+
+fn rv64_hal_vmm_map_page(root_pa u64, va u64, pa u64, flags u64) bool {
+    old_pa := rv64hal.vmm_translate(root_pa, va)
+    if !rv64hal.vmm_map_page(root_pa, va, pa, flags) {
+        << false
+    }
+    if old_pa != u64(0) && old_pa != pa && old_pa >= rv64hal.PMM_POOL_BASE && old_pa < rv64hal.rv64_ram_end() {
+        pmm.pmm_free_frame(old_pa)
+    }
+    << true
+}
+
+fn rv64_hal_user_read_range_ok(addr u64, len u64, max_len u64) bool {
+    if len > max_len { << false }
+    << rv64_user_read_range_ok(rv64_active_aspace(), addr, len)
+}
+
+fn rv64_copy_from_user(dst *raw u8, src_va u64, len usize) bool {
+    root := rv64_active_aspace()
+    if root == u64(0) || (dst as usize) == usize(0) { << false }
+    if len == usize(0) { << true }
+    if !rv64_user_read_range_ok(root, src_va, u64(len)) { << false }
+    $done := usize(0)
+    while done < len {
+        va := src_va + u64(done)
+        $pa := rv64hal.rv64_pa_to_kva(rv64hal.vmm_translate(root, va))
+        if pa == u64(0) {
+            if !rv64_demand_fault_handler(va) { << false }
+            pa = rv64hal.rv64_pa_to_kva(rv64hal.vmm_translate(root, va))
+            if pa == u64(0) { << false }
+        }
+        page_rem := usize(4096) - usize(va & u64(0xFFF))
+        $chunk := len - done
+        if chunk > page_rem { chunk = page_rem }
+        unsafe {
+            mem.memcpy(((dst as usize) + done) as *raw u8, usize(pa) as *raw u8, int(chunk))
+        }
+        done += chunk
+    }
+    << true
+}
+
+fn rv64_demand_fault_handler(stval u64) bool {
+    root := rv64_active_aspace()
+    if root == u64(0) { << false }
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << false }
+    va := stval & 0xFFFFFFFFFFFFF000u64
+    $cur_end := rv64hal.RV64_USER_MMAP_BASE
+    unsafe {
+        cur_end = g_vmar_next[cidx]
+    }
+    if va < rv64hal.RV64_USER_MMAP_BASE || va >= cur_end {
+        << false
+    }
+    pte := rv64hal.vmm_get_pte(root, va)
+    if (pte & mmu.RV64_PTE_V) != u64(0) {
+        << false
+    }
+    pa := pmm.pmm_alloc_user_frame()
+    if pa == u64(0) { << false }
+    fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    if !rv64hal.vmm_map_page(root, va, pa, fl) {
+        pmm.pmm_free_frame(pa)
+        << false
+    }
+    << true
+}
+
+fn rv64_cow_fault_handler(stval u64) bool {
+    root := rv64_active_aspace()
+    if root == u64(0) { << false }
+    va := stval & 0xFFFFFFFFFFFFF000u64
+    pte := rv64hal.vmm_get_pte(root, va)
+    if (pte & (mmu.RV64_PTE_V | mmu.RV64_PTE_U)) != (mmu.RV64_PTE_V | mmu.RV64_PTE_U) {
+        << false
+    }
+    if (pte & rv64hal.PTE_RSW_COW) == u64(0) {
+        << false
+    }
+    old_pa := mmu.rv64_sv39_pte_phys(pte)
+    refs := pmm.pmm_ref_count(old_pa)
+    if refs <= u16(1) {
+        fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+        << rv64hal.vmm_protect_page(root, va, fl)
+    }
+    new_pa := pmm.pmm_alloc_user_frame()
+    if new_pa == u64(0) { << false }
+    unsafe {
+        mem.memcpy(usize(rv64hal.rv64_pa_to_kva(new_pa)) as *raw u8, usize(rv64hal.rv64_pa_to_kva(old_pa)) as *raw u8, 4096)
+    }
+    fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    if !rv64hal.vmm_map_page(root, va, new_pa, fl) {
+        pmm.pmm_free_frame(new_pa)
+        << false
+    }
+    pmm.pmm_free_frame(old_pa)
+    << true
+}
+
+fn rv64_copy_to_user(dst_va u64, src *raw u8, len usize) bool {
+    root := rv64_active_aspace()
+    if root == u64(0) || (src as usize) == usize(0) { << false }
+    if len == usize(0) { << true }
+    if dst_va < rv64hal.RV64_USER_PIE_BASE || dst_va >= 0x0000004000000000u64 { << false }
+    if u64(len) > 0x0000004000000000u64 - dst_va { << false }
+    $done := usize(0)
+    while done < len {
+        va := dst_va + u64(done)
+        $pte := rv64hal.vmm_get_pte(root, va)
+        if (pte & mmu.RV64_PTE_V) == u64(0) {
+            if !rv64_demand_fault_handler(va) { << false }
+            pte = rv64hal.vmm_get_pte(root, va)
+        }
+        if (pte & (mmu.RV64_PTE_V | mmu.RV64_PTE_U)) != (mmu.RV64_PTE_V | mmu.RV64_PTE_U) { << false }
+        if (pte & mmu.RV64_PTE_W) == u64(0) {
+            if !rv64_cow_fault_handler(va) { << false }
+        }
+        pa := rv64hal.rv64_pa_to_kva(rv64hal.vmm_translate(root, va))
+        if pa == u64(0) { << false }
+        page_rem := usize(4096) - usize(va & u64(0xFFF))
+        $chunk := len - done
+        if chunk > page_rem { chunk = page_rem }
+        unsafe {
+            mem.memcpy(usize(pa) as *raw u8, ((src as usize) + done) as *raw u8, int(chunk))
+        }
+        done += chunk
+    }
+    << true
+}
+
+fn rv64_ensure_write_range(addr u64, len u64) {
+    _ := addr
+    _ := len
+}
+
+fn rv64_vmar_reserve_va(bytes u64) u64 {
+    if bytes == u64(0) || bytes > (rv64hal.RV64_USER_MMAP_LIMIT - rv64hal.RV64_USER_MMAP_BASE) { << 0xFFFFFFFFFFFFFFFFu64 }
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << 0xFFFFFFFFFFFFFFFFu64 }
+    aligned := (bytes + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+    $va := u64(0)
+    unsafe {
+        _g := g_vmar_lock.acquire()
+        if g_vmar_next[cidx] == u64(0) { g_vmar_next[cidx] = rv64hal.RV64_USER_MMAP_BASE }
+        if aligned > (rv64hal.RV64_USER_MMAP_LIMIT - g_vmar_next[cidx]) {
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+        va = g_vmar_next[cidx]
+        g_vmar_next[cidx] += aligned
+    }
+    << va
+}
+
+fn rv64_mmap_anon(bytes u64) u64 {
+    << rv64_vmar_reserve_va(bytes)
+}
+
+fn rv64_munmap_anon(va u64, bytes u64) u64 {
+    root := rv64_active_aspace()
+    if root == u64(0) || bytes == u64(0) || (va & u64(0xFFF)) != u64(0) { << u64(0) }
+    pages := int((bytes + u64(4095)) / u64(4096))
+    for i in 0:pages {
+        pa := rv64hal.vmm_unmap_page(root, va + u64(i * 4096))
+        if pa != u64(0) { pmm.pmm_free_frame(pa) }
+    }
+    << u64(0)
+}
+
+fn rv64_vmar_remap_anon(old_va u64, old_bytes u64, new_bytes u64) u64 {
+    if new_bytes == u64(0) || new_bytes > u64(0x04000000) { << 0xFFFFFFFFFFFFFFEAu64 }
+    new_va := rv64_mmap_anon(new_bytes)
+    if new_va == 0xFFFFFFFFFFFFFFFFu64 { << 0xFFFFFFFFFFFFFFF4u64 }
+    root := rv64_active_aspace()
+    if root != u64(0) && old_va != u64(0) && old_bytes > u64(0) {
+        $cp := old_bytes
+        if new_bytes < cp { cp = new_bytes }
+        $done := u64(0)
+        $tmp := [4096]u8{}
+        while done < cp {
+            $chunk := cp - done
+            if chunk > u64(4096) { chunk = u64(4096) }
+            unsafe {
+                if rv64_copy_from_user(($&tmp[0]) as *raw u8, old_va + done, usize(chunk)) {
+                    _ := rv64_copy_to_user(new_va + done, ($&tmp[0]) as *raw u8, usize(chunk))
+                }
+            }
+            done += chunk
+        }
+        _ := rv64_munmap_anon(old_va, old_bytes)
+    }
+    << new_va
+}
+
+pub fn rv64_enter_target_aspace(target u64) bool {
+    if target == u64(0) || (target & u64(0xFFF)) != u64(0) { << false }
+    if target == rv64hal.vmm_kern_root_pa() { << false }
+    if target < rv64hal.PMM_POOL_BASE || target >= rv64hal.rv64_ram_end() { << false }
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << false }
+    unsafe {
+        g_saved_aspace_satp[cidx] = arch.rv64_read_satp()
+        rv64hal.vmm_switch_root(target)
+    }
+    << true
+}
+
+pub fn rv64_leave_target_aspace() {
+    cidx := rv64hal.rv64_current_cpu_idx()
+    if cidx < 0 || cidx >= rv64hal.MAX_HARTS { << }
+    unsafe {
+        saved := g_saved_aspace_satp[cidx]
+        if saved != u64(0) {
+            arch.rv64_write_satp(saved)
+            g_saved_aspace_satp[cidx] = u64(0)
+        }
+    }
+}
+
+fn rv64_vfs_has_volumes() bool {
+    << xkernel.vfs_is_fat32_mounted() || xkernel.vfs_is_ext2_mounted()
+}
+
+fn rv64_umode_syscall_dispatch(tf *raw task.Rv64TrapFrame) {
+    unsafe {
+        if rv64_get_guest_linux_mode() != 0 {
+            rv64_linux_syscall_dispatch(tf)
+            <<
+        }
+        nr := (*tf).x17
+        a0 := (*tf).x10
+        a1 := (*tf).x11
+        a2 := (*tf).x12
+        a3 := (*tf).x13
+        a4 := (*tf).x14
+        g_umode_syscalls += u64(1)
+        if nr == xkernel.XU_SYS_EXIT {
+            rv64hal.umode_request_exit(tf, a0)
+            <<
+        }
+        if nr == xkernel.XU_SYS_SLEEP_NS {
+            $wait_ms := a0 / u64(1000000)
+            if wait_ms == u64(0) { wait_ms = u64(1) }
+            if wait_ms > u64(100) { wait_ms = u64(100) }
+            $ticks := (wait_ms + u64(9)) / u64(10)
+            if ticks == u64(0) { ticks = u64(1) }
+            rv64_sched_sleep_ticks(ticks)
+            (*tf).x10 = u64(0)
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        if nr == xkernel.XU_SYS_WAITSET_WAIT {
+            if a2 == u64(0) {
+                (*tf).x10 = u64(0)
+                <<
+            }
+            $cap_ev := int(a2)
+            if cap_ev < 0 {
+                (*tf).x10 = xucore.xucore_kerr_u64(xkernel.KERR_INVALID_ARG)
+                <<
+            }
+            if cap_ev > 16 { cap_ev = 16 }
+            if !rv64_user_range_ok(rv64_active_aspace(), a1, u64(cap_ev * 16)) {
+                (*tf).x10 = xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                <<
+            }
+            $ws_id := u32(0)
+            wrc := xkernel.syscall_resolve_waitset_retain(int(a0), ($&ws_id) as *raw u32)
+            if wrc != xkernel.KERR_OK {
+                (*tf).x10 = xucore.xucore_kerr_u64(wrc)
+                <<
+            }
+            ws := xkernel.waitset_ref(ws_id)
+            $evs := [16]xkernel.WaitEvent{}
+            _ := xkernel.xuring_poll_sqpoll_once()
+            $got := ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+            self_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            if got == 0 && a3 > u64(0) {
+                $wt := a3
+                if wt > u64(6000) { wt = u64(6000) }
+                dl := rv64hal.trap_ticks() + wt
+                while got == 0 && rv64hal.trap_ticks() < dl {
+                    if self_pid != u32(0) && xkernel.proc_is_kill_pending(self_pid) {
+                        xkernel.cap_release_object(xkernel.OBJ_WAITSET, ws_id)
+                        (*tf).x10 = xucore.xucore_kerr_u64(xkernel.KERR_CANCELED)
+                        $kcode := u64(0)
+                        if xkernel.proc_take_kill(self_pid, ($&kcode) as *raw u64) {
+                            rv64hal.umode_request_exit(tf, kcode)
+                        }
+                        <<
+                    }
+                    _ := xkernel.xuring_poll_sqpoll_once()
+                    got = ws.poll(($&evs[0]) as *raw xkernel.WaitEvent, cap_ev)
+                    if got != 0 { <- }
+                    rv64_sched_sleep_ticks(u64(1))
+                }
+            }
+            xkernel.cap_release_object(xkernel.OBJ_WAITSET, ws_id)
+            if got > 0 && !rv64_copy_to_user(a1, ($&evs[0]) as *raw u8, usize(got * 16)) {
+                (*tf).x10 = xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                <<
+            }
+            (*tf).x10 = u64(got)
+            $kcode := u64(0)
+            if self_pid != u32(0) && xkernel.proc_take_kill(self_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        if nr == xkernel.XU_SYS_VFS_WRITE && (a0 == u64(1) || a0 == u64(2)) {
+            if a2 == u64(0) {
+                (*tf).x10 = u64(0)
+                <<
+            }
+            if !rv64_user_read_range_ok(rv64_active_aspace(), a1, a2) {
+                (*tf).x10 = xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                <<
+            }
+            $kbuf := [256]u8{}
+            kp := ($&kbuf[0]) as *raw u8
+            $done := u64(0)
+            while done < a2 {
+                $chunk := a2 - done
+                if chunk > u64(256) { chunk = u64(256) }
+                if !rv64_copy_from_user(kp, a1 + done, usize(chunk)) {
+                    (*tf).x10 = xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                    <<
+                }
+                rv64hal.serial_put_buf(kp, int(chunk))
+                done += chunk
+            }
+            (*tf).x10 = a2
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        if nr >= xkernel.XU_SYS_DRV_MAP_MMIO && nr <= xkernel.XU_SYS_DRV_IRQ_BIND {
+            (*tf).x10 = rv64_drvhost_syscall_dispatch(nr, a0, a1, a2, a3)
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        $sl_handled := false
+        sl_rc := xucore.xucore_dispatch_stateless_vfs_sys(nr, a0, a1, a2, a3, ($&sl_handled) as *raw bool)
+        if sl_handled {
+            (*tf).x10 = sl_rc
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        $handled := false
+        rc := xucore.xucore_dispatch_native_sys(nr, a0, a1, a2, a3, a4, ($&handled) as *raw bool)
+        if handled {
+            if nr == xkernel.XU_SYS_VMAR_MAP && rc == u64(i64(xkernel.KERR_BAD_ADDRESS)) {
+                g_umode_rejected_kptr += u64(1)
+            }
+            (*tf).x10 = rc
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        if nr == xkernel.XU_SYS_VNODE_OPEN || nr == xkernel.XU_SYS_VNODE_UNLINK {
+            xucore.xucore_vnode_ensure_init()
+        }
+        if nr == xkernel.XU_SYS_PROC_SPAWN {
+            (*tf).x10 = rv64_proc_sys_spawn(a0, a1, a2, a3, a4)
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        if nr == xkernel.XU_SYS_PROC_WAIT {
+            (*tf).x10 = rv64_proc_sys_wait(a0, a1, a2)
+            cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+            $kcode := u64(0)
+            if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+                rv64hal.umode_request_exit(tf, kcode)
+            }
+            <<
+        }
+        // Fallback dispatch straight through xkernel.syscall_dispatch
+        krc := xkernel.syscall_dispatch(nr, a0, a1, a2, a3, a4)
+        if krc == u64(i64(xkernel.KERR_ACCESS_DENIED)) || krc == u64(i64(xkernel.KERR_BAD_ADDRESS)) {
+            if a0 == 0x80200000u64 || a1 == 0x80200000u64 || a2 == 0x80200000u64 {
+                g_umode_rejected_kptr += u64(1)
+            }
+        }
+        (*tf).x10 = krc
+        // Honor asynchronous kill requests promptly on syscall exit
+        cur_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+        $kcode := u64(0)
+        if cur_pid != u32(0) && xkernel.proc_take_kill(cur_pid, ($&kcode) as *raw u64) {
+            rv64hal.umode_request_exit(tf, kcode)
+        }
+    }
+}
+
+fn rv64_read_time_wrap() u64 {
+    unsafe { << arch.rv64_read_time() }
+}
+
+pub fn proc_rv64_init() bool {
+    unsafe {
+        g_vmar_lock = sync.irq_spinlock_new()
+        g_rv64_aproc_lock = sync.irq_spinlock_new()
+        for ci in 0:rv64hal.MAX_HARTS {
+            g_vmar_next[ci] = rv64hal.RV64_USER_MMAP_BASE
+        }
+        mem.memset((($&g_rv64_aprocs[0]) as *raw Rv64AsyncProc) as *raw u8, u8(0), sizeof([RV64_MAX_ASYNC_PROCS]Rv64AsyncProc))
+    }
+    hal.arch_register_platform(hal.ArchPlatformOps{
+        arch_id: hal.ARCH_ID_RISCV64,
+        page_size: 4096,
+        op_current_cpu_idx: rv64hal.rv64_current_cpu_idx,
+        op_ticks: rv64hal.trap_ticks,
+        op_entropy_cycle: rv64_read_time_wrap,
+        op_power_off: rv64hal.rv64_power_off,
+        op_reboot: rv64hal.rv64_reboot,
+        op_serial_putc: rv64hal.serial_putc,
+        op_serial_put_buf: rv64hal.serial_put_buf,
+        op_map_mmio_span: rv64_noop_map_mmio
+    })
+    hal.arch_register_user(hal.ArchUserOps{
+        op_active_aspace: rv64_active_aspace,
+        op_user_range_ok: rv64_hal_user_range_ok,
+        op_user_read_range_ok: rv64_hal_user_read_range_ok,
+        op_copy_from_user: rv64_copy_from_user,
+        op_copy_to_user: rv64_copy_to_user,
+        op_ensure_user_write_range: rv64_ensure_write_range,
+        op_mmap_anon: rv64_mmap_anon,
+        op_munmap_anon: rv64_munmap_anon,
+        op_vmar_remap_anon: rv64_vmar_remap_anon,
+        op_vmm_map_page: rv64_hal_vmm_map_page,
+        op_vmm_translate: rv64hal.vmm_translate,
+        op_vmm_nx_bit: rv64hal.vmm_nx_bit,
+        op_vmm_ro_locked_bit: rv64hal.vmm_ro_locked_bit,
+        op_ui_smoke_mode: rv64_false,
+        op_note_fb_present: rv64_noop_void,
+        op_fb_is_ready: rv64drv.rv64_fb_is_ready,
+        op_fb_back_addr: rv64drv.rv64_fb_back_addr,
+        op_fb_present_rows: rv64drv.rv64_fb_present_rows,
+        op_fb_sync_cursor: rv64_fb_sync_cursor_cb,
+        op_fb_set_cursor_shape: rv64_fb_set_cursor_shape_cb,
+        op_input_read_events: rv64_zero_rw,
+        op_input_poll_hw: rv64_noop_void,
+        op_audio_write_pcm16: rv64_zero_buf,
+        op_audio_ctl: rv64_zero_ctl,
+        op_rng_fill_bytes: rv64drv.rng_fill_bytes,
+        op_spawn_xapp: rv64_arch_spawn_xapp,
+        op_exec_subapp: rv64_zero_exec,
+        op_save_locale_conf: rv64_noop_void,
+        op_kworker_spawn: rv64_zero_i64_u64_noarg,
+        op_run_diag: rv64_zero_diag,
+        op_read_telemetry: rv64_zero_tel,
+        op_on_tcp_handle_open: rv64_noop_void,
+        op_app_cap_append: rv64_noop_u8,
+        op_cur_cwd: rv64_zero_rw,
+        op_set_cwd: rv64_set_cwd,
+        op_vfs_ensure_blkfs: rv64_noop_u8_fn,
+        op_vfs_has_volumes: rv64_vfs_has_volumes,
+        op_request_sqpoll_exit: rv64_zero_i64_u64,
+        op_enter_target_aspace: rv64_enter_target_aspace,
+        op_leave_target_aspace: rv64_leave_target_aspace
+    })
+    xkernel.init(xkernel.HalOps{
+        alloc_frame: pmm.pmm_alloc_frame,
+        free_frame: pmm.pmm_free_frame,
+        ref_inc: pmm.pmm_ref_inc,
+        ref_count: pmm.pmm_ref_count,
+        free_frames: pmm.pmm_free_frames,
+        create_pml4: rv64hal.vmm_create_user_root,
+        destroy_pml4: rv64hal.vmm_destroy_user_root,
+        ticks: rv64hal.trap_ticks,
+        log_buf: rv64_hal_log_buf,
+        log_u64: rv64_hal_log_u64,
+        copy_from_user: rv64_copy_from_user,
+        copy_to_user: rv64_copy_to_user,
+        map_user_vmo_page: xucore.xucore_export_map_vmo_page,
+        blk_io: xucore.xucore_export_blk_io
+    })
+    xkernel.register_services(xkernel.KernelServiceOps{
+        vfs_read_at: xucore.xucore_export_vfs_read_at,
+        vfs_write_at: xucore.xucore_export_vfs_write_at,
+        net_tcp_io: xucore.xucore_export_net_tcp_io,
+        ui_step: xucore.xucore_export_ui_step
+    })
+    hal.arch_register_hhdm_ops(rv64hal.rv64_pa_to_kva, rv64hal.rv64_kva_to_pa)
+    xkernel.register_highmem_ops(pmm.pmm_alloc_user_frame, rv64hal.rv64_pa_to_kva)
+    xkernel.hal_register_vmar_ctl(xucore.xucore_export_vmar_ctl)
+    xkernel.hal_register_vmar_ctl_for(xucore.xucore_export_vmar_ctl_for)
+    xkernel.hal_register_current_aspace(rv64_active_aspace)
+    xkernel.hal_register_cpu_id(rv64hal.rv64_current_cpu_idx)
+    xkernel.svc_set_active_profile(kconfig.OS_PROFILE_ID)
+    if rv64drv.rv64_fb_is_ready() {
+        gw := rv64drv.rv64_fb_width()
+        gh := rv64drv.rv64_fb_height()
+        hal.arch_fb_set_geometry(gw, gh)
+        xkernel.display_master_configure(u32(gw), u32(gh), u32(gw * 4), xkernel.DISP_BACKEND_VIRTIO_GPU_MMIO)
+    }
+    xkernel.cap_register_drvhost_ops(drivers.global_drvhost_retain, drivers.global_drvhost_release)
+    rv64hal.umode_register_handlers(rv64_umode_syscall_dispatch, rv64_cow_fault_handler)
+    rv64hal.umode_register_demand_handler(rv64_demand_fault_handler)
+    rv64_sched_init()
+    << true
+}
+
+fn rv64_zero_i64_u64_noarg() i64 { << i64(0) }
+
+// ===== RV64I Machine Code Emitters for U-mode Self-Test =====
+
+fn rv_emit(p *raw u32, idx int, insn u32) int {
+    unsafe {
+        *(((p as usize) + usize(idx * 4)) as *raw u32) = insn
+    }
+    << idx + 1
+}
+
+fn rv_i(op u32, rd u32, f3 u32, rs1 u32, imm i32) u32 {
+    << op | ((rd & u32(31)) << u32(7)) | ((f3 & u32(7)) << u32(12)) | ((rs1 & u32(31)) << u32(15)) | ((u32(imm) & u32(0xFFF)) << u32(20))
+}
+
+fn rv_u(op u32, rd u32, imm20 u32) u32 {
+    << op | ((rd & u32(31)) << u32(7)) | ((imm20 & u32(0xFFFFF)) << u32(12))
+}
+
+fn rv_s(op u32, f3 u32, rs1 u32, rs2 u32, imm i32) u32 {
+    uimm := u32(imm) & u32(0xFFF)
+    << op | ((uimm & u32(0x1F)) << u32(7)) | ((f3 & u32(7)) << u32(12)) | ((rs1 & u32(31)) << u32(15)) | ((rs2 & u32(31)) << u32(20)) | (((uimm >> u32(5)) & u32(0x7F)) << u32(25))
+}
+
+fn rv_emit_li32(p *raw u32, idx int, rd u32, val u32) int {
+    hi := ((val + u32(0x800)) >> u32(12)) & u32(0xFFFFF)
+    lo := i32(val) - i32(hi << u32(12))
+    $n := rv_emit(p, idx, rv_u(u32(0x37), rd, hi))
+    n = rv_emit(p, n, rv_i(u32(0x13), rd, u32(0), rd, lo))
+    << n
+}
+
+pub fn rv64_umode_cap_cow_fault_test(out_syscalls *raw u64, out_rej *raw u64, out_cow *raw u64, out_exit *raw u64, out_fault_ok *raw bool, out_leak *raw int) bool {
+    free0 := pmm.pmm_free_frames()
+    cow0 := rv64hal.umode_cow_faults()
+    unsafe {
+        g_umode_syscalls = u64(0)
+        g_umode_rejected_kptr = u64(0)
+    }
+
+    parent_pa := pmm.pmm_alloc_frame()
+    code_pa := pmm.pmm_alloc_frame()
+    stk_pa := pmm.pmm_alloc_frame()
+    fcode_pa := pmm.pmm_alloc_frame()
+    fstk_pa := pmm.pmm_alloc_frame()
+    if parent_pa == u64(0) || code_pa == u64(0) || stk_pa == u64(0) || fcode_pa == u64(0) || fstk_pa == u64(0) {
+        << false
+    }
+    unsafe {
+        mem.memset(usize(parent_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(code_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(stk_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(fcode_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(fstk_pa) as *raw u8, u8(0), 4096)
+        *(usize(parent_pa) as *raw u64) = 0x1122334455667788u64
+        g_umode_cow_parent_pa = parent_pa
+        g_umode_cow_va = rv64hal.RV64_USER_DATA_VA
+
+        // Emit U-mode capability + CoW test payload:
+        //   1. XU_SYS_CLOCK_NOW (0x03000002)
+        //   2. XU_SYS_INFO (0x03000001)
+        //   3. XU_SYS_VMO_CREATE (0x03000020, pages=1)
+        //   4. XU_SYS_VMAR_MAP (0x03000022, invalid kernel ptr a1=0x80200000) -> rejected
+        //   5. XU_SYS_CHAN_CREATE (0x03000030)
+        //   6. XU_SYS_HANDLE_CLOSE (0x03000011)
+        //   7. XU_SYS_DEBUG_WRITE (0x03000003, len=0)
+        //   8. U-mode store `sd a0, 0(a1)` into shared CoW data page (0x00000010_00020000) -> scause=15 split!
+        //   9. XU_SYS_EXIT (0x03000000, code=42)
+        cp := usize(code_pa) as *raw u32
+        $n := 0
+        // a1 = 0x00000010_00020000 (passed in arg0=a0! move a0 -> s1)
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(9), u32(0), u32(10), 0)) // mv s1, a0
+        // 1. CLOCK_NOW
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000002))
+        n = rv_emit(cp, n, u32(0x00000073)) // ecall
+        // 2. INFO
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000001))
+        n = rv_emit(cp, n, u32(0x00000073))
+        // 3. VMO_CREATE(1)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000020))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(0), 1))
+        n = rv_emit(cp, n, u32(0x00000073))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(8), u32(0), u32(10), 0)) // mv s0, a0 (vmo_h)
+        // 4. XU_SYS_INFO with bogus kernel pointer a0=0x80200000 (must fail closed with KERR_BAD_ADDRESS!)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000001))
+        n = rv_emit_li32(cp, n, u32(10), u32(0x80200000))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(1), u32(10), 32)) // slli a0, a0, 32
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(5), u32(10), 32)) // srli a0, a0, 32
+        n = rv_emit(cp, n, u32(0x00000073))
+        // 5. HANDLE_CLOSE(s0)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000011))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(8), 0))
+        n = rv_emit(cp, n, u32(0x00000073))
+        // 6. CHAN_CREATE(0, 0)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000030))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(0), 0))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(11), u32(0), u32(0), 0))
+        n = rv_emit(cp, n, u32(0x00000073))
+        // 7. DEBUG_WRITE(0, 0)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000003))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(0), 0))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(11), u32(0), u32(0), 0))
+        n = rv_emit(cp, n, u32(0x00000073))
+        // 8. CoW store: sd t0 (0x5555), 0(s1) -> triggers scause=15 store page fault!
+        n = rv_emit_li32(cp, n, u32(5), u32(0x55AA1234))
+        n = rv_emit(cp, n, rv_s(u32(0x23), u32(3), u32(9), u32(5), 0))
+        // 9. EXIT(42)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000000))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(0), 42))
+        n = rv_emit(cp, n, u32(0x00000073))
+
+        // Fault containment payload: load from unmapped 0xDEAD0000 -> scause=13
+        fp := usize(fcode_pa) as *raw u32
+        $fn_i := 0
+        fn_i = rv_emit_li32(fp, fn_i, u32(5), u32(0xDEAD0000))
+        fn_i = rv_emit(fp, fn_i, rv_i(u32(0x13), u32(5), u32(1), u32(5), 32))
+        fn_i = rv_emit(fp, fn_i, rv_i(u32(0x13), u32(5), u32(5), u32(5), 32))
+        fn_i = rv_emit(fp, fn_i, rv_i(u32(0x03), u32(6), u32(3), u32(5), 0)) // ld t1, 0(t0)
+        fn_i = rv_emit_li32(fp, fn_i, u32(17), u32(0x03000000))
+        fn_i = rv_emit(fp, fn_i, rv_i(u32(0x13), u32(10), u32(0), u32(0), 99))
+        fn_i = rv_emit(fp, fn_i, u32(0x00000073))
+    }
+
+    arch.fence()
+
+    user_root := rv64hal.vmm_create_user_root()
+    if user_root == u64(0) { << false }
+    rx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+    rw_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    ro_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+
+    _ := pmm.pmm_ref_inc(parent_pa) // refcnt = 2 so CoW splits instead of upgrading in-place!
+    _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_CODE_VA, code_pa, rx_u)
+    _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_STACK_VA, stk_pa, rw_nx_u)
+    _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_DATA_VA, parent_pa, ro_nx_u)
+    _ := rv64hal.vmm_mark_cow(user_root, rv64hal.RV64_USER_DATA_VA)
+
+    $saved_ht := u32(0)
+    $saved_caps := u32(0)
+    $exit_code := u64(0)
+    $cow_ok := false
+    $fault_ok := false
+    if true {
+        $ht := xkernel.handle_table_create()
+        unsafe {
+            xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
+            xkernel.syscall_session_attach(ht.raw_id(), u32(0xFFFFFFFF))
+            rv64_set_active_user_root_unlocked(user_root)
+            rv64_vmar_next_set(rv64hal.RV64_USER_MMAP_BASE)
+            exit_code = rv64hal.rv64_umode_call(user_root, rv64hal.RV64_USER_CODE_VA, rv64hal.RV64_USER_STACK_VA + u64(4080), rv64hal.RV64_USER_DATA_VA)
+            child_pa := rv64hal.vmm_translate(user_root, rv64hal.RV64_USER_DATA_VA)
+            parent_val := *(usize(rv64hal.rv64_pa_to_kva(parent_pa)) as *raw u64)
+            child_val := *(usize(rv64hal.rv64_pa_to_kva(child_pa)) as *raw u64)
+            cow_ok = child_pa != u64(0) && child_pa != parent_pa &&
+                     parent_val == 0x1122334455667788u64 && child_val == 0x55AA1234u64
+            xkernel.syscall_session_attach(saved_ht, saved_caps)
+        }
+    }
+
+    // Run fault containment test in a second clean U-mode root
+    froot := rv64hal.vmm_create_user_root()
+    if froot != u64(0) {
+        _ := rv64hal.vmm_map_page(froot, rv64hal.RV64_USER_CODE_VA, fcode_pa, rx_u)
+        _ := rv64hal.vmm_map_page(froot, rv64hal.RV64_USER_STACK_VA, fstk_pa, rw_nx_u)
+        rv64_set_active_user_root_unlocked(froot)
+        frc := rv64hal.rv64_umode_call(froot, rv64hal.RV64_USER_CODE_VA, rv64hal.RV64_USER_STACK_VA + u64(4080), u64(0))
+        sc := rv64hal.umode_last_fault_scause()
+        fault_ok = (frc == (0x8000000000000000u64 | u64(13))) && sc == u64(13)
+        rv64hal.vmm_destroy_user_root(froot)
+    }
+
+    rv64_set_active_user_root_unlocked(u64(0))
+    rv64hal.vmm_destroy_user_root(user_root)
+    pmm.pmm_free_frame(parent_pa)
+
+    cow_delta := rv64hal.umode_cow_faults() - cow0
+    leak := int(free0) - int(pmm.pmm_free_frames())
+    unsafe {
+        *out_syscalls = g_umode_syscalls
+        *out_rej = g_umode_rejected_kptr
+        *out_cow = cow_delta
+        *out_exit = exit_code
+        *out_fault_ok = fault_ok
+        *out_leak = leak
+    }
+    << exit_code == u64(42) && cow_ok && cow_delta == u64(1) && fault_ok && leak == 0
+}
+
+pub fn rv64_umode_sqpoll_self_test(out_cqes *raw int, out_leak *raw int) bool {
+    unsafe {
+        *out_cqes = 0
+        *out_leak = 0
+    }
+    free0 := pmm.pmm_free_frames()
+    ht0 := xkernel.handle_table_active_count()
+    vm0 := xkernel.vmo_active_count()
+    $sys0 := u64(0)
+    unsafe { sys0 = g_umode_syscalls }
+
+    $ht_id := u32(0)
+    $ring_id := u32(0)
+    $ring_vid := u32(0)
+    $io_vid := u32(0)
+    $io_h := 0
+    $setup_ok := false
+    $saved_ht := u32(0)
+    $saved_caps := u32(0)
+
+    user_root := rv64hal.vmm_create_user_root()
+    code_pa := pmm.pmm_alloc_frame()
+    stack_pa := pmm.pmm_alloc_frame()
+    if user_root == u64(0) || code_pa == u64(0) || stack_pa == u64(0) {
+        if code_pa != u64(0) { pmm.pmm_free_frame(code_pa) }
+        if stack_pa != u64(0) { pmm.pmm_free_frame(stack_pa) }
+        if user_root != u64(0) { rv64hal.vmm_destroy_user_root(user_root) }
+        << false
+    }
+
+    $word := u64(0)
+    $cq_tail := u32(0)
+    $cqe0_aux := u64(0)
+    $cqe1_res := i64(0)
+    $sys_delta := u64(99)
+
+    if true {
+        $ht := xkernel.handle_table_create()
+        $io_vmo := xkernel.vmo_create(1)
+        if ht.is_valid() && io_vmo.is_valid() {
+            ht_id = ht.raw_id()
+            ht_ref := xkernel.handle_table_ref(ht_id)
+            unsafe {
+                xkernel.syscall_session_detach(($&saved_ht) as *raw u32, ($&saved_caps) as *raw u32)
+                xkernel.syscall_session_attach(ht_id, u32(0xFFFFFFFF))
+                rv64_set_active_user_root_unlocked(user_root)
+            }
+            $rrc := xkernel.KERR_INVALID_ARG
+            unsafe {
+                rrc = xkernel.xuring_create_raw(($&ring_id) as *raw u32, ($&ring_vid) as *raw u32)
+            }
+            if rrc == xkernel.KERR_OK && ring_id != u32(0) && ring_vid != u32(0) {
+                io_vid = io_vmo.into_raw()
+                _ := ht_ref.insert(xkernel.OBJ_XURING, ring_id, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT)
+                _ := ht_ref.insert(xkernel.OBJ_VMO, ring_vid, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_MAP)
+                io_h = ht_ref.insert(xkernel.OBJ_VMO, io_vid, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_MAP)
+                if io_h > 0 {
+                    setup_ok = xkernel.xuring_setup_ex(ring_id, ht_id, xkernel.XURING_FLAG_SQPOLL | xkernel.XURING_FLAG_REG_VMO, io_h) == xkernel.KERR_OK
+                }
+            }
+        }
+
+        if setup_ok {
+            ring_pa := xkernel.vmo_page_pa_by_id(ring_vid, 0)
+            io_pa := xkernel.vmo_page_pa_by_id(io_vid, 0)
+            if ring_pa != u64(0) && io_pa != u64(0) {
+                ring_kva := rv64hal.rv64_pa_to_kva(ring_pa)
+                io_kva := rv64hal.rv64_pa_to_kva(io_pa)
+                motd_p := "/etc/motd"
+                unsafe {
+                    mem.memset(usize(io_kva) as *raw u8, u8(0), 4096)
+                    for mi in 0:motd_p.len {
+                        *(usize(ring_kva + u64(xkernel.XURING_ARENA_OFF + mi)) as *raw u8) = u8(motd_p[mi] & 255)
+                    }
+                    sq0 := usize(ring_kva + u64(xkernel.XURING_SQ_OFF)) as *raw xkernel.XuSqe
+                    *sq0 = xkernel.XuSqe{
+                        opcode: xkernel.XURING_OP_NOP,
+                        flags: u8(0),
+                        pad0: u16(0),
+                        handle: i32(0),
+                        arg0: u64(0x77),
+                        addr: u64(0),
+                        len: u32(0),
+                        attach_h: i32(0),
+                        user_data: u64(0x1001)
+                    }
+                    sq1 := usize(ring_kva + u64(xkernel.XURING_SQ_OFF + sizeof(xkernel.XuSqe))) as *raw xkernel.XuSqe
+                    *sq1 = xkernel.XuSqe{
+                        opcode: xkernel.XURING_OP_VFS_READ,
+                        flags: xkernel.XURING_SQE_VMO_IO | xkernel.XURING_SQE_FIXED_VMO,
+                        pad0: u16(motd_p.len),
+                        handle: i32(xkernel.XURING_ARENA_OFF),
+                        arg0: u64(0),
+                        addr: u64(0),
+                        len: u32(64),
+                        attach_h: i32(0),
+                        user_data: u64(0x1002)
+                    }
+                    // Emit compact RV64I U-mode program that submits SQEs with 0 syscalls & polls cq_tail
+                    mem.memset(usize(code_pa) as *raw u8, u8(0), 4096)
+                    mem.memset(usize(stack_pa) as *raw u8, u8(0), 4096)
+                    cp := usize(code_pa) as *raw u32
+                    $n := 0
+                    n = rv_emit(cp, n, u32(0x0FF0000F)) // fence
+                    n = rv_emit(cp, n, rv_i(u32(0x13), u32(5), u32(0), u32(0), 2)) // addi x5, x0, 2
+                    n = rv_emit(cp, n, rv_s(u32(0x23), u32(2), u32(10), u32(5), 24)) // sw x5, 24(x10) (sq_tail)
+                    n = rv_emit(cp, n, u32(0x0FF0000F)) // fence
+                    n = rv_emit_li32(cp, n, u32(7), u32(20000000)) // spin limit
+                    n = rv_emit(cp, n, rv_i(u32(0x03), u32(6), u32(2), u32(10), 32)) // lw x6, 32(x10) (cq_tail)
+                    n = rv_emit(cp, n, u32(0x00530663)) // beq x6, x5, +12
+                    n = rv_emit(cp, n, u32(0xFFF38393)) // addi x7, x7, -1
+                    n = rv_emit(cp, n, u32(0xFE039AE3)) // bne x7, x0, -12
+                    n = rv_emit(cp, n, rv_u(u32(0x37), u32(11), u32(1))) // lui x11, 1 (4096)
+                    n = rv_emit(cp, n, u32(0x00B505B3)) // add x11, x10, x11
+                    n = rv_emit(cp, n, u32(0x0005E503)) // lwu x10, 0(x11) ("Welc" = 0x636C6557)
+                    n = rv_emit_li32(cp, n, u32(17), u32(rv64hal.RV64_SYS_UMODE_EXIT))
+                    n = rv_emit(cp, n, u32(0x00000073)) // ecall
+                    arch.fence()
+                    asm!(".u32 0x0000100F") // fence.i
+                }
+
+                rx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+                rw_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+                ro_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+                _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_CODE_VA, code_pa, rx_u)
+                _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_STACK_VA, stack_pa, rw_nx_u)
+                // Do not ref_inc io_pa/ring_pa so vmo_ensure_unique_page writes directly into mapped io_pa;
+                // unmap them explicitly before vmm_destroy_user_root so no double-free occurs.
+                _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_DATA_VA, ring_pa, rw_nx_u)
+                _ := rv64hal.vmm_map_page(user_root, rv64hal.RV64_USER_DATA_VA + u64(4096), io_pa, ro_nx_u)
+
+                rv64hal.rv64_set_ap_sqpoll(true)
+                word = rv64hal.rv64_umode_call(user_root, rv64hal.RV64_USER_CODE_VA, rv64hal.RV64_USER_STACK_VA + u64(4080), rv64hal.RV64_USER_DATA_VA)
+                rv64hal.rv64_set_ap_sqpoll(false)
+
+                unsafe {
+                    sys_delta = g_umode_syscalls - sys0
+                    hdr := usize(ring_kva) as *raw xkernel.XuRingHeader
+                    cq_tail = (*hdr).cq_tail
+                    cqe0 := usize(ring_kva + u64(xkernel.XURING_CQ_OFF)) as *raw xkernel.XuCqe
+                    cqe1 := usize(ring_kva + u64(xkernel.XURING_CQ_OFF + sizeof(xkernel.XuCqe))) as *raw xkernel.XuCqe
+                    cqe0_aux = (*cqe0).aux
+                    cqe1_res = (*cqe1).res
+                }
+                _ := rv64hal.vmm_unmap_page(user_root, rv64hal.RV64_USER_DATA_VA)
+                _ := rv64hal.vmm_unmap_page(user_root, rv64hal.RV64_USER_DATA_VA + u64(4096))
+            }
+        }
+        unsafe {
+            xkernel.syscall_session_attach(saved_ht, saved_caps)
+            rv64_set_active_user_root_unlocked(u64(0))
+        }
+    }
+
+    rv64hal.vmm_destroy_user_root(user_root)
+    if ht_id != u32(0) {
+        xkernel.handle_table_destroy_id(ht_id)
+    }
+
+    leak := int(free0) - int(pmm.pmm_free_frames())
+    ht_ok := xkernel.handle_table_active_count() == ht0 && xkernel.vmo_active_count() == vm0
+    ok := setup_ok && sys_delta == u64(0) && word == u64(0x636C6557) &&
+          cq_tail == u32(2) && cqe0_aux == u64(0x77) && cqe1_res >= i64(20) &&
+          ht_ok && leak == 0
+    unsafe {
+        *out_cqes = int(cq_tail)
+        *out_leak = leak
+    }
+    << ok
+}
+
+// ===== Native RISC-V 64 `.xex` (`XEX_ARCH_RISCV64`) Loader & Preemptive U-Mode Self-Test =====
+
+fn xex_w32_le(dst usize, v u32) {
+    unsafe {
+        *((dst + usize(0)) as *raw u8) = u8(v & u32(0xFF))
+        *((dst + usize(1)) as *raw u8) = u8((v >> u32(8)) & u32(0xFF))
+        *((dst + usize(2)) as *raw u8) = u8((v >> u32(16)) & u32(0xFF))
+        *((dst + usize(3)) as *raw u8) = u8((v >> u32(24)) & u32(0xFF))
+    }
+}
+
+fn xex_w64_le(dst usize, v u64) {
+    xex_w32_le(dst, u32(v & u64(0xFFFFFFFF)))
+    xex_w32_le(dst + usize(4), u32(v >> u64(32)))
+}
+
+/// Validates and executes a signed native `XEX_ARCH_RISCV64` `.xex` image inside a
+/// fresh Sv39 U-mode address space with strict W^X segments, TLS page, ASLR slide,
+/// and 64-bit PIE relocations.
+pub fn rv64_exec_xex_bytes_ex(buf *raw u8, buf_len int, ht_id u32, cap_mask u32, pid u32, boot_chan_h u32, cap_vmo_h u32, app_id_ptr *raw u8, app_id_len int, out_exit *raw u64) bool {
+    if (buf as usize) == usize(0) || buf_len < xkernel.XEX_HEADER_SIZE {
+        << false
+    }
+    $parsed := xkernel.XexParsed{
+        arch: u16(0), flags: u32(0), entry_rva: u64(0), stack_pages: u32(0),
+        tls_size: u32(0), tls_align: u32(0), seg_off: u32(0), seg_count: u16(0),
+        cap_off: u32(0), cap_count: u16(0), reloc_off: u32(0), reloc_count: u32(0),
+        hash_off: u32(0), hash_page_count: u32(0), max_vaddr_rva: u64(0)
+    }
+    unsafe {
+        if !xkernel.xex_parse_and_validate(buf, buf_len, xkernel.XEX_ARCH_RISCV64, ($&parsed) as *raw xkernel.XexParsed) {
+            << false
+        }
+        if !xkernel.xex_verify_page_hashes_raw(buf, buf_len, ($&parsed) as *raw xkernel.XexParsed) {
+            << false
+        }
+    }
+    user_root := rv64hal.vmm_create_user_root()
+    if user_root == u64(0) { << false }
+    $slide := u64(0)
+    unsafe {
+        sseq := arch.atomic_fetch_add_u64(($&g_rv64_aslr_seq) as *raw u64, u64(1))
+        slide = ((sseq * u64(0x137)) & u64(0x0FF)) << u64(12)
+    }
+    load_bias := rv64hal.RV64_USER_PIE_BASE + slide
+    $map_ok := true
+
+    $si := 0
+    while map_ok && si < int(parsed.seg_count) {
+        $seg := xkernel.XexSegment{
+            kind: u32(0), flags: u32(0), vaddr_rva: u64(0),
+            memsz: u64(0), file_off: u64(0), filesz: u64(0), align: u64(0)
+        }
+        unsafe { xkernel.xex_read_segment(buf, parsed.seg_off, si, ($&seg) as *raw xkernel.XexSegment) }
+        $fl := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER)
+        if (seg.flags & xkernel.XEX_PERM_X) == u32(0) {
+            fl = fl | rv64hal.VMM_NX_FLAG
+            if (seg.flags & xkernel.XEX_PERM_W) != u32(0) {
+                fl = fl | u64(rv64hal.VMM_PAGE_WRITABLE)
+            }
+        }
+        pages := int((seg.memsz + u64(4095)) / u64(4096))
+        $p := 0
+        while p < pages {
+            pa := pmm.pmm_alloc_frame()
+            if pa == u64(0) {
+                map_ok = false
+                <-
+            }
+            unsafe {
+                mem.memset(usize(pa) as *raw u8, u8(0), 4096)
+                off_in_seg := u64(p) * u64(4096)
+                if off_in_seg < seg.filesz {
+                    $chunk := seg.filesz - off_in_seg
+                    if chunk > u64(4096) { chunk = u64(4096) }
+                    src := ((buf as usize) + usize(seg.file_off + off_in_seg)) as *raw u8
+                    mem.memcpy(usize(pa) as *raw u8, src, int(chunk))
+                }
+            }
+            if !rv64hal.vmm_map_page(user_root, load_bias + seg.vaddr_rva + u64(p * 4096), pa, fl) {
+                pmm.pmm_free_frame(pa)
+                map_ok = false
+                <-
+            }
+            p += 1
+        }
+        si += 1
+    }
+
+    // Apply 64-bit PIE relocations (`*(load_bias + rva) = load_bias + addend`)
+    $ri := 0
+    while map_ok && ri < int(parsed.reloc_count) {
+        $rel := xkernel.XexReloc{ rva: u64(0), addend: u64(0) }
+        unsafe { xkernel.xex_read_reloc(buf, parsed.reloc_off, ri, ($&rel) as *raw xkernel.XexReloc) }
+        target_pa := rv64hal.vmm_translate(user_root, load_bias + rel.rva)
+        if target_pa == u64(0) {
+            map_ok = false
+            <-
+        }
+        xex_w64_le(usize(target_pa), load_bias + rel.addend)
+        ri += 1
+    }
+
+    // Allocate U-mode stack (up to 64 pages), TLS page, & read-only XexStartInfo page
+    $stk_pages := int(parsed.stack_pages)
+    if stk_pages < 4 { stk_pages = 4 }
+    if stk_pages > 64 { stk_pages = 64 }
+    rw_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_WRITABLE | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    ro_nx_u := u64(rv64hal.VMM_PAGE_PRESENT | rv64hal.VMM_PAGE_USER) | rv64hal.VMM_NX_FLAG
+    $sp_i := 0
+    while map_ok && sp_i < stk_pages {
+        spa := pmm.pmm_alloc_frame()
+        if spa == u64(0) {
+            map_ok = false
+            <-
+        }
+        unsafe { mem.memset(usize(spa) as *raw u8, u8(0), 4096) }
+        va := rv64hal.RV64_USER_STACK_TOP - u64((sp_i + 1) * 4096)
+        if !rv64hal.vmm_map_page(user_root, va, spa, rw_nx_u) {
+            pmm.pmm_free_frame(spa)
+            map_ok = false
+            <-
+        }
+        sp_i += 1
+    }
+
+    tls_va := rv64hal.RV64_USER_DATA_VA
+    tls_pa := pmm.pmm_alloc_frame()
+    si_va := rv64hal.RV64_USER_DATA_VA + u64(0x10000)
+    si_pa := pmm.pmm_alloc_frame()
+    if !map_ok || tls_pa == u64(0) || si_pa == u64(0) {
+        if tls_pa != u64(0) { pmm.pmm_free_frame(tls_pa) }
+        if si_pa != u64(0) { pmm.pmm_free_frame(si_pa) }
+        rv64hal.vmm_destroy_user_root(user_root)
+        << false
+    }
+    unsafe {
+        mem.memset(usize(tls_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(si_pa) as *raw u8, u8(0), 4096)
+        sip := usize(si_pa) as *raw xkernel.XexStartInfo
+        (*sip).magic = xkernel.XEX_START_MAGIC
+        (*sip).abi_version = u32(1)
+        (*sip).pid = pid
+        (*sip).load_bias = load_bias
+        (*sip).tls_base = tls_va
+        (*sip).bootstrap_chan_h = u64(boot_chan_h)
+        if cap_vmo_h != u32(0) {
+            (*sip).cap_count = u32(1)
+            cp := ((sip as usize) + usize(offsetof(xkernel.XexStartInfo, cap_handles))) as *raw u64
+            *cp = u64(cap_vmo_h)
+        }
+        (*sip).ncpus = u32(rv64hal.rv64_cpu_count())
+    }
+    if !rv64hal.vmm_map_page(user_root, tls_va, tls_pa, rw_nx_u) {
+        pmm.pmm_free_frame(tls_pa)
+        pmm.pmm_free_frame(si_pa)
+        rv64hal.vmm_destroy_user_root(user_root)
+        << false
+    }
+    if !rv64hal.vmm_map_page(user_root, si_va, si_pa, ro_nx_u) {
+        pmm.pmm_free_frame(si_pa)
+        rv64hal.vmm_destroy_user_root(user_root)
+        << false
+    }
+
+    unsafe {
+        arch.fence()
+        asm!(".u32 0x0000100F") // fence.i
+    }
+
+    $own_ht := false
+    $eff_ht := ht_id
+    if eff_ht == u32(0) {
+        $ht := xkernel.handle_table_create()
+        if !ht.is_valid() {
+            rv64hal.vmm_destroy_user_root(user_root)
+            << false
+        }
+        eff_ht = ht.into_raw()
+        own_ht = true
+    }
+
+    $saved_sess := xkernel.empty_syscall_session()
+    $exit_code := u64(0)
+    unsafe {
+        xkernel.syscall_session_save(($&saved_sess) as *raw xkernel.SyscallSessionState)
+        xkernel.syscall_session_attach(eff_ht, cap_mask)
+        if (app_id_ptr as usize) != usize(0) && app_id_len > 0 {
+            xkernel.syscall_session_set_app_id(app_id_ptr, app_id_len)
+        }
+        prev_root := rv64_active_aspace()
+        prev_vmar := rv64_vmar_next_get()
+        prev_linux := rv64_get_guest_linux_mode()
+        rv64_set_active_user_root_unlocked(user_root)
+        rv64_vmar_next_set(rv64hal.RV64_USER_MMAP_BASE)
+        rv64_set_guest_linux_mode(0)
+        exit_code = rv64hal.rv64_umode_call(user_root, load_bias + parsed.entry_rva, rv64hal.RV64_USER_STACK_TOP - u64(16), si_va)
+        rv64_set_active_user_root_unlocked(prev_root)
+        rv64_vmar_next_set(prev_vmar)
+        rv64_set_guest_linux_mode(prev_linux)
+        xkernel.syscall_session_restore(($&saved_sess) as *raw xkernel.SyscallSessionState)
+    }
+    if pid != u32(0) {
+        _ := xkernel.svc_unregister_by_pid(pid)
+        _ := xkernel.net_master_release(pid, eff_ht)
+        _ := xkernel.audio_master_release(eff_ht, pid)
+    }
+    rv64hal.vmm_destroy_user_root(user_root)
+    if own_ht {
+        xkernel.handle_table_destroy_id(eff_ht)
+    }
+    unsafe {
+        if (out_exit as usize) != usize(0) { *out_exit = exit_code }
+    }
+    << true
+}
+
+pub fn rv64_exec_xex_bytes(buf *raw u8, buf_len int, boot_chan_h u32, out_exit *raw u64) bool {
+    << rv64_exec_xex_bytes_ex(buf, buf_len, u32(0), u32(0xFFFFFFFF), u32(0), boot_chan_h, u32(0), 0 as *raw u8, 0, out_exit)
+}
+
+fn rv64_aproc_worker(slot_u64 u64) u64 {
+    idx := int(slot_u64)
+    $pid := u32(0)
+    $ht_id := u32(0)
+    $boot_h := u32(0)
+    $cap_vmo_h := u32(0)
+    $cap_mask := u32(0)
+    $xex_pa := u64(0)
+    $xex_len := 0
+    $xex_pages := 0
+    $aid_len := 0
+    $aid_buf := [48]u8{}
+    unsafe {
+        pid = g_rv64_aprocs[idx].pid
+        ht_id = g_rv64_aprocs[idx].ht_id
+        boot_h = g_rv64_aprocs[idx].boot_chan_h
+        cap_vmo_h = g_rv64_aprocs[idx].cap_vmo_h
+        cap_mask = g_rv64_aprocs[idx].cap_mask
+        xex_pa = g_rv64_aprocs[idx].xex_pa
+        xex_len = g_rv64_aprocs[idx].xex_len
+        xex_pages = g_rv64_aprocs[idx].xex_pages
+        aid_len = int(g_rv64_aprocs[idx].app_id_len)
+        for ai in 0:aid_len { aid_buf[ai] = g_rv64_aprocs[idx].app_id[ai] }
+    }
+    $ec := u64(0xFF)
+    $ok := false
+    unsafe {
+        ok = rv64_exec_xex_bytes_ex(usize(xex_pa) as *raw u8, xex_len, ht_id, cap_mask, pid, boot_h, cap_vmo_h, ($&aid_buf[0]) as *raw u8, aid_len, ($&ec) as *raw u64)
+    }
+    if !ok { ec = u64(0xFE) }
+    xkernel.handle_table_destroy_id(ht_id)
+    pmm.pmm_free_contiguous(xex_pa, xex_pages)
+    if pid != u32(0) {
+        xkernel.proc_mark_exited(pid, i64(ec))
+    }
+    unsafe {
+        _g := g_rv64_aproc_lock.acquire()
+        g_rv64_aprocs[idx].used = u8(0)
+        g_rv64_aprocs[idx].pid = u32(0)
+        g_rv64_aprocs[idx].xex_pa = u64(0)
+    }
+    << ec
+}
+
+fn rv64_seed_cap_vmo(ht_id u32, cap_mask u32) u32 {
+    $vmo := xkernel.vmo_create(1)
+    if !vmo.is_valid() { << u32(0) }
+    pa := vmo.page_pa(0)
+    if pa != u64(0) {
+        kva := rv64hal.rv64_pa_to_kva(pa)
+        unsafe {
+            *(usize(kva) as *raw u64) = xkernel.XAPP_CAP_MAGIC | u64(cap_mask & u32(0xFF))
+        }
+    }
+    vid := vmo.into_raw()
+    ht_ref := xkernel.handle_table_ref(ht_id)
+    vh := ht_ref.insert(xkernel.OBJ_VMO, vid, xkernel.RIGHT_READ | xkernel.RIGHT_MAP)
+    if vh < 0 {
+        xkernel.cap_release_object(xkernel.OBJ_VMO, vid)
+        << u32(0)
+    }
+    << u32(vh)
+}
+
+fn rv64_load_xapp_file_pages(epath *raw u8, elen int, out_len *raw int, out_pages *raw int) u64 {
+    fsize := fs.fs_file_size(epath, elen)
+    if fsize < xkernel.XEX_HEADER_SIZE || fsize > 4194304 { << u64(0) }
+    pages := (fsize + 4095) / 4096
+    pa := pmm.pmm_alloc_contiguous(pages)
+    if pa == u64(0) { << u64(0) }
+    got := fs.fs_read(epath, elen, usize(pa) as *raw u8, fsize)
+    if got != fsize {
+        pmm.pmm_free_contiguous(pa, pages)
+        << u64(0)
+    }
+    unsafe {
+        *out_len = fsize
+        *out_pages = pages
+    }
+    << pa
+}
+
+fn rv64_spawn_xapp_async_ex(bundle_ptr *raw u8, bundle_len int, boot_chan_ep u32, boot_msg *raw u8, boot_msg_len int, hold_cap_ref bool, out_pid *raw u32) int {
+    $epath := [256]u8{}
+    $elen := 0
+    $man_caps := u32(0)
+    $app_id := [48]u8{}
+    $app_id_len := 0
+    unsafe {
+        if !xucore.xucore_parse_xapp_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, ($&elen) as *raw int, ($&man_caps) as *raw u32, ($&app_id[0]) as *raw u8, ($&app_id_len) as *raw int) {
+            << -1
+        }
+        if xucore.xucore_exec_guard_check_bundle(bundle_ptr, bundle_len, ($&epath[0]) as *raw u8, elen) != xkernel.KERR_OK {
+            << xkernel.KERR_EXEC_QUARANTINED
+        }
+    }
+    $xex_len := 0
+    $xex_pages := 0
+    xex_pa := rv64_load_xapp_file_pages(($&epath[0]) as *raw u8, elen, ($&xex_len) as *raw int, ($&xex_pages) as *raw int)
+    if xex_pa == u64(0) { << -2 }
+
+    $ht := xkernel.handle_table_create()
+    if !ht.is_valid() {
+        pmm.pmm_free_contiguous(xex_pa, xex_pages)
+        << -3
+    }
+    ht_id := ht.into_raw()
+    ht_ref := xkernel.handle_table_ref(ht_id)
+    $child_boot_h := u32(0)
+    if boot_chan_ep != u32(0) {
+        bh := ht_ref.insert(xkernel.OBJ_CHANNEL, boot_chan_ep, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_TRANSFER | xkernel.RIGHT_WAIT)
+        if bh >= 0 { child_boot_h = u32(bh) }
+    } else if (boot_msg as usize) != usize(0) && boot_msg_len > 0 {
+        $p_ep := u32(0)
+        $c_ep := u32(0)
+        unsafe {
+            if xkernel.chan_create_pair_raw(($&p_ep) as *raw u32, ($&c_ep) as *raw u32) == xkernel.KERR_OK {
+                _ := xkernel.chan_send_raw(p_ep, u32(0x58424F4F), boot_msg, boot_msg_len, u32(0))
+                bh := ht_ref.insert(xkernel.OBJ_CHANNEL, c_ep, xkernel.RIGHT_READ | xkernel.RIGHT_WRITE | xkernel.RIGHT_WAIT)
+                if bh >= 0 { child_boot_h = u32(bh) }
+                xkernel.cap_release_object(xkernel.OBJ_CHANNEL, p_ep)
+            }
+        }
+    }
+    cap_vmo_h := rv64_seed_cap_vmo(ht_id, man_caps)
+    parent_pid := xkernel.proc_pid_by_ht(xkernel.syscall_current_ht_id())
+    $cpid := u32(0)
+    unsafe {
+        if xkernel.proc_attach_existing(parent_pid, xkernel.PERSONALITY_XUCORE, xex_pa, ht_id, ($&app_id[0]) as *raw u8, app_id_len, ($&cpid) as *raw u32) != xkernel.KERR_OK {
+            cpid = u32(0)
+        }
+    }
+    if cpid == u32(0) {
+        xkernel.handle_table_destroy_id(ht_id)
+        pmm.pmm_free_contiguous(xex_pa, xex_pages)
+        << -4
+    }
+    $slot := -1
+    unsafe {
+        _g := g_rv64_aproc_lock.acquire()
+        for i in 0:RV64_MAX_ASYNC_PROCS {
+            if g_rv64_aprocs[i].used == u8(0) {
+                g_rv64_aprocs[i].used = u8(1)
+                g_rv64_aprocs[i].pid = cpid
+                g_rv64_aprocs[i].ht_id = ht_id
+                g_rv64_aprocs[i].boot_chan_h = child_boot_h
+                g_rv64_aprocs[i].cap_vmo_h = cap_vmo_h
+                g_rv64_aprocs[i].cap_mask = man_caps
+                $al := app_id_len
+                if al > 47 { al = 47 }
+                g_rv64_aprocs[i].app_id_len = u32(al)
+                for ai in 0:al { g_rv64_aprocs[i].app_id[ai] = app_id[ai] }
+                g_rv64_aprocs[i].app_id[al] = u8(0)
+                g_rv64_aprocs[i].xex_pa = xex_pa
+                g_rv64_aprocs[i].xex_len = xex_len
+                g_rv64_aprocs[i].xex_pages = xex_pages
+                slot = i
+                <-
+            }
+        }
+    }
+    if slot < 0 {
+        xkernel.proc_mark_exited(cpid, i64(-12))
+        xkernel.handle_table_destroy_id(ht_id)
+        pmm.pmm_free_contiguous(xex_pa, xex_pages)
+        << -5
+    }
+    _ := xkernel.proc_enable_cap_managed(cpid, i32(0), u32(0), hold_cap_ref)
+    $aff := 0
+    online_h := rv64hal.rv64_online_cpu_count()
+    if online_h > 1 {
+        unsafe {
+            sidx := arch.atomic_fetch_add_u32(($&g_rv64_spawn_cpu) as *raw u32, u32(1))
+            aff = int(sidx % u32(online_h))
+        }
+    }
+    tid := rv64_sched_spawn("xapp-u", aff, rv64_aproc_worker, u64(slot))
+    if tid <= 0 {
+        unsafe {
+            _g := g_rv64_aproc_lock.acquire()
+            g_rv64_aprocs[slot].used = u8(0)
+        }
+        xkernel.proc_mark_exited(cpid, i64(-12))
+        if hold_cap_ref {
+            xkernel.cap_release_object(xkernel.OBJ_PROC, cpid)
+        }
+        xkernel.handle_table_destroy_id(ht_id)
+        pmm.pmm_free_contiguous(xex_pa, xex_pages)
+        << -6
+    }
+    xkernel.proc_set_sched_ids(cpid, i32(tid), u32(0))
+    unsafe {
+        g_rv64_aprocs[slot].tid = tid
+        if (out_pid as usize) != usize(0) { *out_pid = cpid }
+    }
+    << tid
+}
+
+pub fn rv64_spawn_xapp_async(bundle_ptr *raw u8, bundle_len int, boot_chan_ep u32, boot_msg *raw u8, boot_msg_len int, out_pid *raw u32) int {
+    << rv64_spawn_xapp_async_ex(bundle_ptr, bundle_len, boot_chan_ep, boot_msg, boot_msg_len, false, out_pid)
+}
+
+pub fn rv64_exec_xapp_bundle(bundle_ptr *raw u8, bundle_len int, boot_msg *raw u8, boot_msg_len int, out_exit *raw u64) bool {
+    $pid := u32(0)
+    tid := rv64_spawn_xapp_async(bundle_ptr, bundle_len, u32(0), boot_msg, boot_msg_len, ($&pid) as *raw u32)
+    if tid <= 0 { << false }
+    ok := rv64_sched_wait(tid, u64(3000), out_exit)
+    _ := rv64_sched_gc_dead()
+    << ok
+}
+
+fn rv64_arch_spawn_xapp(args *raw hal.ArchSpawnXappArgs) u64 {
+    $ec := u64(0xFF)
+    unsafe {
+        if !rv64_exec_xapp_bundle((*args).bundle_ptr, (*args).bundle_len, (*args).msg_ptr, (*args).msg_len, ($&ec) as *raw u64) {
+            << 0xFFFFFFFFFFFFFFFFu64
+        }
+    }
+    << ec
+}
+
+fn rv64_proc_sys_spawn(path_va u64, path_len u64, flags_and_caps u64, boot_chan_h u64, arg_u64 u64) u64 {
+    _ := flags_and_caps
+    _ := arg_u64
+    plen := int(path_len)
+    if path_va == u64(0) || plen <= 0 || plen >= 128 {
+        << xucore.xucore_kerr_u64(xkernel.KERR_INVALID_ARG)
+    }
+    $raw_p := [128]u8{}
+    unsafe {
+        if !rv64_copy_from_user(($&raw_p[0]) as *raw u8, path_va, usize(plen)) {
+            << xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+        }
+        raw_p[plen] = u8(0)
+    }
+    $ep_id := u32(0)
+    $ep_rights := u8(0)
+    if boot_chan_h != u64(0) {
+        unsafe {
+            trc := xkernel.syscall_take_session_channel(int(boot_chan_h), ($&ep_id) as *raw u32, ($&ep_rights) as *raw u8)
+            if trc != xkernel.KERR_OK { << xucore.xucore_kerr_u64(trc) }
+        }
+    }
+    $cpid := u32(0)
+    tid := rv64_spawn_xapp_async_ex(($&raw_p[0]) as *raw u8, plen, ep_id, 0 as *raw u8, 0, true, ($&cpid) as *raw u32)
+    if tid <= 0 || cpid == u32(0) {
+        if ep_id != u32(0) { xkernel.cap_release_object(xkernel.OBJ_CHANNEL, ep_id) }
+        << xucore.xucore_kerr_u64(xkernel.KERR_NOT_FOUND)
+    }
+    proc_h := xkernel.syscall_insert_session_proc(cpid, xkernel.RIGHT_ALL, true)
+    if proc_h < 0 {
+        _ := xkernel.proc_request_kill(cpid, i64(-9))
+        xkernel.cap_release_object(xkernel.OBJ_PROC, cpid)
+        << xucore.xucore_kerr_u64(proc_h)
+    }
+    if boot_chan_h != u64(0) {
+        _ := xkernel.syscall_close_session_handle(int(boot_chan_h))
+    }
+    << u64(proc_h)
+}
+
+fn rv64_proc_sys_wait(proc_h u64, out_exit_va u64, timeout_ticks u64) u64 {
+    if out_exit_va != u64(0) && !rv64_user_range_ok(rv64_active_aspace(), out_exit_va, u64(8)) {
+        << xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+    }
+    $target_pid := u32(0)
+    unsafe {
+        rc := xkernel.syscall_resolve_proc_retain(int(proc_h), xkernel.RIGHT_WAIT, ($&target_pid) as *raw u32)
+        if rc != xkernel.KERR_OK { << xucore.xucore_kerr_u64(rc) }
+    }
+    $info := xkernel.ProcStatusInfo{
+        pid: u32(0), parent_pid: u32(0), state: u8(0), personality: u8(0),
+        kill_pending: u8(0), pad0: u8(0), live_tasks: u32(0), exit_code: i64(0),
+        cap_refs: u32(0), pad1: u32(0)
+    }
+    $wt := timeout_ticks
+    if wt > u64(6000) { wt = u64(6000) }
+    dl := rv64hal.trap_ticks() + wt
+    $res := xucore.xucore_kerr_u64(xkernel.KERR_TIMED_OUT)
+    while true {
+        unsafe {
+            qrc := xkernel.proc_query_status(target_pid, ($&info) as *raw xkernel.ProcStatusInfo)
+            if qrc != xkernel.KERR_OK {
+                res = xucore.xucore_kerr_u64(qrc)
+                <-
+            }
+            if info.state == xkernel.PROC_EXITED {
+                stid := int(xkernel.proc_sched_tid(target_pid))
+                if stid > 0 {
+                    _ := rv64_sched_wait(stid, u64(200), 0 as *raw u64)
+                }
+                if out_exit_va != u64(0) {
+                    $ec := u64(info.exit_code)
+                    if !rv64_copy_to_user(out_exit_va, ($&ec) as *raw u8, usize(8)) {
+                        res = xucore.xucore_kerr_u64(xkernel.KERR_BAD_ADDRESS)
+                        <-
+                    }
+                }
+                res = u64(0)
+                <-
+            }
+            if timeout_ticks == u64(0) {
+                res = xucore.xucore_kerr_u64(xkernel.KERR_WOULD_BLOCK)
+                <-
+            }
+            if rv64hal.trap_ticks() >= dl { <- }
+            rv64_sched_sleep_ticks(u64(1))
+        }
+    }
+    xkernel.cap_release_object(xkernel.OBJ_PROC, target_pid)
+    << res
+}
+
+fn rv64_xex_worker(xex_pa u64) u64 {
+    $ec := u64(0)
+    unsafe {
+        if !rv64_exec_xex_bytes(usize(xex_pa) as *raw u8, 12288, u32(0), ($&ec) as *raw u64) {
+            << u64(0xFF)
+        }
+    }
+    << ec
+}
+
+/// Synthesizes a signed 3-page `XEX_ARCH_RISCV64` `.xex` image, proves 1-bit tamper
+/// rejection, and executes 4 concurrent U-mode instances across dual harts under real
+/// S-mode timer-quantum preemption (`RV64_QUANTUM_TICKS = 2`).
+pub fn rv64_xex_preempt_self_test(out_preempts *raw u64, out_leak *raw int) bool {
+    free0 := pmm.pmm_free_frames()
+    ht0 := xkernel.handle_table_active_count()
+    vm0 := xkernel.vmo_active_count()
+    p0 := rv64_sched_preempt_count()
+
+    xex_pa := pmm.pmm_alloc_contiguous(3)
+    if xex_pa == u64(0) { << false }
+    base := usize(xex_pa)
+    unsafe {
+        mem.memset(base as *raw u8, u8(0), 12288)
+        // Header (128B)
+        xex_w32_le(base + usize(0), xkernel.XEX_MAGIC)
+        xex_w32_le(base + usize(4), u32(xkernel.XEX_VERSION) | (u32(xkernel.XEX_ARCH_RISCV64) << u32(16)))
+        xex_w32_le(base + usize(8), xkernel.XEX_ABI_XUCORE)
+        xex_w32_le(base + usize(12), xkernel.XEX_FLAG_PIE | xkernel.XEX_FLAG_WX_STRICT | xkernel.XEX_FLAG_SIGNED | xkernel.XEX_FLAG_ASYM_SIGNED)
+        xex_w64_le(base + usize(16), u64(0x1000)) // entry_rva
+        xex_w32_le(base + usize(24), u32(2))      // stack_pages
+        xex_w32_le(base + usize(40), u32(128))    // seg_off
+        xex_w32_le(base + usize(44), u32(2))      // seg_count=2, cap_count=0
+        xex_w32_le(base + usize(52), u32(224))    // reloc_off
+        xex_w32_le(base + usize(56), u32(1))      // reloc_count
+        xex_w32_le(base + usize(60), u32(240))    // hash_off
+        xex_w32_le(base + usize(64), u32(2))      // hash_page_count
+        *((base + usize(68)) as *raw u8) = u8(12) // page_shift
+        xex_w32_le(base + usize(72), u32(304))    // sig_off (XexSigTrailer)
+        xex_w32_le(base + usize(76), u32(xkernel.XEX_SIG_ALG_ED25519) | (u32(xkernel.XEX_SIG_KEY_ROOT_V3) << u32(16)))
+
+        // Segment 0: .text RX @ 0x1000
+        s0 := base + usize(128)
+        xex_w32_le(s0 + usize(0), xkernel.XEX_SEG_TEXT)
+        xex_w32_le(s0 + usize(4), xkernel.XEX_PERM_R | xkernel.XEX_PERM_X)
+        xex_w64_le(s0 + usize(8), u64(0x1000))
+        xex_w64_le(s0 + usize(16), u64(4096))
+        xex_w64_le(s0 + usize(24), u64(0x1000))
+        xex_w64_le(s0 + usize(32), u64(4096))
+        xex_w64_le(s0 + usize(40), u64(4096))
+
+        // Segment 1: .data RW @ 0x2000
+        s1 := base + usize(176)
+        xex_w32_le(s1 + usize(0), xkernel.XEX_SEG_DATA)
+        xex_w32_le(s1 + usize(4), xkernel.XEX_PERM_R | xkernel.XEX_PERM_W)
+        xex_w64_le(s1 + usize(8), u64(0x2000))
+        xex_w64_le(s1 + usize(16), u64(4096))
+        xex_w64_le(s1 + usize(24), u64(0x2000))
+        xex_w64_le(s1 + usize(32), u64(4096))
+        xex_w64_le(s1 + usize(40), u64(4096))
+
+        // Reloc 0: *(load_bias + 0x2000) = load_bias + 0x2010
+        xex_w64_le(base + usize(224), u64(0x2000))
+        xex_w64_le(base + usize(232), u64(0x2010))
+
+        // Data payload magic at 0x2010
+        xex_w32_le(base + usize(0x2010), u32(0x56363458))
+
+        // Emit RV64I `.text` @ 0x1000
+        cp := (base + usize(0x1000)) as *raw u32
+        $n := 0
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(8), u32(0), u32(10), 0))  // mv s0, a0 (XexStartInfo*)
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(19), u32(0), u32(0), 76)) // li s3, 76 (expected exit)
+        // Verify XexStartInfo.magic low dword == 0x53584558 ("XEXS")
+        n = rv_emit(cp, n, u32(0x00046283))                              // lwu t0, 0(s0)
+        n = rv_emit_li32(cp, n, u32(6), u32(0x53584558))                 // li t1, 0x53584558
+        n = rv_emit(cp, n, u32(0x406282B3))                              // sub t0, t0, t1
+        n = rv_emit(cp, n, u32(0x005032B3))                              // sltu t0, x0, t0
+        n = rv_emit(cp, n, u32(0x005989B3))                              // add s3, s3, t0
+        // Dereference relocated pointer *(load_bias + 0x2000) and verify magic 0x56363458
+        n = rv_emit(cp, n, u32(0x01043483))                              // ld s1, 16(s0)
+        n = rv_emit(cp, n, rv_u(u32(0x37), u32(7), u32(2)))              // lui t2, 2 (0x2000)
+        n = rv_emit(cp, n, u32(0x007483B3))                              // add t2, s1, t2
+        n = rv_emit(cp, n, u32(0x0003BE03))                              // ld t3, 0(t2)
+        n = rv_emit(cp, n, u32(0x000E6E83))                              // lwu t4, 0(t3)
+        n = rv_emit_li32(cp, n, u32(6), u32(0x56363458))                 // li t1, 0x56363458
+        n = rv_emit(cp, n, u32(0x406E8EB3))                              // sub t4, t4, t1
+        n = rv_emit(cp, n, u32(0x01D03EB3))                              // sltu t4, x0, t4
+        n = rv_emit(cp, n, u32(0x01D989B3))                              // add s3, s3, t4
+        // XuCore syscalls: INFO + VMO_CREATE(1)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000001))
+        n = rv_emit(cp, n, u32(0x00000073))
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000020))
+        n = rv_emit(cp, n, rv_i(u32(0x13), u32(10), u32(0), u32(0), 1))
+        n = rv_emit(cp, n, u32(0x00000073))
+        n = rv_emit(cp, n, u32(0x00050913))                              // mv s2, a0 (vmo_h)
+        // Spin ~40 ms (4 timer quanta) inside U-mode so real timer preemption fires!
+        n = rv_emit(cp, n, u32(0xC01022F3))                              // csrr t0, time
+        n = rv_emit_li32(cp, n, u32(6), u32(400000))                     // li t1, 400000
+        n = rv_emit(cp, n, u32(0xC01023F3))                              // csrr t2, time
+        n = rv_emit(cp, n, u32(0x405383B3))                              // sub t2, t2, t0
+        n = rv_emit(cp, n, u32(0xFE63ECE3))                              // bltu t2, t1, -8
+        // Close VMO handle & exit(s3)
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000011))
+        n = rv_emit(cp, n, u32(0x00090513))                              // mv a0, s2
+        n = rv_emit(cp, n, u32(0x00000073))
+        n = rv_emit_li32(cp, n, u32(17), u32(0x03000000))
+        n = rv_emit(cp, n, u32(0x00098513))                              // mv a0, s3
+        n = rv_emit(cp, n, u32(0x00000073))
+
+        // Compute authentic SHA-256 page digests for .text and .data
+        xkernel.auth_sha256((base + usize(0x1000)) as *raw u8, 4096, (base + usize(240)) as *raw u8)
+        xkernel.auth_sha256((base + usize(0x2000)) as *raw u8, 4096, (base + usize(272)) as *raw u8)
+
+        // Append offline-signed 80-byte XexSigTrailer ("XSIG", root-v3 Ed25519) at offset 304
+        xex_w32_le(base + usize(304), xkernel.XEX_SIG_MAGIC)
+        xex_w32_le(base + usize(308), u32(xkernel.XEX_SIG_VERSION) | (u32(xkernel.XEX_SIG_ALG_ED25519) << u32(16)))
+        xex_w32_le(base + usize(312), u32(xkernel.XEX_SIG_KEY_ROOT_V3))
+        xex_w32_le(base + usize(316), u32(0))
+        rv64_vec_sig := [64]u8{
+            u8(0x74), u8(0xEF), u8(0xFB), u8(0x26), u8(0x4F), u8(0xB2), u8(0xAB), u8(0x04), u8(0xF5), u8(0xE3), u8(0xE2), u8(0xE8), u8(0xB6), u8(0x3D), u8(0xC2), u8(0x8F),
+            u8(0x43), u8(0xF4), u8(0x50), u8(0x60), u8(0x8A), u8(0xB4), u8(0xD0), u8(0x13), u8(0x10), u8(0xAF), u8(0x75), u8(0xAF), u8(0xB8), u8(0xD3), u8(0x52), u8(0x94),
+            u8(0xCF), u8(0xCA), u8(0x21), u8(0x32), u8(0xA2), u8(0x66), u8(0xB1), u8(0xE0), u8(0xB5), u8(0x9D), u8(0xB3), u8(0x9E), u8(0x65), u8(0x97), u8(0x9D), u8(0xB3),
+            u8(0x31), u8(0x99), u8(0xC9), u8(0x95), u8(0xA0), u8(0x62), u8(0xDC), u8(0xF9), u8(0x73), u8(0x85), u8(0x7A), u8(0xBA), u8(0x1E), u8(0x5A), u8(0xAF), u8(0x06)
+        }
+        for si in 0:64 {
+            *((base + usize(320 + si)) as *raw u8) = rv64_vec_sig[si]
+        }
+
+        // Prove 1-bit .text tamper rejection AND 1-bit Ed25519 signature tamper rejection BEFORE running!
+        *((base + usize(0x1000)) as *raw u8) = *((base + usize(0x1000)) as *raw u8) ^ u8(1)
+        $bad_ec := u64(0)
+        tamper_rejected := !rv64_exec_xex_bytes(base as *raw u8, 12288, u32(0), ($&bad_ec) as *raw u64)
+        *((base + usize(0x1000)) as *raw u8) = *((base + usize(0x1000)) as *raw u8) ^ u8(1)
+        *((base + usize(324)) as *raw u8) = *((base + usize(324)) as *raw u8) ^ u8(1)
+        sig_rejected := !rv64_exec_xex_bytes(base as *raw u8, 12288, u32(0), ($&bad_ec) as *raw u64)
+        *((base + usize(324)) as *raw u8) = *((base + usize(324)) as *raw u8) ^ u8(1)
+        if !tamper_rejected || !sig_rejected {
+            pmm.pmm_free_contiguous(xex_pa, 3)
+            << false
+        }
+    }
+
+    ap_on := rv64hal.smp_ap_is_online()
+    $aff_b := 0
+    if ap_on { aff_b = 1 }
+    t1 := rv64_sched_spawn("xex-h0-a", 0, rv64_xex_worker, xex_pa)
+    t2 := rv64_sched_spawn("xex-h0-b", 0, rv64_xex_worker, xex_pa)
+    t3 := rv64_sched_spawn("xex-h1-a", aff_b, rv64_xex_worker, xex_pa)
+    t4 := rv64_sched_spawn("xex-h1-b", aff_b, rv64_xex_worker, xex_pa)
+    $all_ok := t1 > 0 && t2 > 0 && t3 > 0 && t4 > 0
+    if all_ok {
+        $r1 := u64(0)
+        $r2 := u64(0)
+        $r3 := u64(0)
+        $r4 := u64(0)
+        unsafe {
+            w1 := rv64_sched_wait(t1, u64(300), ($&r1) as *raw u64)
+            w2 := rv64_sched_wait(t2, u64(300), ($&r2) as *raw u64)
+            w3 := rv64_sched_wait(t3, u64(300), ($&r3) as *raw u64)
+            w4 := rv64_sched_wait(t4, u64(300), ($&r4) as *raw u64)
+            all_ok = w1 && w2 && w3 && w4 && r1 == u64(76) && r2 == u64(76) && r3 == u64(76) && r4 == u64(76)
+        }
+    }
+    pmm.pmm_free_contiguous(xex_pa, 3)
+
+    p_delta := rv64_sched_preempt_count() - p0
+    leak := int(free0) - int(pmm.pmm_free_frames())
+    objs_ok := xkernel.handle_table_active_count() == ht0 && xkernel.vmo_active_count() == vm0
+    unsafe {
+        *out_preempts = p_delta
+        *out_leak = leak
+    }
+    << all_ok && p_delta >= u64(2) && objs_ok && leak == 0
+}
+
+pub fn rv64_vnode_ensure_init() {
+    xucore.xucore_vnode_ensure_init()
+}

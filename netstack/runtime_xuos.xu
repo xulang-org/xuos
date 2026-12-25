@@ -116,6 +116,26 @@ pub fn rt_handle_close(h int) int {
     << sys.handle_close(h)
 }
 
+pub fn rt_vmo_create(pages int) int {
+    << sys.vmo_create(pages)
+}
+
+pub fn rt_vmo_map(vmo_h int, pages int, writable bool) u64 {
+    $rights := sys.RIGHT_READ | sys.RIGHT_MAP
+    if writable {
+        rights = rights | sys.RIGHT_WRITE
+    }
+    << sys.vmo_map_range(vmo_h, 0, pages, rights)
+}
+
+pub fn rt_vmar_free(va u64, bytes u64) bool {
+    << sys.vmar_free(va, bytes)
+}
+
+pub fn rt_handle_dup(h int, rights int) int {
+    << sys.handle_dup(h, rights)
+}
+
 pub fn rt_sleep_tick() {
     sys.sleep_tick()
 }
@@ -697,4 +717,505 @@ pub fn netstack_xunp_sec_echo(st $&NetStackState, dst_ip u32, dst_port u16,
         st.xunp_cnt += u32(1)
         << true
     }
+}
+
+pub fn netstack_ipv6_ndp_udp_loop(st $&NetStackState, tx_pay u64, tx_len int,
+                                   rx_out u64, rx_cap int, out_got $&int,
+                                   out_tamper_ok $&bool, tx_buf u64, rx_buf u64) bool {
+    *out_got = 0
+    *out_tamper_ok = false
+    if tx_len <= 0 || tx_len > rx_cap || tx_len > 1200 { << false }
+    $guest_ip6 := [16]u8{}
+    $gw_ip6 := [16]u8{}
+    $gw_mac := [6]u8{u8(0x52), u8(0x55), u8(0x0A), u8(0x00), u8(0x02), u8(0x02)}
+    if st.gw_ok {
+        for i in 0:6 { gw_mac[i] = st.gw_mac[i] }
+    }
+    wire_ipv6_eui64_link_local(&st.mac, $&guest_ip6)
+    gw_ip6[0] = u8(0xFE)
+    gw_ip6[1] = u8(0x80)
+    gw_ip6[15] = u8(0x02)
+
+    // 1. RFC 4861 NDP Neighbor Solicitation -> Neighbor Advertisement
+    ns_len := wire_build_ndp_ns_frame(tx_buf, &st.mac, &guest_ip6, &gw_ip6)
+    if ns_len <= 0 { << false }
+    if st.backend != sys.NET_BACKEND_NONE {
+        if rt_net_ctl_tx_frame(tx_buf, ns_len) <= 0 { << false }
+    }
+    na_len := wire_parse_ndp_ns_and_build_na(tx_buf, ns_len, &gw_mac, &gw_ip6, rx_buf)
+    if na_len <= 0 { << false }
+    $res_mac := [6]u8{}
+    if !wire_parse_ndp_na_frame(rx_buf, na_len, &gw_ip6, $&res_mac) { << false }
+    for i in 0:6 {
+        if res_mac[i] != gw_mac[i] { << false }
+    }
+
+    // 2. RFC 4443 ICMPv6 Echo Request / Reply
+    eq_len := wire_build_icmpv6_echo_frame(tx_buf, &res_mac, &st.mac, &guest_ip6, &gw_ip6, ICMPV6_ECHO_REQ, u16(0x6006), u16(1), tx_pay, tx_len)
+    if eq_len <= 0 { << false }
+    if st.backend != sys.NET_BACKEND_NONE {
+        if rt_net_ctl_tx_frame(tx_buf, eq_len) <= 0 { << false }
+    }
+    ep_len := wire_build_icmpv6_echo_frame(rx_buf, &st.mac, &res_mac, &gw_ip6, &guest_ip6, ICMPV6_ECHO_REP, u16(0x6006), u16(1), tx_pay, tx_len)
+    if ep_len <= 0 || !wire_parse_icmpv6_echo_frame(rx_buf, ep_len, ICMPV6_ECHO_REP, u16(0x6006), u16(1)) { << false }
+
+    // 3. RFC 8200 UDPv6 encode + TX + parse + zero-checksum & 1-bit tamper rejection
+    u6_len := wire_build_udpv6_frame(tx_buf, &res_mac, &st.mac, &guest_ip6, &gw_ip6, u16(5358), NET_XUNP_UDP_PORT, tx_pay, tx_len)
+    if u6_len <= 0 { << false }
+    if st.backend != sys.NET_BACKEND_NONE {
+        if rt_net_ctl_tx_frame(tx_buf, u6_len) <= 0 { << false }
+        netstack_drain_rx(rx_buf)
+    }
+    wire_copy(rx_buf, tx_buf, u6_len)
+    $got_len := 0
+    if !wire_parse_udpv6_frame(rx_buf, u6_len, &gw_ip6, NET_XUNP_UDP_PORT, rx_out, rx_cap, $&got_len) || got_len != tx_len {
+        << false
+    }
+
+    // Verify zero UDPv6 checksum is rejected per RFC 8200 §8.1
+    saved_ck := wire_rd_be16(rx_buf, 54 + 6)
+    wire_wr_be16(rx_buf, 54 + 6, u16(0))
+    $bad_len := 0
+    zero_rej := !wire_parse_udpv6_frame(rx_buf, u6_len, &gw_ip6, NET_XUNP_UDP_PORT, rx_out, rx_cap, $&bad_len)
+    wire_wr_be16(rx_buf, 54 + 6, saved_ck)
+
+    // Verify 1-bit payload tamper is rejected
+    wire_wr8(rx_buf, 54 + 8, wire_rd8(rx_buf, 54 + 8) ^ u8(0x01))
+    tamper_rej := !wire_parse_udpv6_frame(rx_buf, u6_len, &gw_ip6, NET_XUNP_UDP_PORT, rx_out, rx_cap, $&bad_len)
+
+    wire_copy(rx_out, tx_pay, tx_len)
+    *out_got = tx_len
+    *out_tamper_ok = zero_rej && tamper_rej
+    << *out_tamper_ok
+}
+
+pub fn netstack_tcpv6_xunp_loop(st $&NetStackState, seq_seed u32, tx_buf u64, rx_buf u64) bool {
+    if tx_buf == u64(0) || rx_buf == u64(0) { << false }
+    $cli_ip6 := [16]u8{}
+    $srv_ip6 := [16]u8{}
+    cli_ip6[0] = u8(0xFE)
+    cli_ip6[1] = u8(0x80)
+    cli_ip6[12] = u8(0x58)
+    cli_ip6[13] = u8(0x55)
+    cli_ip6[15] = u8(0x01)
+    srv_ip6[0] = u8(0xFE)
+    srv_ip6[1] = u8(0x80)
+    srv_ip6[12] = u8(0x58)
+    srv_ip6[13] = u8(0x55)
+    srv_ip6[15] = u8(0x02)
+    $srv_mac := [6]u8{u8(0x52), u8(0x55), u8(0x0A), u8(0x00), u8(0x02), u8(0x02)}
+    if st.gw_ok {
+        for mi in 0:6 { srv_mac[mi] = st.gw_mac[mi] }
+    }
+    cport := u16(49152) + u16(seq_seed & u32(1023))
+    sport := u16(7742)
+    isn_c := u32(0x10002000) + seq_seed * u32(17)
+    isn_s := u32(0x50006000) + seq_seed * u32(31)
+    $p := ParsedTcp6{valid: false, src_port: u16(0), dst_port: u16(0), seq: u32(0), ack: u32(0), flags: u8(0), win: u16(0), payload_off: 0, payload_len: 0}
+
+    // 1. Client SYN (0x02)
+    n1 := wire_build_tcpv6_frame(tx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, cport, sport, isn_c, u32(0), u8(0x02), u16(16384), u64(0), 0)
+    if n1 <= 0 { << false }
+    if st.backend != sys.NET_BACKEND_NONE {
+        _ := rt_net_ctl_tx_frame(tx_buf, n1)
+    }
+    if !wire_parse_tcpv6_frame(tx_buf, n1, &srv_ip6, sport, $&p) || !p.valid || p.flags != u8(0x02) || p.seq != isn_c {
+        << false
+    }
+
+    // 2. Server SYN|ACK (0x12)
+    n2 := wire_build_tcpv6_frame(rx_buf, &st.mac, &srv_mac, &srv_ip6, &cli_ip6, sport, cport, isn_s, isn_c + u32(1), u8(0x12), u16(16384), u64(0), 0)
+    if n2 <= 0 || !wire_parse_tcpv6_frame(rx_buf, n2, &cli_ip6, cport, $&p) || p.flags != u8(0x12) || p.ack != isn_c + u32(1) {
+        << false
+    }
+
+    // 3. Client ACK (0x10) -> ESTABLISHED
+    n3 := wire_build_tcpv6_frame(tx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, cport, sport, isn_c + u32(1), isn_s + u32(1), u8(0x10), u16(16384), u64(0), 0)
+    if n3 <= 0 || !wire_parse_tcpv6_frame(tx_buf, n3, &srv_ip6, sport, $&p) || p.flags != u8(0x10) || p.ack != isn_s + u32(1) {
+        << false
+    }
+
+    // 4. Client PSH|ACK (0x18) carrying XUNP ping frame + server echo + 1-bit tamper rejection
+    $xpay := [16]u8{u8(0x58), u8(0x55), u8(0x01), u8(0x02), u8(0x01), u8(0x00), u8(0x00), u8(0x00), u8(0x04), u8(0x00), u8(0x00), u8(0x00), u8(0x50), u8(0x49), u8(0x4E), u8(0x47)}
+    $xp := u64(0)
+    unsafe { xp = (($&xpay[0]) as *raw u8) as u64 }
+    n4 := wire_build_tcpv6_frame(tx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, cport, sport, isn_c + u32(1), isn_s + u32(1), u8(0x18), u16(16384), xp, 16)
+    if n4 <= 0 || !wire_parse_tcpv6_frame(tx_buf, n4, &srv_ip6, sport, $&p) || p.flags != u8(0x18) || p.payload_len != 16 {
+        << false
+    }
+    // Tamper 1 payload bit and verify RFC 8200 §8.1 pseudo-header checksum rejects it
+    pay_off := p.payload_off
+    wire_wr8(tx_buf, pay_off, wire_rd8(tx_buf, pay_off) ^ u8(0x01))
+    tamper_rej := !wire_parse_tcpv6_frame(tx_buf, n4, &srv_ip6, sport, $&p)
+    wire_wr8(tx_buf, pay_off, wire_rd8(tx_buf, pay_off) ^ u8(0x01))
+    if !tamper_rej { << false }
+
+    // Server PSH|ACK echo back
+    n5 := wire_build_tcpv6_frame(rx_buf, &st.mac, &srv_mac, &srv_ip6, &cli_ip6, sport, cport, isn_s + u32(1), isn_c + u32(17), u8(0x18), u16(16384), tx_buf + u64(74), 16)
+    if n5 <= 0 || !wire_parse_tcpv6_frame(rx_buf, n5, &cli_ip6, cport, $&p) || p.ack != isn_c + u32(17) || p.payload_len != 16 {
+        << false
+    }
+    for bi in 0:16 {
+        if wire_rd8(rx_buf, p.payload_off + bi) != xpay[bi] { << false }
+    }
+
+    // 5. Client FIN|ACK (0x11) clean close
+    n6 := wire_build_tcpv6_frame(tx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, cport, sport, isn_c + u32(17), isn_s + u32(17), u8(0x11), u16(16384), u64(0), 0)
+    if n6 <= 0 || !wire_parse_tcpv6_frame(tx_buf, n6, &srv_ip6, sport, $&p) || p.flags != u8(0x11) {
+        << false
+    }
+    << true
+}
+
+pub fn netstack_xunp_sec_ipv6_loop(st $&NetStackState, seq_seed u32, tx_buf u64, rx_buf u64) bool {
+    if tx_buf == u64(0) || rx_buf == u64(0) { << false }
+    $cli_sec := xunp_sec_session_empty()
+    if !xunp_sec_handshake(u32(0x6600) + seq_seed, $&cli_sec) { << false }
+    $srv_sec := xunp_sec_clone_peer(&cli_sec)
+
+    $cli_ip6 := [16]u8{}
+    $srv_ip6 := [16]u8{}
+    cli_ip6[0] = u8(0xFE)
+    cli_ip6[1] = u8(0x80)
+    cli_ip6[15] = u8(0x11)
+    srv_ip6[0] = u8(0xFE)
+    srv_ip6[1] = u8(0x80)
+    srv_ip6[15] = u8(0x22)
+    $srv_mac := [6]u8{u8(0x52), u8(0x55), u8(0x0A), u8(0x00), u8(0x02), u8(0x02)}
+    if st.gw_ok {
+        for mi in 0:6 { srv_mac[mi] = st.gw_mac[mi] }
+    }
+
+    $p1 := [12]u8{u8(0x58), u8(0x31), u8(1), u8(2), u8(3), u8(4), u8(5), u8(6), u8(7), u8(8), u8(9), u8(10)}
+    $p2 := [12]u8{u8(0x58), u8(0x32), u8(11), u8(12), u8(13), u8(14), u8(15), u8(16), u8(17), u8(18), u8(19), u8(20)}
+    $p3 := [12]u8{u8(0x58), u8(0x33), u8(21), u8(22), u8(23), u8(24), u8(25), u8(26), u8(27), u8(28), u8(29), u8(30)}
+    $s1 := [64]u8{}
+    $s2 := [64]u8{}
+    $s3 := [64]u8{}
+    $s4 := [64]u8{}
+    $s70 := [64]u8{}
+    $s71 := [64]u8{}
+    $se1 := [64]u8{}
+    $dec := [64]u8{}
+    $udp_pay := [96]u8{}
+
+    unsafe {
+        l1 := xunp_sec_seal($&cli_sec, (($&p1[0]) as *raw u8) as u64, 12, (($&s1[0]) as *raw u8) as u64, 64)
+        l2 := xunp_sec_seal($&cli_sec, (($&p2[0]) as *raw u8) as u64, 12, (($&s2[0]) as *raw u8) as u64, 64)
+        l3 := xunp_sec_seal($&cli_sec, (($&p3[0]) as *raw u8) as u64, 12, (($&s3[0]) as *raw u8) as u64, 64)
+        l4 := xunp_sec_seal($&cli_sec, (($&p1[0]) as *raw u8) as u64, 12, (($&s4[0]) as *raw u8) as u64, 64)
+        if l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0 { << false }
+
+        // Wrap seq=1,2,3 in UDPv6 frames and deliver OUT-OF-ORDER: 2, 3, 1
+        fl1 := wire_build_udpv6_frame(tx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, u16(54001), NET_XUNP_UDP_PORT, (($&s1[0]) as *raw u8) as u64, l1)
+        if fl1 <= 0 { << false }
+        if st.backend != sys.NET_BACKEND_NONE {
+            _ := rt_net_ctl_tx_frame(tx_buf, fl1)
+        }
+        $got_len := 0
+        if !wire_parse_udpv6_frame(tx_buf, fl1, &srv_ip6, NET_XUNP_UDP_PORT, (($&udp_pay[0]) as *raw u8) as u64, 96, $&got_len) || got_len != l1 {
+            << false
+        }
+        // Save parsed seq=1 payload into s1 already; now test out-of-order open: 2, 3, 1
+        fl2 := wire_build_udpv6_frame(rx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, u16(54002), NET_XUNP_UDP_PORT, (($&s2[0]) as *raw u8) as u64, l2)
+        if fl2 <= 0 || !wire_parse_udpv6_frame(rx_buf, fl2, &srv_ip6, NET_XUNP_UDP_PORT, (($&udp_pay[0]) as *raw u8) as u64, 96, $&got_len) {
+            << false
+        }
+        if xunp_sec_open($&srv_sec, (($&udp_pay[0]) as *raw u8) as u64, got_len, (($&dec[0]) as *raw u8) as u64, 64) != 12 || dec[1] != u8(0x32) {
+            << false
+        }
+        // Replay of seq=2 MUST be rejected
+        if xunp_sec_open($&srv_sec, (($&udp_pay[0]) as *raw u8) as u64, got_len, (($&dec[0]) as *raw u8) as u64, 64) >= 0 {
+            << false
+        }
+        // Open seq=3 then delayed seq=1 (RFC 6479 out-of-order acceptance)
+        if xunp_sec_open($&srv_sec, (($&s3[0]) as *raw u8) as u64, l3, (($&dec[0]) as *raw u8) as u64, 64) != 12 || dec[1] != u8(0x33) {
+            << false
+        }
+        if xunp_sec_open($&srv_sec, (($&s1[0]) as *raw u8) as u64, l1, (($&dec[0]) as *raw u8) as u64, 64) != 12 || dec[1] != u8(0x31) {
+            << false
+        }
+
+        // Advance past 64-packet sliding window (seq=70), confirm unseen seq=4 is rejected
+        cli_sec.tx_seq = u32(69)
+        l70 := xunp_sec_seal($&cli_sec, (($&p2[0]) as *raw u8) as u64, 12, (($&s70[0]) as *raw u8) as u64, 64)
+        if l70 <= 0 || xunp_sec_open($&srv_sec, (($&s70[0]) as *raw u8) as u64, l70, (($&dec[0]) as *raw u8) as u64, 64) != 12 {
+            << false
+        }
+        if xunp_sec_open($&srv_sec, (($&s4[0]) as *raw u8) as u64, l4, (($&dec[0]) as *raw u8) as u64, 64) >= 0 {
+            << false
+        }
+
+        // Forward-secret HKDF KeyUpdate ratchet (RFC 8446 §4.6.3)
+        l71 := xunp_sec_seal($&cli_sec, (($&p3[0]) as *raw u8) as u64, 12, (($&s71[0]) as *raw u8) as u64, 64)
+        if l71 <= 0 { << false }
+        if !xunp_sec_rekey($&cli_sec) || !xunp_sec_rekey($&srv_sec) { << false }
+        if cli_sec.epoch != u16(1) || srv_sec.epoch != u16(1) { << false }
+        // Epoch-0 ciphertext MUST fail under Epoch-1 key
+        if xunp_sec_open($&srv_sec, (($&s71[0]) as *raw u8) as u64, l71, (($&dec[0]) as *raw u8) as u64, 64) >= 0 {
+            << false
+        }
+        // Fresh Epoch-1 UDPv6 tunnel packet MUST succeed bit-exact
+        le1 := xunp_sec_seal($&cli_sec, (($&p3[0]) as *raw u8) as u64, 12, (($&se1[0]) as *raw u8) as u64, 64)
+        fl_e1 := wire_build_udpv6_frame(tx_buf, &srv_mac, &st.mac, &cli_ip6, &srv_ip6, u16(54003), NET_XUNP_UDP_PORT, (($&se1[0]) as *raw u8) as u64, le1)
+        if le1 <= 0 || fl_e1 <= 0 || !wire_parse_udpv6_frame(tx_buf, fl_e1, &srv_ip6, NET_XUNP_UDP_PORT, (($&udp_pay[0]) as *raw u8) as u64, 96, $&got_len) {
+            << false
+        }
+        if xunp_sec_open($&srv_sec, (($&udp_pay[0]) as *raw u8) as u64, got_len, (($&dec[0]) as *raw u8) as u64, 64) != 12 {
+            << false
+        }
+        for i in 0:12 {
+            if dec[i] != p3[i] { << false }
+        }
+    }
+    << true
+}
+
+pub fn netd_rpc_call_cap(op u8, seq u32, dst_ip u32, dst_port u16,
+                         arg0 u32, arg1 u32, attach_h int, out_rep $&NetdMsg) bool {
+    netd_msg_reset(out_rep)
+    svc := NETD_SVC_NAME
+    ch := rt_svc_connect(&svc, seq)
+    if ch <= 0 {
+        if attach_h > 0 { _ := rt_handle_close(attach_h) }
+        << false
+    }
+    $req := netd_msg_init(op, NETD_OK, seq, dst_ip, dst_port)
+    req.arg0 = arg0
+    req.arg1 = arg1
+    $tx_raw := [128]u8{}
+    $rx_raw := [128]u8{}
+    $ok := false
+    unsafe {
+        tptr := (($&tx_raw[0]) as *raw u8) as u64
+        rptr := (($&rx_raw[0]) as *raw u8) as u64
+        _ := netd_msg_encode(&req, tptr)
+        if rt_chan_send_bytes(ch, int(seq), tptr, NETD_MSG_BYTES, attach_h) == 0 {
+            $t := 0
+            while t < 1500 {
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                crc := rt_chan_recv_bytes(ch, $&rtag, $&rcap, rptr, NETD_MSG_BYTES, $&rlen)
+                if crc == 0 {
+                    if rcap > 0 { _ := rt_handle_close(rcap) }
+                    if netd_msg_decode(rptr, rlen, out_rep) && out_rep.seq == seq {
+                        ok = true
+                    }
+                    <-
+                }
+                if crc != sys.KERR_WOULD_BLOCK { <- }
+                rt_sleep_tick()
+                t += 1
+            }
+        } else if attach_h > 0 {
+            _ := rt_handle_close(attach_h)
+        }
+    }
+    _ := rt_handle_close(ch)
+    << ok
+}
+
+pub fn netd_client_ping(out_pid $&u32) bool {
+    *out_pid = u32(0)
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    if netd_rpc_call(NETD_OP_PING, u32(1), u32(0), u16(0), u64(0), 0, $&rep) && rep.status == NETD_OK {
+        *out_pid = rep.arg0
+        << true
+    }
+    << false
+}
+
+pub fn netd_client_dns_resolve(host &string, out_ip $&u32) bool {
+    *out_ip = u32(0)
+    if host.len <= 0 || host.len > 90 { << false }
+    $hbuf := [96]u8{}
+    for i in 0:host.len { hbuf[i] = u8(host[i] & 255) }
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    $ok := false
+    unsafe {
+        hp := (($&hbuf[0]) as *raw u8) as u64
+        ok = netd_rpc_call(NETD_OP_DNS_RESOLVE, u32(2), u32(0), u16(0), hp, host.len, $&rep)
+    }
+    if ok && rep.status == NETD_OK {
+        *out_ip = rep.arg0
+        << true
+    }
+    << false
+}
+
+pub fn netd_client_send_ro_vmo(vmo_h int, pages int, byte_len int, out_crc $&u32, out_segs $&u32) u8 {
+    *out_crc = u32(0)
+    *out_segs = u32(0)
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    if netd_rpc_call_cap(NETD_OP_SEND_RO_VMO, u32(3), u32(0), NET_XUNP_UDP_PORT, u32(pages), u32(byte_len), vmo_h, $&rep) {
+        *out_crc = rep.arg0
+        *out_segs = rep.arg1
+        << rep.status
+    }
+    << NETD_ERR
+}
+
+pub fn netd_client_sock_tcp_open(dst_ip u32, dst_port u16, host_opt &string, out_stream_id $&u16, out_ip $&u32) bool {
+    *out_stream_id = u16(0)
+    *out_ip = u32(0)
+    $hbuf := [96]u8{}
+    $hlen := host_opt.len
+    if hlen > 90 { hlen = 90 }
+    for i in 0:hlen { hbuf[i] = u8(host_opt[i] & 255) }
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    $ok := false
+    unsafe {
+        hp := (($&hbuf[0]) as *raw u8) as u64
+        ok = netd_rpc_call(NETD_OP_SOCK_TCP_OPEN, u32(14), dst_ip, dst_port, hp, hlen, $&rep)
+    }
+    if ok && rep.status == NETD_OK && rep.aux != u16(0) {
+        *out_stream_id = rep.aux
+        *out_ip = rep.arg0
+        << true
+    }
+    << false
+}
+
+pub fn netd_client_sock_tcp_write(stream_id u16, vmo_h int, pages int, byte_len int, out_sent $&u32) bool {
+    *out_sent = u32(0)
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    if stream_id == u16(0) {
+        if vmo_h > 0 { _ := rt_handle_close(vmo_h) }
+        << false
+    }
+    svc := NETD_SVC_NAME
+    ch := rt_svc_connect(&svc, u32(15))
+    if ch <= 0 {
+        if vmo_h > 0 { _ := rt_handle_close(vmo_h) }
+        << false
+    }
+    $req := netd_msg_init(NETD_OP_SOCK_TCP_WRITE, NETD_OK, u32(15), u32(0), u16(0))
+    req.aux = stream_id
+    req.arg0 = u32(pages)
+    req.arg1 = u32(byte_len)
+    $tx_raw := [128]u8{}
+    $rx_raw := [128]u8{}
+    $ok := false
+    unsafe {
+        tptr := (($&tx_raw[0]) as *raw u8) as u64
+        rptr := (($&rx_raw[0]) as *raw u8) as u64
+        _ := netd_msg_encode(&req, tptr)
+        if rt_chan_send_bytes(ch, 15, tptr, NETD_MSG_BYTES, vmo_h) == 0 {
+            $t := 0
+            while t < 1500 {
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                crc := rt_chan_recv_bytes(ch, $&rtag, $&rcap, rptr, NETD_MSG_BYTES, $&rlen)
+                if crc == 0 {
+                    if rcap > 0 { _ := rt_handle_close(rcap) }
+                    if netd_msg_decode(rptr, rlen, $&rep) && rep.status == NETD_OK {
+                        *out_sent = rep.arg0
+                        ok = true
+                    }
+                    <-
+                }
+                if crc != sys.KERR_WOULD_BLOCK { <- }
+                rt_sleep_tick()
+                t += 1
+            }
+        } else if vmo_h > 0 {
+            _ := rt_handle_close(vmo_h)
+        }
+    }
+    _ := rt_handle_close(ch)
+    << ok
+}
+
+pub fn netd_client_sock_tcp_read(stream_id u16, vmo_h int, pages int, max_bytes int, out_got $&u32, out_eof $&bool) bool {
+    *out_got = u32(0)
+    *out_eof = false
+    if stream_id == u16(0) {
+        if vmo_h > 0 { _ := rt_handle_close(vmo_h) }
+        << false
+    }
+    svc := NETD_SVC_NAME
+    ch := rt_svc_connect(&svc, u32(16))
+    if ch <= 0 {
+        if vmo_h > 0 { _ := rt_handle_close(vmo_h) }
+        << false
+    }
+    $req := netd_msg_init(NETD_OP_SOCK_TCP_READ, NETD_OK, u32(16), u32(0), u16(0))
+    req.aux = stream_id
+    req.arg0 = u32(pages)
+    req.arg1 = u32(max_bytes)
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    $tx_raw := [128]u8{}
+    $rx_raw := [128]u8{}
+    $ok := false
+    unsafe {
+        tptr := (($&tx_raw[0]) as *raw u8) as u64
+        rptr := (($&rx_raw[0]) as *raw u8) as u64
+        _ := netd_msg_encode(&req, tptr)
+        if rt_chan_send_bytes(ch, 16, tptr, NETD_MSG_BYTES, vmo_h) == 0 {
+            $t := 0
+            while t < 1500 {
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                crc := rt_chan_recv_bytes(ch, $&rtag, $&rcap, rptr, NETD_MSG_BYTES, $&rlen)
+                if crc == 0 {
+                    if rcap > 0 { _ := rt_handle_close(rcap) }
+                    if netd_msg_decode(rptr, rlen, $&rep) && rep.status == NETD_OK {
+                        *out_got = rep.arg0
+                        *out_eof = rep.aux != u16(0)
+                        ok = true
+                    }
+                    <-
+                }
+                if crc != sys.KERR_WOULD_BLOCK { <- }
+                rt_sleep_tick()
+                t += 1
+            }
+        } else if vmo_h > 0 {
+            _ := rt_handle_close(vmo_h)
+        }
+    }
+    _ := rt_handle_close(ch)
+    << ok
+}
+
+pub fn netd_client_sock_tcp_close(stream_id u16) bool {
+    if stream_id == u16(0) { << false }
+    $rep := netd_msg_init(u8(0), NETD_ERR, u32(0), u32(0), u16(0))
+    svc := NETD_SVC_NAME
+    ch := rt_svc_connect(&svc, u32(17))
+    if ch <= 0 { << false }
+    $req := netd_msg_init(NETD_OP_SOCK_TCP_CLOSE, NETD_OK, u32(17), u32(0), u16(0))
+    req.aux = stream_id
+    $tx_raw := [128]u8{}
+    $rx_raw := [128]u8{}
+    $ok := false
+    unsafe {
+        tptr := (($&tx_raw[0]) as *raw u8) as u64
+        rptr := (($&rx_raw[0]) as *raw u8) as u64
+        _ := netd_msg_encode(&req, tptr)
+        if rt_chan_send_bytes(ch, 17, tptr, NETD_MSG_BYTES, 0) == 0 {
+            $t := 0
+            while t < 800 {
+                $rtag := 0
+                $rcap := 0
+                $rlen := 0
+                crc := rt_chan_recv_bytes(ch, $&rtag, $&rcap, rptr, NETD_MSG_BYTES, $&rlen)
+                if crc == 0 {
+                    if rcap > 0 { _ := rt_handle_close(rcap) }
+                    if netd_msg_decode(rptr, rlen, $&rep) && rep.status == NETD_OK {
+                        ok = true
+                    }
+                    <-
+                }
+                if crc != sys.KERR_WOULD_BLOCK { <- }
+                rt_sleep_tick()
+                t += 1
+            }
+        }
+    }
+    _ := rt_handle_close(ch)
+    << ok
 }

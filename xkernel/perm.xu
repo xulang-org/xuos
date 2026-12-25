@@ -1,0 +1,802 @@
+@xuos/xkernel
+$freestanding
+
+// PermMgr: Kernel-Enforced App Permission Governance, Trust Tiers & Live Revocation.
+// Works alongside ExecGuard to separate "can this binary launch?" from "what capabilities
+// may this app actually hold?".
+//
+// Invariants:
+//   - TRUST_SYSTEM (pre-baked /apps/* or XuPkgD-verified): ceiling = XAPP_CAPS_ALL.
+//     Default effective = declared_caps & ~deny_caps (user can still revoke any cap).
+//   - TRUST_USER_APPROVED (ExecGuard-approved third-party .xapp or bare binary):
+//     ceiling = XAPP_CAPS_USER_GRANTABLE (Tier 0 Safe + Tier 1 Sensitive ONLY).
+//     Tier 2 Privileged caps are HARD-STRIPPED unconditionally and cannot be granted.
+//     Initial grant defaults to declared_caps & XAPP_CAPS_SAFE (for .xapp) or
+//     XAPP_CAP_VFS_RO (for bare dropped binaries). Sensitive caps require explicit grant.
+//   - Manifest is a monotonic upper bound: perm_grant_cap refuses bits outside declared_caps
+//     for .xapp entries with non-zero declared_caps.
+//   - Live revocation immediately attenuates active SyscallSessionState and XuRing slots.
+
+#core/mem
+#core/sync
+
+pub const PERM_MAX_POLICIES = 40
+const PERM_SUBJ_MAX = 63
+
+@repr("C")
+struct PermPolicyEntry {
+    active u8
+    trust_tier u8
+    flags u8
+    subject_len u8
+    declared_caps u32
+    allow_caps u32
+    deny_caps u32
+    effective_caps u32
+    deny_hits u32
+    pad0 u32
+    updated_tick u64
+    subject [64]u8
+}
+
+static $g_perm_lock sync.IrqSpinlock
+static $g_perm_entries [PERM_MAX_POLICIES]PermPolicyEntry
+static $g_perm_grants u64 = u64(0)
+static $g_perm_revokes u64 = u64(0)
+static $g_perm_esc_blocked u64 = u64(0)
+static $g_perm_spoofs_blocked u64 = u64(0)
+static $g_perm_self_drops u64 = u64(0)
+
+fn pm_copy_str(dst *raw u8, dst_cap int, src *raw u8, src_len int) int {
+    if (dst as usize) == usize(0) || dst_cap <= 0 { << 0 }
+    $n := src_len
+    if n < 0 || (src as usize) == usize(0) { n = 0 }
+    if n >= dst_cap { n = dst_cap - 1 }
+    unsafe {
+        if n > 0 {
+            mem.memcpy(dst, src, n)
+        }
+        *(((dst as usize) + usize(n)) as *raw u8) = u8(0)
+    }
+    << n
+}
+
+fn pm_find_locked(subject *raw u8, slen int) int {
+    if (subject as usize) == usize(0) || slen <= 0 || slen > PERM_SUBJ_MAX { << -1 }
+    unsafe {
+        $i := 0
+        while i < PERM_MAX_POLICIES {
+            if g_perm_entries[i].active != u8(0) && int(g_perm_entries[i].subject_len) == slen {
+                base_u := (($&g_perm_entries[i]) as *raw PermPolicyEntry) as usize
+                sp := (base_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+                if mem.memcmp(sp, subject, slen) == 0 {
+                    << i
+                }
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn pm_alloc_locked() int {
+    unsafe {
+        $i := 0
+        while i < PERM_MAX_POLICIES {
+            if g_perm_entries[i].active == u8(0) {
+                << i
+            }
+            i += 1
+        }
+    }
+    << -1
+}
+
+fn pm_compute_effective(trust_tier u8, declared_caps u32, allow_caps u32, deny_caps u32, is_path bool) u32 {
+    $ceiling := XAPP_CAPS_USER_GRANTABLE
+    if trust_tier == TRUST_SYSTEM {
+        ceiling = XAPP_CAPS_ALL
+    }
+    not_deny := deny_caps ^ u32(0xFFFFFFFF)
+    if trust_tier == TRUST_SYSTEM {
+        $base := declared_caps
+        if base == u32(0) && allow_caps != u32(0) {
+            base = allow_caps
+        }
+        << (base & ceiling) & not_deny
+    }
+    $eff := allow_caps & ceiling
+    if !is_path && declared_caps != u32(0) {
+        eff = eff & declared_caps
+    }
+    << eff & not_deny
+}
+
+fn pm_is_path_subject(subject *raw u8, slen int) bool {
+    if (subject as usize) == usize(0) || slen <= 0 { << false }
+    unsafe {
+        << *subject == u8(47) // '/'
+    }
+}
+
+pub fn perm_subsystem_reset() {
+    unsafe {
+        mem.memset((($&g_perm_entries[0]) as *raw PermPolicyEntry) as *raw u8, u8(0), PERM_MAX_POLICIES * sizeof(PermPolicyEntry))
+        g_perm_grants = u64(0)
+        g_perm_revokes = u64(0)
+        g_perm_esc_blocked = u64(0)
+        g_perm_spoofs_blocked = u64(0)
+        g_perm_self_drops = u64(0)
+        g_perm_lock = sync.irq_spinlock_new()
+    }
+}
+
+pub fn perm_note_spoof_blocked() {
+    unsafe {
+        _g := g_perm_lock.acquire()
+        g_perm_spoofs_blocked += u64(1)
+    }
+    audit_record(AUDIT_EV_PERM_DENY, u32(1), 0 as *raw u8, 0)
+}
+
+pub fn perm_note_escalation_blocked() {
+    unsafe {
+        _g := g_perm_lock.acquire()
+        g_perm_esc_blocked += u64(1)
+    }
+}
+
+pub fn perm_resolve_effective_caps(
+    subject *raw u8,
+    slen int,
+    trust_tier u8,
+    declared_caps u32,
+    is_path bool,
+    parent_sandboxed bool,
+    parent_caps u32,
+    parent_can_elevate bool,
+    req_caps u32
+) u32 {
+    if trust_tier != TRUST_SYSTEM && (declared_caps & XAPP_CAPS_PRIVILEGED) != u32(0) {
+        unsafe {
+            _g := g_perm_lock.acquire()
+            g_perm_esc_blocked += u64(1)
+        }
+    }
+    $clen := slen
+    if clen > PERM_SUBJ_MAX { clen = PERM_SUBJ_MAX }
+    $eff := u32(0)
+    $use_tier := trust_tier
+    now := hal_ticks()
+    if (subject as usize) != usize(0) && clen > 0 {
+        unsafe {
+            _g := g_perm_lock.acquire()
+            $idx := pm_find_locked(subject, clen)
+            if idx < 0 {
+                idx = pm_alloc_locked()
+                if idx >= 0 {
+                    ent_u := (($&g_perm_entries[idx]) as *raw PermPolicyEntry) as usize
+                    mem.memset(ent_u as *raw u8, u8(0), sizeof(PermPolicyEntry))
+                    g_perm_entries[idx].active = u8(1)
+                    g_perm_entries[idx].trust_tier = trust_tier
+                    $fl := u8(0)
+                    if is_path { fl = fl | PERM_FLAG_IS_PATH }
+                    g_perm_entries[idx].flags = fl
+                    g_perm_entries[idx].declared_caps = declared_caps
+                    if trust_tier == TRUST_SYSTEM {
+                        g_perm_entries[idx].allow_caps = declared_caps
+                    } else if !is_path {
+                        g_perm_entries[idx].allow_caps = declared_caps & XAPP_CAPS_SAFE
+                    } else {
+                        g_perm_entries[idx].allow_caps = XAPP_CAP_VFS_RO
+                    }
+                    g_perm_entries[idx].deny_caps = u32(0)
+                    g_perm_entries[idx].updated_tick = now
+                    sp := (ent_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+                    g_perm_entries[idx].subject_len = u8(pm_copy_str(sp, 64, subject, clen))
+                    g_perm_entries[idx].effective_caps = pm_compute_effective(
+                        trust_tier, declared_caps, g_perm_entries[idx].allow_caps, u32(0), is_path
+                    )
+                    eff = g_perm_entries[idx].effective_caps
+                } else {
+                    $def_allow := XAPP_CAP_VFS_RO
+                    if trust_tier == TRUST_SYSTEM { def_allow = declared_caps }
+                    else if !is_path { def_allow = declared_caps & XAPP_CAPS_SAFE }
+                    eff = pm_compute_effective(trust_tier, declared_caps, def_allow, u32(0), is_path)
+                }
+            } else {
+                // Never silently upgrade a non-system entry to TRUST_SYSTEM
+                if g_perm_entries[idx].trust_tier == TRUST_SYSTEM && trust_tier != TRUST_SYSTEM {
+                    g_perm_entries[idx].trust_tier = trust_tier
+                } else if g_perm_entries[idx].trust_tier == TRUST_USER_APPROVED && trust_tier == TRUST_SYSTEM {
+                    use_tier = TRUST_USER_APPROVED
+                }
+                if declared_caps != u32(0) {
+                    g_perm_entries[idx].declared_caps = declared_caps
+                }
+                ent_is_path := is_path || ((g_perm_entries[idx].flags & PERM_FLAG_IS_PATH) != u8(0))
+                if ent_is_path {
+                    g_perm_entries[idx].flags = g_perm_entries[idx].flags | PERM_FLAG_IS_PATH
+                }
+                g_perm_entries[idx].effective_caps = pm_compute_effective(
+                    g_perm_entries[idx].trust_tier,
+                    g_perm_entries[idx].declared_caps,
+                    g_perm_entries[idx].allow_caps,
+                    g_perm_entries[idx].deny_caps,
+                    ent_is_path
+                )
+                eff = g_perm_entries[idx].effective_caps
+                use_tier = g_perm_entries[idx].trust_tier
+            }
+        }
+    } else {
+        $def_allow := XAPP_CAP_VFS_RO
+        if trust_tier == TRUST_SYSTEM { def_allow = declared_caps }
+        else if !is_path { def_allow = declared_caps & XAPP_CAPS_SAFE }
+        eff = pm_compute_effective(trust_tier, declared_caps, def_allow, u32(0), is_path)
+    }
+
+    _ := use_tier
+    if parent_sandboxed && !parent_can_elevate {
+        eff = eff & parent_caps
+    }
+    if req_caps != u32(0) {
+        eff = eff & req_caps
+    }
+    // Enforce active user role capability ceiling on interactive/user apps
+    // (core system daemons with SVC_ADMIN keep daemon caps when a standard/guest user logs in).
+    active_role := auth_active_role()
+    if active_role != USER_ROLE_ADMIN {
+        is_core_svc := trust_tier == TRUST_SYSTEM && (declared_caps & XAPP_CAP_SVC_ADMIN) != u32(0)
+        if !is_core_svc {
+            role_ceil := auth_role_cap_ceiling(active_role)
+            if (eff & (role_ceil ^ u32(0xFFFFFFFF))) != u32(0) {
+                perm_note_escalation_blocked()
+            }
+            eff = eff & role_ceil
+        }
+    }
+    << eff
+}
+
+pub fn perm_set_initial_approval_caps(
+    subject *raw u8,
+    slen int,
+    trust_tier u8,
+    declared_caps u32,
+    grant_caps u32,
+    is_path bool
+) int {
+    if (subject as usize) == usize(0) || slen <= 0 || slen > PERM_SUBJ_MAX {
+        << KERR_INVALID_ARG
+    }
+    $esc := trust_tier != TRUST_SYSTEM && ((declared_caps | grant_caps) & XAPP_CAPS_PRIVILEGED) != u32(0)
+    $allow := XAPP_CAP_VFS_RO
+    if trust_tier == TRUST_SYSTEM {
+        allow = declared_caps
+    } else if !is_path {
+        allow = declared_caps & XAPP_CAPS_SAFE
+    }
+    if grant_caps != u32(0) {
+        $safe_grant := grant_caps
+        if trust_tier != TRUST_SYSTEM {
+            safe_grant = safe_grant & XAPP_CAPS_USER_GRANTABLE
+        }
+        if !is_path && declared_caps != u32(0) {
+            safe_grant = safe_grant & declared_caps
+        }
+        allow = allow | safe_grant
+    }
+    now := hal_ticks()
+    unsafe {
+        _g := g_perm_lock.acquire()
+        if esc {
+            g_perm_esc_blocked += u64(1)
+        }
+        $idx := pm_find_locked(subject, slen)
+        if idx < 0 {
+            idx = pm_alloc_locked()
+            if idx < 0 { << KERR_NO_SPACE }
+            ent_u := (($&g_perm_entries[idx]) as *raw PermPolicyEntry) as usize
+            mem.memset(ent_u as *raw u8, u8(0), sizeof(PermPolicyEntry))
+            sp := (ent_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+            g_perm_entries[idx].subject_len = u8(pm_copy_str(sp, 64, subject, slen))
+            g_perm_entries[idx].active = u8(1)
+        }
+        g_perm_entries[idx].trust_tier = trust_tier
+        $fl := PERM_FLAG_PERSISTED
+        if is_path { fl = fl | PERM_FLAG_IS_PATH }
+        g_perm_entries[idx].flags = fl
+        g_perm_entries[idx].declared_caps = declared_caps
+        g_perm_entries[idx].allow_caps = allow
+        g_perm_entries[idx].deny_caps = u32(0)
+        g_perm_entries[idx].updated_tick = now
+        g_perm_entries[idx].effective_caps = pm_compute_effective(trust_tier, declared_caps, allow, u32(0), is_path)
+    }
+    << KERR_OK
+}
+
+pub fn perm_grant_cap(
+    subject *raw u8,
+    slen int,
+    add_caps u32,
+    is_kernel bool,
+    caller_id *raw u8,
+    caller_id_len int
+) int {
+    if (subject as usize) == usize(0) || slen <= 0 || slen > PERM_SUBJ_MAX || add_caps == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    if !is_kernel && caller_id_len == slen && (caller_id as usize) != usize(0) {
+        unsafe {
+            if mem.memcmp(caller_id, subject, slen) == 0 {
+                perm_note_escalation_blocked()
+                << KERR_ACCESS_DENIED
+            }
+        }
+    }
+    now := hal_ticks()
+    unsafe {
+        _g := g_perm_lock.acquire()
+        $idx := pm_find_locked(subject, slen)
+        if idx < 0 {
+            if !is_kernel && !pm_is_path_subject(subject, slen) {
+                << KERR_NOT_FOUND
+            }
+            idx = pm_alloc_locked()
+            if idx < 0 { << KERR_NO_SPACE }
+            ent_u := (($&g_perm_entries[idx]) as *raw PermPolicyEntry) as usize
+            mem.memset(ent_u as *raw u8, u8(0), sizeof(PermPolicyEntry))
+            sp := (ent_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+            g_perm_entries[idx].subject_len = u8(pm_copy_str(sp, 64, subject, slen))
+            g_perm_entries[idx].active = u8(1)
+            if pm_is_path_subject(subject, slen) {
+                g_perm_entries[idx].trust_tier = TRUST_USER_APPROVED
+                g_perm_entries[idx].flags = PERM_FLAG_IS_PATH | PERM_FLAG_PERSISTED
+                g_perm_entries[idx].allow_caps = XAPP_CAP_VFS_RO
+            } else if xapp_is_reserved_system_id(subject, slen) {
+                g_perm_entries[idx].trust_tier = TRUST_SYSTEM
+                g_perm_entries[idx].flags = PERM_FLAG_PERSISTED
+            } else {
+                g_perm_entries[idx].trust_tier = TRUST_USER_APPROVED
+                g_perm_entries[idx].flags = PERM_FLAG_PERSISTED
+            }
+        }
+        tier := g_perm_entries[idx].trust_tier
+        is_path := (g_perm_entries[idx].flags & PERM_FLAG_IS_PATH) != u8(0)
+        // Hard ceiling: non-system subjects can NEVER receive Tier 2 privileged caps
+        if tier != TRUST_SYSTEM && (add_caps & XAPP_CAPS_PRIVILEGED) != u32(0) {
+            g_perm_esc_blocked += u64(1)
+            << KERR_ACCESS_DENIED
+        }
+        // Manifest is a monotonic upper bound for .xapp bundles
+        decl := g_perm_entries[idx].declared_caps
+        if !is_path && decl != u32(0) {
+            if (add_caps & (decl ^ u32(0xFFFFFFFF))) != u32(0) {
+                g_perm_esc_blocked += u64(1)
+                << KERR_ACCESS_DENIED
+            }
+        }
+        g_perm_entries[idx].deny_caps = g_perm_entries[idx].deny_caps & (add_caps ^ u32(0xFFFFFFFF))
+        g_perm_entries[idx].allow_caps = g_perm_entries[idx].allow_caps | add_caps
+        g_perm_entries[idx].flags = g_perm_entries[idx].flags | PERM_FLAG_PERSISTED
+        g_perm_entries[idx].updated_tick = now
+        g_perm_entries[idx].effective_caps = pm_compute_effective(
+            tier, decl, g_perm_entries[idx].allow_caps, g_perm_entries[idx].deny_caps, is_path
+        )
+        g_perm_grants += u64(1)
+    }
+    audit_record(AUDIT_EV_PERM_GRANT, add_caps, subject, slen)
+    << KERR_OK
+}
+
+pub fn perm_revoke_cap(subject *raw u8, slen int, rm_caps u32, is_kernel bool) int {
+    _ := is_kernel
+    if (subject as usize) == usize(0) || slen <= 0 || slen > PERM_SUBJ_MAX || rm_caps == u32(0) {
+        << KERR_INVALID_ARG
+    }
+    $eff := u32(0)
+    now := hal_ticks()
+    unsafe {
+        if true {
+            _g := g_perm_lock.acquire()
+            $idx := pm_find_locked(subject, slen)
+            if idx < 0 {
+                idx = pm_alloc_locked()
+                if idx < 0 { << KERR_NO_SPACE }
+                ent_u := (($&g_perm_entries[idx]) as *raw PermPolicyEntry) as usize
+                mem.memset(ent_u as *raw u8, u8(0), sizeof(PermPolicyEntry))
+                sp := (ent_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+                g_perm_entries[idx].subject_len = u8(pm_copy_str(sp, 64, subject, slen))
+                g_perm_entries[idx].active = u8(1)
+                if pm_is_path_subject(subject, slen) {
+                    g_perm_entries[idx].trust_tier = TRUST_USER_APPROVED
+                    g_perm_entries[idx].flags = PERM_FLAG_IS_PATH | PERM_FLAG_PERSISTED
+                    g_perm_entries[idx].allow_caps = XAPP_CAP_VFS_RO
+                } else if xapp_is_reserved_system_id(subject, slen) {
+                    g_perm_entries[idx].trust_tier = TRUST_SYSTEM
+                    g_perm_entries[idx].flags = PERM_FLAG_PERSISTED
+                } else {
+                    g_perm_entries[idx].trust_tier = TRUST_USER_APPROVED
+                    g_perm_entries[idx].flags = PERM_FLAG_PERSISTED
+                }
+            }
+            is_path := (g_perm_entries[idx].flags & PERM_FLAG_IS_PATH) != u8(0)
+            g_perm_entries[idx].deny_caps = g_perm_entries[idx].deny_caps | rm_caps
+            g_perm_entries[idx].allow_caps = g_perm_entries[idx].allow_caps & (rm_caps ^ u32(0xFFFFFFFF))
+            g_perm_entries[idx].flags = g_perm_entries[idx].flags | PERM_FLAG_PERSISTED
+            g_perm_entries[idx].updated_tick = now
+            g_perm_entries[idx].effective_caps = pm_compute_effective(
+                g_perm_entries[idx].trust_tier,
+                g_perm_entries[idx].declared_caps,
+                g_perm_entries[idx].allow_caps,
+                g_perm_entries[idx].deny_caps,
+                is_path
+            )
+            eff = g_perm_entries[idx].effective_caps
+            g_perm_revokes += u64(1)
+        }
+    }
+    // Live attenuation across active sessions and XuRings (outside g_perm_lock!)
+    syscall_session_attenuate_app_caps(subject, slen, eff)
+    xuring_attenuate_app_caps(subject, slen, eff)
+    audit_record(AUDIT_EV_PERM_REVOKE, rm_caps, subject, slen)
+    << KERR_OK
+}
+
+pub fn perm_reset_subject(subject *raw u8, slen int) int {
+    if (subject as usize) == usize(0) || slen <= 0 || slen > PERM_SUBJ_MAX {
+        << KERR_INVALID_ARG
+    }
+    now := hal_ticks()
+    unsafe {
+        _g := g_perm_lock.acquire()
+        idx := pm_find_locked(subject, slen)
+        if idx < 0 {
+            << KERR_NOT_FOUND
+        }
+        is_path := (g_perm_entries[idx].flags & PERM_FLAG_IS_PATH) != u8(0)
+        tier := g_perm_entries[idx].trust_tier
+        decl := g_perm_entries[idx].declared_caps
+        g_perm_entries[idx].deny_caps = u32(0)
+        if tier == TRUST_SYSTEM {
+            g_perm_entries[idx].allow_caps = decl
+        } else if !is_path {
+            g_perm_entries[idx].allow_caps = decl & XAPP_CAPS_SAFE
+        } else {
+            g_perm_entries[idx].allow_caps = XAPP_CAP_VFS_RO
+        }
+        g_perm_entries[idx].updated_tick = now
+        g_perm_entries[idx].effective_caps = pm_compute_effective(tier, decl, g_perm_entries[idx].allow_caps, u32(0), is_path)
+    }
+    << KERR_OK
+}
+
+pub fn perm_drop_self_caps(drop_mask u32) u32 {
+    new_caps := syscall_session_drop_self_caps(drop_mask)
+    ht_id := syscall_current_ht_id()
+    if ht_id != u32(0) {
+        xuring_attenuate_ht_caps(ht_id, new_caps)
+    }
+    unsafe {
+        _g := g_perm_lock.acquire()
+        g_perm_self_drops += u64(1)
+    }
+    << new_caps
+}
+
+pub fn perm_get_status(out *raw XuPermStatus) {
+    if (out as usize) == usize(0) { << }
+    $pc := u32(0)
+    $ar := u32(0)
+    unsafe {
+        _g := g_perm_lock.acquire()
+        $i := 0
+        while i < PERM_MAX_POLICIES {
+            if g_perm_entries[i].active != u8(0) {
+                pc += u32(1)
+                if g_perm_entries[i].deny_caps != u32(0) {
+                    ar += u32(1)
+                }
+            }
+            i += 1
+        }
+        *out = XuPermStatus{
+            policy_count: pc,
+            active_revocations: ar,
+            total_grants: g_perm_grants,
+            total_revokes: g_perm_revokes,
+            total_escalations_blocked: g_perm_esc_blocked,
+            total_spoofs_blocked: g_perm_spoofs_blocked,
+            total_self_drops: g_perm_self_drops
+        }
+    }
+}
+
+pub fn perm_list(out *raw XuPermEntryInfo, max_cnt int) int {
+    if (out as usize) == usize(0) || max_cnt <= 0 { << 0 }
+    $written := 0
+    unsafe {
+        _g := g_perm_lock.acquire()
+        $i := 0
+        while i < PERM_MAX_POLICIES && written < max_cnt {
+            if g_perm_entries[i].active != u8(0) {
+                dst := ((out as usize) + usize(written * sizeof(XuPermEntryInfo))) as *raw XuPermEntryInfo
+                (*dst).active = g_perm_entries[i].active
+                (*dst).trust_tier = g_perm_entries[i].trust_tier
+                (*dst).flags = g_perm_entries[i].flags
+                (*dst).subject_len = g_perm_entries[i].subject_len
+                (*dst).declared_caps = g_perm_entries[i].declared_caps
+                (*dst).allow_caps = g_perm_entries[i].allow_caps
+                (*dst).deny_caps = g_perm_entries[i].deny_caps
+                (*dst).effective_caps = g_perm_entries[i].effective_caps
+                (*dst).deny_hits = g_perm_entries[i].deny_hits
+                (*dst).pad0 = u32(0)
+                (*dst).pad1 = u32(0)
+                src_u := (($&g_perm_entries[i]) as *raw PermPolicyEntry) as usize
+                src_s := (src_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+                dst_s := ((dst as usize) + usize(offsetof(XuPermEntryInfo, subject))) as *raw u8
+                mem.memcpy(dst_s, src_s, 64)
+                written += 1
+            }
+            i += 1
+        }
+    }
+    << written
+}
+
+fn pm_write_byte(buf *raw u8, cap int, pos $&int, b u8) bool {
+    if *pos >= cap { << false }
+    unsafe {
+        *(((buf as usize) + usize(*pos)) as *raw u8) = b
+    }
+    *pos += 1
+    << true
+}
+
+fn pm_write_hex8(buf *raw u8, cap int, pos $&int, v u32) bool {
+    $sh := 28
+    while sh >= 0 {
+        nib := int((v >> u32(sh)) & u32(0xF))
+        $c := u8(48 + nib)
+        if nib >= 10 { c = u8(55 + nib) }
+        if !pm_write_byte(buf, cap, pos, c) { << false }
+        sh -= 4
+    }
+    << true
+}
+
+/// Serializes persisted policies as ASCII lines:
+///   T<d> F<d> D<hex8> A<hex8> R<hex8> <subject>\n
+pub fn perm_serialize_policy(buf *raw u8, cap int) int {
+    if (buf as usize) == usize(0) || cap <= 0 { << 0 }
+    $pos := 0
+    unsafe {
+        _g := g_perm_lock.acquire()
+        $i := 0
+        while i < PERM_MAX_POLICIES {
+            if g_perm_entries[i].active != u8(0) &&
+               ((g_perm_entries[i].flags & PERM_FLAG_PERSISTED) != u8(0) ||
+                g_perm_entries[i].deny_caps != u32(0)) {
+                need := 40 + int(g_perm_entries[i].subject_len)
+                if pos + need >= cap { <- }
+                _ := pm_write_byte(buf, cap, $&pos, u8(84)) // 'T'
+                _ := pm_write_byte(buf, cap, $&pos, u8(48 + (int(g_perm_entries[i].trust_tier) & 7)))
+                _ := pm_write_byte(buf, cap, $&pos, u8(32))
+                _ := pm_write_byte(buf, cap, $&pos, u8(70)) // 'F'
+                _ := pm_write_byte(buf, cap, $&pos, u8(48 + (int(g_perm_entries[i].flags) & 7)))
+                _ := pm_write_byte(buf, cap, $&pos, u8(32))
+                _ := pm_write_byte(buf, cap, $&pos, u8(68)) // 'D'
+                _ := pm_write_hex8(buf, cap, $&pos, g_perm_entries[i].declared_caps)
+                _ := pm_write_byte(buf, cap, $&pos, u8(32))
+                _ := pm_write_byte(buf, cap, $&pos, u8(65)) // 'A'
+                _ := pm_write_hex8(buf, cap, $&pos, g_perm_entries[i].allow_caps)
+                _ := pm_write_byte(buf, cap, $&pos, u8(32))
+                _ := pm_write_byte(buf, cap, $&pos, u8(82)) // 'R'
+                _ := pm_write_hex8(buf, cap, $&pos, g_perm_entries[i].deny_caps)
+                _ := pm_write_byte(buf, cap, $&pos, u8(32))
+                src_u := (($&g_perm_entries[i]) as *raw PermPolicyEntry) as usize
+                src_s := (src_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+                slen := int(g_perm_entries[i].subject_len)
+                $k := 0
+                while k < slen && pos < cap - 1 {
+                    *(((buf as usize) + usize(pos)) as *raw u8) = *(((src_s as usize) + usize(k)) as *raw u8)
+                    pos += 1
+                    k += 1
+                }
+                _ := pm_write_byte(buf, cap, $&pos, u8(10))
+            }
+            i += 1
+        }
+    }
+    << pos
+}
+
+fn pm_parse_hex8(buf *raw u8, start int, len int, out $&u32) bool {
+    if start + 8 > len { << false }
+    $acc := u32(0)
+    $i := 0
+    unsafe {
+        while i < 8 {
+            c := int(*(((buf as usize) + usize(start + i)) as *raw u8))
+            $v := -1
+            if c >= 48 && c <= 57 { v = c - 48 }
+            else if c >= 65 && c <= 70 { v = c - 55 }
+            else if c >= 97 && c <= 102 { v = c - 87 }
+            if v < 0 { << false }
+            acc = (acc << u32(4)) | u32(v)
+            i += 1
+        }
+    }
+    *out = acc
+    << true
+}
+
+/// Deserializes policy lines from `/etc/perm_policy.cfg`. Invalid lines are skipped safely.
+pub fn perm_deserialize_policy(buf *raw u8, len int) int {
+    if (buf as usize) == usize(0) || len <= 0 { << 0 }
+    $loaded := 0
+    $pos := 0
+    now := hal_ticks()
+    unsafe {
+        _g := g_perm_lock.acquire()
+        while pos < len {
+            line_start := pos
+            while pos < len && *(((buf as usize) + usize(pos)) as *raw u8) != u8(10) {
+                pos += 1
+            }
+            $line_end := pos
+            if pos < len && *(((buf as usize) + usize(pos)) as *raw u8) == u8(10) {
+                pos += 1
+            }
+            while line_end > line_start && *(((buf as usize) + usize(line_end - 1)) as *raw u8) == u8(13) {
+                line_end -= 1
+            }
+            // Minimum: "T0 F0 D00000000 A00000000 R00000000 x" = 37 bytes
+            if line_end - line_start < 37 { -> }
+            b0 := *(((buf as usize) + usize(line_start)) as *raw u8)
+            if b0 != u8(84) ||
+               *(((buf as usize) + usize(line_start + 2)) as *raw u8) != u8(32) ||
+               *(((buf as usize) + usize(line_start + 3)) as *raw u8) != u8(70) ||
+               *(((buf as usize) + usize(line_start + 5)) as *raw u8) != u8(32) ||
+               *(((buf as usize) + usize(line_start + 6)) as *raw u8) != u8(68) ||
+               *(((buf as usize) + usize(line_start + 15)) as *raw u8) != u8(32) ||
+               *(((buf as usize) + usize(line_start + 16)) as *raw u8) != u8(65) ||
+               *(((buf as usize) + usize(line_start + 25)) as *raw u8) != u8(32) ||
+               *(((buf as usize) + usize(line_start + 26)) as *raw u8) != u8(82) ||
+               *(((buf as usize) + usize(line_start + 35)) as *raw u8) != u8(32) {
+                ->
+            }
+            tier_c := int(*(((buf as usize) + usize(line_start + 1)) as *raw u8))
+            flag_c := int(*(((buf as usize) + usize(line_start + 4)) as *raw u8))
+            if tier_c < 48 || tier_c > 52 || flag_c < 48 || flag_c > 55 { -> }
+            $tier := u8(tier_c - 48)
+            flags := u8(flag_c - 48) | PERM_FLAG_PERSISTED
+            $decl := u32(0)
+            $allow := u32(0)
+            $deny := u32(0)
+            if !pm_parse_hex8(buf, line_start + 7, line_end, $&decl) ||
+               !pm_parse_hex8(buf, line_start + 17, line_end, $&allow) ||
+               !pm_parse_hex8(buf, line_start + 27, line_end, $&deny) {
+                ->
+            }
+            subj_p := ((buf as usize) + usize(line_start + 36)) as *raw u8
+            subj_l := line_end - (line_start + 36)
+            if subj_l <= 0 || subj_l > PERM_SUBJ_MAX { -> }
+            // Hard safety check: persisted non-system policy can never hold Tier 2 caps
+            if tier != TRUST_SYSTEM {
+                allow = allow & XAPP_CAPS_USER_GRANTABLE
+            }
+            // Also never grant TRUST_SYSTEM to a path or non-reserved id from disk
+            $is_path := (flags & PERM_FLAG_IS_PATH) != u8(0) || pm_is_path_subject(subj_p, subj_l)
+            if tier == TRUST_SYSTEM && (is_path || !xapp_is_reserved_system_id(subj_p, subj_l)) {
+                tier = TRUST_USER_APPROVED
+                allow = allow & XAPP_CAPS_USER_GRANTABLE
+            }
+            $idx := pm_find_locked(subj_p, subj_l)
+            if idx < 0 {
+                idx = pm_alloc_locked()
+                if idx < 0 { <- }
+                ent_u := (($&g_perm_entries[idx]) as *raw PermPolicyEntry) as usize
+                mem.memset(ent_u as *raw u8, u8(0), sizeof(PermPolicyEntry))
+                sp := (ent_u + usize(offsetof(PermPolicyEntry, subject))) as *raw u8
+                g_perm_entries[idx].subject_len = u8(pm_copy_str(sp, 64, subj_p, subj_l))
+                g_perm_entries[idx].active = u8(1)
+            }
+            g_perm_entries[idx].trust_tier = tier
+            g_perm_entries[idx].flags = flags
+            g_perm_entries[idx].declared_caps = decl
+            g_perm_entries[idx].allow_caps = allow
+            g_perm_entries[idx].deny_caps = deny
+            g_perm_entries[idx].updated_tick = now
+            g_perm_entries[idx].effective_caps = pm_compute_effective(tier, decl, allow, deny, is_path)
+            loaded += 1
+        }
+    }
+    << loaded
+}
+
+pub fn perm_self_test() bool {
+    $saved := [PERM_MAX_POLICIES]PermPolicyEntry{}
+    $sg := u64(0)
+    $sr := u64(0)
+    $se := u64(0)
+    $ss := u64(0)
+    $sd := u64(0)
+    unsafe {
+        _g := g_perm_lock.acquire()
+        mem.memcpy(($&saved[0]) as *raw u8, ($&g_perm_entries[0]) as *raw u8, PERM_MAX_POLICIES * sizeof(PermPolicyEntry))
+        sg = g_perm_grants
+        sr = g_perm_revokes
+        se = g_perm_esc_blocked
+        ss = g_perm_spoofs_blocked
+        sd = g_perm_self_drops
+    }
+
+    perm_subsystem_reset()
+    $ok := true
+    s_sys := "org.xulang.horizon"
+    s_3rd := "com.example.tool"
+    s_spoof := "org.xulang.fake"
+    $b_sys := [32]u8{}
+    $b_3rd := [32]u8{}
+    $b_spf := [32]u8{}
+    for i in 0:s_sys.len { b_sys[i] = u8(s_sys[i]) }
+    for i in 0:s_3rd.len { b_3rd[i] = u8(s_3rd[i]) }
+    for i in 0:s_spoof.len { b_spf[i] = u8(s_spoof[i]) }
+
+    unsafe {
+        // 1. Reserved prefix detection
+        if !xapp_is_reserved_system_id(($&b_spf[0]) as *raw u8, s_spoof.len) { ok = false }
+        if xapp_is_reserved_system_id(($&b_3rd[0]) as *raw u8, s_3rd.len) { ok = false }
+
+        // 2. Third-party bundle default-denies Sensitive & hard-strips Privileged
+        decl3 := XAPP_CAP_VFS_RO | XAPP_CAP_NET | XAPP_CAP_PKG_ADMIN
+        e1 := perm_resolve_effective_caps(($&b_3rd[0]) as *raw u8, s_3rd.len, TRUST_USER_APPROVED, decl3, false, false, u32(0), true, u32(0))
+        if e1 != XAPP_CAP_VFS_RO { ok = false }
+
+        // 3. Privileged grant & out-of-manifest grant denied
+        if perm_grant_cap(($&b_3rd[0]) as *raw u8, s_3rd.len, XAPP_CAP_PKG_ADMIN, true, 0 as *raw u8, 0) != KERR_ACCESS_DENIED { ok = false }
+        if perm_grant_cap(($&b_3rd[0]) as *raw u8, s_3rd.len, XAPP_CAP_AUDIO, true, 0 as *raw u8, 0) != KERR_ACCESS_DENIED { ok = false }
+
+        // 4. Self-grant denied
+        p_3rd := ($&b_3rd[0]) as *raw u8
+        if perm_grant_cap(p_3rd, s_3rd.len, XAPP_CAP_NET, false, p_3rd, s_3rd.len) != KERR_ACCESS_DENIED { ok = false }
+
+        // 5. Grant Sensitive cap within manifest succeeds
+        if perm_grant_cap(($&b_3rd[0]) as *raw u8, s_3rd.len, XAPP_CAP_NET, true, 0 as *raw u8, 0) != KERR_OK { ok = false }
+        e2 := perm_resolve_effective_caps(($&b_3rd[0]) as *raw u8, s_3rd.len, TRUST_USER_APPROVED, decl3, false, false, u32(0), true, u32(0))
+        if e2 != (XAPP_CAP_VFS_RO | XAPP_CAP_NET) { ok = false }
+
+        // 6. System app keeps declared caps minus user revocations
+        decls := XAPP_CAP_VFS_RO | XAPP_CAP_NET | XAPP_CAP_DISPLAY
+        es1 := perm_resolve_effective_caps(($&b_sys[0]) as *raw u8, s_sys.len, TRUST_SYSTEM, decls, false, false, u32(0), true, u32(0))
+        if es1 != decls { ok = false }
+        if perm_revoke_cap(($&b_sys[0]) as *raw u8, s_sys.len, XAPP_CAP_NET, true) != KERR_OK { ok = false }
+        es2 := perm_resolve_effective_caps(($&b_sys[0]) as *raw u8, s_sys.len, TRUST_SYSTEM, decls, false, false, u32(0), true, u32(0))
+        if es2 != (XAPP_CAP_VFS_RO | XAPP_CAP_DISPLAY) { ok = false }
+
+        // 7. Serialize/deserialize round-trip preserves revocations & strips rogue Tier 2
+        $sbuf := [512]u8{}
+        sn := perm_serialize_policy(($&sbuf[0]) as *raw u8, 512)
+        if sn <= 0 { ok = false }
+        perm_subsystem_reset()
+        ln := perm_deserialize_policy(($&sbuf[0]) as *raw u8, sn)
+        if ln < 2 { ok = false }
+        es3 := perm_resolve_effective_caps(($&b_sys[0]) as *raw u8, s_sys.len, TRUST_SYSTEM, decls, false, false, u32(0), true, u32(0))
+        if es3 != (XAPP_CAP_VFS_RO | XAPP_CAP_DISPLAY) { ok = false }
+        e3 := perm_resolve_effective_caps(($&b_3rd[0]) as *raw u8, s_3rd.len, TRUST_USER_APPROVED, decl3, false, false, u32(0), true, u32(0))
+        if e3 != (XAPP_CAP_VFS_RO | XAPP_CAP_NET) { ok = false }
+    }
+
+    unsafe {
+        _g := g_perm_lock.acquire()
+        mem.memcpy(($&g_perm_entries[0]) as *raw u8, ($&saved[0]) as *raw u8, PERM_MAX_POLICIES * sizeof(PermPolicyEntry))
+        g_perm_grants = sg
+        g_perm_revokes = sr
+        g_perm_esc_blocked = se
+        g_perm_spoofs_blocked = ss
+        g_perm_self_drops = sd
+    }
+    << ok
+}

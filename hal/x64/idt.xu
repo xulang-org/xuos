@@ -2,6 +2,7 @@
 $freestanding
 $x64
 
+#core/acpi
 #core/arch
 #core/mem
 #core/sync
@@ -26,6 +27,7 @@ extern "C" {
     static os_boot_fb_height u64
     static os_boot_fb_bpp u64
     static os_boot_fb_type u64
+    static os_boot_acpi_rsdp u64
     static os_boot_fb_red_pos u64
     static os_boot_fb_blue_pos u64
     static isr_stub_table u64
@@ -68,10 +70,19 @@ static $idtr arch.IdtPointer
 static $g_trap_stats TrapStats
 static $g_msix50_count sync.AtomicU64
 static $g_extable_recoveries u64 = u64(0)
+@repr("C")
+struct HighmemSeg {
+    base u64
+    end u64
+}
+
 static $g_e820_count int = 0
 static $g_e820_usable_count int = 0
 static $g_e820_usable_bytes u64 = u64(0)
 static $g_e820_max_pa u64 = u64(0)
+static $g_highmem_segs [16]HighmemSeg
+static $g_highmem_seg_cnt int = 0
+static $g_highmem_bytes u64 = u64(0)
 
 pub fn boot_e820_count() int {
     unsafe { << g_e820_count }
@@ -83,6 +94,25 @@ pub fn boot_e820_usable_bytes() u64 {
 
 pub fn boot_e820_max_pa() u64 {
     unsafe { << g_e820_max_pa }
+}
+
+pub fn boot_highmem_seg_count() int {
+    unsafe { << g_highmem_seg_cnt }
+}
+
+pub fn boot_highmem_seg_get(idx int, out_base *raw u64, out_end *raw u64) bool {
+    unsafe {
+        if idx < 0 || idx >= g_highmem_seg_cnt || (out_base as usize) == usize(0) || (out_end as usize) == usize(0) {
+            << false
+        }
+        *out_base = g_highmem_segs[idx].base
+        *out_end = g_highmem_segs[idx].end
+    }
+    << true
+}
+
+pub fn boot_e820_high_bytes() u64 {
+    unsafe { << g_highmem_bytes }
 }
 
 pub fn boot_mod_start() u64 {
@@ -130,6 +160,38 @@ pub fn boot_fb_type() u64 {
     unsafe { << os_boot_fb_type }
 }
 
+static $g_rsdp_mapped u8 = u8(0)
+
+/// Returns UEFI-supplied ACPI 2.0/1.0 RSDP (mapping its reclaim window if >= 1 GiB), else legacy scan.
+pub fn x64_find_rsdp() u64 {
+    unsafe {
+        if os_boot_acpi_rsdp != u64(0) {
+            if g_rsdp_mapped == u8(0) {
+                g_rsdp_mapped = u8(1)
+                rsdp := os_boot_acpi_rsdp
+                if rsdp >= 0x40000000u64 {
+                    pml4 := vmm_kernel_pml4()
+                    if pml4 != u64(0) {
+                        $start := rsdp & 0xFFFFFFFFFFFFF000u64
+                        if start >= 0x00100000u64 { start -= 0x00100000u64 }
+                        end := start + 0x00400000u64
+                        flags := u64(VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) | vmm_nx_bit()
+                        $cur := start
+                        while cur < end {
+                            if vmm_translate(pml4, cur) == u64(0) {
+                                _ := vmm_map_page(pml4, cur, cur, flags)
+                            }
+                            cur += u64(4096)
+                        }
+                    }
+                }
+            }
+            << os_boot_acpi_rsdp
+        }
+    }
+    << acpi.find_rsdp()
+}
+
 pub fn boot_fb_red_pos() u64 {
     unsafe { << os_boot_fb_red_pos }
 }
@@ -172,12 +234,15 @@ pub fn pmm_init() {
         bi := boot_info()
         mmap_addr := os_boot_mmap_addr
         mmap_len := os_boot_mmap_len
-        pmm_cap_pa := u64(524288) * u64(pmm.PAGE_SIZE) // 2 GiB
+        pmm_cap_pa := u64(pmm.PMM_MAX_FRAMES) * u64(pmm.PAGE_SIZE) // 4 GiB
 
         $cnt := 0
         $u_cnt := 0
         $u_bytes := u64(0)
         $max_pa := u64(0)
+        g_highmem_seg_cnt = 0
+        g_highmem_bytes = u64(0)
+        hhdm_pa_cap := 0x0000008000000000u64 // 512 GiB HHDM aperture ceiling
         if mmap_addr != u64(0) && mmap_len >= u64(24) {
             $cur := mmap_addr
             end_addr := mmap_addr + mmap_len
@@ -194,18 +259,87 @@ pub fn pmm_init() {
                 if etype == u32(1) && length > u64(0) {
                     u_cnt += 1
                     u_bytes += length
+                    $seg_end := base + length
+                    if seg_end < base || seg_end > hhdm_pa_cap {
+                        seg_end = hhdm_pa_cap
+                    }
                     if base < pmm_cap_pa {
-                        $seg_end := base + length
-                        if seg_end < base || seg_end > pmm_cap_pa {
-                            seg_end = pmm_cap_pa
+                        $lo_end := seg_end
+                        if lo_end > pmm_cap_pa {
+                            lo_end = pmm_cap_pa
                         }
-                        if seg_end > max_pa {
-                            max_pa = seg_end
+                        if lo_end > max_pa {
+                            max_pa = lo_end
+                        }
+                    }
+                    if seg_end > pmm_cap_pa && g_highmem_seg_cnt < 16 {
+                        $hi_s := base
+                        if hi_s < pmm_cap_pa { hi_s = pmm_cap_pa }
+                        hi_s = (hi_s + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+                        hi_e := seg_end & 0xFFFFFFFFFFFFF000u64
+                        if hi_e > hi_s {
+                            g_highmem_segs[g_highmem_seg_cnt] = HighmemSeg{ base: hi_s, end: hi_e }
+                            g_highmem_seg_cnt += 1
                         }
                     }
                 }
                 cur += u64(4) + esize
                 steps += 1
+            }
+            // Trim high-memory usable segments against any overlapping non-type-1 E820 entries
+            if g_highmem_seg_cnt > 0 {
+                $rcur := mmap_addr
+                $rsteps := 0
+                while rcur + u64(24) <= end_addr && rsteps < 256 {
+                    esize := u64(*(usize(rcur) as *raw u32))
+                    if esize < u64(20) || rcur + u64(4) + esize > end_addr { <- }
+                    rbase := *(usize(rcur + u64(4)) as *raw u64)
+                    rlen := *(usize(rcur + u64(12)) as *raw u64)
+                    rtype := *(usize(rcur + u64(20)) as *raw u32)
+                    if rtype != u32(1) && rlen > u64(0) {
+                        $rend := rbase + rlen
+                        if rend < rbase { rend = 0xFFFFFFFFFFFFFFFFu64 }
+                        rs := rbase & 0xFFFFFFFFFFFFF000u64
+                        re := (rend + u64(4095)) & 0xFFFFFFFFFFFFF000u64
+                        $hi_i := 0
+                        while hi_i < g_highmem_seg_cnt {
+                            sb := g_highmem_segs[hi_i].base
+                            se := g_highmem_segs[hi_i].end
+                            if se > sb && rs < se && re > sb {
+                                if rs <= sb && re >= se {
+                                    g_highmem_segs[hi_i].end = sb
+                                } else if rs <= sb {
+                                    g_highmem_segs[hi_i].base = re
+                                } else if re >= se {
+                                    g_highmem_segs[hi_i].end = rs
+                                } else if g_highmem_seg_cnt < 16 {
+                                    g_highmem_segs[hi_i].end = rs
+                                    g_highmem_segs[g_highmem_seg_cnt] = HighmemSeg{ base: re, end: se }
+                                    g_highmem_seg_cnt += 1
+                                } else {
+                                    g_highmem_segs[hi_i].end = rs
+                                }
+                            }
+                            hi_i += 1
+                        }
+                    }
+                    rcur += u64(4) + esize
+                    rsteps += 1
+                }
+                // Compact empty segments & sum usable high-memory bytes
+                $w := 0
+                $r := 0
+                while r < g_highmem_seg_cnt {
+                    sb := g_highmem_segs[r].base
+                    se := g_highmem_segs[r].end
+                    if se > sb {
+                        g_highmem_segs[w] = HighmemSeg{ base: sb, end: se }
+                        g_highmem_bytes += se - sb
+                        w += 1
+                    }
+                    r += 1
+                }
+                g_highmem_seg_cnt = w
             }
         }
         g_e820_count = cnt
@@ -214,12 +348,12 @@ pub fn pmm_init() {
         g_e820_max_pa = max_pa
 
         kernel_end_pa := (*bi).xu_kernel_end
-        kernel_end_frame := int((kernel_end_pa + u64(pmm.PAGE_SIZE - 1)) / u64(pmm.PAGE_SIZE))
+        kernel_end_frame := int((kernel_end_pa + u64(4095)) / u64(4096))
 
         $use_e820 := u_cnt > 0 && max_pa > u64(4352 * pmm.PAGE_SIZE) && max_pa > u64(kernel_end_frame * pmm.PAGE_SIZE)
         $frames := 0
         if use_e820 {
-            frames = int(max_pa / u64(pmm.PAGE_SIZE))
+            frames = int(max_pa / u64(4096))
         } else {
             total_kb := int((*bi).mem_upper_kb) + 1024
             frames = total_kb / 4
@@ -227,8 +361,8 @@ pub fn pmm_init() {
         if frames < 4096 {
             frames = 4096
         }
-        if frames > 524288 {
-            frames = 524288
+        if frames > pmm.PMM_MAX_FRAMES {
+            frames = pmm.PMM_MAX_FRAMES
         }
 
         bitmap_pages := ((frames + 7) / 8 + 4095) / 4096
@@ -426,6 +560,93 @@ fn idt_irq_eoi(irq u8) {
     }
 }
 
+fn vsys_write_bytes(pml4 u64, dst_va u64, src *raw u8, n int) bool {
+    unsafe {
+        $i := 0
+        while i < n {
+            va := dst_va + u64(i)
+            if va >= 0x0000800000000000u64 { << false }
+            pa := vmm_translate_user(pml4, va, true)
+            if pa == u64(0) { << false }
+            *(vmm_phys_to_hhdm(pa) as *raw u8) = *(((src as usize) + usize(i)) as *raw u8)
+            i += 1
+        }
+    }
+    << true
+}
+
+fn vsys_read_u64(pml4 u64, src_va u64, out_v *raw u64) bool {
+    $v := u64(0)
+    unsafe {
+        $i := 0
+        while i < 8 {
+            va := src_va + u64(i)
+            if va >= 0x0000800000000000u64 { << false }
+            pa := vmm_translate_user(pml4, va, false)
+            if pa == u64(0) { << false }
+            b := *(vmm_phys_to_hhdm(pa) as *raw u8)
+            v = v | (u64(b) << u64(i * 8))
+            i += 1
+        }
+        *out_v = v
+    }
+    << true
+}
+
+fn idt_try_linux_vsyscall(tf *raw task.TrapFrame, cr2 u64) bool {
+    unsafe {
+        rip := (*tf).rip
+        if cr2 != rip { << false }
+        if rip != 0xFFFFFFFFFF600000u64 && rip != 0xFFFFFFFFFF600400u64 && rip != 0xFFFFFFFFFF600800u64 {
+            << false
+        }
+        pml4 := arch.read_cr3() & u64(VMM_ADDR_MASK)
+        if pml4 == u64(0) { << false }
+        $ret_rip := u64(0)
+        if !vsys_read_u64(pml4, (*tf).rsp, ($&ret_rip) as *raw u64) { << false }
+        if rip == 0xFFFFFFFFFF600000u64 { // gettimeofday
+            $sec := u64(0)
+            $sub := u64(0)
+            rtc_unix_clock(($&sec) as *raw u64, ($&sub) as *raw u64)
+            if (*tf).rdi != u64(0) {
+                $tv := [2]u64{sec, sub * u64(1000)}
+                if !vsys_write_bytes(pml4, (*tf).rdi, ($&tv[0]) as *raw u8, 16) {
+                    (*tf).rax = 0xFFFFFFFFFFFFFFF2u64
+                    (*tf).rsp += u64(8)
+                    (*tf).rip = ret_rip
+                    << true
+                }
+            }
+            if (*tf).rsi != u64(0) {
+                $tz := u64(0)
+                _ := vsys_write_bytes(pml4, (*tf).rsi, ($&tz) as *raw u8, 8)
+            }
+            (*tf).rax = u64(0)
+        } else if rip == 0xFFFFFFFFFF600400u64 { // time
+            $sec := u64(0)
+            $sub := u64(0)
+            rtc_unix_clock(($&sec) as *raw u64, ($&sub) as *raw u64)
+            if (*tf).rdi != u64(0) {
+                _ := vsys_write_bytes(pml4, (*tf).rdi, ($&sec) as *raw u8, 8)
+            }
+            (*tf).rax = sec
+        } else { // getcpu
+            if (*tf).rdi != u64(0) {
+                $cpu := u32(smp_current_cpu_idx())
+                _ := vsys_write_bytes(pml4, (*tf).rdi, ($&cpu) as *raw u8, 4)
+            }
+            if (*tf).rsi != u64(0) {
+                $node := u32(0)
+                _ := vsys_write_bytes(pml4, (*tf).rsi, ($&node) as *raw u8, 4)
+            }
+            (*tf).rax = u64(0)
+        }
+        (*tf).rsp += u64(8)
+        (*tf).rip = ret_rip
+        << true
+    }
+}
+
 @export("xu_trap_handler")
 pub fn trap_handler(tf *raw task.TrapFrame) u64 {
     unsafe {
@@ -450,6 +671,9 @@ pub fn trap_handler(tf *raw task.TrapFrame) u64 {
                 }
             }
             if vec == u64(14) && is_user {
+                if idt_try_linux_vsyscall(tf, cr2) {
+                    << tf as u64
+                }
                 if idt_try_user_pf(cr2, (*tf).error_code, true) {
                     << tf as u64
                 }

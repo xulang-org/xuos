@@ -10,9 +10,19 @@ pub const NET_XUNP_UDP_PORT   = u16(5358)
 
 pub const ETH_TYPE_IPV4 = u16(0x0800)
 pub const ETH_TYPE_ARP  = u16(0x0806)
+pub const ETH_TYPE_IPV6 = u16(0x86DD)
+pub const IPV6_HDR_BYTES = 40
 pub const IP_PROTO_ICMP = u8(1)
 pub const IP_PROTO_TCP  = u8(6)
 pub const IP_PROTO_UDP  = u8(17)
+pub const IP_PROTO_ICMPV6 = u8(58)
+
+pub const ICMPV6_ECHO_REQ = u8(128)
+pub const ICMPV6_ECHO_REP = u8(129)
+pub const ICMPV6_NDP_NS   = u8(135)
+pub const ICMPV6_NDP_NA   = u8(136)
+pub const NDP_OPT_SRC_LL  = u8(1)
+pub const NDP_OPT_TGT_LL  = u8(2)
 
 pub const NET_DHCP_CLIENT_PORT  = u16(68)
 pub const NET_DHCP_SERVER_PORT  = u16(67)
@@ -578,4 +588,331 @@ pub fn wire_parse_dns_response(dns u64, dns_len int, expect_xid u16, out_ip $&u3
         pos += rdlen
     }
     << false
+}
+
+// ===== RFC 8200 IPv6 / RFC 4443 ICMPv6 / RFC 4861 NDP / UDPv6 Wire Codec =====
+
+pub fn wire_ipv6_eui64_link_local(mac &[6]u8, out_ip6 $&[16]u8) {
+    for i in 0:16 { out_ip6[i] = u8(0) }
+    out_ip6[0] = u8(0xFE)
+    out_ip6[1] = u8(0x80)
+    out_ip6[8] = mac[0] ^ u8(0x02)
+    out_ip6[9] = mac[1]
+    out_ip6[10] = mac[2]
+    out_ip6[11] = u8(0xFF)
+    out_ip6[12] = u8(0xFE)
+    out_ip6[13] = mac[3]
+    out_ip6[14] = mac[4]
+    out_ip6[15] = mac[5]
+}
+
+pub fn wire_ipv6_solicited_node(target &[16]u8, out_mcast_ip6 $&[16]u8, out_mcast_mac $&[6]u8) {
+    for i in 0:16 { out_mcast_ip6[i] = u8(0) }
+    out_mcast_ip6[0] = u8(0xFF)
+    out_mcast_ip6[1] = u8(0x02)
+    out_mcast_ip6[11] = u8(0x01)
+    out_mcast_ip6[12] = u8(0xFF)
+    out_mcast_ip6[13] = target[13]
+    out_mcast_ip6[14] = target[14]
+    out_mcast_ip6[15] = target[15]
+    out_mcast_mac[0] = u8(0x33)
+    out_mcast_mac[1] = u8(0x33)
+    out_mcast_mac[2] = u8(0xFF)
+    out_mcast_mac[3] = target[13]
+    out_mcast_mac[4] = target[14]
+    out_mcast_mac[5] = target[15]
+}
+
+fn wire_ipv6_eq(a &[16]u8, b &[16]u8) bool {
+    for i in 0:16 {
+        if a[i] != b[i] { << false }
+    }
+    << true
+}
+
+fn wire_write_ipv6_hdr(pkt u64, next_hdr u8, hop_limit u8, pay_len int, src_ip6 &[16]u8, dst_ip6 &[16]u8) {
+    wire_wr8(pkt, 14, u8(0x60)) // version=6
+    wire_wr8(pkt, 15, u8(0))
+    wire_wr8(pkt, 16, u8(0))
+    wire_wr8(pkt, 17, u8(0))
+    wire_wr_be16(pkt, 18, u16(pay_len))
+    wire_wr8(pkt, 20, next_hdr)
+    wire_wr8(pkt, 21, hop_limit)
+    for i in 0:16 {
+        wire_wr8(pkt, 22 + i, src_ip6[i])
+        wire_wr8(pkt, 38 + i, dst_ip6[i])
+    }
+}
+
+pub fn wire_ipv6_l4_checksum(src_ip6 &[16]u8, dst_ip6 &[16]u8, next_hdr u8, l4_ptr u64, l4_len int) u16 {
+    if l4_ptr == u64(0) || l4_len < 8 { << u16(0) }
+    $sum := u32(0)
+    $ai := 0
+    while ai < 16 {
+        sum += (u32(src_ip6[ai]) << u32(8)) | u32(src_ip6[ai + 1])
+        sum += (u32(dst_ip6[ai]) << u32(8)) | u32(dst_ip6[ai + 1])
+        ai += 2
+    }
+    sum += u32(l4_len)
+    sum += u32(next_hdr)
+    $i := 0
+    while i + 1 < l4_len {
+        sum += (u32(wire_rd8(l4_ptr, i)) << u32(8)) | u32(wire_rd8(l4_ptr, i + 1))
+        i += 2
+    }
+    if i < l4_len {
+        sum += u32(wire_rd8(l4_ptr, i)) << u32(8)
+    }
+    while (sum >> u32(16)) != u32(0) {
+        sum = (sum & u32(0xFFFF)) + (sum >> u32(16))
+    }
+    << u16(u32(0xFFFF) ^ sum)
+}
+
+pub fn wire_build_ndp_ns_frame(pkt u64, src_mac &[6]u8, src_ip6 &[16]u8, target_ip6 &[16]u8) int {
+    $mcast_ip6 := [16]u8{}
+    $mcast_mac := [6]u8{}
+    wire_ipv6_solicited_node(target_ip6, $&mcast_ip6, $&mcast_mac)
+    l4_len := 32 // 24B NS + 8B Source LL-Addr option
+    wire_write_eth(pkt, &mcast_mac, src_mac, ETH_TYPE_IPV6)
+    wire_write_ipv6_hdr(pkt, IP_PROTO_ICMPV6, u8(255), l4_len, src_ip6, &mcast_ip6)
+    l4 := pkt + u64(54)
+    wire_zero(l4, l4_len)
+    wire_wr8(l4, 0, ICMPV6_NDP_NS)
+    wire_wr8(l4, 1, u8(0))
+    for i in 0:16 { wire_wr8(l4, 8 + i, target_ip6[i]) }
+    wire_wr8(l4, 24, NDP_OPT_SRC_LL)
+    wire_wr8(l4, 25, u8(1)) // 8 bytes
+    for i in 0:6 { wire_wr8(l4, 26 + i, src_mac[i]) }
+    ck := wire_ipv6_l4_checksum(src_ip6, &mcast_ip6, IP_PROTO_ICMPV6, l4, l4_len)
+    wire_wr_be16(l4, 2, ck)
+    << 54 + l4_len
+}
+
+pub fn wire_parse_ndp_ns_and_build_na(ns_pkt u64, ns_len int, resp_mac &[6]u8, resp_ip6 &[16]u8, na_pkt u64) int {
+    if ns_pkt == u64(0) || na_pkt == u64(0) || ns_len < 86 { << 0 }
+    if wire_rd_be16(ns_pkt, 12) != ETH_TYPE_IPV6 { << 0 }
+    if (wire_rd8(ns_pkt, 14) >> u8(4)) != u8(6) { << 0 }
+    if wire_rd8(ns_pkt, 20) != IP_PROTO_ICMPV6 || wire_rd8(ns_pkt, 21) != u8(255) { << 0 }
+    plen := int(wire_rd_be16(ns_pkt, 18))
+    if plen < 32 || 54 + plen > ns_len { << 0 }
+    $src_ip6 := [16]u8{}
+    $dst_ip6 := [16]u8{}
+    $tgt_ip6 := [16]u8{}
+    $src_mac := [6]u8{}
+    for i in 0:16 {
+        src_ip6[i] = wire_rd8(ns_pkt, 22 + i)
+        dst_ip6[i] = wire_rd8(ns_pkt, 38 + i)
+        tgt_ip6[i] = wire_rd8(ns_pkt, 62 + i)
+    }
+    if !wire_ipv6_eq(&tgt_ip6, resp_ip6) { << 0 }
+    l4 := ns_pkt + u64(54)
+    if wire_rd8(l4, 0) != ICMPV6_NDP_NS || wire_rd8(l4, 1) != u8(0) { << 0 }
+    if wire_ipv6_l4_checksum(&src_ip6, &dst_ip6, IP_PROTO_ICMPV6, l4, plen) != u16(0) { << 0 }
+    if wire_rd8(l4, 24) != NDP_OPT_SRC_LL || wire_rd8(l4, 25) != u8(1) { << 0 }
+    for i in 0:6 { src_mac[i] = wire_rd8(l4, 26 + i) }
+
+    na_l4_len := 32
+    wire_write_eth(na_pkt, &src_mac, resp_mac, ETH_TYPE_IPV6)
+    wire_write_ipv6_hdr(na_pkt, IP_PROTO_ICMPV6, u8(255), na_l4_len, resp_ip6, &src_ip6)
+    nl4 := na_pkt + u64(54)
+    wire_zero(nl4, na_l4_len)
+    wire_wr8(nl4, 0, ICMPV6_NDP_NA)
+    wire_wr8(nl4, 1, u8(0))
+    wire_wr8(nl4, 4, u8(0x60)) // Solicited | Override
+    for i in 0:16 { wire_wr8(nl4, 8 + i, resp_ip6[i]) }
+    wire_wr8(nl4, 24, NDP_OPT_TGT_LL)
+    wire_wr8(nl4, 25, u8(1))
+    for i in 0:6 { wire_wr8(nl4, 26 + i, resp_mac[i]) }
+    ck := wire_ipv6_l4_checksum(resp_ip6, &src_ip6, IP_PROTO_ICMPV6, nl4, na_l4_len)
+    wire_wr_be16(nl4, 2, ck)
+    << 54 + na_l4_len
+}
+
+pub fn wire_parse_ndp_na_frame(pkt u64, flen int, expect_target &[16]u8, out_mac $&[6]u8) bool {
+    if pkt == u64(0) || flen < 86 { << false }
+    if wire_rd_be16(pkt, 12) != ETH_TYPE_IPV6 { << false }
+    if (wire_rd8(pkt, 14) >> u8(4)) != u8(6) { << false }
+    if wire_rd8(pkt, 20) != IP_PROTO_ICMPV6 || wire_rd8(pkt, 21) != u8(255) { << false }
+    plen := int(wire_rd_be16(pkt, 18))
+    if plen < 32 || 54 + plen > flen { << false }
+    $src_ip6 := [16]u8{}
+    $dst_ip6 := [16]u8{}
+    $tgt_ip6 := [16]u8{}
+    for i in 0:16 {
+        src_ip6[i] = wire_rd8(pkt, 22 + i)
+        dst_ip6[i] = wire_rd8(pkt, 38 + i)
+        tgt_ip6[i] = wire_rd8(pkt, 62 + i)
+    }
+    if !wire_ipv6_eq(&tgt_ip6, expect_target) { << false }
+    l4 := pkt + u64(54)
+    if wire_rd8(l4, 0) != ICMPV6_NDP_NA || wire_rd8(l4, 1) != u8(0) { << false }
+    if wire_ipv6_l4_checksum(&src_ip6, &dst_ip6, IP_PROTO_ICMPV6, l4, plen) != u16(0) { << false }
+    if wire_rd8(l4, 24) != NDP_OPT_TGT_LL || wire_rd8(l4, 25) != u8(1) { << false }
+    for i in 0:6 { out_mac[i] = wire_rd8(l4, 26 + i) }
+    << true
+}
+
+pub fn wire_build_icmpv6_echo_frame(pkt u64, dst_mac &[6]u8, src_mac &[6]u8, src_ip6 &[16]u8, dst_ip6 &[16]u8,
+                                    icmp_type u8, ident u16, seq u16, pay_ptr u64, pay_len int) int {
+    if pay_len < 0 || pay_len > 1400 { << 0 }
+    l4_len := 8 + pay_len
+    wire_write_eth(pkt, dst_mac, src_mac, ETH_TYPE_IPV6)
+    wire_write_ipv6_hdr(pkt, IP_PROTO_ICMPV6, u8(64), l4_len, src_ip6, dst_ip6)
+    l4 := pkt + u64(54)
+    wire_wr8(l4, 0, icmp_type)
+    wire_wr8(l4, 1, u8(0))
+    wire_wr_be16(l4, 2, u16(0))
+    wire_wr_be16(l4, 4, ident)
+    wire_wr_be16(l4, 6, seq)
+    if pay_len > 0 && pay_ptr != u64(0) {
+        wire_copy(l4 + u64(8), pay_ptr, pay_len)
+    }
+    ck := wire_ipv6_l4_checksum(src_ip6, dst_ip6, IP_PROTO_ICMPV6, l4, l4_len)
+    wire_wr_be16(l4, 2, ck)
+    << 54 + l4_len
+}
+
+pub fn wire_parse_icmpv6_echo_frame(pkt u64, flen int, expect_type u8, expect_id u16, expect_seq u16) bool {
+    if pkt == u64(0) || flen < 62 { << false }
+    if wire_rd_be16(pkt, 12) != ETH_TYPE_IPV6 { << false }
+    if (wire_rd8(pkt, 14) >> u8(4)) != u8(6) { << false }
+    if wire_rd8(pkt, 20) != IP_PROTO_ICMPV6 { << false }
+    plen := int(wire_rd_be16(pkt, 18))
+    if plen < 8 || 54 + plen > flen { << false }
+    $src_ip6 := [16]u8{}
+    $dst_ip6 := [16]u8{}
+    for i in 0:16 {
+        src_ip6[i] = wire_rd8(pkt, 22 + i)
+        dst_ip6[i] = wire_rd8(pkt, 38 + i)
+    }
+    l4 := pkt + u64(54)
+    if wire_ipv6_l4_checksum(&src_ip6, &dst_ip6, IP_PROTO_ICMPV6, l4, plen) != u16(0) { << false }
+    << wire_rd8(l4, 0) == expect_type && wire_rd_be16(l4, 4) == expect_id && wire_rd_be16(l4, 6) == expect_seq
+}
+
+pub fn wire_build_udpv6_frame(pkt u64, dst_mac &[6]u8, src_mac &[6]u8, src_ip6 &[16]u8, dst_ip6 &[16]u8,
+                              src_port u16, dst_port u16, pay_ptr u64, pay_len int) int {
+    if pay_len < 0 || pay_len > 1400 { << 0 }
+    l4_len := 8 + pay_len
+    wire_write_eth(pkt, dst_mac, src_mac, ETH_TYPE_IPV6)
+    wire_write_ipv6_hdr(pkt, IP_PROTO_UDP, u8(64), l4_len, src_ip6, dst_ip6)
+    l4 := pkt + u64(54)
+    wire_wr_be16(l4, 0, src_port)
+    wire_wr_be16(l4, 2, dst_port)
+    wire_wr_be16(l4, 4, u16(l4_len))
+    wire_wr_be16(l4, 6, u16(0))
+    if pay_len > 0 && pay_ptr != u64(0) {
+        wire_copy(l4 + u64(8), pay_ptr, pay_len)
+    }
+    $ck := wire_ipv6_l4_checksum(src_ip6, dst_ip6, IP_PROTO_UDP, l4, l4_len)
+    if ck == u16(0) { ck = u16(0xFFFF) } // RFC 8200 §8.1
+    wire_wr_be16(l4, 6, ck)
+    << 54 + l4_len
+}
+
+pub fn wire_parse_udpv6_frame(pkt u64, flen int, expect_dst_ip6 &[16]u8, expect_dst_port u16,
+                              out_pay u64, out_cap int, out_len $&int) bool {
+    *out_len = 0
+    if pkt == u64(0) || flen < 62 { << false }
+    if wire_rd_be16(pkt, 12) != ETH_TYPE_IPV6 { << false }
+    if (wire_rd8(pkt, 14) >> u8(4)) != u8(6) { << false }
+    if wire_rd8(pkt, 20) != IP_PROTO_UDP { << false }
+    plen := int(wire_rd_be16(pkt, 18))
+    if plen < 8 || 54 + plen > flen { << false }
+    $src_ip6 := [16]u8{}
+    $dst_ip6 := [16]u8{}
+    for i in 0:16 {
+        src_ip6[i] = wire_rd8(pkt, 22 + i)
+        dst_ip6[i] = wire_rd8(pkt, 38 + i)
+    }
+    if !wire_ipv6_eq(&dst_ip6, expect_dst_ip6) { << false }
+    l4 := pkt + u64(54)
+    if wire_rd_be16(l4, 6) == u16(0) { << false } // RFC 8200 §8.1: zero checksum forbidden on IPv6
+    if wire_ipv6_l4_checksum(&src_ip6, &dst_ip6, IP_PROTO_UDP, l4, plen) != u16(0) { << false }
+    if wire_rd_be16(l4, 2) != expect_dst_port { << false }
+    ulen := int(wire_rd_be16(l4, 4))
+    if ulen < 8 || ulen > plen { << false }
+    dlen := ulen - 8
+    if dlen > out_cap { << false }
+    if dlen > 0 && out_pay != u64(0) {
+        wire_copy(out_pay, l4 + u64(8), dlen)
+    }
+    *out_len = dlen
+    << true
+}
+
+// RFC 8200 §8.1 + RFC 9293 TCPv6 wire codec (40-byte IPv6 pseudo-header checksum)
+pub struct ParsedTcp6 {
+    pub valid bool
+    pub src_port u16
+    pub dst_port u16
+    pub seq u32
+    pub ack u32
+    pub flags u8
+    pub win u16
+    pub payload_off int
+    pub payload_len int
+}
+
+pub fn wire_build_tcpv6_frame(pkt u64, dst_mac &[6]u8, src_mac &[6]u8,
+                              src_ip6 &[16]u8, dst_ip6 &[16]u8,
+                              src_port u16, dst_port u16,
+                              seq u32, ack u32, flags u8, win u16,
+                              pay_ptr u64, pay_len int) int {
+    if pkt == u64(0) || pay_len < 0 || pay_len > 1400 { << 0 }
+    l4_len := 20 + pay_len
+    wire_write_eth(pkt, dst_mac, src_mac, ETH_TYPE_IPV6)
+    wire_write_ipv6_hdr(pkt, IP_PROTO_TCP, u8(64), l4_len, src_ip6, dst_ip6)
+    l4 := pkt + u64(54)
+    wire_wr_be16(l4, 0, src_port)
+    wire_wr_be16(l4, 2, dst_port)
+    wire_wr_be32(l4, 4, seq)
+    wire_wr_be32(l4, 8, ack)
+    wire_wr8(l4, 12, u8(0x50)) // data offset = 5 (20 bytes)
+    wire_wr8(l4, 13, flags)
+    wire_wr_be16(l4, 14, win)
+    wire_wr_be16(l4, 16, u16(0)) // checksum placeholder
+    wire_wr_be16(l4, 18, u16(0)) // urgent ptr
+    if pay_len > 0 && pay_ptr != u64(0) {
+        wire_copy(l4 + u64(20), pay_ptr, pay_len)
+    }
+    ck := wire_ipv6_l4_checksum(src_ip6, dst_ip6, IP_PROTO_TCP, l4, l4_len)
+    wire_wr_be16(l4, 16, ck)
+    << 54 + l4_len
+}
+
+pub fn wire_parse_tcpv6_frame(pkt u64, flen int, expect_dst_ip6 &[16]u8, expect_dst_port u16, out $&ParsedTcp6) bool {
+    out.valid = false
+    out.payload_off = 0
+    out.payload_len = 0
+    if pkt == u64(0) || flen < 74 { << false }
+    if wire_rd_be16(pkt, 12) != ETH_TYPE_IPV6 { << false }
+    if (wire_rd8(pkt, 14) >> u8(4)) != u8(6) { << false }
+    if wire_rd8(pkt, 20) != IP_PROTO_TCP { << false }
+    plen := int(wire_rd_be16(pkt, 18))
+    if plen < 20 || 54 + plen > flen { << false }
+    $src_ip6 := [16]u8{}
+    $dst_ip6 := [16]u8{}
+    for i in 0:16 {
+        src_ip6[i] = wire_rd8(pkt, 22 + i)
+        dst_ip6[i] = wire_rd8(pkt, 38 + i)
+    }
+    if !wire_ipv6_eq(&dst_ip6, expect_dst_ip6) { << false }
+    l4 := pkt + u64(54)
+    if wire_ipv6_l4_checksum(&src_ip6, &dst_ip6, IP_PROTO_TCP, l4, plen) != u16(0) { << false }
+    dport := wire_rd_be16(l4, 2)
+    if dport != expect_dst_port { << false }
+    doff := int((wire_rd8(l4, 12) >> u8(4)) & u8(0x0F)) * 4
+    if doff < 20 || doff > plen { << false }
+    out.valid = true
+    out.src_port = wire_rd_be16(l4, 0)
+    out.dst_port = dport
+    out.seq = wire_rd_be32(l4, 4)
+    out.ack = wire_rd_be32(l4, 8)
+    out.flags = wire_rd8(l4, 13)
+    out.win = wire_rd_be16(l4, 14)
+    out.payload_off = 54 + doff
+    out.payload_len = plen - doff
+    << true
 }
