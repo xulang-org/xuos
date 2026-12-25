@@ -40,7 +40,9 @@ const AUD_OP_OPEN_STREAM_W9 = u16(2)
 const AUD_OP_SUBMIT_MIX_W9 = u16(3)
 const AUD_OP_CLOSE_STREAM_W9 = u16(5)
 const GPU3D_MAX = 8
-const GPU3D_MAX_PAGES = 256
+const GPU3D_MAX_PAGES = 8100
+const GPU3D_MAX_CMDBUF_BYTES = 65536
+const GPU3D_MAX_CMDBUF_WORDS = 16384
 
 @repr("C")
 struct DrmInst {
@@ -78,6 +80,7 @@ struct Gpu3dSlot {
     width u32
     height u32
     page_cnt int
+    vmo_id u32
     pages [256]u64
 }
 
@@ -87,28 +90,37 @@ static $g_gpu3d_slots [8]Gpu3dSlot
 fn gpu3d_free_slot_idx(idx int) {
     if idx < 0 || idx >= GPU3D_MAX { << }
     $pc := 0
+    $vid := u32(0)
     $to_free := [256]u64{}
     unsafe {
         _g := g_gpu3d_lock.acquire()
         if g_gpu3d_slots[idx].used == u8(0) { << }
+        vid = g_gpu3d_slots[idx].vmo_id
         pc = g_gpu3d_slots[idx].page_cnt
-        if pc > GPU3D_MAX_PAGES { pc = GPU3D_MAX_PAGES }
-        $i := 0
-        while i < pc {
-            to_free[i] = g_gpu3d_slots[idx].pages[i]
-            g_gpu3d_slots[idx].pages[i] = u64(0)
-            i += 1
+        if pc > 256 { pc = 256 }
+        if vid == u32(0) {
+            $i := 0
+            while i < pc {
+                to_free[i] = g_gpu3d_slots[idx].pages[i]
+                g_gpu3d_slots[idx].pages[i] = u64(0)
+                i += 1
+            }
         }
         g_gpu3d_slots[idx].used = u8(0)
+        g_gpu3d_slots[idx].vmo_id = u32(0)
         g_gpu3d_slots[idx].page_cnt = 0
         g_gpu3d_slots[idx].pml4 = u64(0)
     }
-    $fi := 0
-    while fi < pc {
-        if to_free[fi] != u64(0) {
-            pmm.pmm_free_frame(to_free[fi])
+    if vid != u32(0) {
+        xkernel.vmo_release_id(vid)
+    } else {
+        $fi := 0
+        while fi < pc {
+            if to_free[fi] != u64(0) {
+                pmm.pmm_free_frame(to_free[fi])
+            }
+            fi += 1
         }
-        fi += 1
     }
 }
 
@@ -141,7 +153,7 @@ pub fn user_gpu3d_bridge_op(op u64, a0 u64, a1 u64, a2 u64) u64 {
     }
     if op == u64(1) {
         slot := int(a0) - 1
-        if slot < 0 || slot >= FSURF_MAX || a1 == u64(0) || a2 < u64(4) || a2 > u64(4096) {
+        if slot < 0 || slot >= FSURF_MAX || a1 == u64(0) || a2 < u64(4) || a2 > u64(GPU3D_MAX_CMDBUF_BYTES) {
             << u64(0)
         }
         $vmo_id := u32(0)
@@ -160,26 +172,39 @@ pub fn user_gpu3d_bridge_op(op u64, a0 u64, a1 u64, a2 u64) u64 {
             h = u32(g_fsurfs[slot].h)
         }
         if pages <= 0 || pages > GPU3D_MAX_PAGES { << u64(0) }
-        $cmd_buf := [1024]u32{}
         word_cnt := int(a2 / u64(4))
-        if word_cnt <= 0 || word_cnt > 1024 { << u64(0) }
-        if !user_read_range_ok(a1, u64(word_cnt * 4), u64(4096)) { << u64(0) }
+        if word_cnt <= 0 || word_cnt > GPU3D_MAX_CMDBUF_WORDS { << u64(0) }
+        if !user_read_range_ok(a1, u64(word_cnt * 4), u64(GPU3D_MAX_CMDBUF_BYTES)) { << u64(0) }
+        cmd_pa := pmm.pmm_alloc_contiguous(16)
+        if cmd_pa == u64(0) { << u64(0) }
+        pg_tbl_pages := (pages * 8 + 4095) / 4096
+        pg_tbl_pa := pmm.pmm_alloc_contiguous(pg_tbl_pages)
+        if pg_tbl_pa == u64(0) {
+            pmm.pmm_free_contiguous(cmd_pa, 16)
+            << u64(0)
+        }
         unsafe {
-            if !user_copy_from_user(($&cmd_buf[0]) as *raw u8, a1, usize(word_cnt * 4)) {
+            if !user_copy_from_user(usize(cmd_pa) as *raw u8, a1, usize(word_cnt * 4)) {
+                pmm.pmm_free_contiguous(pg_tbl_pa, pg_tbl_pages)
+                pmm.pmm_free_contiguous(cmd_pa, 16)
                 << u64(0)
             }
-        }
-        $vmo_pages := [256]u64{}
-        $pi := 0
-        while pi < pages {
-            pa := xkernel.vmo_ensure_unique_page(vmo_id, pi)
-            if pa == u64(0) { << u64(0) }
-            vmo_pages[pi] = pa
-            pi += 1
-        }
-        _ := display.vgpu_ensure_init()
-        unsafe {
-            rc := display.vgpu_3d_exec_cmdbuf(($&vmo_pages[0]) as *raw u64, pages, w, h, u32(slot + 1), u32(1), ($&cmd_buf[0]) as *raw u32, word_cnt)
+            vp := usize(pg_tbl_pa) as *raw u64
+            $pi := 0
+            while pi < pages {
+                pa := xkernel.vmo_ensure_unique_page(vmo_id, pi)
+                if pa == u64(0) {
+                    pmm.pmm_free_contiguous(pg_tbl_pa, pg_tbl_pages)
+                    pmm.pmm_free_contiguous(cmd_pa, 16)
+                    << u64(0)
+                }
+                *(((vp as usize) + usize(pi * 8)) as *raw u64) = x64.vmm_phys_to_hhdm(pa)
+                pi += 1
+            }
+            _ := display.vgpu_ensure_init()
+            rc := display.vgpu_3d_exec_cmdbuf(vp, pages, w, h, u32(slot + 1), u32(1), usize(cmd_pa) as *raw u32, word_cnt)
+            pmm.pmm_free_contiguous(pg_tbl_pa, pg_tbl_pages)
+            pmm.pmm_free_contiguous(cmd_pa, 16)
             if rc < 0 { << u64(0) }
             << u64(rc)
         }
@@ -239,33 +264,71 @@ pub fn sys_drm_open_impl(flags u64) u64 {
 }
 
 fn drm_fill_mode_1280x800(dst *raw u8) {
+    fw := int(hal.arch_fb_width())
+    fh := int(hal.arch_fb_height())
     unsafe {
         mem.memset(dst, u8(0), 68)
         wr_le_u32(dst, 0, u32(83500)) // clock kHz
-        *(dst + 4)  = u8(1280 & 0xFF)
-        *(dst + 5)  = u8((1280 >> 8) & 0xFF) // hdisplay
-        *(dst + 6)  = u8(1352 & 0xFF)
-        *(dst + 7)  = u8((1352 >> 8) & 0xFF) // hsync_start
-        *(dst + 8)  = u8(1480 & 0xFF)
-        *(dst + 9)  = u8((1480 >> 8) & 0xFF) // hsync_end
-        *(dst + 10) = u8(1680 & 0xFF)
-        *(dst + 11) = u8((1680 >> 8) & 0xFF) // htotal
-        *(dst + 14) = u8(800 & 0xFF)
-        *(dst + 15) = u8((800 >> 8) & 0xFF)  // vdisplay
-        *(dst + 16) = u8(803 & 0xFF)
-        *(dst + 17) = u8((803 >> 8) & 0xFF)  // vsync_start
-        *(dst + 18) = u8(809 & 0xFF)
-        *(dst + 19) = u8((809 >> 8) & 0xFF)  // vsync_end
-        *(dst + 20) = u8(831 & 0xFF)
-        *(dst + 21) = u8((831 >> 8) & 0xFF)  // vtotal
+        *(dst + 4)  = u8(fw & 0xFF)
+        *(dst + 5)  = u8((fw >> 8) & 0xFF) // hdisplay
+        hss := fw + 72
+        hse := fw + 200
+        ht := fw + 400
+        *(dst + 6)  = u8(hss & 0xFF)
+        *(dst + 7)  = u8((hss >> 8) & 0xFF) // hsync_start
+        *(dst + 8)  = u8(hse & 0xFF)
+        *(dst + 9)  = u8((hse >> 8) & 0xFF) // hsync_end
+        *(dst + 10) = u8(ht & 0xFF)
+        *(dst + 11) = u8((ht >> 8) & 0xFF)  // htotal
+        *(dst + 14) = u8(fh & 0xFF)
+        *(dst + 15) = u8((fh >> 8) & 0xFF)  // vdisplay
+        vss := fh + 3
+        vse := fh + 9
+        vt := fh + 31
+        *(dst + 16) = u8(vss & 0xFF)
+        *(dst + 17) = u8((vss >> 8) & 0xFF) // vsync_start
+        *(dst + 18) = u8(vse & 0xFF)
+        *(dst + 19) = u8((vse >> 8) & 0xFF) // vsync_end
+        *(dst + 20) = u8(vt & 0xFF)
+        *(dst + 21) = u8((vt >> 8) & 0xFF)  // vtotal
         wr_le_u32(dst, 24, u32(60))   // vrefresh
         wr_le_u32(dst, 28, u32(0x06)) // NHSYNC | PVSYNC
         wr_le_u32(dst, 32, u32(0x48)) // PREFERRED | DRIVER
-        nm := "1280x800"
-        $k := 0
-        while k < nm.len {
-            *(dst + 36 + k) = u8(nm[k])
-            k += 1
+        $p := 36
+        $tmp := [8]u8{}
+        $wv := fw
+        $wn := 0
+        if wv == 0 {
+            tmp[wn] = u8(48)
+            wn += 1
+        }
+        while wv > 0 && wn < 7 {
+            tmp[wn] = u8(48 + (wv % 10))
+            wv = wv / 10
+            wn += 1
+        }
+        while wn > 0 {
+            wn -= 1
+            *(dst + p) = tmp[wn]
+            p += 1
+        }
+        *(dst + p) = u8(120) // 'x'
+        p += 1
+        $hv := fh
+        $hn := 0
+        if hv == 0 {
+            tmp[hn] = u8(48)
+            hn += 1
+        }
+        while hv > 0 && hn < 7 {
+            tmp[hn] = u8(48 + (hv % 10))
+            hv = hv / 10
+            hn += 1
+        }
+        while hn > 0 {
+            hn -= 1
+            *(dst + p) = tmp[hn]
+            p += 1
         }
     }
 }
@@ -274,7 +337,8 @@ fn drm_scanout_memfd(ms int, total_bytes u64) bool {
     if ms < 0 || ms >= 16 { << false }
     if !display.fb_is_ready() { << true }
     $max_b := total_bytes
-    if max_b > u64(hal.FB_BYTES) { max_b = u64(hal.FB_BYTES) }
+    fb_b := u64(hal.arch_fb_bytes())
+    if max_b > fb_b { max_b = fb_b }
     $tbl := usize(0)
     $pc := 0
     unsafe {
@@ -293,7 +357,7 @@ fn drm_scanout_memfd(ms int, total_bytes u64) bool {
             $chunk := u64(4096)
             if max_b - done < chunk { chunk = max_b - done }
             // Never hold g_efd_lock across fb_present_at (it enables IRQs with arch.sti()).
-            _ := display.fb_present_at(int(done), fpa as *raw u8, int(chunk))
+            _ := display.fb_present_at(int(done), x64.vmm_phys_to_hhdm(fpa) as *raw u8, int(chunk))
             done += chunk
             pi += 1
         }
@@ -506,9 +570,9 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
             wr_le_u32(($&rb[0]) as *raw u8, 40, u32(1))
             wr_le_u32(($&rb[0]) as *raw u8, 44, u32(1))
             wr_le_u32(($&rb[0]) as *raw u8, 48, u32(320))
-            wr_le_u32(($&rb[0]) as *raw u8, 52, u32(1280))
+            wr_le_u32(($&rb[0]) as *raw u8, 52, u32(hal.FB_MAX_WIDTH))
             wr_le_u32(($&rb[0]) as *raw u8, 56, u32(200))
-            wr_le_u32(($&rb[0]) as *raw u8, 60, u32(800))
+            wr_le_u32(($&rb[0]) as *raw u8, 60, u32(hal.FB_MAX_HEIGHT))
             _ := user_copy_to_user(arg, ($&rb[0]) as *raw u8, usize(64))
             << u64(0)
         }
@@ -567,7 +631,7 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
             }
             raw_sz := u64(pitch) * u64(h)
             size := ((raw_sz + u64(4095)) / u64(4096)) * u64(4096)
-            if size == u64(0) || size > u64(4194304) { << 0xFFFFFFFFFFFFFFEAu64 }
+            if size == u64(0) || size > u64(hal.FB_MAX_BYTES) + u64(4096) { << 0xFFFFFFFFFFFFFFEAu64 }
             $ms := -1
             if true {
                 _g := g_efd_lock.acquire()
@@ -824,7 +888,7 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
             if !user_copy_from_user(($&rcb[0]) as *raw u8, arg, usize(56)) { << 0xFFFFFFFFFFFFFFF2u64 }
             rw := rd_le_u32(&rcb[0], 12)
             rh := rd_le_u32(&rcb[0], 16)
-            if rw < u32(1) || rw > u32(512) || rh < u32(1) || rh > u32(512) {
+            if rw < u32(1) || rw > u32(hal.FB_MAX_WIDTH) || rh < u32(1) || rh > u32(hal.FB_MAX_HEIGHT) {
                 << 0xFFFFFFFFFFFFFFEAu64
             }
             need_pages := (int(rw) * int(rh) * 4 + 4095) / 4096
@@ -845,6 +909,7 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
                         g_gpu3d_slots[gi].pml4 = cur_pml4
                         g_gpu3d_slots[gi].width = rw
                         g_gpu3d_slots[gi].height = rh
+                        g_gpu3d_slots[gi].vmo_id = u32(0)
                         g_gpu3d_slots[gi].page_cnt = 0
                         gslot = gi
                         <-
@@ -853,37 +918,56 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
                 }
             }
             if gslot < 0 { << 0xFFFFFFFFFFFFFFE8u64 }
-            $ap := 0
-            $alloc_ok := true
-            while ap < need_pages {
-                fp := pmm.pmm_alloc_frame()
-                if fp == u64(0) {
-                    alloc_ok = false
-                    <-
-                }
-                unsafe {
-                    mem.memset(usize(fp) as *raw u8, u8(0), 4096)
-                    g_gpu3d_slots[gslot].pages[ap] = fp
-                }
-                ap += 1
-            }
-            if !alloc_ok {
-                $fi := 0
-                while fi < ap {
-                    pmm.pmm_free_frame(g_gpu3d_slots[gslot].pages[fi])
-                    g_gpu3d_slots[gslot].pages[fi] = u64(0)
-                    fi += 1
+            $vid := u32(0)
+            if need_pages > 256 {
+                v := xkernel.vmo_create(need_pages)
+                vid = u32(v.id)
+                if vid == u32(0) {
+                    unsafe {
+                        _g := g_gpu3d_lock.acquire()
+                        g_gpu3d_slots[gslot].used = u8(0)
+                    }
+                    << 0xFFFFFFFFFFFFFFF4u64
                 }
                 unsafe {
                     _g := g_gpu3d_lock.acquire()
-                    g_gpu3d_slots[gslot].used = u8(0)
+                    g_gpu3d_slots[gslot].vmo_id = vid
+                    g_gpu3d_slots[gslot].page_cnt = need_pages
+                    g_gpu3d_slots[gslot].used = u8(1)
                 }
-                << 0xFFFFFFFFFFFFFFF4u64
-            }
-            unsafe {
-                _g := g_gpu3d_lock.acquire()
-                g_gpu3d_slots[gslot].page_cnt = need_pages
-                g_gpu3d_slots[gslot].used = u8(1)
+            } else {
+                $ap := 0
+                $alloc_ok := true
+                while ap < need_pages {
+                    fp := pmm.pmm_alloc_frame()
+                    if fp == u64(0) {
+                        alloc_ok = false
+                        <-
+                    }
+                    unsafe {
+                        mem.memset(usize(fp) as *raw u8, u8(0), 4096)
+                        g_gpu3d_slots[gslot].pages[ap] = fp
+                    }
+                    ap += 1
+                }
+                if !alloc_ok {
+                    $fi := 0
+                    while fi < ap {
+                        pmm.pmm_free_frame(g_gpu3d_slots[gslot].pages[fi])
+                        g_gpu3d_slots[gslot].pages[fi] = u64(0)
+                        fi += 1
+                    }
+                    unsafe {
+                        _g := g_gpu3d_lock.acquire()
+                        g_gpu3d_slots[gslot].used = u8(0)
+                    }
+                    << 0xFFFFFFFFFFFFFFF4u64
+                }
+                unsafe {
+                    _g := g_gpu3d_lock.acquire()
+                    g_gpu3d_slots[gslot].page_cnt = need_pages
+                    g_gpu3d_slots[gslot].used = u8(1)
+                }
             }
             wr_le_u32(($&rcb[0]) as *raw u8, 40, u32(100 + gslot))
             wr_le_u32(($&rcb[0]) as *raw u8, 44, u32(100 + gslot))
@@ -900,7 +984,7 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
             cmd_sz := rd_le_u32(&eb[0], 4)
             cmd_va := rd_le_u64(&eb[0], 8)
             bo_hnd := rd_le_u32(&eb[0], 16)
-            if cmd_sz < u32(4) || cmd_sz > u32(4096) || !user_range_ok(cmd_va, u64(cmd_sz), u64(4096)) {
+            if cmd_sz < u32(4) || cmd_sz > u32(GPU3D_MAX_CMDBUF_BYTES) || !user_range_ok(cmd_va, u64(cmd_sz), u64(GPU3D_MAX_CMDBUF_BYTES)) {
                 << 0xFFFFFFFFFFFFFFEAu64
             }
             gslot := int(bo_hnd) - 100
@@ -908,6 +992,7 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
             $rw := u32(0)
             $rh := u32(0)
             $pc := 0
+            $vid := u32(0)
             $pp := [256]u64{}
             unsafe {
                 pml4 := (*cpu_local()).active_user_pml4
@@ -918,19 +1003,49 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
                 rw = g_gpu3d_slots[gslot].width
                 rh = g_gpu3d_slots[gslot].height
                 pc = g_gpu3d_slots[gslot].page_cnt
-                $pi := 0
-                while pi < pc {
-                    pp[pi] = g_gpu3d_slots[gslot].pages[pi]
-                    pi += 1
+                vid = g_gpu3d_slots[gslot].vmo_id
+                if vid == u32(0) {
+                    $pi := 0
+                    while pi < pc && pi < 256 {
+                        pp[pi] = g_gpu3d_slots[gslot].pages[pi]
+                        pi += 1
+                    }
                 }
             }
-            $cb := [1024]u32{}
+            cmd_pa := pmm.pmm_alloc_contiguous(16)
+            if cmd_pa == u64(0) { << 0xFFFFFFFFFFFFFFF4u64 }
             wc := int(cmd_sz / u32(4))
-            if !user_copy_from_user(($&cb[0]) as *raw u8, cmd_va, usize(wc * 4)) {
+            if !user_copy_from_user(usize(cmd_pa) as *raw u8, cmd_va, usize(wc * 4)) {
+                pmm.pmm_free_contiguous(cmd_pa, 16)
                 << 0xFFFFFFFFFFFFFFF2u64
             }
             _ := display.vgpu_ensure_init()
-            erc := display.vgpu_3d_exec_cmdbuf(($&pp[0]) as *raw u64, pc, rw, rh, bo_hnd, u32(1), ($&cb[0]) as *raw u32, wc)
+            $erc := -1
+            if vid != u32(0) {
+                tbl_pages := (pc * 8 + 4095) / 4096
+                tbl_pa := pmm.pmm_alloc_contiguous(tbl_pages)
+                if tbl_pa == u64(0) {
+                    pmm.pmm_free_contiguous(cmd_pa, 16)
+                    << 0xFFFFFFFFFFFFFFF4u64
+                }
+                vp := usize(tbl_pa) as *raw u64
+                $pi := 0
+                while pi < pc {
+                    pa := xkernel.vmo_ensure_unique_page(vid, pi)
+                    if pa == u64(0) {
+                        pmm.pmm_free_contiguous(tbl_pa, tbl_pages)
+                        pmm.pmm_free_contiguous(cmd_pa, 16)
+                        << 0xFFFFFFFFFFFFFFF4u64
+                    }
+                    *(((vp as usize) + usize(pi * 8)) as *raw u64) = x64.vmm_phys_to_hhdm(pa)
+                    pi += 1
+                }
+                erc = display.vgpu_3d_exec_cmdbuf(vp, pc, rw, rh, bo_hnd, u32(1), usize(cmd_pa) as *raw u32, wc)
+                pmm.pmm_free_contiguous(tbl_pa, tbl_pages)
+            } else {
+                erc = display.vgpu_3d_exec_cmdbuf(($&pp[0]) as *raw u64, pc, rw, rh, bo_hnd, u32(1), usize(cmd_pa) as *raw u32, wc)
+            }
+            pmm.pmm_free_contiguous(cmd_pa, 16)
             if erc < 0 { << 0xFFFFFFFFFFFFFFEAu64 }
             wr_le_u32(($&eb[0]) as *raw u8, 28, u32(erc))
             _ := user_copy_to_user(arg, ($&eb[0]) as *raw u8, usize(32))
@@ -946,6 +1061,7 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
             gslot := int(bo_hnd) - 100
             if gslot < 0 || gslot >= GPU3D_MAX { << 0xFFFFFFFFFFFFFFFEu64 }
             $pc := 0
+            $vid := u32(0)
             $pp := [256]u64{}
             unsafe {
                 pml4 := (*cpu_local()).active_user_pml4
@@ -954,22 +1070,33 @@ pub fn sys_ioctl_impl(fd u64, req u64, arg u64) u64 {
                     << 0xFFFFFFFFFFFFFFFEu64
                 }
                 pc = g_gpu3d_slots[gslot].page_cnt
-                $pi := 0
-                while pi < pc {
-                    pp[pi] = g_gpu3d_slots[gslot].pages[pi]
-                    pi += 1
+                vid = g_gpu3d_slots[gslot].vmo_id
+                if vid == u32(0) {
+                    $pi := 0
+                    while pi < pc && pi < 256 {
+                        pp[pi] = g_gpu3d_slots[gslot].pages[pi]
+                        pi += 1
+                    }
                 }
             }
             $total := int(copy_bytes)
             if total > pc * 4096 { total = pc * 4096 }
             if total > 0 && dst_va != u64(0) {
-                if !user_range_ok(dst_va, u64(total), u64(1048576)) { << 0xFFFFFFFFFFFFFFF2u64 }
+                if !user_range_ok(dst_va, u64(total), u64(hal.FB_MAX_BYTES) + u64(4096)) { << 0xFFFFFFFFFFFFFFF2u64 }
                 $done := 0
                 $pi := 0
                 while done < total && pi < pc {
                     $chunk := total - done
                     if chunk > 4096 { chunk = 4096 }
-                    if !user_copy_to_user(dst_va + u64(done), pp[pi] as *raw u8, usize(chunk)) {
+                    $src_kva := u64(0)
+                    if vid != u32(0) {
+                        pa := xkernel.vmo_ensure_unique_page(vid, pi)
+                        if pa == u64(0) { << 0xFFFFFFFFFFFFFFF2u64 }
+                        src_kva = x64.vmm_phys_to_hhdm(pa)
+                    } else {
+                        src_kva = pp[pi]
+                    }
+                    if !user_copy_to_user(dst_va + u64(done), usize(src_kva) as *raw u8, usize(chunk)) {
                         << 0xFFFFFFFFFFFFFFF2u64
                     }
                     done += chunk
@@ -1151,7 +1278,9 @@ pub fn user_surface_create(x i32, y i32, w i32, h i32, z i32, out_va_uptr u64) u
     if xkernel.display_master_ht() == u32(0) {
         << u64(0)
     }
-    if w < i32(16) || w > i32(1280) || h < i32(16) || h > i32(800) {
+    max_fw := i32(hal.arch_fb_width())
+    max_fh := i32(hal.arch_fb_height())
+    if w < i32(16) || w > max_fw || h < i32(16) || h > max_fh {
         << u64(0)
     }
     $pml4 := u64(0)
@@ -1200,7 +1329,7 @@ pub fn user_surface_create(x i32, y i32, w i32, h i32, z i32, out_va_uptr u64) u
             map_ok = false
             <-
         }
-        unsafe { mem.memset(pa as *raw u8, u8(0), 4096) }
+        unsafe { mem.memset(x64.vmm_phys_to_hhdm(pa) as *raw u8, u8(0), 4096) }
         if !x64.vmm_map_page(pml4, va + u64(mapped * 4096), pa, rw_nx) {
             pmm.pmm_free_frame(pa)
             map_ok = false
@@ -1516,7 +1645,7 @@ pub fn user_audio_submit_pcm(user_buf u64, byte_len u64, gain_pct u8) u64 {
             xkernel.chan_release_ep(cli_ep)
             << 0xFFFFFFFFFFFFFFF4u64
         }
-        unsafe { mem.memset(pa as *raw u8, u8(0), 4096) }
+        unsafe { mem.memset(x64.vmm_phys_to_hhdm(pa) as *raw u8, u8(0), 4096) }
 
         $tx := [128]u8{}
         $rx := [128]u8{}

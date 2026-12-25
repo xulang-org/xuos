@@ -577,7 +577,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             "virtio-net-device,netdev=n0",
         ]
         try:
-            completed = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(90))
+            completed = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=scaled_timeout(90))
         except subprocess.TimeoutExpired as exc:
             for w in workers:
                 w.stop()
@@ -684,11 +684,42 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "ipv6_ndp": "OK",
                 "tcpv6_xunp": "OK",
                 "sec_v6": "OK",
+                "tls13": "OK",
                 "ro_vmo": "OK",
                 "tamper_reject": "OK",
                 "master": "OK",
             },
             min_ints={"tx": 4, "rx": 4},
+        )
+        must_parse_kv(
+            out,
+            "A64-TLS13",
+            "arm64_tls13",
+            eq={
+                "rfc8446": "OK",
+                "x25519": "OK",
+                "chacha20_poly1305": "OK",
+                "aes_128_gcm": "OK",
+                "x509_san": "OK",
+                "key_update": "OK",
+                "tamper_reject": "OK",
+                "rsa_pss": "OK",
+                "hrr_p256": "OK",
+                "rfc5280_bc": "OK",
+            },
+            eq_ints={"webpki_roots": 6, "leak": 0},
+        )
+        must_parse_kv(
+            out,
+            "TCP-WINDOW",
+            "arm64_tcp_window",
+            eq={
+                "fast_retx": "OK",
+                "rto_backoff": "OK",
+                "rwnd_flow": "OK",
+                "ooo_4seg": "OK",
+            },
+            eq_ints={"tx_ring": 8, "leak": 0},
         )
         m_sysd = must_match_regex(out, r"XUOS-ARM64\s+SYSD\s+\((\d+)/(\d+)\):\s+PASS", "arm64_sysd")
         if (int(m_sysd.group(1)), int(m_sysd.group(2))) != (6, 6):
@@ -852,6 +883,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "ipv6_ndp": "OK",
                 "tcpv6_xunp": "OK",
                 "sec_v6": "OK",
+                "tls13": "OK",
                 "zc_vmo": "OK",
                 "tamper_reject": "OK",
                 "crash_reclaim": "OK",
@@ -978,7 +1010,7 @@ def verify_qemu_arm64() -> tuple[bool, str]:
             out,
             "A64-P13-SCALE",
             "arm64_p13_scale",
-            eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK"},
+            eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK", "xufs_dir_v4": "OK"},
             eq_ints={
                 "hts": 40,
                 "slots": 48,
@@ -1041,6 +1073,8 @@ def verify_qemu_arm64() -> tuple[bool, str]:
                 "persist": "OK",
                 "hkdf_aead": "OK",
                 "epoch_rot": "OK",
+                "multi_key": "OK",
+                "nonce_mono": "OK",
             },
             eq_ints={"rc": 0},
         )

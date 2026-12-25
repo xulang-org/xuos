@@ -21,6 +21,7 @@ class Rv64QemuSession:
         cmd = [
             "qemu-system-riscv64",
             "-M", "virt",
+            "-global", "virtio-mmio.force-legacy=false",
             "-bios", "default",
             "-m", "256M",
             "-smp", "2",
@@ -31,6 +32,7 @@ class Rv64QemuSession:
             "-device", "virtio-blk-device,drive=hd1",
             "-drive", f"file={sata},if=none,format=raw,id=hd2",
             "-device", "virtio-blk-device,drive=hd2",
+            "-device", "virtio-gpu-device,xres=1280,yres=800",
             "-device", "virtio-rng-device",
             "-netdev", "user,id=n0",
             "-device", "virtio-net-device,netdev=n0",
@@ -148,6 +150,13 @@ def main() -> int:
             )
             must_parse_kv(
                 out,
+                "RV64-XEX-PREEMPT",
+                "rv64_xex_preempt",
+                eq_ints={"arch": 5, "tasks": 4, "exit": 76, "leak": 0},
+                min_ints={"preempts": 2},
+            )
+            must_parse_kv(
+                out,
                 "RV64-SECHARDEN",
                 "rv64_secharden",
                 eq={
@@ -166,7 +175,7 @@ def main() -> int:
                 out,
                 "RV64-P13-SCALE",
                 "rv64_p13_scale",
-                eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK"},
+                eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK", "xufs_dir_v4": "OK"},
                 eq_ints={
                     "hts": 40,
                     "slots": 48,
@@ -175,6 +184,49 @@ def main() -> int:
                     "xufs_large_bytes": 2621440,
                     "leak": 0,
                 },
+            )
+            must_parse_kv(
+                out,
+                "RV64-TLS13",
+                "rv64_tls13",
+                eq={
+                    "rfc8446": "OK",
+                    "x25519": "OK",
+                    "chacha20_poly1305": "OK",
+                    "aes_128_gcm": "OK",
+                    "x509_san": "OK",
+                    "key_update": "OK",
+                    "tamper_reject": "OK",
+                    "rsa_pss": "OK",
+                    "hrr_p256": "OK",
+                    "rfc5280_bc": "OK",
+                },
+                eq_ints={"webpki_roots": 6, "leak": 0},
+            )
+            must_parse_kv(
+                out,
+                "TCP-WINDOW",
+                "rv64_tcp_window",
+                eq={
+                    "fast_retx": "OK",
+                    "rto_backoff": "OK",
+                    "rwnd_flow": "OK",
+                    "ooo_4seg": "OK",
+                },
+                eq_ints={"tx_ring": 8, "leak": 0},
+            )
+            must_parse_kv(
+                out,
+                "RV64-XAPP-CLUSTER",
+                "rv64_xapp_cluster",
+                eq={
+                    "xunative": "OK",
+                    "herald": "OK",
+                    "rpc": "OK",
+                    "crash_recover": "OK",
+                    "tls13": "OK",
+                },
+                eq_ints={"daemons": 10, "leak": 0},
             )
             must_parse_kv(
                 out,

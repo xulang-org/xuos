@@ -2,7 +2,7 @@
 
 > **Scope Statement**: XUOS is not "XNU/Darwin or Linux rewritten in Xu"—it is the **XuCore** kernel with an independent architecture and native ABI, turning Xu's core strengths (Zero-GC compile-time ownership, native CSP coroutines & typed channels, symbolic error flows, and strictly isolated `unsafe` boundaries) directly into OS kernel mechanisms; Linux, macOS, and Windows application support are demoted uniformly to thin **Functional Bridges**.
 >
-> **Implementation Status (v0.64.0, P1–P7 Architectural Overhaul Complete)**: Section 1's table records the historical baseline diagnosis prior to P1 refactoring. All P1–P7 phases have since landed in code: `unsafe` boundaries are consolidated into HAL/MM/Syscall substrates, native `XU_SYS_*` error codes are normalized to `KERR_*`, syscalls dispatch per-process Personality via `proc/personality.xu`, each process carries a dynamic `ProcContext` (dedicated 8-page kernel stack) and real PID/PPID, cross-arch abstractions are unified across `xkernel/task.xu` + `xkernel/vnode.xu` + `hal/arch.xu`, userspace packages `#xuos/sys` and `#xuos/xdf` are deduplicated, and a single version gate is driven by root `xu.xun`.
+> **Implementation Status (v0.76.0, P1–P7 & Wave 15 Hardening Complete)**: Section 1's table records the historical baseline diagnosis prior to P1 refactoring. All P1–P7 phases have since landed in code: `unsafe` boundaries are consolidated into HAL/MM/Syscall substrates, native `XU_SYS_*` error codes are normalized to `KERR_*`, syscalls dispatch per-process Personality via `proc/personality.xu`, each process carries a dynamic `ProcContext` (dedicated 8-page kernel stack) and real PID/PPID, cross-arch abstractions are unified across `xkernel/task.xu` + `xkernel/vnode.xu` + `hal/arch.xu`, userspace packages `#xuos/sys` and `#xuos/xdf` are deduplicated, and a single version gate is driven by root `xu.xun`.
 
 ---
 
@@ -632,3 +632,123 @@ P11.2 upgrades `displayd` from a single-process prototype smoke test into a live
 3. **x86_64 Self-Compiled Multi-Function `.xex` & Tri-Arch `/bin/xu` Self-Hosting (`x86_64` + `ARM64` + `RISC-V 64`)**:
    - On x86_64, `/bin/xu build --target=xuos-x64` compiles multi-function `w14_self_app.xu` to `.xex`, blocked by `ExecGuard`, approved via `appguard allow`, and executed (`W14_SELF_APP_OK`, `96`, `rc=0`, exact zero leak);
    - Upgraded `arch/riscv64/proc/guest_rv64.xu` (`256 KiB` stack, `20 MiB` ELF limit, `host_fs`, full `argv` + compiler env vars, real `/proc/self/exe` tracking, `exec_guard_push_user_ctx`/`pop`, syscalls `52/53/88/114/179/291`, and 64-bit `sizeof(int)` stride fix), `arch/riscv64/proc/proc_rv64.xu` (`64 MiB` `mmap`/`mremap` caps), and `arch/riscv64/shell/shell_rv64.xu` (`run`, `appguard list|allow|deny|revoke`), passing `/bin/xu --version` → `check` → `build` → `ExecGuard BLOCKED` → `appguard allow` → `SELFHOST_RV64_OK` / `6765` (`exit=0`, PMM `121689 -> 121689`).
+
+## 41. Wave 15: `v0.75.0` Holistic Security, SMP, Crypto, Storage, TCP & Bare-Metal Hardening
+
+1. **Version/Toolchain Alignment & Zero-Warning Gate**:
+   - Aligned root `xu.xun` and all 21 userland `xu.xun` manifests to `XuOS v0.75.0` / `Xu 0.20.26`, updated `kmeta/mod.xu`, `shell_arm64.xu`, `shell_rv64.xu`, `apps/installer/main.xu`, `site/site.json`, and `.github/workflows/release-images.yml` (adding `build-riscv64`), hardened `scripts/check_versions.py`, deduplicated `shell/diag_cmds.xu` (`drv_surf_ok`), and eliminated all `possible division by zero` warnings across the tree.
+2. **P0 Kernel MM & SMP Hardening**:
+   - `hal/x64/{vmm,idt}.xu`: Supervisor RO+NX page `0` (preserving `0x40E` BDA reads while faulting `*NULL` writes), 4-level `vmm_translate_user` with CoW handling, on-demand 2 MiB huge-page splitting (`vmm_split_huge_pde_locked`), and peer TLB shootdown on overwrite;
+   - `hal/x64/smp.xu`: deadlock-free CAS TLB shootdown with `INVPCID` flush; `hal/x64/xsave.xu` / `boot.S` / `proc/sched.xu`: per-task 64B-aligned `XSAVE64`/`FXSAVE64` + `PKRU` preemption save/restore and `syscall_session_snapshot` on `fork`/`clone`;
+   - `xkernel/{owned,syscall,handle}.xu`: CoW `hal_ref_count` checks (preserving zero-copy `XuRing`) and `VMO_CLONE_COW`/`max_handles` quotas; `arch/arm64/proc/proc_arm64.xu`: EL0 Data Abort CoW permission fault handler; `proc/{core_user,exec_vfs}.xu`: per-process `proc_cwd`/`proc_exe` and `g_exec_vfs_lock`.
+3. **Live Compositor, Herald Supervision & De-Theatricalized Crypto**:
+   - Routed `xdf/sw.xu` and all standalone GUI `.xapp`s through `comp_app_fb_*` / `comp_app_input_poll`; added `WaitSet` daemon crash respawn in `services/herald/main.xu`; removed all 8 `KERR_CANCELED { while true {} }` busy-spins;
+   - Portable verification-only public-key helpers in `pkg/crypto.xu` (no `static` globals for `--lib`), mandatory `ML-DSA-65` and `16 MiB` VMO streaming in `services/pkgd` / `xucore_vfs.xu`, genuine two-party on-wire `ML-KEM-768` (`ek_wire`/`ct_wire`) handshake in `netstack/crypto_tunnel.xu`, and stateful `keychaind`/`portald`/`lifecycled`/`powerd` service loops.
+4. **VFS/XuFS/TCP/`epoll` Correctness**:
+   - Persistent `fs_lookup_ino` (`idx + 1000`) and FNV-1a `fs_synthetic_ino` in `fs/xufs.xu`, `sync.IrqSpinlock` in `xkernel/vfs.xu`, and allocate-before-free out-of-place encrypted sector writes in `fs/xufs.xu` eliminating ChaCha20 two-time-pad nonce reuse (verified by `lba_a0_after != lba_a0 && lba_a5_after == lba_a5` in `fs_fscrypt_self_test`);
+   - Unpredictable cross-arch SplitMix64 TCP ISN, real `rwnd` clamping before `peer_seq` advance, TX RTO exponential-backoff retransmission, and inbound wire `TCP_SYN` passive listeners in `net/socket.xu`; infinite `epoll_wait(-1)` / `poll(-1)` with `-EINTR` kill wakeup in `proc/user_sock.xu`.
+5. **Bare-Metal UEFI/IOMMU/RV64 & Release Ring-3 Verification**:
+   - UEFI 2.10 `ConfigurationTable` ACPI 2.0/1.0 RSDP handoff (`"XUOSRSDP"` at `mb_raw + 120/128`, keeping `sizeof(BootInfo) == 64`), early `[0x01040000, 0x01100000)` scratch reservation, VT-d `!ECAP.C` `clflush` coherency and multi-bus Context Tables (`0..255`), `VIRTIO_F_ACCESS_PLATFORM` negotiation across `virtio_net`, `vgpu`, `v9p`, and `blk`, ARM64 SMMUv3 `arm64_map_mmio_region` + `arm64_kva_to_pa` + 2-level Stream Table (`sid < 65536`), per-task `custom_fn_addr` in `arch/riscv64/proc/sched_rv64.xu`, and real Ring-3 `exec /bin/hello.elf` verification in `scripts/verify_release.py`.
+
+## 42. Wave 16: `v0.76.0` HHDM/KMMIO High-RAM, xHCI USB Keyboard, 32-Bit Hardware U-Mode & RV64 Native `.xex` Preemption
+
+1. **x86_64 Higher-Half Direct Map (`HHDM`) & 64-Bit Kernel MMIO/GOP Aperture (`KMMIO`)**:
+   - Reserves supervisor-only `PML4[256]` (`X64_HHDM_VA_BASE = 0xFFFF800000000000`, `512 GiB`) and `PML4[510]` (`X64_KMMIO_VA_BASE = 0xFFFFFF0000000000`, `512 GiB`) in `hal/x64/{idt,vmm}.xu`, keeps physical page `0` supervisor RO+NX inside HHDM, shares both entries into every user PML4, and bounds `vmm_destroy_user_pml4` / `vmm_clone_user_pml4_cow` loops to `i4 < 256`;
+   - Discovers up to 16 usable E820 `>= 4 GiB` segments (trimmed against overlapping reserved entries), maps them via 2 MiB HHDM huge pages with an HHDM-resident bitmap allocator (`x64_highmem_*`), removes the `< 4 GiB` GOP cap in `drivers/display/{fb,fb_console}.xu` via `vmm_map_mmio_region`, wires `hal/x64/vtd.xu` and `drivers/bus/xhci.xu` through KMMIO, and adds `hhdmtest` in `shell/diag_cmds.xu`.
+2. **Live xHCI 1.2 Interrupt IN Endpoint & USB HID 1.11 Boot Keyboard Driver**:
+   - `drivers/bus/xhci.xu` parses Boot HID Keyboard (`3:1:1`) and Interrupt IN endpoint descriptors, issues `SET_PROTOCOL(Boot)` / `SET_IDLE(0)` and `CONFIGURE_ENDPOINT` (TRB 12), primes an 8-slot 64-TRB EP1 ring inside `XHCI_DATA_BUF_PHYS+0x400`, and exposes non-blocking `xhci_hid_poll_report`;
+   - `drivers/input/input.xu` adds Boot Keyboard Usage Table translation (`input_inject_usb_kbd_report`) and `input_register_hw_poll_hook`, wired at boot in `main.xu` and polled automatically by `kbd_try_getc` / `input_read_events`.
+3. **32-Bit `RV32` & `Cortex-M4` Real Hardware U-Mode + Negative PMP/MPU Fault Containment**:
+   - `arch/qemu32/xex/xex_exec_rv32.xu` enters guest `.xex` via `mepc` + `mstatus.MPP=0` + `mret`, accepts only `mcause == 8` syscalls, restores `MPP=3` on exit/fault, and verifies a U-mode read of M-mode `.bss` triggers a contained PMP Load Access Fault (`mcause == 5`);
+   - `arch/qemu32/xex/xex_exec_thumb.xu` stages an initial guest exception frame on `PSP` and atomically drops into Unprivileged Thread Mode via `svc #0` + `CONTROL.nPRIV=1` + `EXC_RETURN=0xFFFFFFFD` (never exposing kernel Flash to unprivileged code), reads `mrs r0, psp` in `th_svc_vector`, hooks `MemManage` (#4) and `HardFault` (#3) in `VTOR`, and verifies a read of privileged SRAM (`0x20000100`) triggers a contained hardware `MemManage` `DACCVIOL` fault (briefly suspending `MPU_CTRL` to patch/restore the 4B probe under `AP=P:RO/U:RO`).
+4. **RISC-V 64 Native `XEX_ARCH_RISCV64` Loader, Per-Hart/Per-Task U-Mode Context & Preemptive Multitasking**:
+   - Adds `XEX_ARCH_RISCV64 = u16(5)` in `xkernel/xex.xu`, per-hart stack-hosted `Rv64UmodeCallCtx` and U-mode timer preemption with `SIE`/`SPIE` preservation in `arch/riscv64/hal/uart_mmu.xu`, and per-task 32 KiB `kstack_pa`/`utrap_pa` + IRQ-safe `rv64_sched_switch_to` (`irq_save`/`irq_restore`) preserving `satp` / `umode` / `active_user_root` / `guest_linux_mode` / `SyscallSessionState` in `arch/riscv64/proc/sched_rv64.xu`;
+   - Implements signed `.xex` loader `rv64_exec_xex_bytes` and dual-hart 4-task U-mode preemption self-test `rv64_xex_preempt_self_test` (`[RV64-XEX-PREEMPT]`) in `arch/riscv64/proc/proc_rv64.xu`.
+5. **6-Architecture Zero-Warning Closure**:
+   - Eliminates all 30 remaining `possible division by zero` warnings in `arch/esp32p4/` and 1 in `hal/x64/vmm.xu`, achieving zero warnings inside `xuos/` across all 6 target architectures (`x86_64`, `arm64`, `riscv64`, `rv32`, `thumb`, `esp32p4`).
+
+## 43. Wave 17: `v0.77.0` XuFS v4 Hierarchical Directory Inodes, RFC 8446 TLS 1.3 Wire Stack, RV64 10-Daemon Cluster & Horizon v0.16.1
+
+1. **`XuFS v4` (`XUFS0040`) Hierarchical Directory Tree Inodes**:
+   - Upgrades `fs/xufs.xu` from flat 103-byte full-path inodes to hierarchical `(parent_ino, name_len, name[96])` directory tree inodes (`XUFS_VERSION = 4`, `XUFS_INODE_SECTORS = 512`, `XUFS_MAX_INODES = 1024`, `XUFS_DATA_START = 549`, `XUFS_MAX_COMP = 95`, `XUFS_MAX_PATH = 255`) with O(1) subtree `fs_rename` and zero-heap `fs_dir_v4_self_test()`; updates `xkernel/vnode.xu`, `xucore/xucore_{vfs,sys}.xu`, `arch/common/xufs_ro.h`, UEFI/BIOS bootloaders, `scripts/{mkdisk,package_images,verify_installer}.py`, and sector-4 superblock assertions (`0x5346555830303430`).
+2. **Freestanding & Userland RFC 8446 TLS 1.3 Wire Stack**:
+   - Adds `net/tls13.xu` (SHA-256, HKDF-SHA256 `tls13 ` key schedule, ChaCha20-Poly1305, AES-128-GCM, X25519, Ed25519, ECDSA P-256, X.509 DER with SAN `dNSName`/`iPAddress` + CN matching, `signature_algorithms_cert`, `KeyUpdate`, `close_notify`, and 6-case `net_tls13_wire_self_test()`);
+   - Removes the synthetic `"301 TLS Redirect"` HTML fallback in `net/http_client.xu` and wires `HttpTlsIoCtx` into `tls13_https_exchange` for real `https://` and `301 -> https://` upgrades; adds userland `netstack/tls13.xu` and `NETD_OP_TLS13_XUNP_LOOP` (`XUNP_RELAY_BIT_TLS13`) wired into `services/{netd,xunpd,herald}/main.xu` and cross-arch diagnostics (`tls13test`, `[A64-TLS13]`, `[RV64-TLS13]`).
+3. **RISC-V 64 `.xex` / `.xapp` Multi-Process Cluster Parity & `Horizon v0.16.1` Integration**:
+   - Adds `entry_riscv64` across `xkernel/xapp.xu`, `xucore/xucore_{sys,vfs}.xu`, `services/pkgd/main.xu`, and all 23 `manifest.xun` files; introduces `scripts/pack_xex_rv64.py` (ELF64 `EM_RISCV=243` → signed `XEX_ARCH_RISCV64=5` `.xex`), `apps/native/sys_rv64.xu`, and `userprog/rv64_xapps/{common_rv64,daemon_rv64,herald_rv64,app_stub_rv64,cfg_*.xu}`;
+   - Fixes `ArchUserOps` adapters `rv64_hal_user_range_ok`/`rv64_hal_user_read_range_ok` (3-arg HAL ABI) and `rv64_hal_vmm_map_page` (placeholder frame reclamation) in `arch/riscv64/proc/proc_rv64.xu`, and enables `proc_enable_cap_managed(..., hold_cap_ref)` prior to `rv64_sched_spawn` inside `rv64_spawn_xapp_async_ex` to eliminate the exit/reap race — passing `XuNative.xapp` and `XuHerald.xapp` + 10 daemons (`rpc=OK`, `crash_recover=OK`, `tls13=OK`, `leak=0`);
+   - Aligns sibling `../horizon` to `v0.16.1` (`entry_riscv64`, 0 warnings inside `horizon/`, and `webgl.xu` truncation fix) with default `WITH_HORIZON=1` `XuBrowser` verification.
+
+## 44. Wave 18: `v0.78.0` Microkernel Desktop Data-Plane Unlock, `255B` VFS Alignment & `XuFS v4` / NVMe Safety Hardening
+
+1. **VFS Stack Overflow Fixes, `255B` Path Alignment & Core Bug Fixes**:
+   - Replaces all 10 `[128]u8` stack buffers in `xkernel/vnode.xu` with `[256]u8` (`VNODE_PATH_MAX`) and adds length guards;
+   - Raises `fs/xufs.xu` `XUFS_MAX_NAME = 255` (keeping the `103B` ABI check in `fs_scan_quarantined_to_exec_guard`) and aligns `xkernel/syscall.xu`, `sys/{xuos,ring}.xu`, `proc/{core_user,user_vfs_mm}.xu`, `xucore/xucore_vfs.xu`, and `arch/arm64/proc/vfs_arm64.xu`;
+   - Switches `vfs_populate_xufs_children` (`proc/exec_vfs.xu`) to `fs_inode_summary_ex(..., include_dirs=true)` so `getdents64` exposes `XuFS v4` subdirectories, and fixes `net_dns_resolve("localhost")` (`net/dhcp_dns.xu`) to return `127.0.0.1` (`NET_LOOPBACK_IP`).
+2. **Microkernel `PID1_UI` Data-Plane Unlock (Preserving `*Master` Negative Isolation)**:
+   - Adds `xuos.net.tcp` and `xuos.audio.out` to `apps/desktop/manifest.xun` so children spawned from `XuDesktop` keep network and audio capabilities;
+   - Implements an 8-slot persistent TCPv4 stream table, 4-slot UDPv4 RX queue, and L2 RX demuxer in `services/netd/main.xu` (`NETD_OP_SOCK_TCP_{OPEN,WRITE,READ,CLOSE}`, `NETD_OP_SOCK_UDP_{SENDTO,RECVFROM}`);
+   - Wires transparent `XuDisplayD` (surface VMO + fence commit + ChaCha20-Poly1305 input decryption), `XuNetD`, and `XuAudioD` adapters into `sys/ring.xu` and `../horizon/platform/xuos_abi.xu` while keeping raw Ring-0 `*Master` denials intact;
+   - Enforces `net_master_allows_ht` in `/dev/cmd` (`proc/user_vfs_mm.xu`) and transparently routes guest TCPv4/UDPv4 sockets (`proc/user_sock.xu`) through `XuNetD` when `XuNetD` owns `NetMaster`.
+3. **`XuFS v4` Safety Hardening, Batched NVMe DMA & Missing SMP Locks**:
+   - Adds `XUFS_ORPHAN_PARENT` and open-inode refcounting (`fs_open_pin_path` / `fs_open_release_idx` / `fs_read_by_idx_at` / `fs_write_by_idx_at`) for POSIX `unlink-while-open`, wired into `UserXufsFile`;
+   - Switches indirect leaf sectors to CoW allocate-before-free, eliminates destructive pre-trim in `fs_write_ex` (now supporting up to 76 extents), checks `fs_wal_stage_inode_locked` return codes, makes WAL `UNLINK` replay CoW-safe, adds `".."` parent traversal and `mtime_sec`, adds O(1) incremental `fs_crc32c_append` for pure appends, and moves `fs_list` UART output outside the `IrqSpinlock`;
+   - Expands `NVME_DMA_PAGES = 6` in `drivers/storage/nvme.xu` for 16-sector (`8 KiB`) batched PRP1/PRP2 DMA under a single lock/`%cr3` switch;
+   - Adds missing `IrqSpinlock` guards in `xkernel/vfs.xu` (`g_vfs_blkfs_lock`), `proc/exec_vfs.xu` (`g_exec_vfs_lock`), `arch/riscv64/drivers/virtio_rv64.xu`, `arch/arm64/proc/guest_arm64.xu`, and `arch/riscv64/proc/guest_rv64.xu`.
+
+## 45. Wave 19: `v0.79.0` Zero-Private-Key Trust Roots, Persistent `XKV3` Keychain, WebPKI TLS 1.3 & Reliable TCP Sliding Window
+
+1. **Zero-Private-Key Runtime Trust Root, Offline Signer & `.xex` RFC 8032 Ed25519 Enforcement**:
+   - Adds the host-only offline signer `scripts/xuos_sign.py` (zero third-party Python dependencies; compiles cached `build/host_signer/xuos_sign_bin` using `#crypto/ed25519` and `#crypto/mldsa`), keeping private seeds strictly under `build/signing_keys/`; `scripts/mkdisk.py` auto-packs offline `XPKGF001` package signature fixtures (`/etc/pkg/xunative_fixtures.dat`);
+   - Strips all runtime root private seeds and `pkg_sign_bundle_*` helpers from `pkg/crypto.xu`, `services/pkgd/main.xu`, and `services/herald/main.xu`, leaving `root-v2` / `root-v3` public keys only;
+   - Adds a freestanding RFC 8032 Ed25519 verifier and `XEX_FLAG_ASYM_SIGNED` / `XexSigTrailer` (`"XSIG"`, header offsets `72..80`) checks to `xkernel/xex.xu`, wired into `proc/user_{xapp,loader}.xu`, `arch/arm64/proc/proc_arm64.xu`, and `arch/riscv64/proc/proc_rv64.xu`: `TRUST_SYSTEM` images require valid Ed25519 signatures and unsigned or tampered binaries are rejected (`ed25519_sig_deny=OK unsigned_sys_deny=OK`).
+2. **Persistent 32-Slot `"XKV3"` `XuKeychainD` Vault**:
+   - Upgrades `services/keychaind/main.xu` from single-entry overwrite / `(1, 1)` reset to a persistent 32-slot `"XKV3"` directory (`KC_VAULT_BYTES = 7720`) with CSPRNG `vault_salt`, strictly monotonic `next_nonce` (incremented `+1` on every reload), and persisted `min_valid_epoch` (`multi_key=OK nonce_mono=OK`).
+3. **Fail-Closed 6-Root WebPKI TLS 1.3, RFC 5280 / RSA-PSS / HRR & HTTP Hardening**:
+   - Adds `hal.arch_unix_seconds()` (wired to x64 RTC and ARM64 clock); embeds 6 real WebPKI Root CAs (`ISRG Root X1`, `DigiCert Global Root G2`, `GTS Root R1`, `Amazon Root CA 1`, `Amazon Root CA 3`, `GlobalSign Root CA - R3`) in `net/tls13.xu` and abolishes fail-open bypasses;
+   - Implements 2048..4096-bit Montgomery RSA (`rsa_pkcs1_sha256` & `rsa_pss_rsae_sha256` / RSASSA-PSS), full RFC 5280 checks (validity, `Issuer==Subject`, `BasicConstraints cA`, `KeyUsage`, `ExtendedKeyUsage`, unknown critical extension rejection), explicit P-256 on-curve validation + P-256 ECDHE, RFC 8446 §4.1.4 `HelloRetryRequest` (`message_hash` + `cookie` + `secp256r1`), `hs_buf`-backed post-handshake `NewSessionTicket`/`KeyUpdate` framing, and ChaCha20 CSPRNG; upgrades `netstack/tls13.xu` to real DER X.509 v3 CA+leaf chain verification;
+   - Hardens `net/http_client.xu` with a `32 KiB` fail-closed header cap (`-5`), stateful RFC 9112 §7.1 chunked EOF scanner, and `TcpRxInfo.window` parsing.
+4. **Reliable TCP Sliding Send Window, 8-Slot Retransmit Ring & 4-Slot OOO Reassembly**:
+   - Adds an 8-slot TX in-flight retransmit ring (`8 × 1400 B`) inside the existing `16,384 B` `NET_TCP_TX_STAGE_OFF` region in `net/socket.xu` (zero extra PMM pages), peer `rwnd` flow throttling, RFC 5681 Slow Start / AIMD `cwnd`/`ssthresh`, RFC 6298 `srtt_ms`/`rttvar_ms`/`rto_ms` estimation, partial-ACK head trimming, 3-dup-ACK Fast Retransmit, exponential RTO backoff, and `net_tcp_window_retransmit_self_test()` (`[TCP-WINDOW]`);
+   - Adds 4-slot OOO RX staging with overlap trimming, deferred `FIN` drain, and RFC 5681 §4.2 immediate dup-ACKs in `services/netd/main.xu`, clearing `ooo_used`/`ooo_fin` on stream alloc/close.
+
+## 46. Wave 20 (`v0.80.0`): Hardware Scale-Up — 64-Core SMP, 64 GiB Two-Zone PMM/HHDM, Multi-TiB XuFS v4/ext4 Storage & 4K VirtIO-GPU Pipeline
+
+1. **True 2..64-Core SMP (`x86_64`, `ARM64`, `RISC-V 64`)**:
+   - Raises `PCP_MAX_CPUS = 64` in `hal/pmm/pmm.xu`, `XTASK_MAX = 256`, `MAX_TASKS = 256`, `XTASK_WS_CPUS = 64`, `SYS_MAX_CPUS = 64`, and `EXEC_GUARD_MAX_CPUS = 64`;
+   - Upgrades `hal/x64/smp.xu` with MADT Type 0/1/5/9 parsing, x2APIC MSRs (`0x802..0x83E`), sequential PMM-allocated `16 KiB` AP stacks, `u64` TLB shootdown masks, and `.bss` ASID generation tables;
+   - Upgrades `arch/arm64/hal/{uart_mmu,smp_arm64}.xu` to `A64_MAX_CPUS = 64`, `arm,gic-v3` discovery, MPIDR-routed SGIs, and O(1) `TPIDR_EL1` CPU lookup;
+   - Upgrades `arch/riscv64/hal/{uart_mmu,smp_rv64}.xu` to `MAX_HARTS = 64`, hartid-indexed PLIC contexts, PMM trap stacks, and OpenSBI `sbi_remote_sfence_vma` multi-hart bring-up.
+2. **64 GiB Two-Zone PMM, Multi-Arch HHDM, 16 GiB VMOs & 191..511 GiB Lazy User VMAR**:
+   - Keeps `ZONE_DMA32` in `hal/pmm/pmm.xu` for kernel tables/loaders/32-bit DMA while adding registered `ZONE_HIGH` (up to `16,777,216` frames = `64 GiB`) translated through `hal.arch_pa_to_kva` / `xkernel.hal_pa_to_kva`;
+   - Raises `VMO_MAX_PAGES = 4194304` (`16 GiB`), maps full 64 GiB via `x86_64` `PML4[256]`, `ARM64` `L0[510]`, and `RISC-V 64` Sv39 `VPN[2]=256..321` (66 GiB gigapages preserving `RV64_USER_PIE_BASE`);
+   - Lifts `USER_MMAP_LIMIT` to `511.75 GiB` (`x86_64`/`ARM64`) and `191.9 GiB` (`RISC-V 64`) with O(1) lazy VA reservation and demand-fault allocation.
+3. **Multi-TiB Disks, `> 4 GiB` Single Files, Clustered `XuFS v4` & 16 MiB `ZONE_HIGH` Caches**:
+   - Adds a 64 KiB low-4GiB DMA bounce buffer in `drivers/storage/blk.xu`, `ext4` `INCOMPAT_64BIT` / `0xF30A` extent trees / 64-bit `i_size_high` + FAT32 cursor cache + lazy 16 MiB `ZONE_HIGH` L2 read cache (enabled only when `ram_bytes > 1 GiB`) in `xkernel/block_fs.xu`;
+   - Wires compatible `[64..128)` `XuFsSuperExt` (`"XFSX0040"`, `cluster_shift = 11` for 8 TiB = 1 MiB clusters while keeping `< 4 GiB` volumes at `cluster_shift = 0`), up to `65,535` dynamic inodes, 131,072-slot dynamic `i32` hash table, 48-bit file sizes, sparse hole extents (`start_sector == 0`), `XUFS_FLAG_CRC_SKIP` (`>= 16 MiB`), and 16 MiB `ZONE_HIGH` page cache (bit-63 valid flag supporting `>= 256 MiB` offsets) in `fs/xufs.xu`;
+   - Wires `fs_stat_by_idx64` into `proc/user_vfs_mm.xu` to eliminate 32-bit file-size truncation.
+4. **Native 4K (`3840×2160`) GPU Pipeline, `VirtIO-GPU` `cursorq` & RISC-V 64 Display Parity**:
+   - Raises `FB_MAX_*` to `3840×2160` (`33,177,600 B`, `8,100` pages); upgrades `drivers/display/vgpu.xu` to a 20-page DMA arena (64 KiB command buffer), Queue 1 `cursorq` (single `OUT`-only 56B descriptor), `RESOURCE_UNREF`, scatter-gather `RESOURCE_ATTACH_BACKING_SG`, double-buffered `SET_SCANOUT` page-flip, and 16-bit Z-buffer depth culling;
+   - Adds `fb_set_mode` in `drivers/display/fb.xu`, upgrades `proc/user_media_drm.xu` to 4K `CREATE_DUMB`, VMO-backed 3D resources, and 64 KiB PMM-staged `VIRTGPU_EXECBUFFER`;
+   - Brings Queue 1 `cursorq`, 4K SG page-flip, and 64×64 Pineda 16-bit Z-buffer tests to `arch/arm64/drivers/virtio_arm64.xu` and `arch/riscv64/drivers/virtio_rv64.xu`, and enables modern `virtio-gpu-device` in `Makefile` and `scripts/verify_riscv64.py`.
+5. **End-to-End Scale Verification Gate (`verify-scale`)**:
+   - Adds diagnostic `scaletest` and `scripts/verify_scale.py` (`must_parse_kv`-only, `0` literal hits under `audit_verify_literals.py`), exercising `-smp 8 -m 6G` + an `8 TiB` sparse disk across `x86_64`, `ARM64`, and `RISC-V 64` (`[SCALE-SMP]`, `[SCALE-MEM]`, `[SCALE-DISK]`, `[SCALE-GPU]`, `[SCALE-E2E]`).
+
+## 47. Wave 21 (`v0.81.0`): Scale Hardening — `ZONE_HIGH` HHDM Safety, `2..64`-Core Userland SMP, Clustered `XuFS v4` R/W, NVMe PRP-List DMA & 4K Virgl Z-Buffer
+
+1. **`ZONE_HIGH` HHDM Safety & `2..64`-Core Userland Preemptive SMP**:
+   - Audits and fixes remaining raw-PA dereference sites across `xkernel/{syscall,channel,xuring,selftest}.xu`, `proc/{sched,user_mm,user_xapp,user_loader,user_syscall}.xu`, `hal/x64/idt.xu`, `bridge/macos/mach.xu`, `bridge/windows/win_bridge.xu`, `arch/riscv64/proc/proc_rv64.xu`, `arch/arm64/shell/xex_arm64.xu`, and `shell/user_selftest.xu` using `hal_pa_to_kva` / `vmm_phys_to_hhdm` / `rv64_pa_to_kva` / `arm64_pa_to_kva`; keys non-private futexes by translated PA `(1, fpa)`;
+   - Widens `g_apic_to_cpu` to `[256]i16` in `hal/x64/smp.xu` with `smp_boot_all_aps()` invoked from `main.xu` without clobbering BSP `GS_BASE`/LAPIC timer; fixes PCID/ASID slot indexing in `hal/x64/vmm.xu` (`0..63` `slot_idx` instead of `asid`);
+   - Unlocks `RISC-V 64` harts `2..63` (restricting SQPOLL polling to `cpu == 1`) with `CORE_ANY` scheduling, checks all `1..A64_MAX_CPUS-1` in `arm64_ap_sched_ready()`, and scales `smpusertest` dynamically to `min(online_cpus, 16)` CPUs and Ring-3 workers.
+2. **Clustered `XuFS v4` R/W, Streaming Installer, `ext4` Extent Guard, Bootloader Support & Multi-Page Storage DMA**:
+   - Completes `cluster_shift > 0` support across `fs/xufs.xu` (`fs_ind_read/write_locked`, `fs_extent_map_run` delegating to `fs_extent_map_sectors64`, `fs_write_contiguous_run` / `fs_write_extents_payload` / `fs_write_ex`, 48-bit sparse `fs_truncate64`, CoW shift fix) and adds 64 KiB streaming `xufs_writer_add_file_from_xufs` wired into `fs/installer.xu`;
+   - Converts `ext4_extent_lookup_node` in `xkernel/block_fs.xu` to iterative lookup (`depth 0..5`) and guards `EXT4_EXTENTS_FL` (`0x80000`) against indirect-block free/write corruption;
+   - Adds `XuFsSuperExt` (`"XFSX0040"`), `cluster_shift`, 48-bit sizes, and `"XIND"` indirect extent reading to `arch/common/xufs_ro.h` with zero 64-bit div/mod (safe for 32-bit BIOS `stage2.c`);
+   - Removes the `16 MiB` cap in `proc/user_vfs_mm.xu` and implements file-backed `mmap(222)`, `ftruncate(46)`, and `pwrite64(68)` in `arch/{arm64,riscv64}/proc/guest_*.xu`;
+   - Upgrades `drivers/storage/{nvme,blk}.xu` and `arch/arm64/drivers/pcie_blk_arm64.xu` to 21-page PRP-list DMA and `128`-sector (`64 KiB`) boundary-guarded bounce buffers; raises `arch/riscv64/drivers/virtio_rv64.xu` to `128`-sector chunks with `volatile_read` on `used_idx`.
+3. **4K Virgl Full-Target Paged Z-Buffer, `36 MiB` `ZONE_HIGH` `memfd`/DRM, Safe Mode-Setting & Live `cursorq`**:
+   - Wraps `virgl_pages_{write,read}_px` in `vmm_phys_to_hhdm` in `drivers/display/vgpu.xu`, replaces the `64×64` Z-buffer with a paged full-target 16-bit Z-buffer (up to `4,608` pages), ensures `CTX_CREATE` before `SUBMIT_3D`, wires live `cursorq`, and adds a 4K `(3200, 1800)` depth occlusion test to `vgpu_scale_self_test()`;
+   - Raises `memfd` / `ATTACH_VMO` limits to `36 MiB` (`9,216` pages in `ZONE_HIGH`) across `proc/user_mm.xu` and `services/displayd/main.xu`; makes DRM modes/bounds dynamic and fixes `user_surface_create` `ZONE_HIGH` memset in `proc/user_media_drm.xu`;
+   - Adds Bochs VBE VRAM check + refcount-safe `old_back` release and live `cursorq` wiring in `drivers/display/fb.xu`, conditional `scale=2` + `cursorq` reclaim on `ARM64`, and `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` on `RISC-V 64`.
+4. **Verification Hardening**:
+   - Extends `scaletest` and `scripts/verify_scale.py` with `xuring_high_ok=1`, `write_ex_ok=1`, `trunc64_ok=1`, and 4K `(3200, 1800)` Z-buffer occlusion checks; adds Phase 6 (`6 GiB` sparse GPT `cluster_shift=3` install, host `"XFSX0040"` verification, and dual UEFI cold-boot persistence check) to `scripts/verify_installer.py`.

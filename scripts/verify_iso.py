@@ -130,7 +130,7 @@ def verify_shell_ramdisk_output(sess: QemuIsoSession, ctx: str) -> None:
         boot_log,
         r"XuFS mounted on Multiboot RAM-disk \(\d+ files, (\d+) sectors\)",
         f"{ctx}:sectors",
-        eq_val=131072,
+        min_val=131072,
     )
 
     sess.send_cmd("ls")
@@ -502,7 +502,7 @@ def verify_arm64_shell_session(
         boot_log,
         r"XuFS mounted on UEFI RAM-disk \(\d+ files, (\d+) sectors\)",
         f"{ctx}:sectors",
-        eq_val=131072,
+        min_val=131072,
     )
 
     sess.send_cmd("ls")

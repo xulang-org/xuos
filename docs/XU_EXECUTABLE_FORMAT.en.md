@@ -51,18 +51,30 @@ $freestanding
 pub const XEX_MAGIC       = 0x00584558u32 // "XEX\0" (little-endian)
 pub const XEX_VERSION     = u16(1)
 
-// XexHeader.arch (first-class dual-architecture support)
-pub const XEX_ARCH_X86_64 = u16(1)        // --target=xuos-x64
-pub const XEX_ARCH_ARM64  = u16(2)        // --target=xuos-arm64
+// XexHeader.arch (multi-architecture support)
+pub const XEX_ARCH_X86_64  = u16(1)       // --target=xuos-x64
+pub const XEX_ARCH_ARM64   = u16(2)       // --target=xuos-arm64
+pub const XEX_ARCH_RISCV32 = u16(3)       // RV32 embedded target
+pub const XEX_ARCH_ARM32   = u16(4)       // ARMv7-M (Cortex-M4) embedded target
+pub const XEX_ARCH_RISCV64 = u16(5)       // RISC-V 64 Sv39 target
 
-pub const XEX_MAX_SEGS    = 8
+pub const XEX_MAX_SEGS    = 16
 pub const XEX_MAX_CAPS    = 16            // Fits HANDLE_SLOTS = 32, leaving room for runtime handles
 
 // XexHeader.flags
-pub const XEX_FLAG_PIE       = u32(1)     // Enable 20-bit ASLR random base slide
-pub const XEX_FLAG_WX_STRICT = u32(2)     // Enforce hardware W^X (reject any W|X segment)
-pub const XEX_FLAG_SIGNED    = u32(4)     // Enforce per-page SHA-256 verification
-pub const XEX_FLAG_GUI_APP   = u32(8)     // Mark as GUI app (eligible for compositor display/input channels)
+pub const XEX_FLAG_PIE         = u32(1)   // Enable 20-bit ASLR random base slide
+pub const XEX_FLAG_WX_STRICT   = u32(2)   // Enforce hardware W^X (reject any W|X segment)
+pub const XEX_FLAG_SIGNED      = u32(4)   // Enforce per-page SHA-256 verification
+pub const XEX_FLAG_GUI_APP     = u32(8)   // Mark as GUI app (eligible for compositor display/input channels)
+pub const XEX_FLAG_ASYM_SIGNED = u32(16)  // Enable RFC 8032 Ed25519 asymmetric signature trailer (XexSigTrailer)
+
+// Asymmetric signature trailer constants ("XSIG", produced offline by scripts/xuos_sign.py)
+pub const XEX_SIG_MAGIC       = u32(0x47495358) // "XSIG" (little-endian)
+pub const XEX_SIG_VERSION     = u16(1)
+pub const XEX_SIG_ALG_ED25519 = u16(1)
+pub const XEX_SIG_KEY_ROOT_V2 = u16(2)
+pub const XEX_SIG_KEY_ROOT_V3 = u16(3)
+pub const XEX_SIG_BYTES       = 80
 
 // XexSegment.kind
 pub const XEX_SEG_TEXT   = u32(1)         // Read-only executable code segment (R|X)
@@ -107,8 +119,19 @@ pub struct XexHeader {
     pub hash_off        u32     // File offset of per-page SHA-256 digest table
     pub hash_page_count u32     // Total verified RX / RO page count
     pub page_shift      u8      // Page granularity shift (12 = 4 KiB; 14 = 16 KiB reserved)
-    pub reserved        [59]u8  // Zero-padded to 128 B
+    pub pad_hdr         [3]u8   // Alignment padding, offsets 69..71
+    pub sig_off         u32     // offset 72: XexSigTrailer file offset (4-byte aligned; 0 when unsigned)
+    pub sig_alg         u16     // offset 76: signature algorithm (XEX_SIG_ALG_ED25519 = 1)
+    pub sig_kid         u16     // offset 78: root public key ID (ROOT_V2 = 2 / ROOT_V3 = 3)
+    pub reserved        [48]u8  // offsets 80..127: zero-padded to 128 B
 }
+
+// 80-byte XexSigTrailer located at sig_off (4-byte aligned after segment payloads & page hashes):
+// magic="XSIG" (4B), version=1 (2B), alg_id=1 (2B), key_id=2|3 (2B),
+// reserved0 (2B), reserved1 (4B), sig[64] (Ed25519).
+// Signed message (48 B) = "XUOS-XEX-SIG-V1:" || SHA256("XUOS-XEX-ASYM-V1\0" || hdr[0..72 with ASYM_SIGNED cleared] || buf[128..hash_end]).
+// Runtime kernels embed public keys only (root-v2 / root-v3); private seeds live solely on the
+// host under scripts/xuos_sign.py. TRUST_SYSTEM binaries require XEX_FLAG_ASYM_SIGNED + valid Ed25519.
 
 @repr("C")
 pub struct XexSegment {

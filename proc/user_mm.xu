@@ -24,6 +24,8 @@ drv_in #xuos/drivers/input
 #xuos/drivers/storage
 #xuos/hal/x64
 
+const MEMFD_MAX_BYTES = 37748736u64 // 36 MiB (9216 pages)
+const MEMFD_TBL_PAGES = 18
 
 pub static $g_vmar_remap_calls u64 = u64(0)
 pub static $g_vmar_remap_inplace u64 = u64(0)
@@ -39,7 +41,7 @@ struct MemFdSlot {
     page_cnt u32
     size u64
     cap u64
-    frames_table_pa u64 // 2 contiguous 4 KiB frames holding up to 1024 backing frame PAs (4 MiB max)
+    frames_table_pa u64 // 18 contiguous 4 KiB frames holding up to 9216 backing frame PAs (36 MiB max for 4K DRM)
 }
 
 static $g_memfds [16]MemFdSlot
@@ -58,7 +60,7 @@ fn memfd_free_slot_locked(slot int) {
                 }
                 i += 1
             }
-            pmm.pmm_free_contiguous(g_memfds[slot].frames_table_pa, 2)
+            pmm.pmm_free_contiguous(g_memfds[slot].frames_table_pa, MEMFD_TBL_PAGES)
             g_memfds[slot].frames_table_pa = u64(0)
         }
         g_memfds[slot].page_cnt = u32(0)
@@ -70,23 +72,23 @@ fn memfd_free_slot_locked(slot int) {
 
 fn memfd_ensure_pages(slot int, need_bytes u64) bool {
     if slot < 0 || slot >= 16 { << false }
-    if need_bytes > u64(4194304) { << false } // 4 MiB max (1024 pages)
+    if need_bytes > MEMFD_MAX_BYTES { << false }
     need_pages := int((need_bytes + u64(4095)) / u64(4096))
     unsafe {
         _g := g_efd_lock.acquire()
         if g_memfds[slot].used == u8(0) { << false }
         if need_pages > 0 && g_memfds[slot].frames_table_pa == u64(0) {
-            tpa := pmm.pmm_alloc_contiguous(2)
+            tpa := pmm.pmm_alloc_contiguous(MEMFD_TBL_PAGES)
             if tpa == u64(0) { << false }
-            mem.memset(tpa as *raw u8, u8(0), 8192)
+            mem.memset(tpa as *raw u8, u8(0), MEMFD_TBL_PAGES * 4096)
             g_memfds[slot].frames_table_pa = tpa
         }
         tbl := usize(g_memfds[slot].frames_table_pa)
         $pc := int(g_memfds[slot].page_cnt)
         while pc < need_pages {
-            fpa := pmm.pmm_alloc_frame()
+            fpa := pmm.pmm_alloc_user_frame()
             if fpa == u64(0) { << false }
-            mem.memset(fpa as *raw u8, u8(0), 4096)
+            mem.memset(x64.vmm_phys_to_hhdm(fpa) as *raw u8, u8(0), 4096)
             *((tbl + usize(pc * 8)) as *raw u64) = fpa
             pc += 1
         }
@@ -97,7 +99,7 @@ fn memfd_ensure_pages(slot int, need_bytes u64) bool {
 }
 
 pub fn sys_memfd_truncate(slot int, new_len u64) u64 {
-    if slot < 0 || slot >= 16 || new_len > u64(4194304) {
+    if slot < 0 || slot >= 16 || new_len > MEMFD_MAX_BYTES {
         << 0xFFFFFFFFFFFFFFEAu64
     }
     if !memfd_ensure_pages(slot, new_len) {
@@ -131,7 +133,7 @@ fn memfd_read_at_kbuf(slot int, pos u64, dst *raw u8, req int) int {
             fpa := *((tbl + usize(pi * 8)) as *raw u64)
             $chunk := 4096 - poff
             if chunk > int(avail) - done { chunk = int(avail) - done }
-            mem.memcpy(((dst as usize) + usize(done)) as *raw u8, (usize(fpa) + usize(poff)) as *raw u8, chunk)
+            mem.memcpy(((dst as usize) + usize(done)) as *raw u8, (usize(x64.vmm_phys_to_hhdm(fpa)) + usize(poff)) as *raw u8, chunk)
             done += chunk
         }
         << done
@@ -156,7 +158,7 @@ fn memfd_write_at_kbuf(slot int, pos u64, src *raw u8, req int) int {
             fpa := *((tbl + usize(pi * 8)) as *raw u64)
             $chunk := 4096 - poff
             if chunk > req - done { chunk = req - done }
-            mem.memcpy((usize(fpa) + usize(poff)) as *raw u8, ((src as usize) + usize(done)) as *raw u8, chunk)
+            mem.memcpy((usize(x64.vmm_phys_to_hhdm(fpa)) + usize(poff)) as *raw u8, ((src as usize) + usize(done)) as *raw u8, chunk)
             done += chunk
         }
         if pos + u64(done) > g_memfds[slot].size {
@@ -219,7 +221,7 @@ fn user_active_vmar_ctl(user_pml4 u64) *raw xkernel.XuRingVmarCtl {
         if si_pa == u64(0) {
             << 0 as *raw xkernel.XuRingVmarCtl
         }
-        si := usize(si_pa) as *raw xkernel.XexStartInfo
+        si := usize(x64.vmm_phys_to_hhdm(si_pa)) as *raw xkernel.XexStartInfo
         if ((*si).co_flags & u32(0x20)) == u32(0) {
             << 0 as *raw xkernel.XuRingVmarCtl
         }
@@ -227,7 +229,7 @@ fn user_active_vmar_ctl(user_pml4 u64) *raw xkernel.XuRingVmarCtl {
         if ring_va <= u64(4096) {
             << 0 as *raw xkernel.XuRingVmarCtl
         }
-        ring_pa := x64.vmm_translate(user_pml4, ring_va)
+        ring_pa := x64.vmm_phys_to_hhdm(x64.vmm_translate(user_pml4, ring_va))
         if ring_pa == u64(0) {
             << 0 as *raw xkernel.XuRingVmarCtl
         }
@@ -281,7 +283,7 @@ fn sys_mmap_anon_locked(len u64) u64 {
 
 fn vfs_pread_fd_kbuf(fd u64, pos u64, kdst *raw u8, req int) int {
     fdi := int(fd)
-    if fdi < 3 || fdi >= UFD_CAP || pos > u64(0x7FFFFFFF) || req <= 0 {
+    if fdi < 3 || fdi >= UFD_CAP || pos > 0x0000FFFFFFFFFFFFu64 || req <= 0 {
         << -1
     }
     unsafe {
@@ -290,6 +292,9 @@ fn vfs_pread_fd_kbuf(fd u64, pos u64, kdst *raw u8, req int) int {
         slot := int((*ps).ufd_table[fdi].slot)
         if kind == UFD_XUFS {
             if slot < 0 || slot >= USER_MAX_FILES || user_xfiles[slot].used == u8(0) { << -1 }
+            if user_xfiles[slot].xufs_idx > i32(0) {
+                << fs.fs_read_by_idx_at(int(user_xfiles[slot].xufs_idx), int(pos), kdst, req)
+            }
             kp := (&user_xfiles[slot].path[0]) as *raw u8
             klen := int(user_xfiles[slot].path_len)
             << vfs_read_any_at(kp, klen, pos, kdst, req)

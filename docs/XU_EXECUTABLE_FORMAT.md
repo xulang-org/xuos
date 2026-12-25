@@ -51,18 +51,30 @@ $freestanding
 pub const XEX_MAGIC       = 0x00584558u32 // "XEX\0" (little-endian)
 pub const XEX_VERSION     = u16(1)
 
-// XexHeader.arch（双架构一等支持）
-pub const XEX_ARCH_X86_64 = u16(1)        // --target=xuos-x64
-pub const XEX_ARCH_ARM64  = u16(2)        // --target=xuos-arm64
+// XexHeader.arch（多架构支持）
+pub const XEX_ARCH_X86_64  = u16(1)       // --target=xuos-x64
+pub const XEX_ARCH_ARM64   = u16(2)       // --target=xuos-arm64
+pub const XEX_ARCH_RISCV32 = u16(3)       // RV32 嵌入式目标
+pub const XEX_ARCH_ARM32   = u16(4)       // ARMv7-M (Cortex-M4) 嵌入式目标
+pub const XEX_ARCH_RISCV64 = u16(5)       // RISC-V 64 Sv39 目标
 
-pub const XEX_MAX_SEGS    = 8
+pub const XEX_MAX_SEGS    = 16
 pub const XEX_MAX_CAPS    = 16            // 适配 HANDLE_SLOTS = 32，保留运行时动态句柄空间
 
 // XexHeader.flags
-pub const XEX_FLAG_PIE       = u32(1)     // 启用 20-bit ASLR 随机基址滑移
-pub const XEX_FLAG_WX_STRICT = u32(2)     // 强制硬件 W^X（加载器拒绝任意 W|X 段）
-pub const XEX_FLAG_SIGNED    = u32(4)     // 强制执行逐页 SHA-256 校验
-pub const XEX_FLAG_GUI_APP   = u32(8)     // 声明为图形应用（可向合成器请求显示/输入通道）
+pub const XEX_FLAG_PIE         = u32(1)   // 启用 20-bit ASLR 随机基址滑移
+pub const XEX_FLAG_WX_STRICT   = u32(2)   // 强制硬件 W^X（加载器拒绝任意 W|X 段）
+pub const XEX_FLAG_SIGNED      = u32(4)   // 强制执行逐页 SHA-256 校验
+pub const XEX_FLAG_GUI_APP     = u32(8)   // 声明为图形应用（可向合成器请求显示/输入通道）
+pub const XEX_FLAG_ASYM_SIGNED = u32(16)  // 启用 RFC 8032 Ed25519 非对称签名尾块（XexSigTrailer）
+
+// 非对称签名尾块常量（"XSIG"，离线签名工具 scripts/xuos_sign.py 生成）
+pub const XEX_SIG_MAGIC       = u32(0x47495358) // "XSIG" (little-endian)
+pub const XEX_SIG_VERSION     = u16(1)
+pub const XEX_SIG_ALG_ED25519 = u16(1)
+pub const XEX_SIG_KEY_ROOT_V2 = u16(2)
+pub const XEX_SIG_KEY_ROOT_V3 = u16(3)
+pub const XEX_SIG_BYTES       = 80
 
 // XexSegment.kind
 pub const XEX_SEG_TEXT   = u32(1)         // 只读可执行代码段（R|X）
@@ -107,8 +119,19 @@ pub struct XexHeader {
     pub hash_off        u32     // 逐页 SHA-256 摘要表偏移
     pub hash_page_count u32     // 参与验签的 RX / RO 总页数
     pub page_shift      u8      // 页粒度位移（12 = 4 KiB，预留 14 = 16 KiB）
-    pub reserved        [59]u8  // 保留置零，补齐至 128 B
+    pub pad_hdr         [3]u8   // 对齐填充，offset 69..71
+    pub sig_off         u32     // offset 72: XexSigTrailer 文件偏移（4 B 对齐，未签名时为 0）
+    pub sig_alg         u16     // offset 76: 签名算法（XEX_SIG_ALG_ED25519 = 1）
+    pub sig_kid         u16     // offset 78: 根公钥编号（ROOT_V2 = 2 / ROOT_V3 = 3）
+    pub reserved        [48]u8  // offset 80..127: 保留置零，补齐至 128 B
 }
+
+// 位于 sig_off（紧随段载荷与哈希表之后，4 B 对齐）的 80 字节签名尾块：
+// magic="XSIG" (4B), version=1 (2B), alg_id=1 (2B), key_id=2|3 (2B),
+// reserved0 (2B), reserved1 (4B), sig[64] (Ed25519)。
+// 签名消息（48 B）= "XUOS-XEX-SIG-V1:" || SHA256("XUOS-XEX-ASYM-V1\0" || hdr[0..72 清除 ASYM_SIGNED] || buf[128..hash_end])。
+// 运行时内核仅内置公钥（root-v2 / root-v3），私钥种子仅存于宿主机 scripts/xuos_sign.py；
+// TRUST_SYSTEM 系统镜像强制要求 XEX_FLAG_ASYM_SIGNED 与有效 Ed25519 验签通过。
 
 @repr("C")
 pub struct XexSegment {

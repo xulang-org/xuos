@@ -318,10 +318,10 @@ void stage2_main(void) {
 
     XuFsRoVol root_fs;
     if (xufs_ro_mount(&root_fs, bios_xufs_read, (void *)0, root_first) != 0) {
-        com1_puts("[BIOS] FATAL: invalid XuFS v3 root\n");
+        com1_puts("[BIOS] FATAL: invalid XuFS v4 root\n");
         return;
     }
-    com1_puts("[BIOS] Mounted XuFS v3 root lba=");
+    com1_puts("[BIOS] Mounted XuFS v4 root lba=");
     com1_put_dec((uint32_t)root_first);
     com1_puts("\n");
 

@@ -1,4 +1,4 @@
-# XuOS 六层统一硬件驱动层与四端独立界面层架构规范 (`v0.64.0`)
+# XuOS 六层统一硬件驱动层与四端独立界面层架构规范 (`v0.75.0`)
 
 > **驱动管理详细规划**：关于 `DeviceNode` 设备树、`DriverModule` 生命周期、多实例 `ClassOps`、真实 IRQ 分发与 `DriverHost` 能力隔离的完整设计，请参见 [DRIVER_MANAGEMENT_ARCHITECTURE.md](DRIVER_MANAGEMENT_ARCHITECTURE.md)。
 >

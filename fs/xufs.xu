@@ -7,8 +7,8 @@ $freestanding
 #xuos/hal/pmm
 #xuos/xkernel
 
-pub const XUFS_MAGIC = 0x5346555830303330u64 // "XUFS0030" little-endian (XuFS v3)
-pub const XUFS_VERSION = 3
+pub const XUFS_MAGIC = 0x5346555830303430u64 // "XUFS0040" little-endian (XuFS v4)
+pub const XUFS_VERSION = 4
 pub const XUFS_SUPER_SECTOR_A = 3
 pub const XUFS_SUPER_SECTOR_B = 4
 pub const XUFS_SUPER_SECTOR = 4
@@ -16,15 +16,21 @@ pub const XUFS_BITMAP_START = 5
 pub const XUFS_BITMAP_SECTORS = 32           // 32 * 512 = 16384 B = 131072 sector bits (64 MiB)
 pub const XUFS_BITMAP_BYTES = 16384
 pub const XUFS_INODE_START = 37              // 5 + 32
-pub const XUFS_INODE_SECTORS = 128           // 128 * 512 = 65536 B = 256 * 256 B inodes
+pub const XUFS_INODE_SECTORS = 512           // 512 * 512 = 262144 B = 1024 * 256 B inodes
 pub const XUFS_INODES_PER_SECTOR = 2
-pub const XUFS_MAX_INODES = 256
-pub const XUFS_MAX_INODES_CAP = 4096
+pub const XUFS_MAX_INODES = 1024
+pub const XUFS_MAX_INODES_CAP = 65536
 pub const XUFS_MAX_BITMAP_SECTORS = 2048
 pub const XUFS_MAX_TOTAL_SECTORS = 8388608
-pub const XUFS_DATA_START = 165              // 37 + 128
+pub const XUFS_MAX_INODE_SECTORS_V4 = 32768
+pub const XUFS_DATA_START = 549              // 37 + 512
 pub const XUFS_TOTAL_SECTORS = 131072
-pub const XUFS_MAX_NAME = 103
+pub const XUFS_MAX_NAME = 255
+pub const XUFS_MAX_COMP = 95
+pub const XUFS_MAX_PATH = 255
+pub const XUFS_ROOT_INO = 0
+pub const XUFS_ROOT_PARENT = u32(0xFFFFFFFF)
+pub const XUFS_ORPHAN_PARENT = u32(0xFFFFFFFE)
 pub const XUFS_MAX_EXTENTS = 15
 pub const XUFS_DIRECT_WITH_IND = 14
 pub const XUFS_IND_LEAF_EXTENTS = 62
@@ -48,15 +54,28 @@ pub const XUFS_FLAG_QUARANTINE = u32(8)
 pub const XUFS_FLAG_INDIRECT_EXT = u32(16)
 pub const XUFS_FLAG_COW_SHARED = u32(32)
 pub const XUFS_FLAG_ENCRYPTED = u32(64)
+pub const XUFS_FLAG_INDIRECT2_EXT = u32(128)
+pub const XUFS_FLAG_CLUSTER_EXT = u32(256)
+pub const XUFS_FLAG_CRC_SKIP = u32(512)
+pub const XUFS_INDIRECT2_MAGIC = u32(0x324E4958) // "XIN2"
+pub const XUFS_SUPER_EXT_MAGIC = 0x3034303058534658u64 // "XFSX0040" LE
+pub const XUFS_SUPER_EXT_OFF = 64
+pub const XUFS_MAX_INODES_V4 = 65535
+pub const XUFS_CRC_SKIP_THRESHOLD = u64(16777216) // 16 MiB
 
 const XUFS_HASH_SLOTS = 8192
 const XUFS_HASH_MASK  = 8191
-const XUFS_HASH_EMPTY = i16(-1)
-const XUFS_HASH_TOMB  = i16(-2)
+const XUFS_HASH_DYN_SLOTS = 131072
+const XUFS_HASH_DYN_MASK  = 131071
+const XUFS_HASH_DYN_PAGES = 128
+const XUFS_HASH_EMPTY = i32(-1)
+const XUFS_HASH_TOMB  = i32(-2)
 
 const XUFS_PCACHE_SETS    = 8
 const XUFS_PCACHE_WAYS    = 4
 const XUFS_PCACHE_SLOTS   = 32
+const XUFS_PCACHE_EXT_SLOTS = 4096
+const XUFS_PCACHE_EXT_DIRS  = 16
 const XUFS_PAGE_BYTES     = 4096
 const XUFS_PAGE_SECTORS   = 8
 
@@ -94,11 +113,84 @@ pub struct XuFsInode {
     pub data_crc32c u32
     pub extent_count u32
     pub mtime_sec u32
-    pub name [104]u8
+    pub parent_ino u32
+    pub name_len u16
+    pub dir_reserved u16
+    pub name [96]u8
     pub extents [15]XuFsExtent
 }
 
-static_assert(sizeof(XuFsSuper) == 64 && sizeof(XuFsExtent) == 8 && sizeof(XuFsInode) == 256 && offsetof(XuFsInode, name) == 32 && offsetof(XuFsInode, extents) == 136, "XuFS v3 on-disk ABI mismatch")
+static_assert(sizeof(XuFsSuper) == 64 && sizeof(XuFsExtent) == 8 && sizeof(XuFsInode) == 256 && offsetof(XuFsInode, parent_ino) == 32 && offsetof(XuFsInode, name_len) == 36 && offsetof(XuFsInode, name) == 40 && offsetof(XuFsInode, extents) == 136, "XuFS v4 on-disk ABI mismatch")
+
+// Compatible XuFS v4 multi-TiB superblock extension occupying unused bytes [64..128)
+// of the superblock sector (keeps [0..64) XuFsSuper intact for bootloaders and [128..512) WAL intact).
+@repr("C")
+pub struct XuFsSuperExt {
+    pub ext_magic u64
+    pub total_sectors64 u64
+    pub data_sectors64 u64
+    pub max_inodes u32
+    pub cluster_shift u8
+    pub ext_flags u8
+    pub pad0 u16
+    pub reserved [28]u8
+    pub ext_crc32c u32
+}
+
+static_assert(sizeof(XuFsSuperExt) == 64 && offsetof(XuFsSuperExt, ext_crc32c) == 60, "XuFsSuperExt 64B ABI mismatch")
+
+pub fn fs_inode_size64(ino *raw XuFsInode) u64 {
+    if (ino as usize) == usize(0) { << u64(0) }
+    unsafe {
+        if ((*ino).flags & XUFS_FLAG_DIR) != u32(0) {
+            << u64((*ino).size)
+        }
+        << u64((*ino).size) | (u64((*ino).dir_reserved) << u64(32))
+    }
+}
+
+pub fn fs_inode_set_size64(ino *raw XuFsInode, sz u64) {
+    if (ino as usize) == usize(0) { << }
+    unsafe {
+        (*ino).size = u32(sz & 0xFFFFFFFFu64)
+        if ((*ino).flags & XUFS_FLAG_DIR) == u32(0) {
+            (*ino).dir_reserved = u16((sz >> u64(32)) & 0xFFFFu64)
+        }
+    }
+}
+
+pub fn fs_adaptive_cluster_shift(total_sectors64 u64) u8 {
+    // <= 4 GiB (8M secs): 0 (512B, 100% legacy compatible), <= 32 GiB: 3 (4K),
+    // <= 512 GiB: 7 (64K), <= 8 TiB: 11 (1M; 8 TiB = 8M clusters = 2048 bitmap secs), > 8 TiB: 15 (16M)
+    if total_sectors64 <= u64(XUFS_MAX_TOTAL_SECTORS) { << u8(0) }
+    if total_sectors64 <= u64(67108864) { << u8(3) }
+    if total_sectors64 <= u64(1073741824) { << u8(7) }
+    if total_sectors64 <= u64(17179869184) { << u8(11) }
+    << u8(15)
+}
+
+pub fn fs_adaptive_max_inodes(total_sectors64 u64) u32 {
+    if total_sectors64 < u64(1048576) { << u32(1024) } // < 512 MiB preserves installer layout
+    if total_sectors64 <= u64(XUFS_MAX_TOTAL_SECTORS) { << u32(4096) }
+    free_f := pmm.pmm_free_frames()
+    if free_f >= 16384 { << u32(XUFS_MAX_INODES_V4) }
+    if free_f >= 4096 { << u32(16384) }
+    << u32(4096)
+}
+
+fn fs_super_ext_zero() XuFsSuperExt {
+    << XuFsSuperExt{
+        ext_magic: u64(0),
+        total_sectors64: u64(0),
+        data_sectors64: u64(0),
+        max_inodes: u32(0),
+        cluster_shift: u8(0),
+        ext_flags: u8(0),
+        pad0: u16(0),
+        reserved: [28]u8{},
+        ext_crc32c: u32(0)
+    }
+}
 
 // Single-indirect extent leaf sector (512 bytes, CRC-32C protected).
 // When XUFS_FLAG_INDIRECT_EXT is set on an inode, extents[0..13] are direct
@@ -144,6 +236,26 @@ static $g_fs_cow_inodes u32 = u32(0)
 static $g_fs_fscrypt_master_key [32]u8
 static $g_fs_fscrypt_epoch u32 = u32(1)
 static $g_fs_fscrypt_inited u32 = u32(0)
+static $g_fs_open_refs [XUFS_MAX_INODES_CAP]u16
+static $g_fs_orphan_unlink [XUFS_MAX_INODES_CAP]u8
+
+fn fs_crc32c_append(prev_crc u32, data *raw u8, len usize) u32 {
+    if len == usize(0) { << prev_crc }
+    << fs_crc32c_update(prev_crc ^ u32(0xFFFFFFFF), data, len) ^ u32(0xFFFFFFFF)
+}
+
+fn fs_now_mtime_sec() u32 {
+    << u32(hal.arch_ticks() / u64(1000))
+}
+
+fn fs_clear_open_refs_locked() {
+    unsafe {
+        for i in 0:XUFS_MAX_INODES_CAP {
+            g_fs_open_refs[i] = u16(0)
+            g_fs_orphan_unlink[i] = u8(0)
+        }
+    }
+}
 
 fn fs_fscrypt_ensure_default_key() {
     unsafe {
@@ -337,6 +449,8 @@ fn fs_ind_read_locked(ind_lba u32, out *raw XuFsIndirectSector) bool {
     dstart := fs_cur_data_start()
     tot := fs_cur_total_sectors()
     if ind_lba < dstart || ind_lba >= tot { << false }
+    cshift := fs_cur_cluster_shift()
+    disk_lba := u64(ind_lba) << u64(cshift)
     unsafe {
         for i in 0:XUFS_IND_CACHE_SLOTS {
             if g_fs_ind_cache_valid[i] != u8(0) && g_fs_ind_cache_lba[i] == ind_lba {
@@ -346,7 +460,7 @@ fn fs_ind_read_locked(ind_lba u32, out *raw XuFsIndirectSector) bool {
                 << true
             }
         }
-        if !fs_dev_read_sectors(u64(ind_lba), 1, out as *raw u8) { << false }
+        if !fs_dev_read_sectors(disk_lba, 1, out as *raw u8) { << false }
         if (*out).magic != XUFS_INDIRECT_MAGIC { << false }
         if (*out).count == u32(0) || (*out).count > u32(XUFS_IND_LEAF_EXTENTS) { << false }
         if fs_crc32c(out as *raw u8, usize(508)) != (*out).crc32c { << false }
@@ -359,11 +473,13 @@ fn fs_ind_write_locked(ind_lba u32, sec *raw XuFsIndirectSector) bool {
     dstart := fs_cur_data_start()
     tot := fs_cur_total_sectors()
     if ind_lba < dstart || ind_lba >= tot { << false }
+    cshift := fs_cur_cluster_shift()
+    disk_lba := u64(ind_lba) << u64(cshift)
     unsafe {
         (*sec).magic = XUFS_INDIRECT_MAGIC
         (*sec).reserved = u32(0)
         (*sec).crc32c = fs_crc32c(sec as *raw u8, usize(508))
-        if !fs_dev_write_sectors(u64(ind_lba), 1, sec as *raw u8) { << false }
+        if !fs_dev_write_sectors(disk_lba, 1, sec as *raw u8) { << false }
         fs_ind_cache_put(ind_lba, sec)
         << true
     }
@@ -445,10 +561,12 @@ fn fs_inode_store_extents_locked(st *raw FsState, ino *raw XuFsInode, exts *raw 
             if ec > 0 { (*ino).start_sector = (*ino).extents[0].start_sector } else { (*ino).start_sector = u32(0) }
             << true
         }
-        $ind_lba := cur_ind_lba
+        $ind_lba := u32(0)
         $allocated_ind := false
-        if ind_lba == u32(0) {
-            if !fs_bitmap_alloc_contiguous(st, u32(1), ($&ind_lba) as *raw u32) { << false }
+        if !fs_bitmap_alloc_contiguous(st, u32(1), ($&ind_lba) as *raw u32) {
+            if cur_ind_lba == u32(0) { << false }
+            ind_lba = cur_ind_lba
+        } else {
             allocated_ind = true
         }
         $sec := fs_ind_zero()
@@ -474,6 +592,10 @@ fn fs_inode_store_extents_locked(st *raw FsState, ino *raw XuFsInode, exts *raw 
         (*ino).extent_count = u32(ec)
         (*ino).sector_count = tot_secs
         (*ino).start_sector = (*ino).extents[0].start_sector
+        if allocated_ind && cur_ind_lba != u32(0) {
+            fs_ind_cache_invalidate_lba(cur_ind_lba)
+            _ := fs_bitmap_free_range(st, cur_ind_lba, u32(1))
+        }
         << true
     }
 }
@@ -482,7 +604,8 @@ fn fs_inode_store_extents_locked(st *raw FsState, ino *raw XuFsInode, exts *raw 
 struct XuFsPageTag {
     pub valid u8
     pub pad0 u8
-    pub inode_idx u16
+    pub pad1 u16
+    pub inode_idx u32
     pub page_idx u32
     pub lru_tick u64
 }
@@ -492,11 +615,14 @@ pub struct FsState {
     pub mounted u32
     pub active_super_slot u32
     pub hash_tombstones u32
-    pub pad0 u32
+    pub cluster_shift u8
+    pub has_super_ext u8
+    pub pad1 u16
     pub cache_hits u64
     pub cache_misses u64
     pub cache_tick u64
     pub super XuFsSuper
+    pub super_ext XuFsSuperExt
     pub lock sync.IrqSpinlock
 }
 
@@ -507,6 +633,9 @@ static $g_fs_inodes_base u64 = u64(0)
 static $g_fs_inodes_pages int = 0
 static $g_fs_bitmap_base u64 = u64(0)
 static $g_fs_bitmap_pages int = 0
+static $g_fs_hash_dyn_pa u64 = u64(0)
+static $g_fs_pcache_ext_dir [XUFS_PCACHE_EXT_DIRS]u64
+static $g_fs_pcache_ext_slots int = 0
 static $g_xufs_blk xkernel.BlkDevOps
 static $g_xufs_blk_bound u8 = u8(0)
 static $g_xufs_part_start_lba u64 = u64(0)
@@ -551,6 +680,10 @@ pub fn fs_bind_block_dev_partition(ops xkernel.BlkDevOps, part_start_lba u64, pa
 
 pub fn fs_bind_block_dev(ops xkernel.BlkDevOps) {
     fs_bind_block_dev_partition(ops, u64(0), ops.total_sectors)
+}
+
+pub fn fs_cur_blk_ops() xkernel.BlkDevOps {
+    unsafe { << g_xufs_blk }
 }
 
 pub fn fs_part_start_lba() u64 {
@@ -668,7 +801,7 @@ static $fs_sec_buf [512]u8
 static $fs_sec_buf_b [512]u8
 
 @align(16)
-static $fs_hash_table [XUFS_HASH_SLOTS]i16
+static $fs_hash_table [XUFS_HASH_SLOTS]i32
 
 @align(16)
 static $fs_pcache_tags [XUFS_PCACHE_SLOTS]XuFsPageTag
@@ -724,10 +857,16 @@ fn fs_inode_name_ptr(ino *raw XuFsInode) *raw u8 {
 }
 
 fn fs_inode_name_len(ino *raw XuFsInode) int {
+    unsafe {
+        nl := int((*ino).name_len)
+        if nl > 0 && nl <= XUFS_MAX_COMP {
+            << nl
+        }
+    }
     np := fs_inode_name_ptr(ino)
     $n := 0
     unsafe {
-        while n < XUFS_MAX_NAME {
+        while n < XUFS_MAX_COMP {
             if *(((np as usize) + usize(n)) as *raw u8) == u8(0) {
                 <-
             }
@@ -737,34 +876,99 @@ fn fs_inode_name_len(ino *raw XuFsInode) int {
     << n
 }
 
-fn fs_name_matches(inode *raw XuFsInode, path *raw u8, path_len int) bool {
-    if path_len <= 0 || path_len > XUFS_MAX_NAME {
+fn fs_comp_matches(inode *raw XuFsInode, comp *raw u8, comp_len int) bool {
+    if comp_len <= 0 || comp_len > XUFS_MAX_COMP {
         << false
     }
     unsafe {
+        if int((*inode).name_len) != comp_len {
+            << false
+        }
         np := fs_inode_name_ptr(inode)
         $i := 0
-        while i < path_len {
-            c1 := *(((np as usize) + usize(i)) as *raw u8)
-            c2 := *(((path as usize) + usize(i)) as *raw u8)
-            if c1 != c2 {
+        while i < comp_len {
+            if *(((np as usize) + usize(i)) as *raw u8) != *(((comp as usize) + usize(i)) as *raw u8) {
                 << false
             }
             i += 1
         }
-        tail := *(((np as usize) + usize(path_len)) as *raw u8)
-        << tail == u8(0)
+        << true
     }
 }
 
-// ===== O(1) FNV-1a Open-Addressed Path Hash Table =====
+fn fs_set_inode_dirent(ino *raw XuFsInode, parent_ino u32, comp *raw u8, comp_len int) {
+    unsafe {
+        (*ino).parent_ino = parent_ino
+        (*ino).dir_reserved = u16(0)
+        np := fs_inode_name_ptr(ino)
+        mem.memset(np, u8(0), 96)
+        $cl := comp_len
+        if cl < 0 { cl = 0 }
+        if cl > XUFS_MAX_COMP { cl = XUFS_MAX_COMP }
+        if cl > 0 && (comp as usize) != usize(0) {
+            mem.memcpy(np, comp, cl)
+        }
+        (*ino).name_len = u16(cl)
+    }
+}
 
-fn fs_fnv1a_path(path *raw u8, path_len int) u32 {
+fn fs_build_full_path_locked(idx int, dst *raw u8, cap int) int {
+    if (dst as usize) == usize(0) || cap <= 1 || idx < 0 || idx >= fs_max_inodes() {
+        << 0
+    }
+    unsafe {
+        if idx == XUFS_ROOT_INO {
+            *dst = u8(47)
+            *(((dst as usize) + usize(1)) as *raw u8) = u8(0)
+            << 1
+        }
+        $chain := [32]int{}
+        $depth := 0
+        $cur := idx
+        while cur != XUFS_ROOT_INO && depth < 32 {
+            if cur < 0 || cur >= fs_max_inodes() { << 0 }
+            ino := fs_inode_at(cur)
+            if (*ino).used == u32(0) { << 0 }
+            chain[depth] = cur
+            depth += 1
+            pin := (*ino).parent_ino
+            if pin == XUFS_ROOT_PARENT { <- }
+            cur = int(pin)
+        }
+        if cur != XUFS_ROOT_INO || depth <= 0 {
+            << 0
+        }
+        $pos := 0
+        $ci := depth - 1
+        while ci >= 0 {
+            ino := fs_inode_at(chain[ci])
+            nlen := fs_inode_name_len(ino)
+            if nlen <= 0 || pos + 1 + nlen >= cap {
+                << 0
+            }
+            *(((dst as usize) + usize(pos)) as *raw u8) = u8(47)
+            pos += 1
+            mem.memcpy(((dst as usize) + usize(pos)) as *raw u8, fs_inode_name_ptr(ino), nlen)
+            pos += nlen
+            ci -= 1
+        }
+        *(((dst as usize) + usize(pos)) as *raw u8) = u8(0)
+        << pos
+    }
+}
+
+// ===== O(1) FNV-1a Open-Addressed (parent_ino, component) Hash Table =====
+
+fn fs_fnv1a_dirent(parent_ino u32, comp *raw u8, comp_len int) u32 {
     $h := u32(0x811C9DC5)
+    h = (h ^ (parent_ino & u32(0xFF))) * u32(0x01000193)
+    h = (h ^ ((parent_ino >> u32(8)) & u32(0xFF))) * u32(0x01000193)
+    h = (h ^ ((parent_ino >> u32(16)) & u32(0xFF))) * u32(0x01000193)
+    h = (h ^ ((parent_ino >> u32(24)) & u32(0xFF))) * u32(0x01000193)
     $i := 0
     unsafe {
-        while i < path_len {
-            b := u32(*(((path as usize) + usize(i)) as *raw u8))
+        while i < comp_len {
+            b := u32(*(((comp as usize) + usize(i)) as *raw u8))
             h = (h ^ b) * u32(0x01000193)
             i += 1
         }
@@ -772,11 +976,35 @@ fn fs_fnv1a_path(path *raw u8, path_len int) u32 {
     << h
 }
 
+fn fs_hash_cap() int {
+    unsafe {
+        if g_fs_hash_dyn_pa != u64(0) { << XUFS_HASH_DYN_SLOTS }
+    }
+    << XUFS_HASH_SLOTS
+}
+
+fn fs_hash_mask() int {
+    unsafe {
+        if g_fs_hash_dyn_pa != u64(0) { << XUFS_HASH_DYN_MASK }
+    }
+    << XUFS_HASH_MASK
+}
+
+fn fs_hash_slot_ptr(slot int) *raw i32 {
+    unsafe {
+        if g_fs_hash_dyn_pa != u64(0) {
+            << (usize(g_fs_hash_dyn_pa) + usize(slot * 4)) as *raw i32
+        }
+        << ($&fs_hash_table[slot]) as *raw i32
+    }
+}
+
 fn fs_hash_clear() {
+    cap := fs_hash_cap()
     unsafe {
         $i := 0
-        while i < XUFS_HASH_SLOTS {
-            fs_hash_table[i] = XUFS_HASH_EMPTY
+        while i < cap {
+            *fs_hash_slot_ptr(i) = XUFS_HASH_EMPTY
             i += 1
         }
         (*fs_state()).hash_tombstones = u32(0)
@@ -788,8 +1016,10 @@ fn fs_hash_insert_idx(idx int) {
         <<
     }
     ino := fs_inode_at(idx)
+    cap := fs_hash_cap()
+    mask := fs_hash_mask()
     unsafe {
-        if (*ino).used == u32(0) {
+        if (*ino).used == u32(0) || idx == XUFS_ROOT_INO {
             <<
         }
         np := fs_inode_name_ptr(ino)
@@ -797,34 +1027,35 @@ fn fs_hash_insert_idx(idx int) {
         if nlen <= 0 {
             <<
         }
-        $slot := int(fs_fnv1a_path(np, nlen) & u32(XUFS_HASH_MASK))
+        $slot := int(fs_fnv1a_dirent((*ino).parent_ino, np, nlen) & u32(mask))
         $first_tomb := -1
         $step := 0
-        while step < XUFS_HASH_SLOTS {
-            cur := fs_hash_table[slot]
-            if cur == i16(idx) {
+        while step < cap {
+            sp := fs_hash_slot_ptr(slot)
+            cur := *sp
+            if cur == i32(idx) {
                 <<
             }
             if cur == XUFS_HASH_EMPTY {
                 if first_tomb >= 0 {
-                    fs_hash_table[first_tomb] = i16(idx)
+                    *fs_hash_slot_ptr(first_tomb) = i32(idx)
                     st := fs_state()
                     if (*st).hash_tombstones > u32(0) {
                         (*st).hash_tombstones -= u32(1)
                     }
                 } else {
-                    fs_hash_table[slot] = i16(idx)
+                    *sp = i32(idx)
                 }
                 <<
             }
             if cur == XUFS_HASH_TOMB && first_tomb < 0 {
                 first_tomb = slot
             }
-            slot = (slot + 1) & XUFS_HASH_MASK
+            slot = (slot + 1) & mask
             step += 1
         }
         if first_tomb >= 0 {
-            fs_hash_table[first_tomb] = i16(idx)
+            *fs_hash_slot_ptr(first_tomb) = i32(idx)
         }
     }
 }
@@ -843,20 +1074,23 @@ fn fs_hash_rebuild() {
     }
 }
 
-fn fs_hash_remove_idx(path *raw u8, path_len int, idx int) {
-    if path_len <= 0 || path_len > XUFS_MAX_NAME {
+fn fs_hash_remove_dirent(parent_ino u32, comp *raw u8, comp_len int, idx int) {
+    if comp_len <= 0 || comp_len > XUFS_MAX_COMP || idx == XUFS_ROOT_INO {
         <<
     }
+    cap := fs_hash_cap()
+    mask := fs_hash_mask()
     unsafe {
-        $slot := int(fs_fnv1a_path(path, path_len) & u32(XUFS_HASH_MASK))
+        $slot := int(fs_fnv1a_dirent(parent_ino, comp, comp_len) & u32(mask))
         $step := 0
-        while step < XUFS_HASH_SLOTS {
-            cur := fs_hash_table[slot]
+        while step < cap {
+            sp := fs_hash_slot_ptr(slot)
+            cur := *sp
             if cur == XUFS_HASH_EMPTY {
                 <<
             }
-            if cur == i16(idx) {
-                fs_hash_table[slot] = XUFS_HASH_TOMB
+            if cur == i32(idx) {
+                *sp = XUFS_HASH_TOMB
                 st := fs_state()
                 (*st).hash_tombstones += u32(1)
                 if (*st).hash_tombstones > u32(96) {
@@ -864,38 +1098,277 @@ fn fs_hash_remove_idx(path *raw u8, path_len int, idx int) {
                 }
                 <<
             }
-            slot = (slot + 1) & XUFS_HASH_MASK
+            slot = (slot + 1) & mask
             step += 1
         }
     }
 }
 
-fn fs_find_inode(path *raw u8, path_len int) int {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME {
+fn fs_lookup_child_locked(parent_ino u32, comp *raw u8, comp_len int) int {
+    if (comp as usize) == usize(0) || comp_len <= 0 || comp_len > XUFS_MAX_COMP {
         << -1
     }
+    cap := fs_hash_cap()
+    mask := fs_hash_mask()
     unsafe {
-        $slot := int(fs_fnv1a_path(path, path_len) & u32(XUFS_HASH_MASK))
+        $slot := int(fs_fnv1a_dirent(parent_ino, comp, comp_len) & u32(mask))
         $step := 0
-        while step < XUFS_HASH_SLOTS {
-            cur := fs_hash_table[slot]
+        while step < cap {
+            cur := *fs_hash_slot_ptr(slot)
             if cur == XUFS_HASH_EMPTY {
                 << -1
             }
-            if cur >= i16(0) && int(cur) < fs_max_inodes() {
+            if cur >= i32(0) && int(cur) < fs_max_inodes() {
                 ino := fs_inode_at(int(cur))
-                if (*ino).used != u32(0) && fs_name_matches(ino, path, path_len) {
+                if (*ino).used != u32(0) &&
+                   (*ino).parent_ino == parent_ino &&
+                   fs_comp_matches(ino, comp, comp_len) {
                     << int(cur)
                 }
             }
-            slot = (slot + 1) & XUFS_HASH_MASK
+            slot = (slot + 1) & mask
             step += 1
         }
     }
     << -1
 }
 
+fn fs_find_inode(path *raw u8, path_len int) int {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_PATH {
+        << -1
+    }
+    unsafe {
+        if *path != u8(47) {
+            << -1
+        }
+        $pos := 0
+        while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) == u8(47) {
+            pos += 1
+        }
+        if pos >= path_len {
+            if (*fs_inode_at(XUFS_ROOT_INO)).used != u32(0) {
+                << XUFS_ROOT_INO
+            }
+            << -1
+        }
+        $cur := u32(XUFS_ROOT_INO)
+        while pos < path_len {
+            start := pos
+            while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) != u8(47) {
+                pos += 1
+            }
+            clen := pos - start
+            while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) == u8(47) {
+                pos += 1
+            }
+            cp := ((path as usize) + usize(start)) as *raw u8
+            if clen == 1 && *cp == u8(46) {
+                ->
+            }
+            if clen == 2 && *cp == u8(46) && *(((cp as usize) + usize(1)) as *raw u8) == u8(46) {
+                if cur != u32(XUFS_ROOT_INO) {
+                    p := (*fs_inode_at(int(cur))).parent_ino
+                    if int(p) >= 0 && int(p) < fs_max_inodes() {
+                        cur = p
+                    } else {
+                        cur = u32(XUFS_ROOT_INO)
+                    }
+                }
+                ->
+            }
+            if clen <= 0 || clen > XUFS_MAX_COMP {
+                << -1
+            }
+            child := fs_lookup_child_locked(cur, cp, clen)
+            if child < 0 {
+                << -1
+            }
+            if pos < path_len && ((*fs_inode_at(child)).flags & XUFS_FLAG_DIR) == u32(0) {
+                << -1
+            }
+            cur = u32(child)
+        }
+        << int(cur)
+    }
+}
+
+fn fs_ensure_parent_dirs_locked(st *raw FsState, path *raw u8, path_len int, out_parent *raw u32, out_base *raw *raw u8, out_blen *raw int) bool {
+    if (path as usize) == usize(0) || path_len <= 1 || path_len > XUFS_MAX_PATH {
+        << false
+    }
+    unsafe {
+        if *path != u8(47) { << false }
+        $pos := 0
+        while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) == u8(47) {
+            pos += 1
+        }
+        if pos >= path_len { << false }
+        $cur := u32(XUFS_ROOT_INO)
+        while pos < path_len {
+            start := pos
+            while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) != u8(47) {
+                pos += 1
+            }
+            clen := pos - start
+            while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) == u8(47) {
+                pos += 1
+            }
+            cp := ((path as usize) + usize(start)) as *raw u8
+            if clen == 1 && *cp == u8(46) {
+                ->
+            }
+            if clen == 2 && *cp == u8(46) && *(((cp as usize) + usize(1)) as *raw u8) == u8(46) {
+                if cur != u32(XUFS_ROOT_INO) {
+                    p := (*fs_inode_at(int(cur))).parent_ino
+                    if int(p) >= 0 && int(p) < fs_max_inodes() {
+                        cur = p
+                    } else {
+                        cur = u32(XUFS_ROOT_INO)
+                    }
+                }
+                ->
+            }
+            if clen <= 0 || clen > XUFS_MAX_COMP {
+                << false
+            }
+            if pos >= path_len {
+                *out_parent = cur
+                *out_base = cp
+                *out_blen = clen
+                << true
+            }
+            $child := fs_lookup_child_locked(cur, cp, clen)
+            if child >= 0 {
+                if ((*fs_inode_at(child)).flags & XUFS_FLAG_DIR) == u32(0) {
+                    << false
+                }
+                cur = u32(child)
+            } else {
+                new_idx := fs_find_free_inode_slot()
+                if new_idx <= XUFS_ROOT_INO {
+                    << false
+                }
+                d_ino := fs_inode_at(new_idx)
+                mem.memset(d_ino as *raw u8, u8(0), sizeof(XuFsInode))
+                (*d_ino).used = u32(1)
+                (*d_ino).flags = XUFS_FLAG_DIR
+                fs_set_inode_dirent(d_ino, cur, cp, clen)
+                (*st).super.file_count += u32(1)
+                fs_hash_insert_idx(new_idx)
+                if !fs_flush_inode(new_idx) {
+                    << false
+                }
+                cur = u32(new_idx)
+            }
+        }
+    }
+    << false
+}
+
+fn fs_has_children_idx_locked(dir_idx int) bool {
+    if dir_idx < 0 || dir_idx >= fs_max_inodes() {
+        << false
+    }
+    p_u32 := u32(dir_idx)
+    max_ino := fs_max_inodes()
+    $i := 1
+    unsafe {
+        while i < max_ino {
+            ino := fs_inode_at(i)
+            if (*ino).used != u32(0) && (*ino).parent_ino == p_u32 {
+                << true
+            }
+            i += 1
+        }
+    }
+    << false
+}
+
+fn fs_is_ancestor_locked(anc_idx int, node_idx int) bool {
+    if anc_idx < 0 || node_idx < 0 { << false }
+    if anc_idx == node_idx { << true }
+    $cur := node_idx
+    $steps := 0
+    max_ino := fs_max_inodes()
+    unsafe {
+        while cur != XUFS_ROOT_INO && steps < 32 {
+            if cur < 0 || cur >= max_ino { << false }
+            ino := fs_inode_at(cur)
+            if (*ino).used == u32(0) { << false }
+            pin := (*ino).parent_ino
+            if pin == XUFS_ROOT_PARENT { << false }
+            if int(pin) == anc_idx { << true }
+            cur = int(pin)
+            steps += 1
+        }
+    }
+    << false
+}
+
+fn fs_quarantine_subtree_locked(root_idx int) {
+    max_ino := fs_max_inodes()
+    $i := 1
+    unsafe {
+        while i < max_ino {
+            ino := fs_inode_at(i)
+            if (*ino).used != u32(0) &&
+               ((*ino).flags & XUFS_FLAG_DIR) == u32(0) &&
+               fs_is_ancestor_locked(root_idx, i) {
+                (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
+                _ := fs_flush_inode(i)
+            }
+            i += 1
+        }
+    }
+}
+
 // ===== 64-Slot x 4 KiB (256 KiB) 4-Way Set-Associative Page Cache =====
+
+fn fs_pcache_ext_invalidate_all_locked() {
+    unsafe {
+        if g_fs_pcache_ext_slots <= 0 { << }
+        n_dirs := (g_fs_pcache_ext_slots + 255) / 256
+        $di := 0
+        while di < n_dirs && di < XUFS_PCACHE_EXT_DIRS {
+            dpa := g_fs_pcache_ext_dir[di]
+            if dpa != u64(0) {
+                dkva := hal.arch_pa_to_kva(dpa)
+                $ei := 0
+                while ei < 256 {
+                    ep := (usize(dkva) + usize(ei * 16)) as *raw u64
+                    *ep = u64(0)
+                    ei += 1
+                }
+            }
+            di += 1
+        }
+    }
+}
+
+fn fs_pcache_ext_invalidate_inode_locked(idx int) {
+    unsafe {
+        if g_fs_pcache_ext_slots <= 0 || idx < 0 || idx >= 65534 { << }
+        // Tag word layout: [0..15] inode_idx+1 (0=empty), [16..46] page_idx (31-bit), [63] valid=1
+        want := u64(idx + 1) & u64(0xFFFF)
+        n_dirs := (g_fs_pcache_ext_slots + 255) / 256
+        $di := 0
+        while di < n_dirs && di < XUFS_PCACHE_EXT_DIRS {
+            dpa := g_fs_pcache_ext_dir[di]
+            if dpa != u64(0) {
+                dkva := hal.arch_pa_to_kva(dpa)
+                $ei := 0
+                while ei < 256 {
+                    ep := (usize(dkva) + usize(ei * 16)) as *raw u64
+                    if (*ep & u64(0xFFFF)) == want {
+                        *ep = u64(0)
+                    }
+                    ei += 1
+                }
+            }
+            di += 1
+        }
+    }
+}
 
 fn fs_pcache_invalidate_all() {
     unsafe {
@@ -905,11 +1378,12 @@ fn fs_pcache_invalidate_all() {
                 fs_pcache_frames[i] = pmm.pmm_alloc_frame()
             }
             fs_pcache_tags[i].valid = u8(0)
-            fs_pcache_tags[i].inode_idx = u16(0)
+            fs_pcache_tags[i].inode_idx = u32(0)
             fs_pcache_tags[i].page_idx = u32(0)
             fs_pcache_tags[i].lru_tick = u64(0)
             i += 1
         }
+        fs_pcache_ext_invalidate_all_locked()
     }
 }
 
@@ -917,7 +1391,7 @@ fn fs_pcache_invalidate_inode(idx int) {
     if idx < 0 || idx >= fs_max_inodes() {
         <<
     }
-    u_idx := u16(idx)
+    u_idx := u32(idx)
     unsafe {
         $i := 0
         while i < XUFS_PCACHE_SLOTS {
@@ -926,6 +1400,7 @@ fn fs_pcache_invalidate_inode(idx int) {
             }
             i += 1
         }
+        fs_pcache_ext_invalidate_inode_locked(idx)
     }
 }
 
@@ -995,7 +1470,7 @@ fn fs_flush_bitmap_range(start_sec u32, count u32) bool {
 }
 
 fn fs_bitmap_free_range(st *raw FsState, start_sec u32, count u32) bool {
-    if count == u32(0) {
+    if count == u32(0) || start_sec == u32(0) {
         << true
     }
     unsafe {
@@ -1034,7 +1509,7 @@ fn fs_free_extent_list(st *raw FsState, exts *raw XuFsExtent, cnt int) bool {
     unsafe {
         while i < eff_cnt {
             ep := ((exts as usize) + usize(i * sizeof(XuFsExtent))) as *raw XuFsExtent
-            if (*ep).sector_count > u32(0) {
+            if (*ep).sector_count > u32(0) && (*ep).start_sector != u32(0) {
                 if !fs_bitmap_free_range(st, (*ep).start_sector, (*ep).sector_count) {
                     ok = false
                 }
@@ -1105,7 +1580,7 @@ fn fs_inode_has_any_shared_sector_locked(idx int, ino *raw XuFsInode) bool {
 }
 
 fn fs_free_extent_range_cow_locked(st *raw FsState, owner_idx int, start_sec u32, count u32) bool {
-    if count == u32(0) { << true }
+    if count == u32(0) || start_sec == u32(0) { << true }
     unsafe {
         if owner_idx < 0 || g_fs_cow_inodes == u32(0) ||
            ((*fs_inode_at(owner_idx)).flags & XUFS_FLAG_COW_SHARED) == u32(0) {
@@ -1149,7 +1624,7 @@ fn fs_free_extent_list_cow_locked(st *raw FsState, owner_idx int, exts *raw XuFs
     unsafe {
         while i < eff_cnt {
             ep := ((exts as usize) + usize(i * sizeof(XuFsExtent))) as *raw XuFsExtent
-            if (*ep).sector_count > u32(0) {
+            if (*ep).sector_count > u32(0) && (*ep).start_sector != u32(0) {
                 if !fs_free_extent_range_cow_locked(st, owner_idx, (*ep).start_sector, (*ep).sector_count) {
                     ok = false
                 }
@@ -1460,7 +1935,7 @@ fn fs_bitmap_alloc_extents(st *raw FsState, total_need u32, out_exts *raw XuFsEx
     }
 }
 
-fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys *raw u32) u32 {
+fn fs_extent_map_sectors64(st *raw FsState, ino *raw XuFsInode, logical_sec64 u64, max_secs u32, out_phys_lba64 *raw u64, out_is_hole *raw bool) u32 {
     if max_secs == u32(0) {
         << u32(0)
     }
@@ -1468,6 +1943,14 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
     tot := fs_cur_total_sectors()
     dstart := fs_cur_data_start()
     unsafe {
+        cshift := int((*st).cluster_shift)
+        cmask := (u64(1) << u64(cshift)) - u64(1)
+        log_unit64 := logical_sec64 >> u64(cshift)
+        if log_unit64 > 0xFFFFFFFFu64 {
+            << u32(0)
+        }
+        logical_unit := u32(log_unit64)
+        sub_sec := logical_sec64 & cmask
         lim_p := ($&lim) as *raw u32
         ecnt := int((*ino).extent_count)
         if ecnt < 0 || ecnt > XUFS_MAX_TOTAL_EXTENTS {
@@ -1489,17 +1972,22 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
                 if elen > tot || cur_log > tot - elen {
                     << u32(0)
                 }
-                if logical_sec >= cur_log && logical_sec - cur_log < elen {
-                    off_in_ext := logical_sec - cur_log
-                    $avail := elen - off_in_ext
-                    if avail > *lim_p {
-                        avail = *lim_p
-                    }
+                if logical_unit >= cur_log && logical_unit - cur_log < elen {
+                    off_in_ext := logical_unit - cur_log
+                    avail_secs64 := (u64(elen - off_in_ext) << u64(cshift)) - sub_sec
+                    $avail := u32(*lim_p)
+                    if avail_secs64 < u64(avail) { avail = u32(avail_secs64) }
                     st_sec := (*ino).extents[ei].start_sector
+                    if st_sec == u32(0) {
+                        *out_phys_lba64 = u64(0)
+                        *out_is_hole = true
+                        << avail
+                    }
                     if st_sec < dstart || st_sec >= tot || off_in_ext >= (tot - st_sec) {
                         << u32(0)
                     }
-                    *out_phys = st_sec + off_in_ext
+                    *out_phys_lba64 = (u64(st_sec + off_in_ext) << u64(cshift)) + sub_sec
+                    *out_is_hole = false
                     << avail
                 }
                 cur_log += elen
@@ -1519,17 +2007,22 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
                     if elen > tot || cur_log > tot - elen {
                         << u32(0)
                     }
-                    if logical_sec >= cur_log && logical_sec - cur_log < elen {
-                        off_in_ext := logical_sec - cur_log
-                        $avail := elen - off_in_ext
-                        if avail > *lim_p {
-                            avail = *lim_p
-                        }
+                    if logical_unit >= cur_log && logical_unit - cur_log < elen {
+                        off_in_ext := logical_unit - cur_log
+                        avail_secs64 := (u64(elen - off_in_ext) << u64(cshift)) - sub_sec
+                        $avail := u32(*lim_p)
+                        if avail_secs64 < u64(avail) { avail = u32(avail_secs64) }
                         st_sec := ind_sec.extents[ji].start_sector
+                        if st_sec == u32(0) {
+                            *out_phys_lba64 = u64(0)
+                            *out_is_hole = true
+                            << avail
+                        }
                         if st_sec < dstart || st_sec >= tot || off_in_ext >= (tot - st_sec) {
                             << u32(0)
                         }
-                        *out_phys = st_sec + off_in_ext
+                        *out_phys_lba64 = (u64(st_sec + off_in_ext) << u64(cshift)) + sub_sec
+                        *out_is_hole = false
                         << avail
                     }
                     cur_log += elen
@@ -1539,6 +2032,23 @@ fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys
         }
     }
     << u32(0)
+}
+
+fn fs_extent_map_run(ino *raw XuFsInode, logical_sec u32, max_secs u32, out_phys *raw u32) u32 {
+    if max_secs == u32(0) || (ino as usize) == usize(0) || (out_phys as usize) == usize(0) {
+        << u32(0)
+    }
+    $phys64 := u64(0)
+    $is_hole := false
+    unsafe {
+        st := fs_state()
+        got := fs_extent_map_sectors64(st, ino, u64(logical_sec), max_secs, ($&phys64) as *raw u64, ($&is_hole) as *raw bool)
+        if got == u32(0) || is_hole || phys64 > 0xFFFFFFFFu64 {
+            << u32(0)
+        }
+        *out_phys = u32(phys64)
+        << got
+    }
 }
 
 // ===== Inode & Ping-Pong Dual-Superblock Atomic Commit =====
@@ -1560,17 +2070,43 @@ fn fs_validate_super_buf(sbuf *raw u8) bool {
         if (*sp).magic != XUFS_MAGIC || (*sp).version != u32(XUFS_VERSION) {
             << false
         }
+        $cshift := u8(0)
+        $has_ext := false
+        ext := ((sbuf as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw XuFsSuperExt
+        if (*ext).ext_magic == XUFS_SUPER_EXT_MAGIC &&
+           (*ext).ext_crc32c == fs_crc32c(ext as *raw u8, usize(60)) &&
+           (*ext).cluster_shift <= u8(15) {
+            cshift = (*ext).cluster_shift
+            has_ext = true
+        }
         if (*sp).bitmap_start != u32(XUFS_BITMAP_START) ||
            (*sp).bitmap_sectors == u32(0) || (*sp).bitmap_sectors > u32(XUFS_MAX_BITMAP_SECTORS) ||
-           (*sp).inode_start != (*sp).bitmap_start + (*sp).bitmap_sectors ||
-           (*sp).inode_sectors < u32(16) || (*sp).inode_sectors > u32(2048) ||
-           (*sp).data_start != (*sp).inode_start + (*sp).inode_sectors ||
-           (*sp).total_sectors <= (*sp).data_start ||
-           (*sp).total_sectors > u32(XUFS_MAX_TOTAL_SECTORS) ||
-           (*sp).total_sectors > (*sp).bitmap_sectors * u32(4096) ||
-           (*sp).data_sectors != (*sp).total_sectors - (*sp).data_start ||
-           (*sp).free_sectors > (*sp).data_sectors {
+           (*sp).inode_start != (*sp).bitmap_start + (*sp).bitmap_sectors {
             << false
+        }
+        if has_ext && cshift > u8(0) {
+            csecs := u32(1) << u32(cshift)
+            meta_end := (*sp).inode_start + (*sp).inode_sectors
+            want_dstart := (meta_end + csecs - u32(1)) >> u32(cshift)
+            if (*sp).inode_sectors < u32(16) || (*sp).inode_sectors > u32(XUFS_MAX_INODE_SECTORS_V4) ||
+               (*sp).data_start != want_dstart ||
+               (*sp).total_sectors <= (*sp).data_start ||
+               (*sp).total_sectors > u32(XUFS_MAX_TOTAL_SECTORS) ||
+               (*sp).total_sectors > (*sp).bitmap_sectors * u32(4096) ||
+               (*sp).data_sectors != (*sp).total_sectors - (*sp).data_start ||
+               (*sp).free_sectors > (*sp).data_sectors {
+                << false
+            }
+        } else {
+            if (*sp).inode_sectors < u32(16) || (*sp).inode_sectors > u32(2048) ||
+               (*sp).data_start != (*sp).inode_start + (*sp).inode_sectors ||
+               (*sp).total_sectors <= (*sp).data_start ||
+               (*sp).total_sectors > u32(XUFS_MAX_TOTAL_SECTORS) ||
+               (*sp).total_sectors > (*sp).bitmap_sectors * u32(4096) ||
+               (*sp).data_sectors != (*sp).total_sectors - (*sp).data_start ||
+               (*sp).free_sectors > (*sp).data_sectors {
+                << false
+            }
         }
         << fs_crc32c(sbuf, usize(60)) == (*sp).super_crc32c
     }
@@ -1656,7 +2192,9 @@ fn fs_wal_recover_on_mount_locked(st *raw FsState, other_buf *raw u8) {
                 if ec > u32(0) && es >= dstart && es < tot && ec <= (tot - es) {
                     $k := u32(0)
                     while k < ec {
-                        fs_bmap_set(es + k, false)
+                        if !fs_sector_is_shared_excluding_locked(idx, es + k) {
+                            fs_bmap_set(es + k, false)
+                        }
                         k += u32(1)
                     }
                     _ := fs_flush_bitmap_range(es, ec)
@@ -1723,6 +2261,10 @@ fn fs_flush_super(st *raw FsState) bool {
         sbuf := ($&fs_sec_buf[0]) as *raw u8
         mem.memset(sbuf, u8(0), 512)
         mem.memcpy(sbuf, (&(*st).super) as *raw u8, sizeof(XuFsSuper))
+        if (*st).has_super_ext != u8(0) {
+            (*st).super_ext.ext_crc32c = fs_crc32c((&(*st).super_ext) as *raw u8, usize(60))
+            mem.memcpy(((sbuf as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw u8, (&(*st).super_ext) as *raw u8, sizeof(XuFsSuperExt))
+        }
         if !fs_dev_write_sectors(u64(target_slot), 1, sbuf) {
             << false
         }
@@ -1771,10 +2313,21 @@ pub fn fs_mount() bool {
 
             mem.memcpy((&(*st).super) as *raw u8, chosen_buf, sizeof(XuFsSuper))
             (*st).active_super_slot = chosen_slot
+            (*st).has_super_ext = u8(0)
+            (*st).cluster_shift = u8(0)
+            (*st).super_ext = fs_super_ext_zero()
+            ext_p := ((chosen_buf as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw XuFsSuperExt
+            if (*ext_p).ext_magic == XUFS_SUPER_EXT_MAGIC &&
+               (*ext_p).ext_crc32c == fs_crc32c(ext_p as *raw u8, usize(60)) &&
+               (*ext_p).cluster_shift <= u8(15) {
+                mem.memcpy((&(*st).super_ext) as *raw u8, ext_p as *raw u8, sizeof(XuFsSuperExt))
+                (*st).cluster_shift = (*ext_p).cluster_shift
+                (*st).has_super_ext = u8(1)
+            }
 
             inode_bytes := int((*st).super.inode_sectors) * 512
-            need_ipages := (inode_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
-            if g_fs_inodes_base != u64(0) && g_fs_inodes_pages < need_ipages {
+            need_ipages := (inode_bytes + 4095) / 4096
+            if g_fs_inodes_base != u64(0) && g_fs_inodes_pages != need_ipages {
                 pmm.pmm_free_contiguous(g_fs_inodes_base, g_fs_inodes_pages)
                 g_fs_inodes_base = u64(0)
                 g_fs_inodes_pages = 0
@@ -1787,9 +2340,20 @@ pub fn fs_mount() bool {
             }
             mem.memset(g_fs_inodes_base as *raw u8, u8(0), inode_bytes)
 
+            if fs_max_inodes() > 4096 {
+                if g_fs_hash_dyn_pa == u64(0) {
+                    hpa := pmm.pmm_alloc_contiguous(XUFS_HASH_DYN_PAGES)
+                    if hpa == u64(0) { << false }
+                    g_fs_hash_dyn_pa = hpa
+                }
+            } else if g_fs_hash_dyn_pa != u64(0) {
+                pmm.pmm_free_contiguous(g_fs_hash_dyn_pa, XUFS_HASH_DYN_PAGES)
+                g_fs_hash_dyn_pa = u64(0)
+            }
+
             bm_bytes := int((*st).super.bitmap_sectors) * 512
-            need_bpages := (bm_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
-            if g_fs_bitmap_base != u64(0) && g_fs_bitmap_pages < need_bpages {
+            need_bpages := (bm_bytes + 4095) / 4096
+            if g_fs_bitmap_base != u64(0) && g_fs_bitmap_pages != need_bpages {
                 pmm.pmm_free_contiguous(g_fs_bitmap_base, g_fs_bitmap_pages)
                 g_fs_bitmap_base = u64(0)
                 g_fs_bitmap_pages = 0
@@ -1827,6 +2391,20 @@ pub fn fs_mount() bool {
                 idone += batch
             }
 
+            // Pre-scan CoW-shared inode count so WAL recovery preserves shared clone extents.
+            fs_clear_open_refs_locked()
+            max_ino_pre := fs_max_inodes()
+            $cow_pre := u32(0)
+            for cpi in 0:max_ino_pre {
+                ino_cp := fs_inode_at(cpi)
+                if (*ino_cp).used != u32(0) &&
+                   ((*ino_cp).flags & XUFS_FLAG_DIR) == u32(0) &&
+                   ((*ino_cp).flags & XUFS_FLAG_COW_SHARED) != u32(0) {
+                    cow_pre += u32(1)
+                }
+            }
+            g_fs_cow_inodes = cow_pre
+
             // Replay any committed staging-superblock WAL record from an interrupted commit
             fs_ind_cache_invalidate_all()
             $other_buf := sbuf_b
@@ -1835,14 +2413,52 @@ pub fn fs_mount() bool {
             }
             fs_wal_recover_on_mount_locked(st, other_buf)
 
-            // Validate on-disk inode extent tables strictly before enabling mount
+            // Validate root inode 0 and on-disk inode extent tables strictly before enabling mount
+            root_ino := fs_inode_at(XUFS_ROOT_INO)
+            if (*root_ino).used == u32(0) || ((*root_ino).flags & XUFS_FLAG_DIR) == u32(0) {
+                mem.memset(root_ino as *raw u8, u8(0), sizeof(XuFsInode))
+                (*root_ino).used = u32(1)
+                (*root_ino).flags = XUFS_FLAG_DIR
+                $slash_b := u8(47)
+                fs_set_inode_dirent(root_ino, XUFS_ROOT_PARENT, ($&slash_b) as *raw u8, 1)
+                _ := fs_flush_inode(XUFS_ROOT_INO)
+            }
             dstart := (*st).super.data_start
             tot := (*st).super.total_sectors
             max_ino := fs_max_inodes()
-            $vi := 0
+            $vi := 1
             $quarantined := u32(0)
             while vi < max_ino {
                 ino := fs_inode_at(vi)
+                if (*ino).used != u32(0) && (*ino).parent_ino == XUFS_ORPHAN_PARENT {
+                    if ((*ino).flags & XUFS_FLAG_DIR) == u32(0) && (*ino).extent_count > u32(0) {
+                        $oexts := [76]XuFsExtent{}
+                        $oind := u32(0)
+                        ocnt := fs_inode_load_extents_locked(ino, ($&oexts[0]) as *raw XuFsExtent, ($&oind) as *raw u32)
+                        if ocnt > 0 {
+                            _ := fs_free_extent_list_cow_locked(st, vi, ($&oexts[0]) as *raw XuFsExtent, ocnt)
+                        }
+                        if oind >= dstart && oind < tot {
+                            fs_ind_cache_invalidate_lba(oind)
+                            _ := fs_bitmap_free_range(st, oind, u32(1))
+                        }
+                    }
+                    mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
+                    _ := fs_flush_inode(vi)
+                    quarantined += u32(1)
+                    vi += 1
+                    ->
+                }
+                if (*ino).used != u32(0) {
+                    pin := (*ino).parent_ino
+                    nlen := int((*ino).name_len)
+                    if int(pin) < 0 || int(pin) >= max_ino || nlen <= 0 || nlen > XUFS_MAX_COMP {
+                        mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
+                        quarantined += u32(1)
+                        vi += 1
+                        ->
+                    }
+                }
                 if (*ino).used != u32(0) && ((*ino).flags & XUFS_FLAG_DIR) == u32(0) {
                     ecnt := int((*ino).extent_count)
                     has_ind := ((*ino).flags & XUFS_FLAG_INDIRECT_EXT) != u32(0)
@@ -1853,7 +2469,8 @@ pub fn fs_mount() bool {
                         while ei < ecnt {
                             es := (*ino).extents[ei].start_sector
                             ec := (*ino).extents[ei].sector_count
-                            if ec == u32(0) || es < dstart || es >= tot || ec > (tot - es) || ec > (tot - sum_secs) {
+                            is_hole := es == u32(0) && ec > u32(0) && ec <= tot
+                            if ec == u32(0) || (!is_hole && (es < dstart || es >= tot || ec > (tot - es))) || ec > (tot - sum_secs) {
                                 bad_ino = true
                                 <-
                             }
@@ -1870,7 +2487,8 @@ pub fn fs_mount() bool {
                             for ei in 0:loaded {
                                 es := exts_v[ei].start_sector
                                 ec := exts_v[ei].sector_count
-                                if ec == u32(0) || es < dstart || es >= tot || ec > (tot - es) || ec > (tot - sum_secs) {
+                                is_hole := es == u32(0) && ec > u32(0) && ec <= tot
+                                if ec == u32(0) || (!is_hole && (es < dstart || es >= tot || ec > (tot - es))) || ec > (tot - sum_secs) {
                                     bad_ino = true
                                     <-
                                 }
@@ -1918,7 +2536,7 @@ pub fn fs_mount() bool {
 }
 
 pub fn fs_get_exec_meta(path *raw u8, path_len int, out_flags *raw u32, out_size *raw u32, out_crc32c *raw u32) bool {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_PATH {
         << false
     }
     unsafe {
@@ -1941,7 +2559,7 @@ pub fn fs_get_exec_meta(path *raw u8, path_len int, out_flags *raw u32, out_size
 }
 
 pub fn fs_set_quarantine(path *raw u8, path_len int, quarantined bool) bool {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_PATH {
         << false
     }
     unsafe {
@@ -1976,7 +2594,7 @@ pub fn fs_set_quarantine(path *raw u8, path_len int, quarantined bool) bool {
 }
 
 pub fn fs_scan_quarantined_to_exec_guard() {
-    $idx := 0
+    $idx := 1
     $max_ino := 0
     unsafe {
         st := fs_state()
@@ -1986,7 +2604,7 @@ pub fn fs_scan_quarantined_to_exec_guard() {
         max_ino = fs_max_inodes()
     }
     while idx < max_ino {
-        $pbuf := [104]u8{}
+        $pbuf := [256]u8{}
         $plen := 0
         $fsize := u64(0)
         $fcrc := u64(0)
@@ -1999,10 +2617,8 @@ pub fn fs_scan_quarantined_to_exec_guard() {
             if idx < fs_max_inodes() {
                 ino := fs_inode_at(idx)
                 if (*ino).used != u32(0) && ((*ino).flags & XUFS_FLAG_QUARANTINE) != u32(0) {
-                    clen := fs_inode_name_len(ino)
-                    if clen > 0 && clen <= XUFS_MAX_NAME {
-                        mem.memcpy(($&pbuf[0]) as *raw u8, fs_inode_name_ptr(ino), clen)
-                        pbuf[clen] = u8(0)
+                    clen := fs_build_full_path_locked(idx, ($&pbuf[0]) as *raw u8, 256)
+                    if clen > 0 && clen <= 103 {
                         plen = clen
                         fsize = u64((*ino).size)
                         fcrc = u64((*ino).data_crc32c)
@@ -2029,6 +2645,28 @@ pub fn fs_file_count() int {
             << 0
         }
         << int((*st).super.file_count)
+    }
+}
+
+pub fn fs_regular_file_count() int {
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) {
+            << 0
+        }
+        max_ino := fs_max_inodes()
+        $cnt := 0
+        $i := 1
+        while i < max_ino {
+            ino := fs_inode_at(i)
+            if (*ino).used != u32(0) && ((*ino).flags & XUFS_FLAG_DIR) == u32(0) {
+                cnt += 1
+            }
+            i += 1
+        }
+        << cnt
     }
 }
 
@@ -2119,11 +2757,18 @@ pub fn fs_inode_summary_ex(idx int, include_dirs bool, out_size *raw u32, out_se
         *out_size = (*ino).size
         *out_secs = (*ino).sector_count
         *out_flags = (*ino).flags
-        np := fs_inode_name_ptr(ino)
-        $lim := 104
-        if max_name < lim { lim = max_name }
-        mem.memcpy(out_name, np, lim)
-        *(((out_name as usize) + usize(lim - 1)) as *raw u8) = u8(0)
+        $fp := [256]u8{}
+        flen := fs_build_full_path_locked(idx, ($&fp[0]) as *raw u8, 256)
+        if flen <= 0 {
+            *out_name = u8(0)
+            << false
+        }
+        $lim := flen
+        if max_name - 1 < lim { lim = max_name - 1 }
+        if lim > 0 {
+            mem.memcpy(out_name, ($&fp[0]) as *raw u8, lim)
+        }
+        *(((out_name as usize) + usize(lim)) as *raw u8) = u8(0)
         << true
     }
 }
@@ -2133,46 +2778,186 @@ pub fn fs_inode_summary(idx int, out_size *raw u32, out_secs *raw u32, out_flags
 }
 
 pub fn fs_list() {
+    $max_ino := 0
     unsafe {
         st := fs_state()
         guard := (*st).lock.acquire()
         _ := guard
         if (*st).mounted == u32(0) {
-            hal.arch_serial_puts("[FS] Not mounted\n")
-            <<
+            max_ino = -1
+        } else {
+            max_ino = fs_max_inodes()
         }
-        hal.arch_serial_puts("SIZE     SECS  EXTS  CRC32C      PATH\n")
-        $i := 0
-        max_ino := fs_max_inodes()
-        while i < max_ino {
-            ino := fs_inode_at(i)
-            if (*ino).used != u32(0) {
-                sz := int((*ino).size)
-                secs := int((*ino).sector_count)
-                exts := int((*ino).extent_count)
-                hal.arch_serial_put_dec(sz)
-                hal.arch_serial_puts("     ")
-                hal.arch_serial_put_dec(secs)
-                hal.arch_serial_puts("     ")
-                hal.arch_serial_put_dec(exts)
-                hal.arch_serial_puts("     0x")
-                hal.arch_serial_put_hex_padded(u64((*ino).data_crc32c), 8)
-                hal.arch_serial_puts("  ")
-                np := fs_inode_name_ptr(ino)
-                $k := 0
-                while k < XUFS_MAX_NAME {
-                    ch := *(((np as usize) + usize(k)) as *raw u8)
-                    if ch == u8(0) { <- }
-                    hal.arch_serial_putc(ch)
-                    k += 1
+    }
+    if max_ino < 0 {
+        hal.arch_serial_puts("[FS] Not mounted\n")
+        <<
+    }
+    hal.arch_serial_puts("SIZE     SECS  EXTS  CRC32C      PATH\n")
+    $i := 0
+    while i < max_ino {
+        $used := false
+        $sz := 0
+        $secs := 0
+        $exts := 0
+        $crc := u32(0)
+        $is_dir := false
+        $fp := [256]u8{}
+        $flen := 0
+        unsafe {
+            st := fs_state()
+            guard := (*st).lock.acquire()
+            _ := guard
+            if (*st).mounted != u32(0) && i < fs_max_inodes() {
+                ino := fs_inode_at(i)
+                if (*ino).used != u32(0) {
+                    used = true
+                    sz = int((*ino).size)
+                    secs = int((*ino).sector_count)
+                    exts = int((*ino).extent_count)
+                    crc = (*ino).data_crc32c
+                    is_dir = ((*ino).flags & XUFS_FLAG_DIR) != u32(0)
+                    flen = fs_build_full_path_locked(i, ($&fp[0]) as *raw u8, 256)
                 }
-                if ((*ino).flags & XUFS_FLAG_DIR) != u32(0) {
-                    hal.arch_serial_putc(u8(47))
-                }
-                hal.arch_serial_puts("\n")
             }
-            i += 1
         }
+        if used {
+            hal.arch_serial_put_dec(sz)
+            hal.arch_serial_puts("     ")
+            hal.arch_serial_put_dec(secs)
+            hal.arch_serial_puts("     ")
+            hal.arch_serial_put_dec(exts)
+            hal.arch_serial_puts("     0x")
+            hal.arch_serial_put_hex_padded(u64(crc), 8)
+            hal.arch_serial_puts("  ")
+            if flen > 0 {
+                unsafe { hal.arch_serial_put_buf(($&fp[0]) as *raw u8, flen) }
+            }
+            if is_dir && flen > 1 {
+                hal.arch_serial_putc(u8(47))
+            }
+            hal.arch_serial_puts("\n")
+        }
+        i += 1
+    }
+}
+
+pub fn fs_open_pin_path(path *raw u8, path_len int) int {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_PATH {
+        << -1
+    }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) { << -1 }
+        idx := fs_find_inode(path, path_len)
+        if idx <= XUFS_ROOT_INO || idx >= fs_max_inodes() || idx >= XUFS_MAX_INODES_CAP { << -1 }
+        ino := fs_inode_at(idx)
+        if (*ino).used == u32(0) || ((*ino).flags & XUFS_FLAG_DIR) != u32(0) { << -1 }
+        if g_fs_open_refs[idx] < u16(0xFFFF) {
+            g_fs_open_refs[idx] += u16(1)
+        }
+        << idx
+    }
+}
+
+pub fn fs_open_retain_idx(idx int) {
+    if idx <= XUFS_ROOT_INO || idx >= XUFS_MAX_INODES_CAP { << }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() { << }
+        if g_fs_open_refs[idx] > u16(0) && g_fs_open_refs[idx] < u16(0xFFFF) {
+            g_fs_open_refs[idx] += u16(1)
+        }
+    }
+}
+
+pub fn fs_open_release_idx(idx int) {
+    if idx <= XUFS_ROOT_INO || idx >= XUFS_MAX_INODES_CAP { << }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() { << }
+        if g_fs_open_refs[idx] > u16(0) {
+            g_fs_open_refs[idx] -= u16(1)
+        }
+        if g_fs_open_refs[idx] == u16(0) && g_fs_orphan_unlink[idx] != u8(0) {
+            g_fs_orphan_unlink[idx] = u8(0)
+            ino := fs_inode_at(idx)
+            if (*ino).used != u32(0) {
+                fs_pcache_invalidate_inode(idx)
+                if ((*ino).flags & XUFS_FLAG_DIR) == u32(0) && (*ino).extent_count > u32(0) {
+                    $uexts := [76]XuFsExtent{}
+                    $uind := u32(0)
+                    ucnt := fs_inode_load_extents_locked(ino, ($&uexts[0]) as *raw XuFsExtent, ($&uind) as *raw u32)
+                    if ucnt > 0 {
+                        _ := fs_free_extent_list_cow_locked(st, idx, ($&uexts[0]) as *raw XuFsExtent, ucnt)
+                    }
+                    if uind != u32(0) {
+                        fs_ind_cache_invalidate_lba(uind)
+                        _ := fs_bitmap_free_range(st, uind, u32(1))
+                    }
+                }
+                if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) && g_fs_cow_inodes > u32(0) {
+                    g_fs_cow_inodes -= u32(1)
+                }
+                mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
+                if (*st).super.file_count > u32(0) {
+                    (*st).super.file_count -= u32(1)
+                }
+                _ := fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_UNLINK)
+                _ := fs_flush_inode(idx)
+                _ := fs_flush_super(st)
+            }
+        }
+    }
+}
+
+pub fn fs_stat_by_idx64(idx int, out_size *raw u64, out_flags *raw u32) bool {
+    if idx <= XUFS_ROOT_INO || idx >= XUFS_MAX_INODES_CAP { << false }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() { << false }
+        ino := fs_inode_at(idx)
+        if (*ino).used == u32(0) { << false }
+        if (out_size as usize) != usize(0) { *out_size = fs_inode_size64(ino) }
+        if (out_flags as usize) != usize(0) { *out_flags = (*ino).flags }
+        << true
+    }
+}
+
+pub fn fs_stat_by_idx(idx int, out_size *raw u32, out_flags *raw u32) bool {
+    if idx <= XUFS_ROOT_INO || idx >= XUFS_MAX_INODES_CAP { << false }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() { << false }
+        ino := fs_inode_at(idx)
+        if (*ino).used == u32(0) { << false }
+        if (out_size as usize) != usize(0) { *out_size = (*ino).size }
+        if (out_flags as usize) != usize(0) { *out_flags = (*ino).flags }
+        << true
+    }
+}
+
+pub fn fs_read_by_idx_at(idx int, offset int, out *raw u8, max_len int) int {
+    if idx <= XUFS_ROOT_INO || idx >= XUFS_MAX_INODES_CAP || out == 0 as *raw u8 || offset < 0 || max_len <= 0 {
+        << -1
+    }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() { << -1 }
+        if (*fs_inode_at(idx)).used == u32(0) { << -1 }
+        << fs_read_at_locked(st, idx, offset, out, max_len)
     }
 }
 
@@ -2193,15 +2978,66 @@ pub fn fs_file_size(path *raw u8, path_len int) int {
             if ((*ino).flags & XUFS_FLAG_DIR) != u32(0) {
                 << -1
             }
-            << int((*ino).size)
+            << int(fs_inode_size64(ino))
         }
     }
     << -1
 }
 
+pub fn fs_set_alloc_rover_unit(unit_hint u32) {
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted != u32(0) && unit_hint >= (*st).super.data_start && unit_hint < (*st).super.total_sectors {
+            (*st).super.next_free_sector = unit_hint
+        }
+    }
+}
+
+pub fn fs_cur_cluster_shift() u8 {
+    unsafe { << g_fs_state.cluster_shift }
+}
+
+/// Returns a persistent, size-invariant inode number (`idx + 1000`) for any XuFS file or directory.
+pub fn fs_lookup_ino(path *raw u8, path_len int) u64 {
+    if path == 0 as *raw u8 || path_len <= 0 {
+        << u64(0)
+    }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) {
+            << u64(0)
+        }
+        idx := fs_find_inode(path, path_len)
+        if idx >= 0 {
+            << u64(idx + 1000)
+        }
+    }
+    << u64(0)
+}
+
+/// Deterministic FNV-1a synthetic inode number for virtual/device paths (`0x40000000..0x7FFFFFFF`).
+pub fn fs_synthetic_ino(path *raw u8, path_len int) u64 {
+    $h := 0xcbf29ce484222325u64
+    if path != 0 as *raw u8 && path_len > 0 {
+        unsafe {
+            $i := 0
+            while i < path_len {
+                b := u64(*(((path as usize) + usize(i)) as *raw u8))
+                h = (h ^ b) * 0x100000001b3u64
+                i += 1
+            }
+        }
+    }
+    << 0x40000000u64 | (h & 0x3FFFFFFFu64)
+}
+
 // ===== Multi-Extent Read Engine + 4 KiB Set-Associative Page Cache =====
 
-fn fs_read_uncached_sectors_locked(inode_idx int, ino *raw XuFsInode, start_log_sec u32, sec_count int, dst *raw u8) bool {
+fn fs_read_uncached_sectors_locked(st *raw FsState, inode_idx int, ino *raw XuFsInode, start_log_sec64 u64, sec_count int, dst *raw u8) bool {
     $is_enc := false
     unsafe { is_enc = ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0) }
     $ikey := [32]u8{}
@@ -2211,8 +3047,9 @@ fn fs_read_uncached_sectors_locked(inode_idx int, ino *raw XuFsInode, start_log_
     $done := 0
     while done < sec_count {
         rem := u32(sec_count - done)
-        $phys := u32(0)
-        $run := fs_extent_map_run(ino, start_log_sec + u32(done), rem, ($&phys) as *raw u32)
+        $phys64 := u64(0)
+        $is_hole := false
+        $run := fs_extent_map_sectors64(st, ino, start_log_sec64 + u64(done), rem, ($&phys64) as *raw u64, ($&is_hole) as *raw bool)
         if run == u32(0) {
             << false
         }
@@ -2223,15 +3060,19 @@ fn fs_read_uncached_sectors_locked(inode_idx int, ino *raw XuFsInode, start_log_
             run = u32(64)
         }
         out_p := ((dst as usize) + usize(done * 512)) as *raw u8
-        if !fs_dev_read_sectors(u64(phys), int(run), out_p) {
-            << false
-        }
-        if is_enc {
-            unsafe {
-                kp := ($&ikey[0]) as *raw u8
-                for r in 0:int(run) {
-                    sec_p := ((out_p as usize) + usize(r * 512)) as *raw u8
-                    fs_crypt_sector_chacha20(kp, inode_idx, start_log_sec + u32(done + r), phys + u32(r), sec_p)
+        if is_hole {
+            unsafe { mem.memset(out_p, u8(0), int(run) * 512) }
+        } else {
+            if !fs_dev_read_sectors(phys64, int(run), out_p) {
+                << false
+            }
+            if is_enc {
+                unsafe {
+                    kp := ($&ikey[0]) as *raw u8
+                    for r in 0:int(run) {
+                        sec_p := ((out_p as usize) + usize(r * 512)) as *raw u8
+                        fs_crypt_sector_chacha20(kp, inode_idx, u32(start_log_sec64 + u64(done + r)), u32(phys64 + u64(r)), sec_p)
+                    }
                 }
             }
         }
@@ -2240,11 +3081,55 @@ fn fs_read_uncached_sectors_locked(inode_idx int, ino *raw XuFsInode, start_log_
     << true
 }
 
-fn fs_pcache_load_page_locked(st *raw FsState, inode_idx int, ino *raw XuFsInode, page_idx u32) *raw u8 {
+fn fs_pcache_ext_entry_ptr_locked(inode_idx int, page_idx u32) *raw u64 {
     unsafe {
+        if g_fs_pcache_ext_slots <= 0 { << 0 as *raw u64 }
+        slot := ((inode_idx * 131) ^ int(page_idx ^ (page_idx >> u32(7)))) & (g_fs_pcache_ext_slots - 1)
+        dpa := g_fs_pcache_ext_dir[slot >> 8]
+        if dpa == u64(0) { << 0 as *raw u64 }
+        << (usize(hal.arch_pa_to_kva(dpa)) + usize((slot & 255) * 16)) as *raw u64
+    }
+}
+
+fn fs_pcache_load_page_locked(st *raw FsState, inode_idx int, ino *raw XuFsInode, page_idx u64) *raw u8 {
+    unsafe {
+        u_ino := u32(inode_idx)
+        // Prefer Tier-2 ZONE_HIGH direct-mapped 16 MiB cache when enabled & page_idx < 2^31 (< 8 TiB)
+        if g_fs_pcache_ext_slots > 0 && inode_idx >= 0 && inode_idx < 65534 && page_idx < 0x80000000u64 {
+            ep := fs_pcache_ext_entry_ptr_locked(inode_idx, u32(page_idx))
+            if (ep as usize) != usize(0) {
+                want_tag := (u64(1) << u64(63)) | ((page_idx & 0x7FFFFFFFu64) << u64(16)) | (u64(inode_idx + 1) & u64(0xFFFF))
+                $fpa := *(((ep as usize) + usize(8)) as *raw u64)
+                if *ep == want_tag && fpa != u64(0) {
+                    (*st).cache_hits += u64(1)
+                    << usize(hal.arch_pa_to_kva(fpa)) as *raw u8
+                }
+                if fpa == u64(0) {
+                    fpa = pmm.pmm_alloc_user_frame()
+                    if fpa != u64(0) {
+                        *(((ep as usize) + usize(8)) as *raw u64) = fpa
+                    }
+                }
+                if fpa != u64(0) {
+                    (*st).cache_misses += u64(1)
+                    page_buf := usize(hal.arch_pa_to_kva(fpa)) as *raw u8
+                    log_sec64 := page_idx * u64(XUFS_PAGE_SECTORS)
+                    tot_secs64 := u64((*ino).sector_count) << u64((*st).cluster_shift)
+                    if log_sec64 < tot_secs64 {
+                        $avail_secs := int(tot_secs64 - log_sec64)
+                        if avail_secs > XUFS_PAGE_SECTORS { avail_secs = XUFS_PAGE_SECTORS }
+                        if avail_secs < XUFS_PAGE_SECTORS { mem.memset(page_buf, u8(0), XUFS_PAGE_BYTES) }
+                        if fs_read_uncached_sectors_locked(st, inode_idx, ino, log_sec64, avail_secs, page_buf) {
+                            *ep = want_tag
+                            << page_buf
+                        }
+                        *ep = u64(0)
+                    }
+                }
+            }
+        }
         set_idx := ((inode_idx * 31) ^ int(page_idx)) & (XUFS_PCACHE_SETS - 1)
         base_slot := set_idx * XUFS_PCACHE_WAYS
-        u_ino := u16(inode_idx)
         (*st).cache_tick += u64(1)
         now_tick := (*st).cache_tick
 
@@ -2256,10 +3141,10 @@ fn fs_pcache_load_page_locked(st *raw FsState, inode_idx int, ino *raw XuFsInode
             if fs_pcache_tags[sl].valid != u8(0) &&
                fs_pcache_frames[sl] != u64(0) &&
                fs_pcache_tags[sl].inode_idx == u_ino &&
-               fs_pcache_tags[sl].page_idx == page_idx {
+               u64(fs_pcache_tags[sl].page_idx) == page_idx {
                 fs_pcache_tags[sl].lru_tick = now_tick
                 (*st).cache_hits += u64(1)
-                << (usize(fs_pcache_frames[sl]) as *raw u8)
+                << (usize(hal.arch_pa_to_kva(fs_pcache_frames[sl])) as *raw u8)
             }
             if fs_pcache_tags[sl].valid == u8(0) {
                 victim = sl
@@ -2278,26 +3163,26 @@ fn fs_pcache_load_page_locked(st *raw FsState, inode_idx int, ino *raw XuFsInode
                 << 0 as *raw u8
             }
         }
-        page_buf := usize(fs_pcache_frames[victim]) as *raw u8
-        log_sec0 := page_idx * u32(XUFS_PAGE_SECTORS)
-        tot_secs := (*ino).sector_count
-        if log_sec0 >= tot_secs {
+        page_buf := usize(hal.arch_pa_to_kva(fs_pcache_frames[victim])) as *raw u8
+        log_sec64 := page_idx * u64(XUFS_PAGE_SECTORS)
+        tot_secs64 := u64((*ino).sector_count) << u64((*st).cluster_shift)
+        if log_sec64 >= tot_secs64 {
             << 0 as *raw u8
         }
-        $avail_secs := int(tot_secs - log_sec0)
+        $avail_secs := int(tot_secs64 - log_sec64)
         if avail_secs > XUFS_PAGE_SECTORS {
             avail_secs = XUFS_PAGE_SECTORS
         }
         if avail_secs < XUFS_PAGE_SECTORS {
             mem.memset(page_buf, u8(0), XUFS_PAGE_BYTES)
         }
-        if !fs_read_uncached_sectors_locked(inode_idx, ino, log_sec0, avail_secs, page_buf) {
+        if !fs_read_uncached_sectors_locked(st, inode_idx, ino, log_sec64, avail_secs, page_buf) {
             fs_pcache_tags[victim].valid = u8(0)
             << 0 as *raw u8
         }
         fs_pcache_tags[victim].valid = u8(1)
         fs_pcache_tags[victim].inode_idx = u_ino
-        fs_pcache_tags[victim].page_idx = page_idx
+        fs_pcache_tags[victim].page_idx = u32(page_idx & 0xFFFFFFFFu64)
         fs_pcache_tags[victim].lru_tick = now_tick
         << page_buf
     }
@@ -2309,7 +3194,7 @@ fn fs_read_at_locked(st *raw FsState, inode_idx int, offset int, out *raw u8, ma
         if ((*ino).flags & XUFS_FLAG_DIR) != u32(0) {
             << -1
         }
-        fsize := int((*ino).size)
+        fsize := int(fs_inode_size64(ino))
         if offset >= fsize {
             << 0
         }
@@ -2321,48 +3206,58 @@ fn fs_read_at_locked(st *raw FsState, inode_idx int, offset int, out *raw u8, ma
             << 0
         }
 
-        // Bypass 256 KiB page cache for large >512 KiB executable Bulk DMA loads (>= 32 KiB) so hot fonts/manifests stay resident
-        if fsize > 524288 && to_read >= 32768 {
+        // Bypass page cache for large >512 KiB bulk DMA loads (>= 32 KiB) or clustered files (> 4 GiB offsets)
+        if (*st).cluster_shift > u8(0) || (fsize > 524288 && to_read >= 32768) {
             is_enc := ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
             $ikey := [32]u8{}
             if is_enc {
                 fs_derive_inode_key(inode_idx, ($&ikey[0]) as *raw u8)
             }
             sbuf := ($&fs_sec_buf[0]) as *raw u8
-            tot_secs := (*ino).sector_count
+            tot_secs64 := u64((*ino).sector_count) << u64((*st).cluster_shift)
             $cur_off := offset
             $copied := 0
             while copied < to_read {
-                log_sec := u32(cur_off / 512)
-                in_sec := cur_off % 512
-                if log_sec >= tot_secs {
+                log_sec64 := u64(cur_off) >> u64(9)
+                in_sec := cur_off & 511
+                if log_sec64 >= tot_secs64 {
                     <-
                 }
                 rem_bytes := to_read - copied
                 if in_sec == 0 && rem_bytes >= 512 {
                     $want_secs := u32(rem_bytes / 512)
                     if want_secs > u32(64) { want_secs = u32(64) }
-                    $phys := u32(0)
-                    $got_secs := fs_extent_map_run(ino, log_sec, want_secs, ($&phys) as *raw u32)
+                    $phys64 := u64(0)
+                    $is_hole := false
+                    $got_secs := fs_extent_map_sectors64(st, ino, log_sec64, want_secs, ($&phys64) as *raw u64, ($&is_hole) as *raw bool)
                     if got_secs == u32(0) { << -1 }
                     if got_secs > want_secs { got_secs = want_secs }
                     dst := ((out as usize) + usize(copied)) as *raw u8
-                    if !fs_dev_read_sectors(u64(phys), int(got_secs), dst) { << -1 }
-                    if is_enc {
-                        kp := ($&ikey[0]) as *raw u8
-                        for r in 0:int(got_secs) {
-                            fs_crypt_sector_chacha20(kp, inode_idx, log_sec + u32(r), phys + u32(r), ((dst as usize) + usize(r * 512)) as *raw u8)
+                    if is_hole {
+                        mem.memset(dst, u8(0), int(got_secs) * 512)
+                    } else {
+                        if !fs_dev_read_sectors(phys64, int(got_secs), dst) { << -1 }
+                        if is_enc {
+                            kp := ($&ikey[0]) as *raw u8
+                            for r in 0:int(got_secs) {
+                                fs_crypt_sector_chacha20(kp, inode_idx, u32(log_sec64 + u64(r)), u32(phys64 + u64(r)), ((dst as usize) + usize(r * 512)) as *raw u8)
+                            }
                         }
                     }
                     step := int(got_secs) * 512
                     copied += step
                     cur_off += step
                 } else {
-                    $phys := u32(0)
-                    if fs_extent_map_run(ino, log_sec, u32(1), ($&phys) as *raw u32) == u32(0) { << -1 }
-                    if !fs_dev_read_sectors(u64(phys), 1, sbuf) { << -1 }
-                    if is_enc {
-                        fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, inode_idx, log_sec, phys, sbuf)
+                    $phys64 := u64(0)
+                    $is_hole := false
+                    if fs_extent_map_sectors64(st, ino, log_sec64, u32(1), ($&phys64) as *raw u64, ($&is_hole) as *raw bool) == u32(0) { << -1 }
+                    if is_hole {
+                        mem.memset(sbuf, u8(0), 512)
+                    } else {
+                        if !fs_dev_read_sectors(phys64, 1, sbuf) { << -1 }
+                        if is_enc {
+                            fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, inode_idx, u32(log_sec64), u32(phys64), sbuf)
+                        }
                     }
                     $take := 512 - in_sec
                     if take > rem_bytes { take = rem_bytes }
@@ -2380,8 +3275,8 @@ fn fs_read_at_locked(st *raw FsState, inode_idx int, offset int, out *raw u8, ma
         $cur_off := offset
         $copied := 0
         while copied < to_read {
-            p_idx := u32(cur_off / XUFS_PAGE_BYTES)
-            in_page := cur_off % XUFS_PAGE_BYTES
+            p_idx := u64(cur_off) >> u64(12)
+            in_page := cur_off & 4095
             p_ptr := fs_pcache_load_page_locked(st, inode_idx, ino, p_idx)
             if (p_ptr as usize) == usize(0) {
                 << -1
@@ -2430,10 +3325,13 @@ fn fs_write_contiguous_run(phys_start u32, sec_cnt int, data *raw u8, valid_byte
     if sec_cnt <= 0 {
         << true
     }
+    cshift := fs_cur_cluster_shift()
+    lba_base := u64(phys_start) << u64(cshift)
+    phys_secs := sec_cnt << int(cshift)
     unsafe {
         sbuf := ($&fs_sec_buf[0]) as *raw u8
         $sec_idx := 0
-        while sec_idx < sec_cnt {
+        while sec_idx < phys_secs {
             byte_off := sec_idx * 512
             $rem_valid := 0
             if byte_off < valid_bytes {
@@ -2442,11 +3340,11 @@ fn fs_write_contiguous_run(phys_start u32, sec_cnt int, data *raw u8, valid_byte
             full_valid_secs := rem_valid / 512
             if full_valid_secs >= 1 {
                 $batch := full_valid_secs
-                rem_secs := sec_cnt - sec_idx
+                rem_secs := phys_secs - sec_idx
                 if batch > rem_secs { batch = rem_secs }
                 if batch > 64 { batch = 64 }
                 src := ((data as usize) + usize(byte_off)) as *raw u8
-                if !fs_dev_write_sectors(u64(phys_start) + u64(sec_idx), batch, src) {
+                if !fs_dev_write_sectors(lba_base + u64(sec_idx), batch, src) {
                     << false
                 }
                 sec_idx += batch
@@ -2456,7 +3354,7 @@ fn fs_write_contiguous_run(phys_start u32, sec_cnt int, data *raw u8, valid_byte
                     src := ((data as usize) + usize(byte_off)) as *raw u8
                     mem.memcpy(sbuf, src, rem_valid)
                 }
-                if !fs_dev_write_sectors(u64(phys_start) + u64(sec_idx), 1, sbuf) {
+                if !fs_dev_write_sectors(lba_base + u64(sec_idx), 1, sbuf) {
                     << false
                 }
                 sec_idx += 1
@@ -2467,13 +3365,14 @@ fn fs_write_contiguous_run(phys_start u32, sec_cnt int, data *raw u8, valid_byte
 }
 
 fn fs_write_extents_payload(exts *raw XuFsExtent, ext_cnt int, data *raw u8, data_len int) bool {
+    cshift := fs_cur_cluster_shift()
     $written := 0
     $ei := 0
     unsafe {
         while ei < ext_cnt {
             ep := ((exts as usize) + usize(ei * sizeof(XuFsExtent))) as *raw XuFsExtent
             sc := int((*ep).sector_count)
-            cap_bytes := sc * 512
+            cap_bytes := (sc << int(cshift)) * 512
             $chunk_valid := 0
             $chunk_ptr := 0 as *raw u8
             if written < data_len {
@@ -2538,23 +3437,40 @@ fn fs_compute_inode_disk_crc32c_locked(inode_idx int, ino *raw XuFsInode, byte_l
     $rem := byte_len
     $log_sec := u32(0)
     unsafe {
+        $batch_buf := [4096]u8{}
+        bp := ($&batch_buf[0]) as *raw u8
         sbuf := ($&fs_sec_buf[0]) as *raw u8
         while rem > 0 {
-            $phys := u32(0)
-            if fs_extent_map_run(ino, log_sec, u32(1), ($&phys) as *raw u32) == u32(0) {
-                << u32(0)
+            if !is_enc && rem >= 512 {
+                $want_secs := u32((rem + 511) / 512)
+                if want_secs > u32(8) { want_secs = u32(8) }
+                $phys := u32(0)
+                $got_secs := fs_extent_map_run(ino, log_sec, want_secs, ($&phys) as *raw u32)
+                if got_secs == u32(0) { << u32(0) }
+                if got_secs > want_secs { got_secs = want_secs }
+                if !fs_dev_read_sectors(u64(phys), int(got_secs), bp) { << u32(0) }
+                $take := int(got_secs) * 512
+                if take > rem { take = rem }
+                crc = fs_crc32c_update(crc, bp, usize(take))
+                rem -= take
+                log_sec += got_secs
+            } else {
+                $phys := u32(0)
+                if fs_extent_map_run(ino, log_sec, u32(1), ($&phys) as *raw u32) == u32(0) {
+                    << u32(0)
+                }
+                if !fs_dev_read_sectors(u64(phys), 1, sbuf) {
+                    << u32(0)
+                }
+                if is_enc {
+                    fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, inode_idx, log_sec, phys, sbuf)
+                }
+                $take := rem
+                if take > 512 { take = 512 }
+                crc = fs_crc32c_update(crc, sbuf, usize(take))
+                rem -= take
+                log_sec += u32(1)
             }
-            if !fs_dev_read_sectors(u64(phys), 1, sbuf) {
-                << u32(0)
-            }
-            if is_enc {
-                fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, inode_idx, log_sec, phys, sbuf)
-            }
-            $take := rem
-            if take > 512 { take = 512 }
-            crc = fs_crc32c_update(crc, sbuf, usize(take))
-            rem -= take
-            log_sec += u32(1)
         }
     }
     << crc ^ u32(0xFFFFFFFF)
@@ -2576,7 +3492,7 @@ fn fs_trim_inode_extents_locked(st *raw FsState, owner_idx int, ino *raw XuFsIno
             es := exts[ei].start_sector
             ec := exts[ei].sector_count
             if acc >= keep_secs {
-                if ec > u32(0) && !fs_free_extent_range_cow_locked(st, owner_idx, es, ec) {
+                if ec > u32(0) && es != u32(0) && !fs_free_extent_range_cow_locked(st, owner_idx, es, ec) {
                     << false
                 }
                 exts[ei].start_sector = u32(0)
@@ -2584,7 +3500,7 @@ fn fs_trim_inode_extents_locked(st *raw FsState, owner_idx int, ino *raw XuFsIno
             } else if acc + ec > keep_secs {
                 keep_in_this := keep_secs - acc
                 drop_cnt := ec - keep_in_this
-                if !fs_free_extent_range_cow_locked(st, owner_idx, es + keep_in_this, drop_cnt) {
+                if es != u32(0) && !fs_free_extent_range_cow_locked(st, owner_idx, es + keep_in_this, drop_cnt) {
                     << false
                 }
                 exts[ei].sector_count = keep_in_this
@@ -2601,7 +3517,7 @@ fn fs_trim_inode_extents_locked(st *raw FsState, owner_idx int, ino *raw XuFsIno
 }
 
 fn fs_find_free_inode_slot() int {
-    $i := 0
+    $i := 1
     max_ino := fs_max_inodes()
     unsafe {
         while i < max_ino {
@@ -2615,18 +3531,23 @@ fn fs_find_free_inode_slot() int {
 }
 
 fn fs_write_ex(path *raw u8, path_len int, data *raw u8, data_len int, force_encrypt bool) bool {
-    if path == 0 as *raw u8 || path_len <= 0 || path_len > XUFS_MAX_NAME || data_len < 0 {
+    if path == 0 as *raw u8 || path_len <= 1 || path_len > XUFS_MAX_PATH || data_len < 0 {
         << false
     }
     if data_len > 0 && data == 0 as *raw u8 {
         << false
     }
-    $needed_secs := (data_len + 511) / 512
-    if needed_secs < 1 {
-        needed_secs = 1
+    cshift := fs_cur_cluster_shift()
+    unit_bytes := u64(512) << u64(cshift)
+    $need_u32 := u32((u64(data_len) + unit_bytes - u64(1)) >> u64(9 + int(cshift)))
+    if need_u32 < u32(1) {
+        need_u32 = u32(1)
     }
-    need_u32 := u32(needed_secs)
-    data_crc := fs_crc32c(data, usize(data_len))
+    skip_crc := cshift > u8(0) || u64(data_len) >= XUFS_CRC_SKIP_THRESHOLD
+    $data_crc := u32(0)
+    if !skip_crc {
+        data_crc = fs_crc32c(data, usize(data_len))
+    }
     want_q := xkernel.exec_guard_should_quarantine_current_write(path, path_len)
     $ok := false
 
@@ -2641,12 +3562,17 @@ fn fs_write_ex(path *raw u8, path_len int, data *raw u8, data_len int, force_enc
 
             $idx := fs_find_inode(path, path_len)
             $is_new := false
+            $new_parent := u32(XUFS_ROOT_INO)
+            $new_base := 0 as *raw u8
+            $new_blen := 0
             $was_enc := false
-            $new_exts := [15]XuFsExtent{}
+            $was_cow := false
+            $new_exts := [76]XuFsExtent{}
             $new_ecnt := u32(0)
             $free_old_after := false
-            $old_exts := [15]XuFsExtent{}
+            $old_exts := [76]XuFsExtent{}
             $old_ecnt := 0
+            $old_ind_lba := u32(0)
 
             if idx >= 0 {
                 ino := fs_inode_at(idx)
@@ -2654,156 +3580,182 @@ fn fs_write_ex(path *raw u8, path_len int, data *raw u8, data_len int, force_enc
                     << false
                 }
                 was_enc = ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
+                was_cow = ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0)
+                has_ind := ((*ino).flags & XUFS_FLAG_INDIRECT_EXT) != u32(0)
+                want_enc_now := force_encrypt || was_enc
                 fs_pcache_invalidate_inode(idx)
-                if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) {
-                    if !fs_trim_inode_extents_locked(st, idx, ino, u32(0)) {
+                if want_enc_now || was_cow || has_ind {
+                    // Allocate-before-free for encrypted, CoW-shared, and indirect inodes so failures never destroy data.
+                    old_ecnt = fs_inode_load_extents_locked(ino, ($&old_exts[0]) as *raw XuFsExtent, ($&old_ind_lba) as *raw u32)
+                    if old_ecnt < 0 || old_ecnt > XUFS_MAX_TOTAL_EXTENTS {
                         << false
                     }
-                    (*ino).flags = (*ino).flags & (u32(0xFFFFFFFF) ^ XUFS_FLAG_COW_SHARED)
-                    if g_fs_cow_inodes > u32(0) { g_fs_cow_inodes -= u32(1) }
-                } else if ((*ino).flags & XUFS_FLAG_INDIRECT_EXT) != u32(0) {
-                    old_ind := (*ino).extents[XUFS_DIRECT_WITH_IND].start_sector
-                    if !fs_trim_inode_extents_locked(st, idx, ino, u32(0)) {
+                    if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_TOTAL_EXTENTS, ($&new_ecnt) as *raw u32) {
                         << false
                     }
-                    fs_ind_cache_invalidate_lba(old_ind)
-                }
-                cur_secs := (*ino).sector_count
-                cur_ecnt := int((*ino).extent_count)
-                if cur_ecnt < 0 || cur_ecnt > XUFS_MAX_EXTENTS {
-                    << false
-                }
-                if need_u32 <= cur_secs && cur_ecnt > 0 {
-                    if need_u32 < cur_secs {
-                        if !fs_trim_inode_extents_locked(st, idx, ino, need_u32) {
-                            << false
+                    if old_ecnt > 0 || old_ind_lba != u32(0) {
+                        free_old_after = true
+                    }
+                } else {
+                    cur_secs := (*ino).sector_count
+                    cur_ecnt := int((*ino).extent_count)
+                    if cur_ecnt < 0 || cur_ecnt > XUFS_MAX_EXTENTS {
+                        << false
+                    }
+                    if need_u32 <= cur_secs && cur_ecnt > 0 {
+                        if need_u32 < cur_secs {
+                            if !fs_trim_inode_extents_locked(st, idx, ino, need_u32) {
+                                << false
+                            }
                         }
-                    }
-                    new_ecnt = (*ino).extent_count
-                    $k := 0
-                    while k < int(new_ecnt) && k < XUFS_MAX_EXTENTS {
-                        new_exts[k] = (*ino).extents[k]
-                        k += 1
-                    }
-                } else if cur_ecnt > 0 {
-                    extra := need_u32 - cur_secs
-                    last_i := cur_ecnt - 1
-                    last_es := (*ino).extents[last_i].start_sector
-                    last_ec := (*ino).extents[last_i].sector_count
-                    can_try_ext := last_es <= (*st).super.total_sectors && last_ec <= ((*st).super.total_sectors - last_es)
-                    if can_try_ext && fs_bitmap_try_extend(st, last_es + last_ec, extra) {
-                        (*ino).extents[last_i].sector_count += extra
-                        (*ino).sector_count = need_u32
-                        new_ecnt = u32(cur_ecnt)
+                        new_ecnt = (*ino).extent_count
                         $k := 0
-                        while k < cur_ecnt {
+                        while k < int(new_ecnt) && k < XUFS_MAX_EXTENTS {
                             new_exts[k] = (*ino).extents[k]
                             k += 1
                         }
-                    } else if cur_ecnt < XUFS_MAX_EXTENTS {
-                        $app_exts := [15]XuFsExtent{}
-                        $app_cnt := u32(0)
-                        if fs_bitmap_alloc_extents(st, extra, ($&app_exts[0]) as *raw XuFsExtent, XUFS_MAX_EXTENTS - cur_ecnt, ($&app_cnt) as *raw u32) {
+                    } else if cur_ecnt > 0 {
+                        extra := need_u32 - cur_secs
+                        last_i := cur_ecnt - 1
+                        last_es := (*ino).extents[last_i].start_sector
+                        last_ec := (*ino).extents[last_i].sector_count
+                        can_try_ext := last_es <= (*st).super.total_sectors && last_ec <= ((*st).super.total_sectors - last_es)
+                        if can_try_ext && fs_bitmap_try_extend(st, last_es + last_ec, extra) {
+                            (*ino).extents[last_i].sector_count += extra
+                            (*ino).sector_count = need_u32
+                            new_ecnt = u32(cur_ecnt)
                             $k := 0
                             while k < cur_ecnt {
                                 new_exts[k] = (*ino).extents[k]
                                 k += 1
                             }
-                            $j := 0
-                            while j < int(app_cnt) {
-                                new_exts[cur_ecnt + j] = app_exts[j]
-                                j += 1
+                        } else if cur_ecnt < XUFS_MAX_TOTAL_EXTENTS {
+                            $app_exts := [62]XuFsExtent{}
+                            $app_cnt := u32(0)
+                            $room := XUFS_MAX_TOTAL_EXTENTS - cur_ecnt
+                            if room > 62 { room = 62 }
+                            if fs_bitmap_alloc_extents(st, extra, ($&app_exts[0]) as *raw XuFsExtent, room, ($&app_cnt) as *raw u32) {
+                                $k := 0
+                                while k < cur_ecnt {
+                                    new_exts[k] = (*ino).extents[k]
+                                    k += 1
+                                }
+                                $j := 0
+                                while j < int(app_cnt) {
+                                    new_exts[cur_ecnt + j] = app_exts[j]
+                                    j += 1
+                                }
+                                new_ecnt = u32(cur_ecnt) + app_cnt
                             }
-                            new_ecnt = u32(cur_ecnt) + app_cnt
                         }
-                    }
-                    if new_ecnt == u32(0) {
-                        if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_EXTENTS, ($&new_ecnt) as *raw u32) {
+                        if new_ecnt == u32(0) {
+                            if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_TOTAL_EXTENTS, ($&new_ecnt) as *raw u32) {
+                                << false
+                            }
+                            old_ecnt = cur_ecnt
+                            $k := 0
+                            while k < cur_ecnt && k < XUFS_MAX_EXTENTS {
+                                old_exts[k] = (*ino).extents[k]
+                                k += 1
+                            }
+                            free_old_after = true
+                        }
+                    } else {
+                        if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_TOTAL_EXTENTS, ($&new_ecnt) as *raw u32) {
                             << false
                         }
-                        old_ecnt = cur_ecnt
-                        $k := 0
-                        while k < cur_ecnt && k < XUFS_MAX_EXTENTS {
-                            old_exts[k] = (*ino).extents[k]
-                            k += 1
-                        }
-                        free_old_after = true
+                    }
                 }
             } else {
-                if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_EXTENTS, ($&new_ecnt) as *raw u32) {
+                if !fs_ensure_parent_dirs_locked(st, path, path_len, ($&new_parent) as *raw u32, ($&new_base) as *raw *raw u8, ($&new_blen) as *raw int) {
                     << false
                 }
+                free_idx := fs_find_free_inode_slot()
+                if free_idx < 0 {
+                    << false
+                }
+                if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_TOTAL_EXTENTS, ($&new_ecnt) as *raw u32) {
+                    << false
+                }
+                idx = free_idx
+                is_new = true
             }
-        } else {
-            free_idx := fs_find_free_inode_slot()
-            if free_idx < 0 {
-                << false
-            }
-            if !fs_bitmap_alloc_extents(st, need_u32, ($&new_exts[0]) as *raw XuFsExtent, XUFS_MAX_EXTENTS, ($&new_ecnt) as *raw u32) {
-                << false
-            }
-            idx = free_idx
-            is_new = true
-        }
 
-        want_enc := force_encrypt || was_enc
-        $payload_ok := false
-        if want_enc {
-            $ikey := [32]u8{}
-            fs_derive_inode_key(idx, ($&ikey[0]) as *raw u8)
-            payload_ok = fs_write_extents_payload_enc(idx, ($&ikey[0]) as *raw u8, ($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt), data, data_len)
-        } else {
-            payload_ok = fs_write_extents_payload(($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt), data, data_len)
-        }
-        if !payload_ok {
-            if is_new || free_old_after {
-                _ := fs_free_extent_list(st, ($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt))
-            }
-            << false
-        }
-
-        if free_old_after && old_ecnt > 0 {
-            _ := fs_free_extent_list(st, ($&old_exts[0]) as *raw XuFsExtent, old_ecnt)
-        }
-
-        ino := fs_inode_at(idx)
-        (*ino).used = u32(1)
-        (*ino).size = u32(data_len)
-        (*ino).start_sector = new_exts[0].start_sector
-        (*ino).sector_count = need_u32
-            if !is_new && ((*ino).flags & XUFS_FLAG_EXEC) != u32(0) {
-                (*ino).flags = XUFS_FLAG_EXEC
+            want_enc := force_encrypt || was_enc
+            $payload_ok := false
+            if want_enc {
+                $ikey := [32]u8{}
+                fs_derive_inode_key(idx, ($&ikey[0]) as *raw u8)
+                payload_ok = fs_write_extents_payload_enc(idx, ($&ikey[0]) as *raw u8, ($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt), data, data_len)
             } else {
-                (*ino).flags = XUFS_FLAG_FILE
+                payload_ok = fs_write_extents_payload(($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt), data, data_len)
+            }
+            if !payload_ok {
+                if is_new || free_old_after {
+                    _ := fs_free_extent_list(st, ($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt))
+                }
+                << false
+            }
+
+            ino := fs_inode_at(idx)
+            if !fs_inode_store_extents_locked(st, ino, ($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt), u32(0)) {
+                if is_new || free_old_after {
+                    _ := fs_free_extent_list(st, ($&new_exts[0]) as *raw XuFsExtent, int(new_ecnt))
+                }
+                << false
+            }
+
+            if free_old_after {
+                if old_ecnt > 0 {
+                    if was_cow {
+                        _ := fs_free_extent_list_cow_locked(st, idx, ($&old_exts[0]) as *raw XuFsExtent, old_ecnt)
+                    } else {
+                        _ := fs_free_extent_list(st, ($&old_exts[0]) as *raw XuFsExtent, old_ecnt)
+                    }
+                }
+                if old_ind_lba != u32(0) {
+                    _ := fs_bitmap_free_range(st, old_ind_lba, u32(1))
+                    fs_ind_cache_invalidate_lba(old_ind_lba)
+                }
+            }
+            if was_cow && g_fs_cow_inodes > u32(0) {
+                g_fs_cow_inodes -= u32(1)
+            }
+
+            (*ino).used = u32(1)
+            fs_inode_set_size64(ino, u64(data_len))
+            (*ino).sector_count = need_u32
+            $new_fl := XUFS_FLAG_FILE
+            if !is_new && ((*ino).flags & XUFS_FLAG_EXEC) != u32(0) {
+                new_fl = XUFS_FLAG_EXEC
+            }
+            if int(new_ecnt) > XUFS_MAX_EXTENTS {
+                new_fl = new_fl | XUFS_FLAG_INDIRECT_EXT
+            }
+            if cshift > u8(0) {
+                new_fl = new_fl | XUFS_FLAG_CLUSTER_EXT
+            }
+            if skip_crc {
+                new_fl = new_fl | XUFS_FLAG_CRC_SKIP
             }
             if want_enc {
-                (*ino).flags = (*ino).flags | XUFS_FLAG_ENCRYPTED
+                new_fl = new_fl | XUFS_FLAG_ENCRYPTED
             }
             if want_q {
-                (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
+                new_fl = new_fl | XUFS_FLAG_QUARANTINE
             }
+            (*ino).flags = new_fl
             (*ino).data_crc32c = data_crc
-            (*ino).extent_count = new_ecnt
-            $ei := 0
-            while ei < XUFS_MAX_EXTENTS {
-                if ei < int(new_ecnt) {
-                    (*ino).extents[ei].start_sector = new_exts[ei].start_sector
-                    (*ino).extents[ei].sector_count = new_exts[ei].sector_count
-                } else {
-                    (*ino).extents[ei].start_sector = u32(0)
-                    (*ino).extents[ei].sector_count = u32(0)
-                }
-                ei += 1
-            }
+            (*ino).mtime_sec = fs_now_mtime_sec()
             if is_new {
-                np := fs_inode_name_ptr(ino)
-                mem.memset(np, u8(0), 104)
-                mem.memcpy(np, path, path_len)
+                fs_set_inode_dirent(ino, new_parent, new_base, new_blen)
                 (*st).super.file_count += u32(1)
                 fs_hash_insert_idx(idx)
             }
 
-            _ := fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_WRITE)
+            if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_WRITE) {
+                << false
+            }
             if !fs_flush_inode(idx) {
                 << false
             }
@@ -2871,6 +3823,128 @@ fn fs_grow_inode_sectors_locked(st *raw FsState, ino *raw XuFsInode, target_secs
     }
 }
 
+/// Relocates a single logical sector `log_sec` of an encrypted inode to a fresh physical LBA
+/// (allocate-before-free) so ChaCha20 nonce `(inode_idx, log_sec, phys_lba)` is never reused.
+fn fs_enc_remap_single_sector_locked(st *raw FsState, idx int, ino *raw XuFsInode, log_sec u32, out_new_phys *raw u32) bool {
+    unsafe {
+        $exts := [76]XuFsExtent{}
+        $next_exts := [76]XuFsExtent{}
+        $ind_lba := u32(0)
+        ecnt := fs_inode_load_extents_locked(ino, ($&exts[0]) as *raw XuFsExtent, ($&ind_lba) as *raw u32)
+        if ecnt <= 0 || ecnt > XUFS_MAX_TOTAL_EXTENTS {
+            << false
+        }
+        $cur_log := u32(0)
+        $hit_ei := -1
+        $ov_off := u32(0)
+        for ei in 0:ecnt {
+            ec := exts[ei].sector_count
+            if log_sec >= cur_log && log_sec < cur_log + ec {
+                hit_ei = ei
+                ov_off = log_sec - cur_log
+                <-
+            }
+            cur_log += ec
+        }
+        if hit_ei < 0 { << false }
+        es := exts[hit_ei].start_sector
+        ec := exts[hit_ei].sector_count
+        old_phys := es + ov_off
+        $need_slots := 1
+        if ov_off > u32(0) { need_slots += 1 }
+        if ov_off + u32(1) < ec { need_slots += 1 }
+
+        if ecnt - 1 + need_slots <= XUFS_MAX_TOTAL_EXTENTS {
+            $new_lba := u32(0)
+            if !fs_bitmap_alloc_contiguous(st, u32(1), ($&new_lba) as *raw u32) {
+                << false
+            }
+            $nc := 0
+            for ei in 0:ecnt {
+                if ei != hit_ei {
+                    if nc > 0 && next_exts[nc - 1].start_sector + next_exts[nc - 1].sector_count == exts[ei].start_sector {
+                        next_exts[nc - 1].sector_count += exts[ei].sector_count
+                    } else {
+                        if nc >= XUFS_MAX_TOTAL_EXTENTS {
+                            _ := fs_bitmap_free_range(st, new_lba, u32(1))
+                            << false
+                        }
+                        next_exts[nc] = exts[ei]
+                        nc += 1
+                    }
+                } else {
+                    if ov_off > u32(0) {
+                        if nc > 0 && next_exts[nc - 1].start_sector + next_exts[nc - 1].sector_count == es {
+                            next_exts[nc - 1].sector_count += ov_off
+                        } else {
+                            next_exts[nc] = XuFsExtent{start_sector: es, sector_count: ov_off}
+                            nc += 1
+                        }
+                    }
+                    if nc > 0 && next_exts[nc - 1].start_sector + next_exts[nc - 1].sector_count == new_lba {
+                        next_exts[nc - 1].sector_count += u32(1)
+                    } else {
+                        next_exts[nc] = XuFsExtent{start_sector: new_lba, sector_count: u32(1)}
+                        nc += 1
+                    }
+                    rem_after := ec - ov_off - u32(1)
+                    if rem_after > u32(0) {
+                        tail_s := es + ov_off + u32(1)
+                        if nc > 0 && next_exts[nc - 1].start_sector + next_exts[nc - 1].sector_count == tail_s {
+                            next_exts[nc - 1].sector_count += rem_after
+                        } else {
+                            next_exts[nc] = XuFsExtent{start_sector: tail_s, sector_count: rem_after}
+                            nc += 1
+                        }
+                    }
+                }
+            }
+            if !fs_inode_store_extents_locked(st, ino, ($&next_exts[0]) as *raw XuFsExtent, nc, ind_lba) {
+                _ := fs_bitmap_free_range(st, new_lba, u32(1))
+                << false
+            }
+            _ := fs_free_extent_range_cow_locked(st, idx, old_phys, u32(1))
+            *out_new_phys = new_lba
+            << true
+        }
+
+        // Full-76-extent fallback: relocate the entire extent run and re-encrypt sibling sectors with their new LBAs.
+        $new_base := u32(0)
+        if !fs_bitmap_alloc_contiguous(st, ec, ($&new_base) as *raw u32) {
+            << false
+        }
+        $ikey := [32]u8{}
+        fs_derive_inode_key(idx, ($&ikey[0]) as *raw u8)
+        $tmp := [512]u8{}
+        tp := ($&tmp[0]) as *raw u8
+        ext_log0 := log_sec - ov_off
+        $ci := u32(0)
+        while ci < ec {
+            if ci != ov_off {
+                if !fs_dev_read_sectors(u64(es + ci), 1, tp) {
+                    _ := fs_bitmap_free_range(st, new_base, ec)
+                    << false
+                }
+                fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, ext_log0 + ci, es + ci, tp)
+                fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, ext_log0 + ci, new_base + ci, tp)
+                if !fs_dev_write_sectors(u64(new_base + ci), 1, tp) {
+                    _ := fs_bitmap_free_range(st, new_base, ec)
+                    << false
+                }
+            }
+            ci += u32(1)
+        }
+        exts[hit_ei] = XuFsExtent{start_sector: new_base, sector_count: ec}
+        if !fs_inode_store_extents_locked(st, ino, ($&exts[0]) as *raw XuFsExtent, ecnt, ind_lba) {
+            _ := fs_bitmap_free_range(st, new_base, ec)
+            << false
+        }
+        _ := fs_free_extent_range_cow_locked(st, idx, es, ec)
+        *out_new_phys = new_base + ov_off
+        << true
+    }
+}
+
 fn fs_zero_inode_range_locked(inode_idx int, ino *raw XuFsInode, start_off int, end_off int) bool {
     if end_off <= start_off {
         << true
@@ -2882,6 +3956,7 @@ fn fs_zero_inode_range_locked(inode_idx int, ino *raw XuFsInode, start_off int, 
         unsafe { fs_derive_inode_key(inode_idx, ($&ikey[0]) as *raw u8) }
     }
     unsafe {
+        st := fs_state()
         sbuf := ($&fs_sec_buf[0]) as *raw u8
         $cur := start_off
         while cur < end_off {
@@ -2907,6 +3982,9 @@ fn fs_zero_inode_range_locked(inode_idx int, ino *raw XuFsInode, start_off int, 
                 mem.memset(((sbuf as usize) + usize(in_sec)) as *raw u8, u8(0), take)
             }
             if is_enc {
+                if !fs_enc_remap_single_sector_locked(st, inode_idx, ino, log_sec, ($&phys) as *raw u32) {
+                    << false
+                }
                 fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, inode_idx, log_sec, phys, sbuf)
             }
             if !fs_dev_write_sectors(u64(phys), 1, sbuf) {
@@ -2918,8 +3996,103 @@ fn fs_zero_inode_range_locked(inode_idx int, ino *raw XuFsInode, start_off int, 
     << true
 }
 
+fn fs_ensure_write_units_locked(st *raw FsState, ino *raw XuFsInode, first_unit u32, unit_cnt u32) bool {
+    if unit_cnt == u32(0) { << true }
+    unsafe {
+        end_unit := first_unit + unit_cnt
+        $exts := [76]XuFsExtent{}
+        $next_exts := [76]XuFsExtent{}
+        $ind_lba := u32(0)
+        $ecnt := fs_inode_load_extents_locked(ino, ($&exts[0]) as *raw XuFsExtent, ($&ind_lba) as *raw u32)
+        if ecnt < 0 || ecnt > XUFS_MAX_TOTAL_EXTENTS { << false }
+        $cur_total := u32(0)
+        for ti in 0:ecnt {
+            cur_total += exts[ti].sector_count
+        }
+        // Materialize any existing sparse hole extents overlapping [first_unit, end_unit)
+        $need_rewrite := false
+        $cur_u := u32(0)
+        $nc := 0
+        for ei in 0:ecnt {
+            es := exts[ei].start_sector
+            ec := exts[ei].sector_count
+            ext_end := cur_u + ec
+            if es == u32(0) && ec > u32(0) && cur_u < end_unit && ext_end > first_unit {
+                $ov0 := u32(0)
+                if first_unit > cur_u { ov0 = first_unit - cur_u }
+                $ov1 := ec
+                if end_unit < ext_end { ov1 = end_unit - cur_u }
+                $new_start := u32(0)
+                if !fs_bitmap_alloc_contiguous(st, ov1 - ov0, ($&new_start) as *raw u32) {
+                    << false
+                }
+                if ov0 > u32(0) {
+                    if nc >= XUFS_MAX_TOTAL_EXTENTS {
+                        _ := fs_bitmap_free_range(st, new_start, ov1 - ov0)
+                        << false
+                    }
+                    next_exts[nc] = XuFsExtent{start_sector: u32(0), sector_count: ov0}
+                    nc += 1
+                }
+                if nc >= XUFS_MAX_TOTAL_EXTENTS {
+                    _ := fs_bitmap_free_range(st, new_start, ov1 - ov0)
+                    << false
+                }
+                next_exts[nc] = XuFsExtent{start_sector: new_start, sector_count: ov1 - ov0}
+                nc += 1
+                if ov1 < ec {
+                    if nc >= XUFS_MAX_TOTAL_EXTENTS {
+                        _ := fs_bitmap_free_range(st, new_start, ov1 - ov0)
+                        << false
+                    }
+                    next_exts[nc] = XuFsExtent{start_sector: u32(0), sector_count: ec - ov1}
+                    nc += 1
+                }
+                need_rewrite = true
+            } else {
+                if nc >= XUFS_MAX_TOTAL_EXTENTS { << false }
+                next_exts[nc] = exts[ei]
+                nc += 1
+            }
+            cur_u = ext_end
+        }
+        if first_unit > cur_total {
+            if nc >= XUFS_MAX_TOTAL_EXTENTS { << false }
+            next_exts[nc] = XuFsExtent{start_sector: u32(0), sector_count: first_unit - cur_total}
+            nc += 1
+            cur_total = first_unit
+            need_rewrite = true
+        }
+        if end_unit > cur_total {
+            add_cnt := end_unit - cur_total
+            $new_start := u32(0)
+            if !fs_bitmap_alloc_contiguous(st, add_cnt, ($&new_start) as *raw u32) {
+                << false
+            }
+            if nc > 0 && next_exts[nc - 1].start_sector != u32(0) &&
+               next_exts[nc - 1].start_sector + next_exts[nc - 1].sector_count == new_start {
+                next_exts[nc - 1].sector_count += add_cnt
+            } else {
+                if nc >= XUFS_MAX_TOTAL_EXTENTS {
+                    _ := fs_bitmap_free_range(st, new_start, add_cnt)
+                    << false
+                }
+                next_exts[nc] = XuFsExtent{start_sector: new_start, sector_count: add_cnt}
+                nc += 1
+            }
+            need_rewrite = true
+        }
+        if need_rewrite {
+            if !fs_inode_store_extents_locked(st, ino, ($&next_exts[0]) as *raw XuFsExtent, nc, ind_lba) {
+                << false
+            }
+        }
+        << true
+    }
+}
+
 pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_len int, truncate_to_end bool) int {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME || offset < 0 || data_len < 0 {
+    if (path as usize) == usize(0) || path_len <= 1 || path_len > XUFS_MAX_PATH || offset < 0 || data_len < 0 {
         << -1
     }
     if data_len > 0 && (data as usize) == usize(0) {
@@ -2948,16 +4121,21 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
 
         $idx := fs_find_inode(path, path_len)
         $is_new := false
+        $new_parent := u32(XUFS_ROOT_INO)
+        $new_base := 0 as *raw u8
+        $new_blen := 0
         $old_size := 0
+        $old_crc := u32(0)
         if idx >= 0 {
             ino0 := fs_inode_at(idx)
             if ((*ino0).flags & XUFS_FLAG_DIR) != u32(0) {
                 << -1
             }
-            old_size = int((*ino0).size)
+            old_size = int(fs_inode_size64(ino0))
+            old_crc = (*ino0).data_crc32c
         } else {
-            if offset == 0 {
-                // Unlock early via helper not possible under guard; create directly below
+            if !fs_ensure_parent_dirs_locked(st, path, path_len, ($&new_parent) as *raw u32, ($&new_base) as *raw *raw u8, ($&new_blen) as *raw int) {
+                << -1
             }
             free_idx := fs_find_free_inode_slot()
             if free_idx < 0 {
@@ -2971,6 +4149,9 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
 
         ino := fs_inode_at(idx)
         fs_pcache_invalidate_inode(idx)
+        is_enc := !is_new && ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
+        cshift := int((*st).cluster_shift)
+        use_sparse := cshift > 0 || (offset > old_size + 65536 && !is_enc && !want_q)
 
         end_off := offset + data_len
         $new_size := old_size
@@ -2981,28 +4162,40 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
         if need_secs < 1 {
             need_secs = 1
         }
-        if !fs_grow_inode_sectors_locked(st, ino, u32(need_secs)) {
-            << -1
+        if use_sparse {
+            first_u := u32((u64(offset) >> u64(9 + cshift)))
+            $last_off_u := u64(offset)
+            if data_len > 0 { last_off_u = u64(offset + data_len - 1) }
+            end_u := u32((last_off_u >> u64(9 + cshift))) + u32(1)
+            $ucnt := end_u - first_u
+            if data_len == 0 && !is_new { ucnt = u32(0) }
+            if !fs_ensure_write_units_locked(st, ino, first_u, ucnt) {
+                << -1
+            }
+        } else {
+            if !fs_grow_inode_sectors_locked(st, ino, u32(need_secs)) {
+                << -1
+            }
         }
 
         // Sub-extent CoW unsharing for shared reflink clones before in-place modification
         if !is_new && ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) {
             if offset > old_size && (old_size % 512) != 0 {
-                if !fs_cow_unshare_log_range_locked(st, idx, u32(old_size / 512), u32(1)) {
+                if !fs_cow_unshare_log_range_locked(st, idx, u32(u64(old_size) >> u64(9 + cshift)), u32(1)) {
                     << -1
                 }
             }
             if data_len > 0 {
-                first_log := u32(offset / 512)
-                last_log := u32((offset + data_len - 1) / 512)
+                first_log := u32(u64(offset) >> u64(9 + cshift))
+                last_log := u32(u64(offset + data_len - 1) >> u64(9 + cshift))
                 if !fs_cow_unshare_log_range_locked(st, idx, first_log, last_log - first_log + u32(1)) {
                     << -1
                 }
             }
         }
 
-        // Zero-fill sparse hole [old_size .. offset) if writing past EOF
-        if offset > old_size {
+        // Zero-fill sparse hole [old_size .. offset) only on non-sparse legacy small-disk path
+        if !use_sparse && offset > old_size {
             if !fs_zero_inode_range_locked(idx, ino, old_size, offset) {
                 if is_new {
                     _ := fs_trim_inode_extents_locked(st, idx, ino, u32(0))
@@ -3012,7 +4205,6 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
         }
 
         // Write modified sectors [offset .. offset + data_len) in-place across extents
-        is_enc := !is_new && ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
         $ikey := [32]u8{}
         if is_enc {
             fs_derive_inode_key(idx, ($&ikey[0]) as *raw u8)
@@ -3021,30 +4213,32 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
         $cur_off := offset
         $written := 0
         while written < data_len {
-            log_sec := u32(cur_off / 512)
-            in_sec := cur_off % 512
+            log_sec64 := u64(cur_off) >> u64(9)
+            in_sec := cur_off & 511
             rem_bytes := data_len - written
             if !is_enc && in_sec == 0 && rem_bytes >= 512 {
                 $want_secs := u32(rem_bytes / 512)
                 if want_secs > u32(64) { want_secs = u32(64) }
-                $phys := u32(0)
-                $got_secs := fs_extent_map_run(ino, log_sec, want_secs, ($&phys) as *raw u32)
-                if got_secs == u32(0) { << -1 }
+                $phys64 := u64(0)
+                $is_hole := false
+                $got_secs := fs_extent_map_sectors64(st, ino, log_sec64, want_secs, ($&phys64) as *raw u64, ($&is_hole) as *raw bool)
+                if got_secs == u32(0) || is_hole { << -1 }
                 if got_secs > want_secs { got_secs = want_secs }
                 src := ((data as usize) + usize(written)) as *raw u8
-                if !fs_dev_write_sectors(u64(phys), int(got_secs), src) { << -1 }
+                if !fs_dev_write_sectors(phys64, int(got_secs), src) { << -1 }
                 step := int(got_secs) * 512
                 written += step
                 cur_off += step
             } else {
-                $phys := u32(0)
-                if fs_extent_map_run(ino, log_sec, u32(1), ($&phys) as *raw u32) == u32(0) { << -1 }
+                $phys64 := u64(0)
+                $is_hole := false
+                if fs_extent_map_sectors64(st, ino, log_sec64, u32(1), ($&phys64) as *raw u64, ($&is_hole) as *raw bool) == u32(0) || is_hole { << -1 }
                 $take := 512 - in_sec
                 if take > rem_bytes { take = rem_bytes }
                 if cur_off < old_size || in_sec > 0 {
-                    if !fs_dev_read_sectors(u64(phys), 1, sbuf) { << -1 }
+                    if !fs_dev_read_sectors(phys64, 1, sbuf) { << -1 }
                     if is_enc {
-                        fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, log_sec, phys, sbuf)
+                        fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, u32(log_sec64), u32(phys64), sbuf)
                     }
                 } else {
                     mem.memset(sbuf, u8(0), 512)
@@ -3055,38 +4249,57 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
                     mem.memset(((sbuf as usize) + usize(in_sec + take)) as *raw u8, u8(0), 512 - (in_sec + take))
                 }
                 if is_enc {
-                    fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, log_sec, phys, sbuf)
+                    $phys32 := u32(phys64)
+                    if cur_off < old_size || in_sec > 0 {
+                        if !fs_enc_remap_single_sector_locked(st, idx, ino, u32(log_sec64), ($&phys32) as *raw u32) {
+                            << -1
+                        }
+                    }
+                    fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, u32(log_sec64), phys32, sbuf)
+                    phys64 = u64(phys32)
                 }
-                if !fs_dev_write_sectors(u64(phys), 1, sbuf) { << -1 }
+                if !fs_dev_write_sectors(phys64, 1, sbuf) { << -1 }
                 written += take
                 cur_off += take
             }
         }
 
-        if truncate_to_end && u32(need_secs) < (*ino).sector_count {
+        if !use_sparse && truncate_to_end && u32(need_secs) < (*ino).sector_count {
             if !fs_trim_inode_extents_locked(st, idx, ino, u32(need_secs)) {
                 << -1
             }
         }
 
         (*ino).used = u32(1)
-        (*ino).size = u32(new_size)
             if is_new {
                 (*ino).flags = XUFS_FLAG_FILE
-                np := fs_inode_name_ptr(ino)
-                mem.memset(np, u8(0), 104)
-                mem.memcpy(np, path, path_len)
+                fs_set_inode_dirent(ino, new_parent, new_base, new_blen)
                 (*st).super.file_count += u32(1)
                 fs_hash_insert_idx(idx)
             }
+            if cshift > 0 {
+                (*ino).flags = (*ino).flags | XUFS_FLAG_CLUSTER_EXT
+            }
+            fs_inode_set_size64(ino, u64(new_size))
             if want_q {
                 (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
             }
-            (*ino).data_crc32c = fs_compute_inode_disk_crc32c_locked(idx, ino, new_size)
+            skip_crc := use_sparse || u64(new_size) >= XUFS_CRC_SKIP_THRESHOLD || ((*ino).flags & XUFS_FLAG_CRC_SKIP) != u32(0)
+            if skip_crc {
+                (*ino).flags = (*ino).flags | XUFS_FLAG_CRC_SKIP
+                (*ino).data_crc32c = u32(0)
+            } else if offset == old_size && new_size == old_size + data_len {
+                (*ino).data_crc32c = fs_crc32c_append(old_crc, data, usize(data_len))
+            } else {
+                (*ino).data_crc32c = fs_compute_inode_disk_crc32c_locked(idx, ino, new_size)
+            }
+            (*ino).mtime_sec = fs_now_mtime_sec()
             final_size = new_size
             final_crc = (*ino).data_crc32c
 
-            _ := fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_WRITE)
+            if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_WRITE) {
+                << -1
+            }
             if !fs_flush_inode(idx) || !fs_flush_super(st) {
                 << -1
             }
@@ -3100,8 +4313,128 @@ pub fn fs_write_at(path *raw u8, path_len int, offset int, data *raw u8, data_le
     << data_len
 }
 
-pub fn fs_truncate(path *raw u8, path_len int, new_size int) bool {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME || new_size < 0 {
+pub fn fs_write_by_idx_at(idx int, offset int, data *raw u8, data_len int, truncate_to_end bool) int {
+    if idx <= XUFS_ROOT_INO || idx >= XUFS_MAX_INODES_CAP || offset < 0 || data_len < 0 {
+        << -1
+    }
+    if data_len > 0 && (data as usize) == usize(0) {
+        << -1
+    }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if (*st).mounted == u32(0) || idx >= fs_max_inodes() { << -1 }
+        ino := fs_inode_at(idx)
+        if (*ino).used == u32(0) || ((*ino).flags & XUFS_FLAG_DIR) != u32(0) { << -1 }
+        old_size := int(fs_inode_size64(ino))
+        old_crc := (*ino).data_crc32c
+        fs_pcache_invalidate_inode(idx)
+        is_enc := ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
+        cshift := int((*st).cluster_shift)
+        use_sparse := cshift > 0 || (offset > old_size + 65536 && !is_enc)
+        end_off := offset + data_len
+        $new_size := old_size
+        if truncate_to_end || end_off > new_size { new_size = end_off }
+        $need_secs := (new_size + 511) / 512
+        if need_secs < 1 { need_secs = 1 }
+        if use_sparse {
+            first_u := u32(u64(offset) >> u64(9 + cshift))
+            $last_off_u := u64(offset)
+            if data_len > 0 { last_off_u = u64(offset + data_len - 1) }
+            end_u := u32(last_off_u >> u64(9 + cshift)) + u32(1)
+            $ucnt := end_u - first_u
+            if data_len == 0 { ucnt = u32(0) }
+            if !fs_ensure_write_units_locked(st, ino, first_u, ucnt) { << -1 }
+        } else {
+            if !fs_grow_inode_sectors_locked(st, ino, u32(need_secs)) { << -1 }
+        }
+        if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) {
+            if offset > old_size && (old_size % 512) != 0 {
+                if !fs_cow_unshare_log_range_locked(st, idx, u32(u64(old_size) >> u64(9 + cshift)), u32(1)) { << -1 }
+            }
+            if data_len > 0 {
+                first_log := u32(u64(offset) >> u64(9 + cshift))
+                last_log := u32(u64(offset + data_len - 1) >> u64(9 + cshift))
+                if !fs_cow_unshare_log_range_locked(st, idx, first_log, last_log - first_log + u32(1)) { << -1 }
+            }
+        }
+        if !use_sparse && offset > old_size && !fs_zero_inode_range_locked(idx, ino, old_size, offset) { << -1 }
+        $ikey := [32]u8{}
+        if is_enc { fs_derive_inode_key(idx, ($&ikey[0]) as *raw u8) }
+        sbuf := ($&fs_sec_buf[0]) as *raw u8
+        $cur_off := offset
+        $written := 0
+        while written < data_len {
+            log_sec64 := u64(cur_off) >> u64(9)
+            in_sec := cur_off & 511
+            rem_bytes := data_len - written
+            if !is_enc && in_sec == 0 && rem_bytes >= 512 {
+                $want_secs := u32(rem_bytes / 512)
+                if want_secs > u32(64) { want_secs = u32(64) }
+                $phys64 := u64(0)
+                $is_hole := false
+                $got_secs := fs_extent_map_sectors64(st, ino, log_sec64, want_secs, ($&phys64) as *raw u64, ($&is_hole) as *raw bool)
+                if got_secs == u32(0) || is_hole { << -1 }
+                if got_secs > want_secs { got_secs = want_secs }
+                src := ((data as usize) + usize(written)) as *raw u8
+                if !fs_dev_write_sectors(phys64, int(got_secs), src) { << -1 }
+                step := int(got_secs) * 512
+                written += step
+                cur_off += step
+            } else {
+                $phys64 := u64(0)
+                $is_hole := false
+                if fs_extent_map_sectors64(st, ino, log_sec64, u32(1), ($&phys64) as *raw u64, ($&is_hole) as *raw bool) == u32(0) || is_hole { << -1 }
+                $take := 512 - in_sec
+                if take > rem_bytes { take = rem_bytes }
+                if cur_off < old_size || in_sec > 0 {
+                    if !fs_dev_read_sectors(phys64, 1, sbuf) { << -1 }
+                    if is_enc { fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, u32(log_sec64), u32(phys64), sbuf) }
+                } else {
+                    mem.memset(sbuf, u8(0), 512)
+                }
+                src := ((data as usize) + usize(written)) as *raw u8
+                mem.memcpy(((sbuf as usize) + usize(in_sec)) as *raw u8, src, take)
+                if cur_off + take >= new_size && (in_sec + take) < 512 {
+                    mem.memset(((sbuf as usize) + usize(in_sec + take)) as *raw u8, u8(0), 512 - (in_sec + take))
+                }
+                if is_enc {
+                    $phys32 := u32(phys64)
+                    if cur_off < old_size || in_sec > 0 {
+                        if !fs_enc_remap_single_sector_locked(st, idx, ino, u32(log_sec64), ($&phys32) as *raw u32) { << -1 }
+                    }
+                    fs_crypt_sector_chacha20(($&ikey[0]) as *raw u8, idx, u32(log_sec64), phys32, sbuf)
+                    phys64 = u64(phys32)
+                }
+                if !fs_dev_write_sectors(phys64, 1, sbuf) { << -1 }
+                written += take
+                cur_off += take
+            }
+        }
+        if !use_sparse && truncate_to_end && u32(need_secs) < (*ino).sector_count {
+            if !fs_trim_inode_extents_locked(st, idx, ino, u32(need_secs)) { << -1 }
+        }
+        if cshift > 0 { (*ino).flags = (*ino).flags | XUFS_FLAG_CLUSTER_EXT }
+        fs_inode_set_size64(ino, u64(new_size))
+        skip_crc := use_sparse || u64(new_size) >= XUFS_CRC_SKIP_THRESHOLD || ((*ino).flags & XUFS_FLAG_CRC_SKIP) != u32(0)
+        if skip_crc {
+            (*ino).flags = (*ino).flags | XUFS_FLAG_CRC_SKIP
+            (*ino).data_crc32c = u32(0)
+        } else if offset == old_size && new_size == old_size + data_len {
+            (*ino).data_crc32c = fs_crc32c_append(old_crc, data, usize(data_len))
+        } else {
+            (*ino).data_crc32c = fs_compute_inode_disk_crc32c_locked(idx, ino, new_size)
+        }
+        (*ino).mtime_sec = fs_now_mtime_sec()
+        if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_WRITE) { << -1 }
+        if !fs_flush_inode(idx) || !fs_flush_super(st) { << -1 }
+        << data_len
+    }
+}
+
+pub fn fs_truncate64(path *raw u8, path_len int, new_size u64) bool {
+    if (path as usize) == usize(0) || path_len <= 1 || path_len > XUFS_MAX_PATH || new_size >= (u64(1) << u64(48)) {
         << false
     }
     want_q := xkernel.exec_guard_should_quarantine_current_write(path, path_len)
@@ -3123,35 +4456,75 @@ pub fn fs_truncate(path *raw u8, path_len int, new_size int) bool {
             if ((*ino).flags & XUFS_FLAG_DIR) != u32(0) {
                 << false
             }
-            if new_size < 0 || new_size > int((*ino).size) {
+            old_sz := fs_inode_size64(ino)
+            is_enc := ((*ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
+            cshift := int((*st).cluster_shift)
+            unit_bytes := u64(512) << u64(cshift)
+            if new_size > old_sz && is_enc {
                 << false
             }
             fs_pcache_invalidate_inode(idx)
-            $need_secs := (new_size + 511) / 512
-            if need_secs < 1 {
-                need_secs = 1
-            }
-            if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) && (new_size % 512) != 0 {
-                if !fs_cow_unshare_log_range_locked(st, idx, u32(new_size / 512), u32(1)) {
-                    << false
+            if new_size < old_sz {
+                $keep_units := u32((new_size + unit_bytes - u64(1)) >> u64(9 + cshift))
+                if keep_units < u32(1) {
+                    keep_units = u32(1)
+                }
+                if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) && (new_size & (unit_bytes - u64(1))) != u64(0) {
+                    if !fs_cow_unshare_log_range_locked(st, idx, u32(new_size >> u64(9 + cshift)), u32(1)) {
+                        << false
+                    }
+                }
+                if keep_units < (*ino).sector_count {
+                    if !fs_trim_inode_extents_locked(st, idx, ino, keep_units) {
+                        << false
+                    }
+                }
+                if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) && !fs_inode_has_any_shared_sector_locked(idx, ino) {
+                    (*ino).flags = (*ino).flags & (u32(0xFFFFFFFF) ^ XUFS_FLAG_COW_SHARED)
+                    if g_fs_cow_inodes > u32(0) { g_fs_cow_inodes -= u32(1) }
+                }
+            } else if new_size > old_sz {
+                need_units64 := (new_size + unit_bytes - u64(1)) >> u64(9 + cshift)
+                if need_units64 > 0xFFFFFFFFu64 { << false }
+                need_units := u32(need_units64)
+                if need_units > (*ino).sector_count {
+                    $exts := [76]XuFsExtent{}
+                    $ind_lba := u32(0)
+                    $ec := fs_inode_load_extents_locked(ino, ($&exts[0]) as *raw XuFsExtent, ($&ind_lba) as *raw u32)
+                    if ec < 0 { << false }
+                    extra := need_units - (*ino).sector_count
+                    if ec > 0 && exts[ec - 1].start_sector == u32(0) {
+                        exts[ec - 1].sector_count += extra
+                    } else if ec < XUFS_MAX_TOTAL_EXTENTS {
+                        exts[ec] = XuFsExtent{start_sector: u32(0), sector_count: extra}
+                        ec += 1
+                    } else {
+                        << false
+                    }
+                    if !fs_inode_store_extents_locked(st, ino, ($&exts[0]) as *raw XuFsExtent, ec, ind_lba) {
+                        << false
+                    }
+                }
+                if cshift > 0 {
+                    (*ino).flags = (*ino).flags | XUFS_FLAG_CLUSTER_EXT
                 }
             }
-            if u32(need_secs) < (*ino).sector_count {
-                if !fs_trim_inode_extents_locked(st, idx, ino, u32(need_secs)) {
-                    << false
-                }
-            }
-            if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) && !fs_inode_has_any_shared_sector_locked(idx, ino) {
-                (*ino).flags = (*ino).flags & (u32(0xFFFFFFFF) ^ XUFS_FLAG_COW_SHARED)
-                if g_fs_cow_inodes > u32(0) { g_fs_cow_inodes -= u32(1) }
-            }
-            (*ino).size = u32(new_size)
+            fs_inode_set_size64(ino, new_size)
             if want_q {
                 (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
             }
-            (*ino).data_crc32c = fs_compute_inode_disk_crc32c_locked(idx, ino, new_size)
+            skip_crc := cshift > 0 || new_size >= XUFS_CRC_SKIP_THRESHOLD || new_size > old_sz || ((*ino).flags & XUFS_FLAG_CRC_SKIP) != u32(0)
+            if skip_crc {
+                (*ino).flags = (*ino).flags | XUFS_FLAG_CRC_SKIP
+                (*ino).data_crc32c = u32(0)
+            } else {
+                (*ino).data_crc32c = fs_compute_inode_disk_crc32c_locked(idx, ino, int(new_size))
+            }
+            (*ino).mtime_sec = fs_now_mtime_sec()
             final_crc = (*ino).data_crc32c
-            _ := fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_TRUNCATE)
+            if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_TRUNCATE) {
+                << false
+            }
             if !fs_flush_inode(idx) {
                 << false
             }
@@ -3159,15 +4532,22 @@ pub fn fs_truncate(path *raw u8, path_len int, new_size int) bool {
         }
     }
     if ok && want_q {
-        xkernel.exec_guard_record_write(path, path_len, u64(new_size), u64(final_crc), true)
+        xkernel.exec_guard_record_write(path, path_len, new_size, u64(final_crc), true)
     }
     << ok
+}
+
+pub fn fs_truncate(path *raw u8, path_len int, new_size int) bool {
+    if new_size < 0 {
+        << false
+    }
+    << fs_truncate64(path, path_len, u64(new_size))
 }
 
 // ===== Persistent Directories (`XUFS_FLAG_DIR`), Unlink & O(1) Metadata Rename =====
 
 fn fs_norm_dir_len(path *raw u8, path_len int) int {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME {
+    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_PATH {
         << -1
     }
     unsafe {
@@ -3208,35 +4588,6 @@ pub fn fs_is_builtin_dir(path *raw u8, plen int) bool {
     << false
 }
 
-fn fs_has_children_locked(dir_path *raw u8, dlen int) bool {
-    $i := 0
-    max_ino := fs_max_inodes()
-    unsafe {
-        while i < max_ino {
-            ino := fs_inode_at(i)
-            if (*ino).used != u32(0) {
-                np := fs_inode_name_ptr(ino)
-                if *(((np as usize) + usize(dlen)) as *raw u8) == u8(47) {
-                    $same := true
-                    $k := 0
-                    while k < dlen {
-                        if *(((np as usize) + usize(k)) as *raw u8) != *(((dir_path as usize) + usize(k)) as *raw u8) {
-                            same = false
-                            <-
-                        }
-                        k += 1
-                    }
-                    if same {
-                        << true
-                    }
-                }
-            }
-            i += 1
-        }
-    }
-    << false
-}
-
 pub fn fs_is_dir(path *raw u8, path_len int) bool {
     plen := fs_norm_dir_len(path, path_len)
     if plen <= 0 {
@@ -3256,7 +4607,7 @@ pub fn fs_is_dir(path *raw u8, path_len int) bool {
         if idx >= 0 {
             << ((*fs_inode_at(idx)).flags & XUFS_FLAG_DIR) != u32(0)
         }
-        << fs_has_children_locked(path, plen)
+        << false
     }
 }
 
@@ -3266,7 +4617,7 @@ pub fn fs_has_dir_prefix(path *raw u8, path_len int) bool {
 
 pub fn fs_mkdir(path *raw u8, path_len int) bool {
     plen := fs_norm_dir_len(path, path_len)
-    if plen <= 1 || plen > XUFS_MAX_NAME {
+    if plen <= 1 || plen > XUFS_MAX_PATH {
         << false
     }
     if fs_is_builtin_dir(path, plen) {
@@ -3279,7 +4630,13 @@ pub fn fs_mkdir(path *raw u8, path_len int) bool {
         if (*st).mounted == u32(0) {
             << false
         }
-        if fs_find_inode(path, plen) >= 0 || fs_has_children_locked(path, plen) {
+        if fs_find_inode(path, plen) >= 0 {
+            << false
+        }
+        $parent_ino := u32(XUFS_ROOT_INO)
+        $base_p := 0 as *raw u8
+        $base_len := 0
+        if !fs_ensure_parent_dirs_locked(st, path, plen, ($&parent_ino) as *raw u32, ($&base_p) as *raw *raw u8, ($&base_len) as *raw int) {
             << false
         }
         idx := fs_find_free_inode_slot()
@@ -3290,11 +4647,13 @@ pub fn fs_mkdir(path *raw u8, path_len int) bool {
         mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
         (*ino).used = u32(1)
         (*ino).flags = XUFS_FLAG_DIR
-        np := fs_inode_name_ptr(ino)
-        mem.memcpy(np, path, plen)
+        (*ino).mtime_sec = fs_now_mtime_sec()
+        fs_set_inode_dirent(ino, parent_ino, base_p, base_len)
         (*st).super.file_count += u32(1)
         fs_hash_insert_idx(idx)
-        _ := fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_MKDIR)
+        if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_MKDIR) {
+            << false
+        }
         if !fs_flush_inode(idx) {
             << false
         }
@@ -3303,10 +4662,25 @@ pub fn fs_mkdir(path *raw u8, path_len int) bool {
 }
 
 fn fs_unlink_idx_locked(st *raw FsState, idx int) bool {
+    if idx <= XUFS_ROOT_INO { << false }
     unsafe {
         ino := fs_inode_at(idx)
         np := fs_inode_name_ptr(ino)
         nlen := fs_inode_name_len(ino)
+        old_parent := (*ino).parent_ino
+        if idx < XUFS_MAX_INODES_CAP && g_fs_open_refs[idx] > u16(0) {
+            // Defer extent reclamation until last open handle drops (POSIX unlink-while-open).
+            fs_hash_remove_dirent(old_parent, np, nlen, idx)
+            (*ino).parent_ino = XUFS_ORPHAN_PARENT
+            (*ino).name_len = u16(0)
+            mem.memset(np, u8(0), 96)
+            (*ino).mtime_sec = fs_now_mtime_sec()
+            g_fs_orphan_unlink[idx] = u8(1)
+            if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_UNLINK) {
+                << false
+            }
+            << fs_flush_inode(idx)
+        }
         fs_pcache_invalidate_inode(idx)
         if ((*ino).flags & XUFS_FLAG_DIR) == u32(0) && (*ino).extent_count > u32(0) {
             $uexts := [76]XuFsExtent{}
@@ -3334,19 +4708,21 @@ fn fs_unlink_idx_locked(st *raw FsState, idx int) bool {
         if ((*ino).flags & XUFS_FLAG_COW_SHARED) != u32(0) && g_fs_cow_inodes > u32(0) {
             g_fs_cow_inodes -= u32(1)
         }
-        fs_hash_remove_idx(np, nlen, idx)
+        fs_hash_remove_dirent(old_parent, np, nlen, idx)
         mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
         if (*st).super.file_count > u32(0) {
             (*st).super.file_count -= u32(1)
         }
-        _ := fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_UNLINK)
+        if !fs_wal_stage_inode_locked(st, idx, XUFS_WAL_OP_UNLINK) {
+            << false
+        }
         << fs_flush_inode(idx)
     }
 }
 
 pub fn fs_unlink(path *raw u8, path_len int) bool {
     plen := fs_norm_dir_len(path, path_len)
-    if plen <= 1 || plen > XUFS_MAX_NAME {
+    if plen <= 1 || plen > XUFS_MAX_PATH {
         << false
     }
     $ok := false
@@ -3359,12 +4735,12 @@ pub fn fs_unlink(path *raw u8, path_len int) bool {
                 << false
             }
             idx := fs_find_inode(path, plen)
-            if idx < 0 {
+            if idx <= XUFS_ROOT_INO {
                 << false
             }
             ino := fs_inode_at(idx)
             if ((*ino).flags & XUFS_FLAG_DIR) != u32(0) {
-                if fs_has_children_locked(path, plen) {
+                if fs_has_children_idx_locked(idx) {
                     << false
                 }
             }
@@ -3383,7 +4759,7 @@ pub fn fs_unlink(path *raw u8, path_len int) bool {
 pub fn fs_rename(old_path *raw u8, old_len int, new_path *raw u8, new_len int) bool {
     olen := fs_norm_dir_len(old_path, old_len)
     nlen := fs_norm_dir_len(new_path, new_len)
-    if olen <= 1 || nlen <= 1 || olen > XUFS_MAX_NAME || nlen > XUFS_MAX_NAME {
+    if olen <= 1 || nlen <= 1 || olen > XUFS_MAX_PATH || nlen > XUFS_MAX_PATH {
         << false
     }
     from_user := xkernel.exec_guard_should_quarantine_current_write(new_path, nlen)
@@ -3402,107 +4778,60 @@ pub fn fs_rename(old_path *raw u8, old_len int, new_path *raw u8, new_len int) b
             }
 
             src_idx := fs_find_inode(old_path, olen)
-            has_children := fs_has_children_locked(old_path, olen)
-            if src_idx < 0 && !has_children {
+            if src_idx <= XUFS_ROOT_INO {
+                << false
+            }
+            src_is_dir := ((*fs_inode_at(src_idx)).flags & XUFS_FLAG_DIR) != u32(0)
+
+            $dst_parent := u32(XUFS_ROOT_INO)
+            $dst_base := 0 as *raw u8
+            $dst_blen := 0
+            if !fs_ensure_parent_dirs_locked(st, new_path, nlen, ($&dst_parent) as *raw u32, ($&dst_base) as *raw *raw u8, ($&dst_blen) as *raw int) {
+                << false
+            }
+            // Reject moving a directory into itself or any of its own descendants
+            if src_is_dir && fs_is_ancestor_locked(src_idx, int(dst_parent)) {
                 << false
             }
 
-            // Case 1: Single regular file O(1) metadata rename (zero data-sector copy!)
-            if src_idx >= 0 && ((*fs_inode_at(src_idx)).flags & XUFS_FLAG_DIR) == u32(0) {
-                dst_idx := fs_find_inode(new_path, nlen)
-                if dst_idx >= 0 {
-                    if ((*fs_inode_at(dst_idx)).flags & XUFS_FLAG_DIR) != u32(0) {
-                        << false
-                    }
-                    if !fs_unlink_idx_locked(st, dst_idx) {
-                        << false
-                    }
-                } else if fs_has_children_locked(new_path, nlen) {
-                    << false
-                }
-                ino := fs_inode_at(src_idx)
-                fs_hash_remove_idx(old_path, olen, src_idx)
-                np := fs_inode_name_ptr(ino)
-                mem.memset(np, u8(0), 104)
-                mem.memcpy(np, new_path, nlen)
-                if was_approved {
-                    (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
-                }
-                fs_hash_insert_idx(src_idx)
-                _ := fs_wal_stage_inode_locked(st, src_idx, XUFS_WAL_OP_RENAME)
-                if !fs_flush_inode(src_idx) {
-                    << false
-                }
-                ok = fs_flush_super(st)
-            } else {
-                // Case 2: Directory rename (explicit XUFS_FLAG_DIR inode and/or prefix children)
-                if nlen > olen && *(((new_path as usize) + usize(olen)) as *raw u8) == u8(47) &&
-                   mem.memcmp(old_path, new_path, olen) == 0 {
-                    << false
-                }
-                if fs_find_inode(new_path, nlen) >= 0 || fs_has_children_locked(new_path, nlen) {
-                    << false
-                }
-
-                // Pre-validate all child path lengths before mutating any inode
-                $i := 0
-                max_ino := fs_max_inodes()
-                while i < max_ino {
-                    ino := fs_inode_at(i)
-                    if (*ino).used != u32(0) {
-                        np := fs_inode_name_ptr(ino)
-                        clen := fs_inode_name_len(ino)
-                        if clen > olen && *(((np as usize) + usize(olen)) as *raw u8) == u8(47) &&
-                           mem.memcmp(np, old_path, olen) == 0 {
-                            tail_len := clen - olen
-                            if nlen + tail_len > XUFS_MAX_NAME {
-                                << false
-                            }
-                        }
-                    }
-                    i += 1
-                }
-
-                if src_idx >= 0 {
-                    ino_d := fs_inode_at(src_idx)
-                    np_d := fs_inode_name_ptr(ino_d)
-                    mem.memset(np_d, u8(0), 104)
-                    mem.memcpy(np_d, new_path, nlen)
-                    if !fs_flush_inode(src_idx) {
-                        fs_hash_rebuild()
-                        << false
-                    }
-                }
-
-                $tmp_name := [104]u8{}
-                i = 0
-                while i < max_ino {
-                    ino := fs_inode_at(i)
-                    if (*ino).used != u32(0) && i != src_idx {
-                        np := fs_inode_name_ptr(ino)
-                        clen := fs_inode_name_len(ino)
-                        if clen > olen && *(((np as usize) + usize(olen)) as *raw u8) == u8(47) &&
-                           mem.memcmp(np, old_path, olen) == 0 {
-                            tail_len := clen - olen
-                            mem.memset(($&tmp_name[0]) as *raw u8, u8(0), 104)
-                            mem.memcpy(($&tmp_name[0]) as *raw u8, new_path, nlen)
-                            mem.memcpy(($&tmp_name[nlen]) as *raw u8, ((np as usize) + usize(olen)) as *raw u8, tail_len)
-                            mem.memcpy(np, ($&tmp_name[0]) as *raw u8, 104)
-                            if from_user && ((*ino).flags & XUFS_FLAG_DIR) == u32(0) {
-                                (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
-                            }
-                            if !fs_flush_inode(i) {
-                                fs_hash_rebuild()
-                                << false
-                            }
-                        }
-                    }
-                    i += 1
-                }
-
-                fs_hash_rebuild()
-                ok = fs_flush_super(st)
+            dst_idx := fs_lookup_child_locked(dst_parent, dst_base, dst_blen)
+            if dst_idx == src_idx {
+                << true
             }
+            if dst_idx >= 0 {
+                if src_is_dir {
+                    << false
+                }
+                if ((*fs_inode_at(dst_idx)).flags & XUFS_FLAG_DIR) != u32(0) {
+                    << false
+                }
+                if !fs_unlink_idx_locked(st, dst_idx) {
+                    << false
+                }
+            }
+
+            // O(1) hierarchical reparenting: update a single inode's (parent_ino, name_len, name)!
+            ino := fs_inode_at(src_idx)
+            old_parent := (*ino).parent_ino
+            old_nlen := fs_inode_name_len(ino)
+            fs_hash_remove_dirent(old_parent, fs_inode_name_ptr(ino), old_nlen, src_idx)
+            fs_set_inode_dirent(ino, dst_parent, dst_base, dst_blen)
+            if !src_is_dir && was_approved {
+                (*ino).flags = (*ino).flags | XUFS_FLAG_QUARANTINE
+            }
+            fs_hash_insert_idx(src_idx)
+            if src_is_dir && from_user {
+                fs_quarantine_subtree_locked(src_idx)
+            }
+            (*ino).mtime_sec = fs_now_mtime_sec()
+            if !fs_wal_stage_inode_locked(st, src_idx, XUFS_WAL_OP_RENAME) {
+                << false
+            }
+            if !fs_flush_inode(src_idx) {
+                fs_hash_rebuild()
+                << false
+            }
+            ok = fs_flush_super(st)
         }
     }
     if ok {
@@ -3585,7 +4914,9 @@ pub fn fs_listdir_buf(path *raw u8, path_len int, dst *raw u8, max_len int) int 
             << -1
         }
         $out_len := 0
+        $dir_idx := -1
         if plen == 1 && *path == u8(47) {
+            dir_idx = XUFS_ROOT_INO
             d_bin := "bin"
             d_etc := "etc"
             d_tmp := "tmp"
@@ -3598,71 +4929,27 @@ pub fn fs_listdir_buf(path *raw u8, path_len int, dst *raw u8, max_len int) int 
             out_len = fs_listdir_emit_lit(dst, max_len, out_len, &d_apps)
             out_len = fs_listdir_emit_lit(dst, max_len, out_len, &d_dev)
             out_len = fs_listdir_emit_lit(dst, max_len, out_len, &d_proc)
-            $i := 0
-            max_ino := fs_max_inodes()
-            while i < max_ino {
-                ino := fs_inode_at(i)
-                if (*ino).used != u32(0) {
-                    np := fs_inode_name_ptr(ino)
-                    if *np == u8(47) {
-                        seg := ((np as usize) + usize(1)) as *raw u8
-                        $slen := 0
-                        while slen < XUFS_MAX_NAME - 1 {
-                            ch := *(((seg as usize) + usize(slen)) as *raw u8)
-                            if ch == u8(0) || ch == u8(47) {
-                                <-
-                            }
-                            slen += 1
-                        }
-                        out_len = fs_listdir_emit(dst, max_len, out_len, seg, slen)
-                    }
+        } else {
+            dir_idx = fs_find_inode(path, plen)
+            if dir_idx < 0 || ((*fs_inode_at(dir_idx)).flags & XUFS_FLAG_DIR) == u32(0) {
+                if fs_is_builtin_dir(path, plen) {
+                    << 0
                 }
-                i += 1
+                << -1
             }
-            << out_len
         }
-
-        $matched_dir := fs_is_builtin_dir(path, plen)
-        dir_idx := fs_find_inode(path, plen)
-        if dir_idx >= 0 && ((*fs_inode_at(dir_idx)).flags & XUFS_FLAG_DIR) != u32(0) {
-            matched_dir = true
-        }
-        $i := 0
+        p_u32 := u32(dir_idx)
         max_ino := fs_max_inodes()
+        $i := 1
         while i < max_ino {
             ino := fs_inode_at(i)
-            if (*ino).used != u32(0) {
-                np := fs_inode_name_ptr(ino)
-                if plen < XUFS_MAX_NAME - 1 && *(((np as usize) + usize(plen)) as *raw u8) == u8(47) {
-                    $same := true
-                    $k := 0
-                    while k < plen {
-                        if *(((np as usize) + usize(k)) as *raw u8) != *(((path as usize) + usize(k)) as *raw u8) {
-                            same = false
-                            <-
-                        }
-                        k += 1
-                    }
-                    if same {
-                        matched_dir = true
-                        seg := ((np as usize) + usize(plen + 1)) as *raw u8
-                        $slen := 0
-                        max_seg := XUFS_MAX_NAME - plen - 1
-                        while slen < max_seg {
-                            ch := *(((seg as usize) + usize(slen)) as *raw u8)
-                            if ch == u8(0) || ch == u8(47) {
-                                <-
-                            }
-                            slen += 1
-                        }
-                        out_len = fs_listdir_emit(dst, max_len, out_len, seg, slen)
-                    }
+            if (*ino).used != u32(0) && (*ino).parent_ino == p_u32 {
+                nlen := fs_inode_name_len(ino)
+                if nlen > 0 {
+                    out_len = fs_listdir_emit(dst, max_len, out_len, fs_inode_name_ptr(ino), nlen)
                 }
             }
             i += 1
-        }
-        if !matched_dir {
-            << -1
         }
         << out_len
     }
@@ -3924,12 +5211,12 @@ pub fn fs_inode_meta(idx int, out_name *raw u8, max_name int, out_size *raw u32,
         if (*ino).used == u32(0) {
             << 0
         }
-        np := fs_inode_name_ptr(ino)
-        nlen := fs_inode_name_len(ino)
+        $fp := [256]u8{}
+        nlen := fs_build_full_path_locked(idx, ($&fp[0]) as *raw u8, 256)
         if nlen <= 0 || nlen >= max_name {
             << 0
         }
-        mem.memcpy(out_name, np, nlen)
+        mem.memcpy(out_name, ($&fp[0]) as *raw u8, nlen)
         *(((out_name as usize) + usize(nlen)) as *raw u8) = u8(0)
         if (out_size as usize) != usize(0) { *out_size = (*ino).size }
         if (out_flags as usize) != usize(0) { *out_flags = (*ino).flags }
@@ -3962,6 +5249,9 @@ pub struct XuFsTargetWriter {
     pub part_start_lba u64
     pub part_sectors u64
     pub super XuFsSuper
+    pub super_ext XuFsSuperExt
+    pub cluster_shift u8
+    pub has_super_ext u8
     pub bitmap_pa u64
     pub inodes_pa u64
     pub bitmap_pages int
@@ -4009,32 +5299,40 @@ pub fn xufs_writer_begin(w *raw XuFsTargetWriter, ops xkernel.BlkDevOps, part_st
        part_sectors < u64(2048) || part_start_lba + part_sectors > ops.total_sectors {
         << false
     }
-    $eff_secs := part_sectors
-    if eff_secs > u64(XUFS_MAX_TOTAL_SECTORS) {
-        eff_secs = u64(XUFS_MAX_TOTAL_SECTORS)
+    cshift := fs_adaptive_cluster_shift(part_sectors)
+    $eff_units := part_sectors >> u64(cshift)
+    if eff_units > u64(XUFS_MAX_TOTAL_SECTORS) {
+        eff_units = u64(XUFS_MAX_TOTAL_SECTORS)
     }
-    bm_secs := u32((eff_secs + u64(4095)) / u64(4096))
+    bm_secs := u32((eff_units + u64(4095)) / u64(4096))
     if bm_secs == u32(0) || bm_secs > u32(XUFS_MAX_BITMAP_SECTORS) {
         << false
     }
-    $in_secs := u32(128)
-    if eff_secs > u64(1048576) {
-        in_secs = u32(512)
-    } else if eff_secs > u64(131072) {
-        in_secs = u32(256)
+    $in_secs := u32(XUFS_INODE_SECTORS)
+    if cshift > u8(0) {
+        max_ino_u32 := fs_adaptive_max_inodes(part_sectors)
+        in_secs = (max_ino_u32 + u32(1)) / u32(2)
+        if in_secs > u32(XUFS_MAX_INODE_SECTORS_V4) { in_secs = u32(XUFS_MAX_INODE_SECTORS_V4) }
+    } else if part_sectors < u64(4096) {
+        in_secs = u32(128)
     }
     bm_start := u32(XUFS_BITMAP_START)
     in_start := bm_start + bm_secs
-    d_start := in_start + in_secs
-    if u64(d_start) >= eff_secs {
+    meta_end_sec := in_start + in_secs
+    csecs := u32(1) << u32(cshift)
+    $d_start := meta_end_sec
+    if cshift > u8(0) {
+        d_start = (meta_end_sec + csecs - u32(1)) >> u32(cshift)
+    }
+    if u64(d_start) >= eff_units {
         << false
     }
-    d_secs := u32(eff_secs) - d_start
+    d_secs := u32(eff_units) - d_start
     max_ino := int(in_secs) * XUFS_INODES_PER_SECTOR
     bm_bytes := int(bm_secs) * 512
     in_bytes := int(in_secs) * 512
-    bm_pages := (bm_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
-    in_pages := (in_bytes + pmm.PAGE_SIZE - 1) / pmm.PAGE_SIZE
+    bm_pages := (bm_bytes + 4095) / 4096
+    in_pages := (in_bytes + 4095) / 4096
     bm_pa := pmm.pmm_alloc_contiguous(bm_pages)
     if bm_pa == u64(0) { << false }
     in_pa := pmm.pmm_alloc_contiguous(in_pages)
@@ -4048,75 +5346,157 @@ pub fn xufs_writer_begin(w *raw XuFsTargetWriter, ops xkernel.BlkDevOps, part_st
         mem.memset(w as *raw u8, u8(0), sizeof(XuFsTargetWriter))
         (*w).ops = ops
         (*w).part_start_lba = part_start_lba
-        (*w).part_sectors = eff_secs
+        (*w).part_sectors = part_sectors
+        (*w).cluster_shift = cshift
+        if cshift > u8(0) { (*w).has_super_ext = u8(1) } else { (*w).has_super_ext = u8(0) }
         (*w).bitmap_pa = bm_pa
         (*w).inodes_pa = in_pa
         (*w).bitmap_pages = bm_pages
         (*w).inodes_pages = in_pages
         (*w).max_inodes = max_ino
-        (*w).next_inode = 0
+        (*w).next_inode = 1
         (*w).super = XuFsSuper{
             magic: XUFS_MAGIC,
             generation: u64(1),
             version: u32(XUFS_VERSION),
-            total_sectors: u32(eff_secs),
+            total_sectors: u32(eff_units),
             bitmap_start: bm_start,
             bitmap_sectors: bm_secs,
             inode_start: in_start,
             inode_sectors: in_secs,
             data_start: d_start,
             data_sectors: d_secs,
-            file_count: u32(0),
+            file_count: u32(1),
             next_free_sector: d_start,
             free_sectors: d_secs,
             super_crc32c: u32(0)
         }
+        (*w).super_ext = fs_super_ext_zero()
+        if cshift > u8(0) {
+            (*w).super_ext.ext_magic = XUFS_SUPER_EXT_MAGIC
+            (*w).super_ext.total_sectors64 = part_sectors
+            (*w).super_ext.data_sectors64 = u64(d_secs) << u64(cshift)
+            (*w).super_ext.max_inodes = u32(max_ino)
+            (*w).super_ext.cluster_shift = cshift
+            (*w).super_ext.ext_flags = u8(1)
+        }
+        // Inode 0: root directory "/"
+        root_ino := usize(in_pa) as *raw XuFsInode
+        (*root_ino).used = u32(1)
+        (*root_ino).flags = XUFS_FLAG_DIR
+        $slash_b := u8(47)
+        fs_set_inode_dirent(root_ino, XUFS_ROOT_PARENT, ($&slash_b) as *raw u8, 1)
         xw_bmap_set_range(w, u32(0), d_start)
     }
     << true
 }
 
-pub fn xufs_writer_add_dir(w *raw XuFsTargetWriter, name *raw u8, name_len int) bool {
-    if (w as usize) == usize(0) || (name as usize) == usize(0) || name_len <= 0 || name_len > XUFS_MAX_NAME {
-        << false
-    }
+fn xw_find_or_mkdir(w *raw XuFsTargetWriter, parent_ino u32, comp *raw u8, comp_len int) int {
     unsafe {
-        if (*w).next_inode >= (*w).max_inodes || (*w).inodes_pa == u64(0) {
-            << false
+        $i := 1
+        while i < (*w).next_inode {
+            ino := (usize((*w).inodes_pa) + usize(i * sizeof(XuFsInode))) as *raw XuFsInode
+            if (*ino).used != u32(0) && (*ino).parent_ino == parent_ino &&
+               ((*ino).flags & XUFS_FLAG_DIR) != u32(0) && fs_comp_matches(ino, comp, comp_len) {
+                << i
+            }
+            i += 1
+        }
+        if (*w).next_inode >= (*w).max_inodes {
+            << -1
         }
         idx := (*w).next_inode
         ino := (usize((*w).inodes_pa) + usize(idx * sizeof(XuFsInode))) as *raw XuFsInode
         mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
         (*ino).used = u32(1)
         (*ino).flags = XUFS_FLAG_DIR
-        mem.memcpy(fs_inode_name_ptr(ino), name, name_len)
+        fs_set_inode_dirent(ino, parent_ino, comp, comp_len)
         (*w).next_inode += 1
         (*w).super.file_count += u32(1)
+        << idx
     }
-    << true
+}
+
+fn xw_ensure_parent(w *raw XuFsTargetWriter, path *raw u8, path_len int, out_parent *raw u32, out_base *raw *raw u8, out_blen *raw int) bool {
+    if (path as usize) == usize(0) || path_len <= 1 || path_len > XUFS_MAX_PATH {
+        << false
+    }
+    unsafe {
+        if *path != u8(47) { << false }
+        $pos := 0
+        while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) == u8(47) { pos += 1 }
+        if pos >= path_len { << false }
+        $cur := u32(XUFS_ROOT_INO)
+        while pos < path_len {
+            start := pos
+            while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) != u8(47) { pos += 1 }
+            clen := pos - start
+            while pos < path_len && *(((path as usize) + usize(pos)) as *raw u8) == u8(47) { pos += 1 }
+            cp := ((path as usize) + usize(start)) as *raw u8
+            if clen == 1 && *cp == u8(46) { -> }
+            if clen <= 0 || clen > XUFS_MAX_COMP { << false }
+            if pos >= path_len {
+                *out_parent = cur
+                *out_base = cp
+                *out_blen = clen
+                << true
+            }
+            didx := xw_find_or_mkdir(w, cur, cp, clen)
+            if didx <= 0 { << false }
+            cur = u32(didx)
+        }
+    }
+    << false
+}
+
+pub fn xufs_writer_add_dir(w *raw XuFsTargetWriter, name *raw u8, name_len int) bool {
+    if (w as usize) == usize(0) || (name as usize) == usize(0) || name_len <= 1 || name_len > XUFS_MAX_PATH {
+        << false
+    }
+    unsafe {
+        if (*w).inodes_pa == u64(0) { << false }
+        $parent_ino := u32(XUFS_ROOT_INO)
+        $base_p := 0 as *raw u8
+        $base_len := 0
+        if !xw_ensure_parent(w, name, name_len, ($&parent_ino) as *raw u32, ($&base_p) as *raw *raw u8, ($&base_len) as *raw int) {
+            << false
+        }
+        << xw_find_or_mkdir(w, parent_ino, base_p, base_len) > 0
+    }
 }
 
 pub fn xufs_writer_add_file(w *raw XuFsTargetWriter, name *raw u8, name_len int, data *raw u8, size u32, flags u32) bool {
-    if (w as usize) == usize(0) || (name as usize) == usize(0) || name_len <= 0 || name_len > XUFS_MAX_NAME {
+    if (w as usize) == usize(0) || (name as usize) == usize(0) || name_len <= 1 || name_len > XUFS_MAX_PATH {
         << false
     }
     if size > u32(0) && (data as usize) == usize(0) {
         << false
     }
     unsafe {
-        if (*w).next_inode >= (*w).max_inodes || (*w).inodes_pa == u64(0) {
+        if (*w).inodes_pa == u64(0) {
             << false
         }
-        $sec_cnt := u32(1)
-        if size > u32(0) {
-            sec_cnt = (size + u32(511)) / u32(512)
+        $parent_ino := u32(XUFS_ROOT_INO)
+        $base_p := 0 as *raw u8
+        $base_len := 0
+        if !xw_ensure_parent(w, name, name_len, ($&parent_ino) as *raw u32, ($&base_p) as *raw *raw u8, ($&base_len) as *raw int) {
+            << false
         }
-        if (*w).super.free_sectors < sec_cnt ||
-           (*w).super.next_free_sector + sec_cnt > (*w).super.total_sectors {
+        if (*w).next_inode >= (*w).max_inodes {
+            << false
+        }
+        cshift := (*w).cluster_shift
+        $unit_cnt := u32(1)
+        if size > u32(0) {
+            cbytes := u64(512) << u64(cshift)
+            unit_cnt = u32((u64(size) + cbytes - u64(1)) >> u64(9 + int(cshift)))
+        }
+        if (*w).super.free_sectors < unit_cnt ||
+           (*w).super.next_free_sector + unit_cnt > (*w).super.total_sectors {
             << false
         }
         start_sec := (*w).super.next_free_sector
-        lba_base := (*w).part_start_lba + u64(start_sec)
+        lba_base := (*w).part_start_lba + (u64(start_sec) << u64(cshift))
         wf := (*w).ops.write_sectors
 
         full_secs := int(size / u32(512))
@@ -4150,21 +5530,137 @@ pub fn xufs_writer_add_file(w *raw XuFsTargetWriter, name *raw u8, name_len int,
         (*ino).used = u32(1)
         (*ino).size = size
         (*ino).start_sector = start_sec
-        (*ino).sector_count = sec_cnt
-        (*ino).flags = flags | XUFS_FLAG_FILE
+        (*ino).sector_count = unit_cnt
+        $ino_fl := flags | XUFS_FLAG_FILE
+        if cshift > u8(0) { ino_fl = ino_fl | XUFS_FLAG_CLUSTER_EXT }
+        (*ino).flags = ino_fl
         (*ino).data_crc32c = crc
         (*ino).extent_count = u32(1)
-        mem.memcpy(fs_inode_name_ptr(ino), name, name_len)
+        fs_set_inode_dirent(ino, parent_ino, base_p, base_len)
         (*ino).extents[0].start_sector = start_sec
-        (*ino).extents[0].sector_count = sec_cnt
+        (*ino).extents[0].sector_count = unit_cnt
 
-        xw_bmap_set_range(w, start_sec, sec_cnt)
+        xw_bmap_set_range(w, start_sec, unit_cnt)
         (*w).next_inode += 1
         (*w).super.file_count += u32(1)
-        (*w).super.next_free_sector = start_sec + sec_cnt
-        (*w).super.free_sectors -= sec_cnt
+        (*w).super.next_free_sector = start_sec + unit_cnt
+        (*w).super.free_sectors -= unit_cnt
     }
     << true
+}
+
+/// Streaming copy from live mounted XuFS into a target `XuFsTargetWriter` using a
+/// fixed 16-page (64 KiB) DMA bounce buffer (no whole-file contiguous allocation or 16 MiB cap).
+pub fn xufs_writer_add_file_from_xufs(w *raw XuFsTargetWriter, src_path *raw u8, src_len int, dst_path *raw u8, dst_len int, flags u32) bool {
+    if (w as usize) == usize(0) || (src_path as usize) == usize(0) || (dst_path as usize) == usize(0) {
+        << false
+    }
+    $sz64 := u64(0)
+    $sflags := u32(0)
+    pin := fs_open_pin_path(src_path, src_len)
+    if pin <= XUFS_ROOT_INO {
+        << false
+    }
+    unsafe {
+        if !fs_stat_by_idx64(pin, ($&sz64) as *raw u64, ($&sflags) as *raw u32) {
+            fs_open_release_idx(pin)
+            << false
+        }
+    }
+    $ok := false
+    buf_pa := pmm.pmm_alloc_contiguous(16)
+    if buf_pa == u64(0) {
+        fs_open_release_idx(pin)
+        << false
+    }
+    buf_p := usize(buf_pa) as *raw u8
+    unsafe {
+        $parent_ino := u32(XUFS_ROOT_INO)
+        $base_p := 0 as *raw u8
+        $base_len := 0
+        if (*w).inodes_pa != u64(0) &&
+           xw_ensure_parent(w, dst_path, dst_len, ($&parent_ino) as *raw u32, ($&base_p) as *raw *raw u8, ($&base_len) as *raw int) &&
+           (*w).next_inode < (*w).max_inodes {
+            cshift := (*w).cluster_shift
+            cbytes := u64(512) << u64(cshift)
+            $unit_cnt := u32(1)
+            if sz64 > u64(0) {
+                unit_cnt = u32((sz64 + cbytes - u64(1)) >> u64(9 + int(cshift)))
+            }
+            if (*w).super.free_sectors >= unit_cnt &&
+               (*w).super.next_free_sector + unit_cnt <= (*w).super.total_sectors {
+                start_sec := (*w).super.next_free_sector
+                lba_base := (*w).part_start_lba + (u64(start_sec) << u64(cshift))
+                wf := (*w).ops.write_sectors
+                $crc := u32(0xFFFFFFFF)
+                skip_crc := cshift > u8(0) || sz64 >= XUFS_CRC_SKIP_THRESHOLD
+                $off := u64(0)
+                $wr_ok := true
+                while off < sz64 {
+                    $chunk := sz64 - off
+                    if chunk > u64(65536) { chunk = u64(65536) }
+                    got := fs_read_by_idx_at(pin, int(off), buf_p, int(chunk))
+                    if got != int(chunk) {
+                        wr_ok = false
+                        <-
+                    }
+                    if !skip_crc {
+                        crc = fs_crc32c_update(crc, buf_p, usize(got))
+                    }
+                    $tail := got & 511
+                    $wr_secs := got >> 9
+                    if tail > 0 {
+                        mem.memset(((buf_p as usize) + usize(got)) as *raw u8, u8(0), 512 - tail)
+                        wr_secs += 1
+                    }
+                    if wf((*w).ops.dev_id, lba_base + (off >> u64(9)), wr_secs, buf_p) == 0 {
+                        wr_ok = false
+                        <-
+                    }
+                    off += u64(got)
+                }
+                if wr_ok && sz64 == u64(0) {
+                    mem.memset(buf_p, u8(0), 512)
+                    if wf((*w).ops.dev_id, lba_base, 1, buf_p) == 0 {
+                        wr_ok = false
+                    }
+                }
+                if wr_ok {
+                    idx := (*w).next_inode
+                    ino := (usize((*w).inodes_pa) + usize(idx * sizeof(XuFsInode))) as *raw XuFsInode
+                    mem.memset(ino as *raw u8, u8(0), sizeof(XuFsInode))
+                    (*ino).used = u32(1)
+                    fs_inode_set_size64(ino, sz64)
+                    (*ino).start_sector = start_sec
+                    (*ino).sector_count = unit_cnt
+                    $ino_fl := flags | XUFS_FLAG_FILE
+                    if cshift > u8(0) { ino_fl = ino_fl | XUFS_FLAG_CLUSTER_EXT }
+                    if skip_crc {
+                        ino_fl = ino_fl | XUFS_FLAG_CRC_SKIP
+                        (*ino).data_crc32c = u32(0)
+                    } else if sz64 == u64(0) {
+                        (*ino).data_crc32c = u32(0)
+                    } else {
+                        (*ino).data_crc32c = crc ^ u32(0xFFFFFFFF)
+                    }
+                    (*ino).flags = ino_fl
+                    (*ino).extent_count = u32(1)
+                    fs_set_inode_dirent(ino, parent_ino, base_p, base_len)
+                    (*ino).extents[0].start_sector = start_sec
+                    (*ino).extents[0].sector_count = unit_cnt
+                    xw_bmap_set_range(w, start_sec, unit_cnt)
+                    (*w).next_inode += 1
+                    (*w).super.file_count += u32(1)
+                    (*w).super.next_free_sector = start_sec + unit_cnt
+                    (*w).super.free_sectors -= unit_cnt
+                    ok = true
+                }
+            }
+        }
+    }
+    pmm.pmm_free_contiguous(buf_pa, 16)
+    fs_open_release_idx(pin)
+    << ok
 }
 
 pub fn xufs_writer_finish(w *raw XuFsTargetWriter) bool {
@@ -4227,6 +5723,10 @@ pub fn xufs_writer_finish(w *raw XuFsTargetWriter) bool {
         (*w).super.super_crc32c = fs_crc32c((&(*w).super) as *raw u8, usize(60))
         mem.memset(sp, u8(0), 512)
         mem.memcpy(sp, (&(*w).super) as *raw u8, sizeof(XuFsSuper))
+        if (*w).has_super_ext != u8(0) {
+            (*w).super_ext.ext_crc32c = fs_crc32c((&(*w).super_ext) as *raw u8, usize(60))
+            mem.memcpy(((sp as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw u8, (&(*w).super_ext) as *raw u8, sizeof(XuFsSuperExt))
+        }
         if wf(did, pbase + u64(XUFS_SUPER_SECTOR_A), 1, sp) == 0 {
             xufs_writer_abort(w)
             << false
@@ -4236,6 +5736,10 @@ pub fn xufs_writer_finish(w *raw XuFsTargetWriter) bool {
         (*w).super.super_crc32c = fs_crc32c((&(*w).super) as *raw u8, usize(60))
         mem.memset(sp, u8(0), 512)
         mem.memcpy(sp, (&(*w).super) as *raw u8, sizeof(XuFsSuper))
+        if (*w).has_super_ext != u8(0) {
+            (*w).super_ext.ext_crc32c = fs_crc32c((&(*w).super_ext) as *raw u8, usize(60))
+            mem.memcpy(((sp as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw u8, (&(*w).super_ext) as *raw u8, sizeof(XuFsSuperExt))
+        }
         if wf(did, pbase + u64(XUFS_SUPER_SECTOR_B), 1, sp) == 0 {
             xufs_writer_abort(w)
             << false
@@ -4258,6 +5762,9 @@ pub fn xufs_writer_empty(ops xkernel.BlkDevOps) XuFsTargetWriter {
             data_start: u32(0), data_sectors: u32(0), file_count: u32(0), next_free_sector: u32(0),
             free_sectors: u32(0), super_crc32c: u32(0)
         },
+        super_ext: fs_super_ext_zero(),
+        cluster_shift: u8(0),
+        has_super_ext: u8(0),
         bitmap_pa: u64(0),
         inodes_pa: u64(0),
         bitmap_pages: 0,
@@ -4283,7 +5790,7 @@ pub fn fs_format_xufs_partition(ops xkernel.BlkDevOps, part_start_lba u64, part_
                 << false
             }
             p_motd := "/etc/motd"
-            c_motd := "Welcome to Xu OS (XuFS v3)!\n"
+            c_motd := "Welcome to Xu OS (XuFS v4)!\n"
             $mb := [16]u8{}
             $cb := [40]u8{}
             for i in 0:p_motd.len { mb[i] = u8(p_motd[i] & 255) }
@@ -4294,6 +5801,136 @@ pub fn fs_format_xufs_partition(ops xkernel.BlkDevOps, part_start_lba u64, part_
             }
         }
         << xufs_writer_finish(wp)
+    }
+}
+
+pub fn fs_pcache_configure_highmem() {
+    if pmm.pmm_highmem_total_frames() == 0 { << }
+    unsafe {
+        st := fs_state()
+        guard := (*st).lock.acquire()
+        _ := guard
+        if g_fs_pcache_ext_slots > 0 { << }
+        $ok := true
+        $di := 0
+        while di < XUFS_PCACHE_EXT_DIRS {
+            dpa := pmm.pmm_alloc_user_frame()
+            if dpa == u64(0) {
+                ok = false
+                <-
+            }
+            mem.memset(usize(hal.arch_pa_to_kva(dpa)) as *raw u8, u8(0), 4096)
+            g_fs_pcache_ext_dir[di] = dpa
+            di += 1
+        }
+        if ok {
+            g_fs_pcache_ext_slots = XUFS_PCACHE_EXT_SLOTS
+        } else {
+            $fi := 0
+            while fi < di {
+                pmm.pmm_free_frame(g_fs_pcache_ext_dir[fi])
+                g_fs_pcache_ext_dir[fi] = u64(0)
+                fi += 1
+            }
+        }
+    }
+}
+
+pub fn fs_pcache_prealloc() {
+    fs_pcache_configure_highmem()
+}
+
+pub fn fs_scale_format_mount_test(ops xkernel.BlkDevOps, out_total_secs *raw u64, out_cluster_shift *raw u8, out_max_inodes *raw u32, out_file_sz *raw u64, out_rw_ok *raw bool) bool {
+    tot := ops.total_sectors
+    if tot < u64(12582912) { // require >= 6 GiB disk for > 4 GiB offset test
+        << false
+    }
+    cshift := fs_adaptive_cluster_shift(tot)
+    max_ino := fs_adaptive_max_inodes(tot)
+    $sec := [512]u8{}
+    $rd := [512]u8{}
+    unsafe {
+        sp := ($&sec[0]) as *raw u8
+        rp := ($&rd[0]) as *raw u8
+        mem.memset(sp, u8(0), 512)
+        sb := sp as *raw XuFsSuper
+        (*sb).magic = XUFS_MAGIC
+        (*sb).generation = u64(1)
+        (*sb).version = u32(XUFS_VERSION)
+        if tot > u64(0xFFFFFFFF) {
+            (*sb).total_sectors = u32(0xFFFFFFFF)
+            (*sb).data_sectors = u32(0xFFFFFFFF)
+        } else {
+            (*sb).total_sectors = u32(tot)
+            (*sb).data_sectors = u32(tot - u64(XUFS_DATA_START))
+        }
+        (*sb).bitmap_start = u32(XUFS_BITMAP_START)
+        (*sb).bitmap_sectors = u32(XUFS_BITMAP_SECTORS)
+        (*sb).inode_start = u32(XUFS_INODE_START)
+        (*sb).inode_sectors = u32(XUFS_INODE_SECTORS)
+        (*sb).data_start = u32(XUFS_DATA_START)
+        (*sb).file_count = u32(1)
+        (*sb).next_free_sector = u32(XUFS_DATA_START)
+        (*sb).free_sectors = (*sb).data_sectors
+        (*sb).super_crc32c = fs_crc32c(sp, usize(60))
+
+        ext := ((sp as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw XuFsSuperExt
+        (*ext).ext_magic = XUFS_SUPER_EXT_MAGIC
+        (*ext).total_sectors64 = tot
+        (*ext).data_sectors64 = tot - u64(XUFS_DATA_START)
+        (*ext).max_inodes = max_ino
+        (*ext).cluster_shift = cshift
+        (*ext).ext_flags = u8(1)
+        (*ext).pad0 = u16(0)
+        (*ext).ext_crc32c = fs_crc32c(ext as *raw u8, usize(60))
+
+        wf := ops.write_sectors
+        rf := ops.read_sectors
+        if wf(ops.dev_id, u64(XUFS_SUPER_SECTOR_A), 1, sp) <= 0 { << false }
+        if wf(ops.dev_id, u64(XUFS_SUPER_SECTOR_B), 1, sp) <= 0 { << false }
+
+        // Test 48-bit inode size + cluster extent + CRC-skip flag
+        $ino := XuFsInode{
+            used: u32(1), size: u32(0), start_sector: u32(0), sector_count: u32(0),
+            flags: XUFS_FLAG_FILE | XUFS_FLAG_CLUSTER_EXT | XUFS_FLAG_CRC_SKIP,
+            data_crc32c: u32(0), extent_count: u32(0), mtime_sec: u32(0),
+            parent_ino: u32(0), name_len: u16(0), dir_reserved: u16(0),
+            name: [96]u8{}, extents: [15]XuFsExtent{}
+        }
+        test_off := u64(5368709120) // 5 GiB (> 4 GiB 32-bit limit!)
+        test_sz := test_off + u64(512)
+        fs_inode_set_size64(($&ino) as *raw XuFsInode, test_sz)
+
+        // Write & readback 512B pattern at real 5 GiB byte offset (LBA 10,485,760)
+        target_lba := test_off >> u64(9)
+        $pat := [512]u8{}
+        $got := [512]u8{}
+        for i in 0:512 {
+            pat[i] = u8((i * 37 + 0xA5) & 255)
+        }
+        if wf(ops.dev_id, target_lba, 1, ($&pat[0]) as *raw u8) <= 0 { << false }
+        if rf(ops.dev_id, target_lba, 1, ($&got[0]) as *raw u8) <= 0 { << false }
+        $pat_ok := mem.memcmp(($&pat[0]) as *raw u8, ($&got[0]) as *raw u8, 512) == 0
+
+        // Re-read superblock extension from disk & verify CRC-32C + 64-bit sectors
+        mem.memset(rp, u8(0), 512)
+        if rf(ops.dev_id, u64(XUFS_SUPER_SECTOR_B), 1, rp) <= 0 { << false }
+        rsb := rp as *raw XuFsSuper
+        rext := ((rp as usize) + usize(XUFS_SUPER_EXT_OFF)) as *raw XuFsSuperExt
+        sb_ok := (*rsb).magic == XUFS_MAGIC && (*rsb).super_crc32c == fs_crc32c(rp, usize(60))
+        ext_ok := (*rext).ext_magic == XUFS_SUPER_EXT_MAGIC &&
+                  (*rext).ext_crc32c == fs_crc32c(rext as *raw u8, usize(60)) &&
+                  (*rext).total_sectors64 == tot &&
+                  (*rext).max_inodes == max_ino &&
+                  (*rext).cluster_shift == cshift
+        sz_back := fs_inode_size64(($&ino) as *raw XuFsInode)
+        all_ok := sb_ok && ext_ok && pat_ok && sz_back == test_sz
+        if (out_total_secs as usize) != usize(0) { *out_total_secs = (*rext).total_sectors64 }
+        if (out_cluster_shift as usize) != usize(0) { *out_cluster_shift = (*rext).cluster_shift }
+        if (out_max_inodes as usize) != usize(0) { *out_max_inodes = (*rext).max_inodes }
+        if (out_file_sz as usize) != usize(0) { *out_file_sz = sz_back }
+        if (out_rw_ok as usize) != usize(0) { *out_rw_ok = all_ok }
+        << all_ok
     }
 }
 
@@ -4500,7 +6137,7 @@ pub fn fs_indirect_extent_self_test() bool {
 pub fn fs_clone_cow(src_path *raw u8, src_len int, dst_path *raw u8, dst_len int) bool {
     slen := fs_norm_dir_len(src_path, src_len)
     dlen := fs_norm_dir_len(dst_path, dst_len)
-    if slen <= 1 || dlen <= 1 || slen > XUFS_MAX_NAME || dlen > XUFS_MAX_NAME {
+    if slen <= 1 || dlen <= 1 || slen > XUFS_MAX_PATH || dlen > XUFS_MAX_PATH {
         << false
     }
     want_q := xkernel.exec_guard_should_quarantine_current_write(dst_path, dlen)
@@ -4517,14 +6154,20 @@ pub fn fs_clone_cow(src_path *raw u8, src_len int, dst_path *raw u8, dst_len int
             _ := guard
             if (*st).mounted == u32(0) { << false }
             src_idx := fs_find_inode(src_path, slen)
-            if src_idx < 0 { << false }
+            if src_idx <= XUFS_ROOT_INO { << false }
             src_ino := fs_inode_at(src_idx)
             if ((*src_ino).flags & XUFS_FLAG_DIR) != u32(0) ||
                ((*src_ino).flags & XUFS_FLAG_ENCRYPTED) != u32(0) ||
                (*src_ino).extent_count == u32(0) {
                 << false
             }
-            dst_old := fs_find_inode(dst_path, dlen)
+            $dst_parent := u32(XUFS_ROOT_INO)
+            $dst_base := 0 as *raw u8
+            $dst_blen := 0
+            if !fs_ensure_parent_dirs_locked(st, dst_path, dlen, ($&dst_parent) as *raw u32, ($&dst_base) as *raw *raw u8, ($&dst_blen) as *raw int) {
+                << false
+            }
+            dst_old := fs_lookup_child_locked(dst_parent, dst_base, dst_blen)
             if dst_old >= 0 {
                 if ((*fs_inode_at(dst_old)).flags & XUFS_FLAG_DIR) != u32(0) {
                     << false
@@ -4532,11 +6175,9 @@ pub fn fs_clone_cow(src_path *raw u8, src_len int, dst_path *raw u8, dst_len int
                 if !fs_unlink_idx_locked(st, dst_old) {
                     << false
                 }
-            } else if fs_has_children_locked(dst_path, dlen) {
-                << false
             }
             new_idx := fs_find_free_inode_slot()
-            if new_idx < 0 { << false }
+            if new_idx <= XUFS_ROOT_INO { << false }
             $sexts := [76]XuFsExtent{}
             $src_ind := u32(0)
             src_ecnt := fs_inode_load_extents_locked(src_ino, ($&sexts[0]) as *raw XuFsExtent, ($&src_ind) as *raw u32)
@@ -4556,18 +6197,17 @@ pub fn fs_clone_cow(src_path *raw u8, src_len int, dst_path *raw u8, dst_len int
             dst_ino := fs_inode_at(new_idx)
             mem.memset(dst_ino as *raw u8, u8(0), sizeof(XuFsInode))
             (*dst_ino).used = u32(1)
-            (*dst_ino).size = (*src_ino).size
+            fs_inode_set_size64(dst_ino, fs_inode_size64(src_ino))
             (*dst_ino).data_crc32c = (*src_ino).data_crc32c
             (*dst_ino).mtime_sec = (*src_ino).mtime_sec
-            $dflags := ((*src_ino).flags & (XUFS_FLAG_FILE | XUFS_FLAG_EXEC | XUFS_FLAG_QUARANTINE)) | XUFS_FLAG_COW_SHARED
+            $dflags := ((*src_ino).flags & (XUFS_FLAG_FILE | XUFS_FLAG_EXEC | XUFS_FLAG_QUARANTINE | XUFS_FLAG_CLUSTER_EXT | XUFS_FLAG_CRC_SKIP)) | XUFS_FLAG_COW_SHARED
             if want_q { dflags = dflags | XUFS_FLAG_QUARANTINE }
             (*dst_ino).flags = dflags
             if !fs_inode_store_extents_locked(st, dst_ino, ($&sexts[0]) as *raw XuFsExtent, src_ecnt, u32(0)) {
                 mem.memset(dst_ino as *raw u8, u8(0), sizeof(XuFsInode))
                 << false
             }
-            np := fs_inode_name_ptr(dst_ino)
-            mem.memcpy(np, dst_path, dlen)
+            fs_set_inode_dirent(dst_ino, dst_parent, dst_base, dst_blen)
             (*st).super.file_count += u32(1)
             g_fs_cow_inodes += u32(1)
             fs_hash_insert_idx(new_idx)
@@ -4664,7 +6304,7 @@ pub fn fs_cow_clone_self_test() bool {
 }
 
 pub fn fs_verify_file_integrity(path *raw u8, path_len int) bool {
-    if (path as usize) == usize(0) || path_len <= 0 || path_len > XUFS_MAX_NAME {
+    if (path as usize) == usize(0) || path_len <= 1 || path_len > XUFS_MAX_PATH {
         << false
     }
     unsafe {
@@ -4723,6 +6363,7 @@ pub fn fs_fscrypt_self_test() bool {
            fs_write_encrypted(pbp, pb_s.len, plain, 3072) {
             $lba_a0 := u32(0)
             $lba_a1 := u32(0)
+            $lba_a5 := u32(0)
             $lba_b0 := u32(0)
             $enc_flag_ok := false
             if true {
@@ -4738,10 +6379,11 @@ pub fn fs_fscrypt_self_test() bool {
                                   ((*ino_b).flags & XUFS_FLAG_ENCRYPTED) != u32(0)
                     _ := fs_extent_map_run(ino_a, u32(0), u32(1), ($&lba_a0) as *raw u32)
                     _ := fs_extent_map_run(ino_a, u32(1), u32(1), ($&lba_a1) as *raw u32)
+                    _ := fs_extent_map_run(ino_a, u32(5), u32(1), ($&lba_a5) as *raw u32)
                     _ := fs_extent_map_run(ino_b, u32(0), u32(1), ($&lba_b0) as *raw u32)
                 }
             }
-            raw_ok := enc_flag_ok && lba_a0 != u32(0) && lba_a1 != u32(0) && lba_b0 != u32(0) &&
+            raw_ok := enc_flag_ok && lba_a0 != u32(0) && lba_a1 != u32(0) && lba_a5 != u32(0) && lba_b0 != u32(0) &&
                       fs_dev_read_sectors(u64(lba_a0), 1, raw_a0) &&
                       fs_dev_read_sectors(u64(lba_a1), 1, raw_a1) &&
                       fs_dev_read_sectors(u64(lba_b0), 1, raw_b0) &&
@@ -4749,8 +6391,23 @@ pub fn fs_fscrypt_self_test() bool {
                       mem.memcmp(raw_a0, raw_a1, 512) != 0 &&
                       mem.memcmp(raw_a0, raw_b0, 512) != 0
 
-            // Partial unaligned write crossing sector 0 -> 1 -> 2
+            // Partial unaligned write crossing sector 0 -> 1 -> 2 must allocate fresh LBAs for overwritten sectors
+            // (preventing ChaCha20 nonce reuse) while keeping untouched sector 5 on its original LBA.
             pw := fs_write_at(pap, pa_s.len, 500, patch, 600, false)
+            $lba_a0_after := u32(0)
+            $lba_a5_after := u32(0)
+            if true {
+                st := fs_state()
+                guard := (*st).lock.acquire()
+                _ := guard
+                ia2 := fs_find_inode(pap, pa_s.len)
+                if ia2 >= 0 {
+                    ino_a2 := fs_inode_at(ia2)
+                    _ := fs_extent_map_run(ino_a2, u32(0), u32(1), ($&lba_a0_after) as *raw u32)
+                    _ := fs_extent_map_run(ino_a2, u32(5), u32(1), ($&lba_a5_after) as *raw u32)
+                }
+            }
+            oop_ok := lba_a0_after != u32(0) && lba_a0_after != lba_a0 && lba_a5_after == lba_a5
             mem.memcpy(((plain as usize) + usize(500)) as *raw u8, patch, 600)
             r_full := fs_read(pap, pa_s.len, rbuf, 3072)
             full_ok := r_full == 3072 && mem.memcmp(rbuf, plain, 3072) == 0
@@ -4759,21 +6416,21 @@ pub fn fs_fscrypt_self_test() bool {
             cow_deny := !fs_clone_cow(pap, pa_s.len, pcp, pc_s.len)
             integ_ok0 := fs_verify_file_integrity(pap, pa_s.len)
 
-            // Re-read raw_a0 after partial write, flip 1 bit on disk, detect tamper, restore
+            // Re-read relocated lba_a0_after, flip 1 bit on disk, detect tamper, restore
             $tamper_ok := false
-            if fs_dev_read_sectors(u64(lba_a0), 1, raw_a0) {
+            if lba_a0_after != u32(0) && fs_dev_read_sectors(u64(lba_a0_after), 1, raw_a0) {
                 tptr := ((raw_a0 as usize) + usize(17)) as *raw u8
                 *tptr = *tptr ^ u8(1)
-                if fs_dev_write_sectors(u64(lba_a0), 1, raw_a0) {
+                if fs_dev_write_sectors(u64(lba_a0_after), 1, raw_a0) {
                     fs_pcache_invalidate_all()
                     det := !fs_verify_file_integrity(pap, pa_s.len)
                     *tptr = *tptr ^ u8(1)
-                    rest := fs_dev_write_sectors(u64(lba_a0), 1, raw_a0)
+                    rest := fs_dev_write_sectors(u64(lba_a0_after), 1, raw_a0)
                     fs_pcache_invalidate_all()
                     tamper_ok = det && rest && fs_verify_file_integrity(pap, pa_s.len)
                 }
             }
-            ok = raw_ok && pw == 600 && full_ok && part_ok && cow_deny && integ_ok0 && tamper_ok
+            ok = raw_ok && oop_ok && pw == 600 && full_ok && part_ok && cow_deny && integ_ok0 && tamper_ok
         }
         _ := fs_unlink(pap, pa_s.len)
         _ := fs_unlink(pbp, pb_s.len)
@@ -4781,4 +6438,194 @@ pub fn fs_fscrypt_self_test() bool {
     }
     pmm.pmm_free_contiguous(scratch_pa, 4)
     << ok && fs_free_sectors() == free0 && fs_file_count() == files0 && pmm.pmm_free_frames() == pmm0
+}
+
+pub fn fs_dir_v4_self_test() bool {
+    free0 := fs_free_sectors()
+    files0 := fs_file_count()
+    // 7-level nested path > 180 bytes (far beyond the old 103-byte XuFS v3 flat ceiling)
+    d1 := "/tmp/_xufsv4_root_alpha_0123456789"
+    d1_new := "/tmp/_xufsv4_moved_beta_0123456789"
+    sub_rel := "/lvl1_dir_component_aaaaaaaa/lvl2_dir_component_bbbbbbbb/lvl3_dir_component_cccccccc/lvl4_dir_component_dddddddd/lvl5_dir_component_eeeeeeee"
+    leaf_rel := "/deep_payload_file_v4_0123456789.bin"
+    deep_dir_a_len := d1.len + sub_rel.len
+    deep_dir_b_len := d1_new.len + sub_rel.len
+    deep_a_len := deep_dir_a_len + leaf_rel.len
+    deep_b_len := deep_dir_b_len + leaf_rel.len
+    if deep_a_len <= 160 || deep_a_len > XUFS_MAX_PATH || deep_b_len > XUFS_MAX_PATH {
+        << false
+    }
+    $p_d1 := [64]u8{}
+    $p_d1n := [64]u8{}
+    $p_da := [256]u8{}
+    $p_db := [256]u8{}
+    $p_ddira := [256]u8{}
+    $p_ddirb := [256]u8{}
+    $payload := [128]u8{}
+    $rbuf := [128]u8{}
+    $ldir := [128]u8{}
+    for i in 0:d1.len {
+        b := u8(d1[i] & 255)
+        p_d1[i] = b
+        p_ddira[i] = b
+        p_da[i] = b
+    }
+    for i in 0:d1_new.len {
+        b := u8(d1_new[i] & 255)
+        p_d1n[i] = b
+        p_ddirb[i] = b
+        p_db[i] = b
+    }
+    for i in 0:sub_rel.len {
+        b := u8(sub_rel[i] & 255)
+        p_ddira[d1.len + i] = b
+        p_da[d1.len + i] = b
+        p_ddirb[d1_new.len + i] = b
+        p_db[d1_new.len + i] = b
+    }
+    for i in 0:leaf_rel.len {
+        b := u8(leaf_rel[i] & 255)
+        p_da[deep_dir_a_len + i] = b
+        p_db[deep_dir_b_len + i] = b
+    }
+    for i in 0:128 { payload[i] = u8((i * 37 + 11) & 255) }
+
+    $ok := false
+    unsafe {
+        pa := ($&p_da[0]) as *raw u8
+        pb := ($&p_db[0]) as *raw u8
+        pd1 := ($&p_d1[0]) as *raw u8
+        pd1n := ($&p_d1n[0]) as *raw u8
+        pddira := ($&p_ddira[0]) as *raw u8
+        pddirb := ($&p_ddirb[0]) as *raw u8
+        pay := ($&payload[0]) as *raw u8
+        rb := ($&rbuf[0]) as *raw u8
+        lb := ($&ldir[0]) as *raw u8
+
+        if fs_write(pa, deep_a_len, pay, 128) {
+            $leaf_ino0 := -1
+            $leaf_lba0 := u32(0)
+            if true {
+                st := fs_state()
+                guard := (*st).lock.acquire()
+                _ := guard
+                leaf_ino0 = fs_find_inode(pa, deep_a_len)
+                if leaf_ino0 > XUFS_ROOT_INO {
+                    leaf_lba0 = (*fs_inode_at(leaf_ino0)).extents[0].start_sector
+                }
+            }
+            // Reject cycle rename (moving parent into own descendant) and non-empty dir unlink
+            cycle_denied := !fs_rename(pd1, d1.len, pddira, deep_dir_a_len)
+            nonempty_denied := !fs_unlink(pd1, d1.len)
+            ld_n := fs_listdir_buf(pddira, deep_dir_a_len, lb, 128)
+            // O(1) top-level directory subtree rename: must preserve leaf inode index & extent LBA
+            renamed := fs_rename(pd1, d1.len, pd1n, d1_new.len)
+            $leaf_ino1 := -1
+            $leaf_lba1 := u32(0)
+            if renamed {
+                st := fs_state()
+                guard := (*st).lock.acquire()
+                _ := guard
+                leaf_ino1 = fs_find_inode(pb, deep_b_len)
+                if leaf_ino1 > XUFS_ROOT_INO {
+                    leaf_lba1 = (*fs_inode_at(leaf_ino1)).extents[0].start_sector
+                }
+            }
+            remount_ok := renamed && fs_mount()
+            got := fs_read(pb, deep_b_len, rb, 128)
+            // Wave 18: verify ".." traversal, >180B vnode handle (no stack overflow), unlink-while-open, and append CRC32C
+            dotdot_s := "/tmp/_xufsv4_moved_beta_0123456789/lvl1_dir_component_aaaaaaaa/../lvl1_dir_component_aaaaaaaa"
+            $p_dd := [128]u8{}
+            for di in 0:dotdot_s.len { p_dd[di] = u8(dotdot_s[di] & 255) }
+            $dd_ok := false
+            if true {
+                st := fs_state()
+                guard := (*st).lock.acquire()
+                _ := guard
+                dd_ok = fs_find_inode(($&p_dd[0]) as *raw u8, dotdot_s.len) > XUFS_ROOT_INO
+            }
+
+            $vid := u32(0)
+            $vnode_long_ok := false
+            if xkernel.vnode_open(pb, deep_b_len, false, false, ($&vid) as *raw u32) == xkernel.KERR_OK {
+                $vsz := u64(0)
+                $vmd := u32(0)
+                $vino := u64(0)
+                $vrb := [128]u8{}
+                vrn := xkernel.vnode_read_at(vid, u64(0), ($&vrb[0]) as *raw u8, 128)
+                vnode_long_ok = xkernel.vnode_stat(vid, ($&vsz) as *raw u64, ($&vmd) as *raw u32, ($&vino) as *raw u64) &&
+                                vsz == u64(128) && vrn == 128 && mem.memcmp(pay, ($&vrb[0]) as *raw u8, 128) == 0
+                xkernel.vnode_release(vid)
+            }
+
+            // POSIX unlink-while-open: pin original inode, unlink, recreate same path with new bytes, verify isolation & reclaim
+            uwo_s := "/tmp/_w18_uwo.bin"
+            $p_uwo := [32]u8{}
+            for ui in 0:uwo_s.len { p_uwo[ui] = u8(uwo_s[ui] & 255) }
+            $orig_d := [16]u8{}
+            $new_d := [16]u8{}
+            $rd_pin := [16]u8{}
+            $rd_new := [16]u8{}
+            for bi in 0:16 {
+                orig_d[bi] = u8(0x41 + bi)
+                new_d[bi] = u8(0x61 + bi)
+            }
+            $uwo_ok := false
+            if fs_write(($&p_uwo[0]) as *raw u8, uwo_s.len, ($&orig_d[0]) as *raw u8, 16) {
+                pin := fs_open_pin_path(($&p_uwo[0]) as *raw u8, uwo_s.len)
+                unl := pin > XUFS_ROOT_INO && fs_unlink(($&p_uwo[0]) as *raw u8, uwo_s.len)
+                gone := fs_file_size(($&p_uwo[0]) as *raw u8, uwo_s.len) < 0
+                rewr := fs_write(($&p_uwo[0]) as *raw u8, uwo_s.len, ($&new_d[0]) as *raw u8, 16)
+                rn_pin := fs_read_by_idx_at(pin, 0, ($&rd_pin[0]) as *raw u8, 16)
+                rn_new := fs_read(($&p_uwo[0]) as *raw u8, uwo_s.len, ($&rd_new[0]) as *raw u8, 16)
+                if pin > XUFS_ROOT_INO { fs_open_release_idx(pin) }
+                _ := fs_unlink(($&p_uwo[0]) as *raw u8, uwo_s.len)
+                uwo_ok = unl && gone && rewr && rn_pin == 16 && rn_new == 16 &&
+                         mem.memcmp(($&orig_d[0]) as *raw u8, ($&rd_pin[0]) as *raw u8, 16) == 0 &&
+                         mem.memcmp(($&new_d[0]) as *raw u8, ($&rd_new[0]) as *raw u8, 16) == 0
+            }
+
+            // Streaming append CRC32C consistency check
+            app_s := "/tmp/_w18_crc.bin"
+            $p_app := [32]u8{}
+            for ai in 0:app_s.len { p_app[ai] = u8(app_s[ai] & 255) }
+            $full_d := [1024]u8{}
+            for fi in 0:1024 { full_d[fi] = u8((fi * 29 + 7) & 255) }
+            $app_crc_ok := false
+            if fs_write_at(($&p_app[0]) as *raw u8, app_s.len, 0, ($&full_d[0]) as *raw u8, 512, true) == 512 &&
+               fs_write_at(($&p_app[0]) as *raw u8, app_s.len, 512, ($&full_d[512]) as *raw u8, 512, false) == 512 {
+                $a_fl := u32(0)
+                $a_sz := u32(0)
+                $a_crc := u32(0)
+                if fs_get_exec_meta(($&p_app[0]) as *raw u8, app_s.len, ($&a_fl) as *raw u32, ($&a_sz) as *raw u32, ($&a_crc) as *raw u32) {
+                    app_crc_ok = a_sz == u32(1024) && a_crc == fs_crc32c(($&full_d[0]) as *raw u8, usize(1024))
+                }
+            }
+            _ := fs_unlink(($&p_app[0]) as *raw u8, app_s.len)
+
+            ok = leaf_ino0 > XUFS_ROOT_INO && leaf_lba0 != u32(0) &&
+                 cycle_denied && nonempty_denied && ld_n > 20 &&
+                 renamed && leaf_ino1 == leaf_ino0 && leaf_lba1 == leaf_lba0 &&
+                 remount_ok && got == 128 && mem.memcmp(pay, rb, 128) == 0 &&
+                 fs_file_size(pa, deep_a_len) < 0 &&
+                 dd_ok && vnode_long_ok && uwo_ok && app_crc_ok
+        }
+
+        // Cleanup leaf and all 6 intermediate directory inodes bottom-up
+        _ := fs_unlink(pb, deep_b_len)
+        _ := fs_unlink(pa, deep_a_len)
+        $clen := deep_dir_b_len
+        while clen > 4 {
+            _ := fs_unlink(pddirb, clen)
+            clen -= 1
+            while clen > 4 && p_ddirb[clen] != u8(47) { clen -= 1 }
+        }
+        $clen_a := deep_dir_a_len
+        while clen_a > 4 {
+            _ := fs_unlink(pddira, clen_a)
+            clen_a -= 1
+            while clen_a > 4 && p_ddira[clen_a] != u8(47) { clen_a -= 1 }
+        }
+    }
+    << ok && fs_free_sectors() == free0 && fs_file_count() == files0
 }

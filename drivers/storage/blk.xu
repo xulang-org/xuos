@@ -5,11 +5,15 @@ $x64
 #core/arch
 #core/fmt
 #core/mem
+#core/pci
 #core/sync
 #core/virtio
 #xuos/xkernel
 #xuos/hal/pmm
 #xuos/hal/x64
+
+const BLK_BOUNCE_PAGES = 16
+const BLK_BOUNCE_SECTORS = 128
 
 @repr("C")
 pub struct BlkState {
@@ -25,11 +29,109 @@ static $blk_state BlkState
 @align(16)
 static $blk_fmt_buf [128]u8
 static $g_blk_msix_hook *raw u8
+static $g_blk_bounce_pa u64 = u64(0)
 
 pub fn blk_register_msix_arm_hook(f fn()) {
     unsafe {
         g_blk_msix_hook = (f) as *raw u8
     }
+}
+
+fn blk_align_up_4k(v u64) u64 {
+    << ((v + u64(4095)) / u64(4096)) * u64(4096)
+}
+
+fn blk_init_pci_modern_iommu(blk *raw virtio.VirtioPciBlkDriver, caps *raw virtio.VirtioPciModernCaps, dma_base u64, dma_bytes u64) bool {
+    if (blk as usize) == usize(0) || (caps as usize) == usize(0) || dma_base == u64(0) || (dma_base & u64(4095)) != u64(0) || dma_bytes < u64(16384) {
+        << false
+    }
+    unsafe {
+        c := *caps
+        if c.common_cfg == u64(0) || c.notify_base == u64(0) || c.isr_cfg == u64(0) || c.device_cfg == u64(0) {
+            << false
+        }
+        cmd := pci.pci_read32(u8(0), c.pci_dev, u8(0), u8(0x04))
+        pci.pci_write32(u8(0), c.pci_dev, u8(0), u8(0x04), cmd | u32(0x06))
+
+        st_p := usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_STATUS)) as *raw u8
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_RESET))
+        arch.fence()
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE))
+        volatile_write(st_p, u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER))
+
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(0))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, u32(0))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+        feat_hi := volatile_read(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT_SEL)) as *raw u32, u32(1))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_DRV_FEAT)) as *raw u32, feat_hi & u32(3))
+
+        st_fok := u8(virtio.VIRTIO_STATUS_ACKNOWLEDGE | virtio.VIRTIO_STATUS_DRIVER | virtio.VIRTIO_STATUS_FEATURES_OK)
+        volatile_write(st_p, st_fok)
+        if (volatile_read(st_p) & u8(virtio.VIRTIO_STATUS_FEATURES_OK)) == u8(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SELECT)) as *raw u16, u16(0))
+        $q_size := u32(volatile_read(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16))
+        if q_size < u32(8) || (q_size & (q_size - u32(1))) != u32(0) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+        if q_size > u32(256) {
+            q_size = u32(256)
+            volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_SIZE)) as *raw u16, u16(q_size))
+        }
+
+        avail_off := u64(q_size) * u64(16)
+        used_off := blk_align_up_4k(avail_off + u64(6) + u64(q_size) * u64(2))
+        if used_off + u64(6) + u64(q_size) * u64(8) > u64(12288) {
+            volatile_write(st_p, u8(virtio.VIRTIO_STATUS_FAILED))
+            << false
+        }
+
+        mem.memset(usize(dma_base) as *raw u8, u8(0), 16384)
+        arch.fence()
+
+        desc_pa := dma_base
+        avail_pa := dma_base + avail_off
+        used_pa := dma_base + used_off
+
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_LO)) as *raw u32, u32(desc_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_DESC_HI)) as *raw u32, u32(desc_pa >> u64(32)))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_LO)) as *raw u32, u32(avail_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_AVAIL_HI)) as *raw u32, u32(avail_pa >> u64(32)))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_LO)) as *raw u32, u32(used_pa & u64(0xFFFFFFFF)))
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_USED_HI)) as *raw u32, u32(used_pa >> u64(32)))
+
+        q_notify_off := volatile_read(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_NOTIFY_OFF)) as *raw u16)
+        notify_pa := c.notify_base + u64(q_notify_off) * u64(c.notify_off_multiplier)
+
+        volatile_write(usize(c.common_cfg + u64(virtio.VIRTIO_COMMON_Q_ENABLE)) as *raw u16, u16(1))
+        volatile_write(st_p, st_fok | u8(virtio.VIRTIO_STATUS_DRIVER_OK))
+
+        cap_lo := volatile_read(usize(c.device_cfg) as *raw u32)
+        cap_hi := volatile_read(usize(c.device_cfg + u64(4)) as *raw u32)
+
+        (*blk).io_base = u16(0)
+        (*blk).pci_dev = c.pci_dev
+        (*blk).queue_size = q_size
+        (*blk).avail_idx = u16(0)
+        (*blk).last_used_idx = u16(0)
+        (*blk).is_modern = u32(1)
+        (*blk).capacity_sectors = (u64(cap_hi) << u64(32)) | u64(cap_lo)
+        (*blk).desc_addr = desc_pa
+        (*blk).avail_addr = avail_pa
+        (*blk).used_addr = used_pa
+        (*blk).req_addr = dma_base + u64(12288)
+        (*blk).status_addr = dma_base + u64(12352)
+        (*blk).common_cfg = c.common_cfg
+        (*blk).notify_addr = notify_pa
+        (*blk).isr_addr = c.isr_cfg
+        (*blk).device_cfg = c.device_cfg
+    }
+    << true
 }
 
 pub fn blk_init() bool {
@@ -68,8 +170,14 @@ pub fn blk_init() bool {
                 }
                 off += u64(4096)
             }
-            if map_ok && blk_state.drv.init_pci_modern(($&caps) as *raw virtio.VirtioPciModernCaps, dma_phys, u64(16384)) {
-                inited = true
+            if map_ok {
+                volatile_write(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT_SEL)) as *raw u32, u32(1))
+                dev_feat_hi := volatile_read(usize(caps.common_cfg + u64(virtio.VIRTIO_COMMON_DEV_FEAT)) as *raw u32)
+                if (dev_feat_hi & u32(2)) != u32(0) {
+                    inited = blk_init_pci_modern_iommu(($&blk_state.drv) as *raw virtio.VirtioPciBlkDriver, ($&caps) as *raw virtio.VirtioPciModernCaps, dma_phys, u64(16384))
+                } else {
+                    inited = blk_state.drv.init_pci_modern(($&caps) as *raw virtio.VirtioPciModernCaps, dma_phys, u64(16384))
+                }
             }
         }
         if !inited {
@@ -79,6 +187,7 @@ pub fn blk_init() bool {
                 << false
             }
         }
+        _ := blk_ensure_bounce_locked()
         blk_state.ready = u64(1)
     }
     << true
@@ -132,6 +241,10 @@ pub fn blk_quiesce_for_user_host() bool {
             pmm.pmm_free_contiguous(blk_state.dma_base, 4)
             blk_state.dma_base = u64(0)
         }
+        if g_blk_bounce_pa != u64(0) {
+            pmm.pmm_free_contiguous(g_blk_bounce_pa, BLK_BOUNCE_PAGES)
+            g_blk_bounce_pa = u64(0)
+        }
         blk_state.drv.common_cfg = u64(0)
         blk_state.drv.io_base = u16(0)
         << true
@@ -160,7 +273,29 @@ pub fn blk_capacity_sectors() u64 {
     }
 }
 
+fn blk_ensure_bounce_locked() u64 {
+    unsafe {
+        if g_blk_bounce_pa == u64(0) {
+            g_blk_bounce_pa = pmm.pmm_alloc_contiguous(BLK_BOUNCE_PAGES)
+        }
+        << g_blk_bounce_pa
+    }
+}
+
+fn blk_buf_needs_bounce(buf *raw u8) bool {
+    << blk_span_needs_bounce(buf, 512)
+}
+
+fn blk_span_needs_bounce(buf *raw u8, nbytes int) bool {
+    addr := buf as u64
+    if nbytes <= 0 || (addr & u64(511)) != u64(0) || addr >= 0x100000000u64 {
+        << true
+    }
+    << u64(nbytes) > (0x100000000u64 - addr)
+}
+
 pub fn blk_read_sector(sector u64, buf *raw u8) bool {
+    if (buf as usize) == usize(0) { << false }
     unsafe {
         guard := blk_state.lock.acquire()
         if blk_state.ready == u64(0) || blk_state.dma_base == u64(0) {
@@ -168,13 +303,27 @@ pub fn blk_read_sector(sector u64, buf *raw u8) bool {
         }
         $saved_cr3 := u64(0)
         switched := storage_enter_kernel_mmio_cr3(($&saved_cr3) as *raw u64)
-        ok := blk_state.drv.read_sector(sector, buf)
+        $ok := false
+        if blk_buf_needs_bounce(buf) {
+            bpa := blk_ensure_bounce_locked()
+            if bpa != u64(0) {
+                ok = blk_state.drv.read_sector(sector, bpa as *raw u8)
+                if ok {
+                    mem.memcpy(buf, bpa as *raw u8, 512)
+                }
+            }
+        } else {
+            ok = blk_state.drv.read_sector(sector, buf)
+        }
         storage_leave_kernel_mmio_cr3(switched, saved_cr3)
         << ok
     }
 }
 
 pub fn blk_read_sectors(sector u64, count int, buf *raw u8) bool {
+    if count <= 0 || (buf as usize) == usize(0) {
+        << false
+    }
     unsafe {
         guard := blk_state.lock.acquire()
         if blk_state.ready == u64(0) || blk_state.dma_base == u64(0) {
@@ -182,13 +331,34 @@ pub fn blk_read_sectors(sector u64, count int, buf *raw u8) bool {
         }
         $saved_cr3 := u64(0)
         switched := storage_enter_kernel_mmio_cr3(($&saved_cr3) as *raw u64)
-        ok := blk_state.drv.read_sectors(sector, count, buf)
+        $ok := true
+        if count <= BLK_BOUNCE_SECTORS && !blk_span_needs_bounce(buf, count * 512) {
+            ok = blk_state.drv.read_sectors(sector, count, buf)
+        } else {
+            bpa := blk_ensure_bounce_locked()
+            if bpa == u64(0) {
+                ok = false
+            } else {
+                $done := 0
+                while done < count && ok {
+                    $chunk := count - done
+                    if chunk > BLK_BOUNCE_SECTORS { chunk = BLK_BOUNCE_SECTORS }
+                    ok = blk_state.drv.read_sectors(sector + u64(done), chunk, bpa as *raw u8)
+                    if ok {
+                        dst := ((buf as usize) + usize(done * 512)) as *raw u8
+                        mem.memcpy(dst, bpa as *raw u8, chunk * 512)
+                    }
+                    done += chunk
+                }
+            }
+        }
         storage_leave_kernel_mmio_cr3(switched, saved_cr3)
         << ok
     }
 }
 
 pub fn blk_write_sector(sector u64, buf *raw u8) bool {
+    if (buf as usize) == usize(0) { << false }
     unsafe {
         guard := blk_state.lock.acquire()
         if blk_state.ready == u64(0) || blk_state.dma_base == u64(0) {
@@ -196,7 +366,16 @@ pub fn blk_write_sector(sector u64, buf *raw u8) bool {
         }
         $saved_cr3 := u64(0)
         switched := storage_enter_kernel_mmio_cr3(($&saved_cr3) as *raw u64)
-        ok := blk_state.drv.write_sector(sector, buf)
+        $ok := false
+        if blk_buf_needs_bounce(buf) {
+            bpa := blk_ensure_bounce_locked()
+            if bpa != u64(0) {
+                mem.memcpy(bpa as *raw u8, buf, 512)
+                ok = blk_state.drv.write_sector(sector, bpa as *raw u8)
+            }
+        } else {
+            ok = blk_state.drv.write_sector(sector, buf)
+        }
         storage_leave_kernel_mmio_cr3(switched, saved_cr3)
         << ok
     }
@@ -213,7 +392,25 @@ pub fn blk_write_sectors(sector u64, count int, buf *raw u8) bool {
         }
         $saved_cr3 := u64(0)
         switched := storage_enter_kernel_mmio_cr3(($&saved_cr3) as *raw u64)
-        ok := blk_state.drv.write_sectors(sector, count, buf)
+        $ok := true
+        if count <= BLK_BOUNCE_SECTORS && !blk_span_needs_bounce(buf, count * 512) {
+            ok = blk_state.drv.write_sectors(sector, count, buf)
+        } else {
+            bpa := blk_ensure_bounce_locked()
+            if bpa == u64(0) {
+                ok = false
+            } else {
+                $done := 0
+                while done < count && ok {
+                    $chunk := count - done
+                    if chunk > BLK_BOUNCE_SECTORS { chunk = BLK_BOUNCE_SECTORS }
+                    src := ((buf as usize) + usize(done * 512)) as *raw u8
+                    mem.memcpy(bpa as *raw u8, src, chunk * 512)
+                    ok = blk_state.drv.write_sectors(sector + u64(done), chunk, bpa as *raw u8)
+                    done += chunk
+                }
+            }
+        }
         storage_leave_kernel_mmio_cr3(switched, saved_cr3)
         << ok
     }

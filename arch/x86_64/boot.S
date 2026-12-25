@@ -198,6 +198,7 @@ _boot64:
     movq $0, os_boot_fb_height(%rip)
     movq $0, os_boot_fb_bpp(%rip)
     movq $0, os_boot_fb_type(%rip)
+    movq $0, os_boot_acpi_rsdp(%rip)
     mov saved_mb_magic(%rip), %eax
     cmp $0x2BADB002, %eax
     jne .Lmb_done
@@ -394,6 +395,19 @@ _boot64:
     movzbl 114(%rdi), %eax         /* mb_info->framebuffer_blue_field_position */
     movq %rax, os_boot_fb_blue_pos(%rip)
 .Lmb_done:
+    /* Capture UEFI ACPI RSDP handoff tag written at mb_info + 120 ("XUOSRSDP") / +128 (pa). */
+    mov saved_mb_magic(%rip), %eax
+    cmp $0x2BADB002, %eax
+    jne .Lmb_acpi_done
+    mov saved_mb_info(%rip), %edi
+    test %rdi, %rdi
+    jz .Lmb_acpi_done
+    movabs $0x58554F5352534450, %rax
+    cmp %rax, 120(%rdi)
+    jne .Lmb_acpi_done
+    movq 128(%rdi), %rax
+    movq %rax, os_boot_acpi_rsdp(%rip)
+.Lmb_acpi_done:
 
     /* Populate BootInfo directly in linked .bss.boot symbol os_boot_info. */
     lea os_boot_info(%rip), %rdi
@@ -826,6 +840,27 @@ os_xsetbv:
     movq %rsi, %rdx
     shrq $32, %rdx
     xsetbv
+    ret
+
+.globl os_fxsave64
+/* void os_fxsave64(u8 *buf) */
+os_fxsave64:
+    fxsave64 (%rdi)
+    ret
+
+.globl os_fxrstor64
+/* void os_fxrstor64(u8 *buf) */
+os_fxrstor64:
+    fxrstor64 (%rdi)
+    ret
+
+.globl os_fpu_reset_default
+/* void os_fpu_reset_default(void) */
+os_fpu_reset_default:
+    fninit
+    pushq $0x1F80
+    ldmxcsr (%rsp)
+    popq %rax
     ret
 
 .globl os_xsave64
@@ -1390,6 +1425,9 @@ os_boot_fb_bpp:
     .skip 8
 .globl os_boot_fb_type
 os_boot_fb_type:
+    .skip 8
+.globl os_boot_acpi_rsdp
+os_boot_acpi_rsdp:
     .skip 8
 .globl os_boot_fb_red_pos
 os_boot_fb_red_pos:

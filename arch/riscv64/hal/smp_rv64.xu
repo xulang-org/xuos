@@ -7,11 +7,14 @@ $freestanding
 #core/arch
 #core/task
 #xuos/xkernel
+#xuos/hal/pmm
 
 static $g_ap_hart u64 = u64(0)
 static $g_ap_online u32 = u32(0)
+static $g_ap_boot_done_cpu u32 = u32(0)
 static $g_ap_stack [16384]u8
-static $g_ap_desc arch.SmpBootDesc
+static $g_ap_stack_bases [MAX_HARTS]u64
+static $g_ap_desc [MAX_HARTS]arch.SmpBootDesc
 static $g_barrier_phase u32 = u32(0)
 static $g_barrier_arrived u32 = u32(0)
 static $g_barrier_sum u64 = u64(0)
@@ -70,25 +73,33 @@ fn smp_barrier_round(round u32) {
 }
 
 fn ap_hart_entry(arg u64) {
-    _ := arg
+    $cidx := int(arg & u64(0xFF))
+    if cidx <= 0 || cidx >= MAX_HARTS {
+        cidx = 1
+    }
     unsafe {
-        arch.rv64_write_tp(u64(1))
+        arch.rv64_write_tp(u64(cidx))
         rv64_mmu_enable_hart()
-        rv64_trap_init_hart(1)
+        rv64_trap_init_hart(cidx)
         rv64_enable_irqs()
-        arch.atomic_store_u32(($&g_ap_online) as *raw u32, u32(1))
-
-        $sp := 0
-        while arch.atomic_load_u32(($&g_ap_go) as *raw u32) == u32(0) && sp < 20000000 {
-            arch.cpu_relax()
-            sp += 1
+        if cidx == 1 {
+            arch.atomic_store_u32(($&g_ap_online) as *raw u32, u32(1))
         }
-        if arch.atomic_load_u32(($&g_ap_go) as *raw u32) != u32(0) {
-            for r in 0:1000 {
-                _ := arch.atomic_fetch_add_u64(($&g_barrier_sum) as *raw u64, u64(1))
-                smp_barrier_round(u32(r))
+        arch.atomic_store_u32(($&g_ap_boot_done_cpu) as *raw u32, u32(cidx))
+
+        if cidx == 1 {
+            $sp := 0
+            while arch.atomic_load_u32(($&g_ap_go) as *raw u32) == u32(0) && sp < 20000000 {
+                arch.cpu_relax()
+                sp += 1
             }
-            arch.atomic_store_u32(($&g_ap_done) as *raw u32, u32(1))
+            if arch.atomic_load_u32(($&g_ap_go) as *raw u32) != u32(0) {
+                for r in 0:1000 {
+                    _ := arch.atomic_fetch_add_u64(($&g_barrier_sum) as *raw u64, u64(1))
+                    smp_barrier_round(u32(r))
+                }
+                arch.atomic_store_u32(($&g_ap_done) as *raw u32, u32(1))
+            }
         }
     }
     while true {
@@ -114,41 +125,78 @@ fn ap_hart_entry(arg u64) {
 
 pub fn smp_bring_up_ap() bool {
     bsp := rv64_bsp_hart()
-    $target := u64(0xFFFFFFFF)
+    $next_cidx := 1
     $h := u64(0)
-    while h < u64(4) {
+    while h < u64(MAX_HARTS) && next_cidx < MAX_HARTS {
         if h != bsp {
             st := arch.sbi_hart_get_status(h)
             if st == i64(1) { // STOPPED
-                target = h
-                <-
+                unsafe {
+                    $trap_base := pmm.pmm_alloc_contiguous(8)
+                    if trap_base != u64(0) {
+                        rv64_set_trap_stack_base(next_cidx, trap_base)
+                    }
+                    $stop := u64(0)
+                    if next_cidx == 1 {
+                        g_ap_hart = h
+                        stop = ((($&g_ap_stack[0]) as *raw u8) as u64) + u64(16384)
+                    } else {
+                        st_pa := pmm.pmm_alloc_contiguous(4)
+                        if st_pa == u64(0) {
+                            <-
+                        }
+                        g_ap_stack_bases[next_cidx] = st_pa
+                        stop = st_pa + u64(16384)
+                    }
+                    rv64_register_cpu_hartid(next_cidx, h)
+                    aligned_sp := stop - (stop & u64(15))
+                    g_ap_desc[next_cidx] = arch.SmpBootDesc{
+                        stack_top: aligned_sp,
+                        entry_fn: ap_hart_entry as u64,
+                        arg: u64(next_cidx)
+                    }
+                    arch.atomic_store_u32(($&g_ap_boot_done_cpu) as *raw u32, u32(0))
+                    rc := arch.sbi_hart_start_desc(h, ($&g_ap_desc[next_cidx]) as *raw arch.SmpBootDesc)
+                    if rc == i64(0) {
+                        $sp := 0
+                        while arch.atomic_load_u32(($&g_ap_boot_done_cpu) as *raw u32) != u32(next_cidx) && sp < 10000000 {
+                            arch.cpu_relax()
+                            sp += 1
+                        }
+                        if arch.atomic_load_u32(($&g_ap_boot_done_cpu) as *raw u32) == u32(next_cidx) {
+                            next_cidx += 1
+                        }
+                    }
+                }
             }
         }
         h += u64(1)
     }
-    if target == u64(0xFFFFFFFF) {
-        << false
-    }
-    unsafe {
-        g_ap_hart = target
-        stop := ((($&g_ap_stack[0]) as *raw u8) as u64) + u64(16384)
-        aligned_sp := stop - (stop & u64(15))
-        g_ap_desc = arch.SmpBootDesc{
-            stack_top: aligned_sp,
-            entry_fn: ap_hart_entry as u64,
-            arg: u64(1)
-        }
-        rc := arch.sbi_hart_start_desc(target, ($&g_ap_desc) as *raw arch.SmpBootDesc)
-        if rc != i64(0) {
-            << false
-        }
-        $sp := 0
-        while arch.atomic_load_u32(($&g_ap_online) as *raw u32) == u32(0) && sp < 10000000 {
-            arch.cpu_relax()
-            sp += 1
-        }
-    }
     << smp_ap_is_online()
+}
+
+pub fn rv64_smp_ncore_self_test() bool {
+    online := rv64_online_cpu_count()
+    $tlb_ok := true
+    $c := 1
+    while c < online {
+        hid := rv64_cpu_hartid(c)
+        rc := arch.sbi_remote_sfence_vma(u64(1), hid, u64(0), u64(0) - u64(1))
+        if rc != i64(0) {
+            tlb_ok = false
+        }
+        c += 1
+    }
+    serial_puts("[RV64-SMP-NCORE] online=")
+    serial_put_dec(online)
+    serial_puts(" mask=")
+    serial_put_hex(rv64_online_cpu_mask())
+    serial_puts(" tlb=")
+    if tlb_ok { serial_puts("1") } else { serial_puts("0") }
+    serial_puts(" ok=")
+    ok := online >= 1 && tlb_ok
+    if ok { serial_puts("1\n") } else { serial_puts("0\n") }
+    << ok
 }
 
 pub fn smp_verify_barrier_ipi_tlb(out_sum *raw u64, out_ipi_ok *raw bool, out_tlb_ok *raw bool) bool {
@@ -187,8 +235,8 @@ pub fn smp_verify_barrier_ipi_tlb(out_sum *raw u64, out_ipi_ok *raw bool, out_tl
             *out_ipi_ok = hart_ipi_count(1) > before
         }
 
-        // Issue remote SFENCE.VMA TLB shootdown across both harts
-        tlb_rc := arch.sbi_remote_sfence_vma((u64(1) << g_ap_hart), u64(0), u64(0), u64(0) - u64(1))
+        // Issue remote SFENCE.VMA TLB shootdown across target hart via hbase
+        tlb_rc := arch.sbi_remote_sfence_vma(u64(1), g_ap_hart, u64(0), u64(0) - u64(1))
         *out_tlb_ok = tlb_rc == i64(0)
 
         << sum == u64(2000) && (*out_ipi_ok) && (*out_tlb_ok)

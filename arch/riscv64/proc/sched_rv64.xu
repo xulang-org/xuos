@@ -14,13 +14,16 @@ $freestanding
 #core/sync
 #core/task
 #xuos/hal/pmm
+#xuos/xkernel
 rv64hal #xuos/arch/riscv64/hal
 
-pub const RV64_MAX_SCHED_TASKS = 16
-pub const RV64_KSTACK_PAGES    = 4
-pub const RV64_KSTACK_BYTES    = 16384
+pub const RV64_MAX_SCHED_TASKS = 128
+pub const RV64_KSTACK_PAGES    = 8
+pub const RV64_KSTACK_BYTES    = 32768
+pub const RV64_UTRAP_PAGES     = 8
+pub const RV64_UTRAP_BYTES     = 32768
 pub const RV64_QUANTUM_TICKS   = u64(2)
-const RV64_HARTS               = 2
+const RV64_HARTS               = rv64hal.MAX_HARTS
 
 struct Rv64SchedTask {
     state u8
@@ -31,6 +34,13 @@ struct Rv64SchedTask {
     name_len int
     name [20]u8
     kstack_pa u64
+    utrap_pa u64
+    saved_satp u64
+    saved_umode_active int
+    saved_guest_linux int
+    saved_umode_ctx u64
+    saved_user_root u64
+    saved_vmar_next u64
     entry_kind u8
     pad1 u8
     pad2 u16
@@ -41,13 +51,21 @@ struct Rv64SchedTask {
     slice_ticks u64
     ticks_run u64
     preempt_cnt u64
+    custom_fn_addr u64
+    custom_set u8
     ctx task.TaskContext
+    sys_sess xkernel.SyscallSessionState
 }
 
 static $g_rv64_tasks [RV64_MAX_SCHED_TASKS]Rv64SchedTask
 static $g_rv64_sched_lock sync.IrqSpinlock
 static $g_rv64_next_tid int = 1
 static $g_rv64_idle_ctx [RV64_HARTS]task.TaskContext
+static $g_rv64_idle_satp [RV64_HARTS]u64
+static $g_rv64_idle_user_root [RV64_HARTS]u64
+static $g_rv64_idle_vmar_next [RV64_HARTS]u64
+static $g_rv64_idle_guest_linux [RV64_HARTS]int
+static $g_rv64_idle_sys_sess [RV64_HARTS]xkernel.SyscallSessionState
 static $g_rv64_cur_slot [RV64_HARTS]int
 static $g_rv64_pend_rel_slot [RV64_HARTS]int
 static $g_rv64_hart_runs [RV64_HARTS]u64
@@ -56,8 +74,6 @@ static $g_rv64_in_sched_poll [RV64_HARTS]u8
 static $g_rv64_sched_ready u32 = u32(0)
 
 // Self-test shared counters
-static $g_rv64_custom_fn fn(u64) u64
-static $g_rv64_custom_set int = 0
 static $g_st_sum u64 = u64(0)
 static $g_st_h0_runs u64 = u64(0)
 static $g_st_h1_runs u64 = u64(0)
@@ -82,7 +98,7 @@ fn rv64_sched_pick_ready_locked(cpu int, skip_slot int) int {
             i := (start + step) % RV64_MAX_SCHED_TASKS
             if i == skip_slot { -> }
             if g_rv64_tasks[i].state == u8(task.TASK_READY) &&
-               int(g_rv64_tasks[i].cpu_affinity) == cpu &&
+               (int(g_rv64_tasks[i].cpu_affinity) == cpu || g_rv64_tasks[i].cpu_affinity == xkernel.CORE_ANY) &&
                g_rv64_tasks[i].on_cpu == u8(0) {
                 << i
             }
@@ -102,14 +118,34 @@ fn rv64_sched_wake_sleepers_locked(now u64) {
 }
 
 fn rv64_sched_switch_to(cpu int, cur_slot int, next_slot int, from_preempt bool) {
+    $irq_flags := u64(0)
+    unsafe { irq_flags = arch.irq_save() }
     $prev_ctx := 0 as *raw task.TaskContext
     $next_ctx := 0 as *raw task.TaskContext
+    $prev_satp := u64(0)
+    $next_satp := u64(0)
     unsafe {
+        prev_satp = arch.rv64_read_satp()
+        $pu_act := 0
+        $pu_ctx := u64(0)
+        rv64hal.rv64_umode_save_hart_state(cpu, ($&pu_act) as *raw int, ($&pu_ctx) as *raw u64)
         if cur_slot >= 0 {
             prev_ctx = ($&g_rv64_tasks[cur_slot].ctx) as *raw task.TaskContext
+            g_rv64_tasks[cur_slot].saved_satp = prev_satp
+            g_rv64_tasks[cur_slot].saved_umode_active = pu_act
+            g_rv64_tasks[cur_slot].saved_umode_ctx = pu_ctx
+            g_rv64_tasks[cur_slot].saved_user_root = rv64_active_aspace()
+            g_rv64_tasks[cur_slot].saved_vmar_next = rv64_vmar_next_get()
+            g_rv64_tasks[cur_slot].saved_guest_linux = rv64_get_guest_linux_mode()
+            xkernel.syscall_session_snapshot(($&g_rv64_tasks[cur_slot].sys_sess) as *raw xkernel.SyscallSessionState)
             g_rv64_pend_rel_slot[cpu] = cur_slot
         } else {
             prev_ctx = ($&g_rv64_idle_ctx[cpu]) as *raw task.TaskContext
+            g_rv64_idle_satp[cpu] = prev_satp
+            g_rv64_idle_user_root[cpu] = rv64_active_aspace()
+            g_rv64_idle_vmar_next[cpu] = rv64_vmar_next_get()
+            g_rv64_idle_guest_linux[cpu] = rv64_get_guest_linux_mode()
+            xkernel.syscall_session_snapshot(($&g_rv64_idle_sys_sess[cpu]) as *raw xkernel.SyscallSessionState)
             g_rv64_pend_rel_slot[cpu] = -1
         }
         if next_slot >= 0 {
@@ -118,10 +154,32 @@ fn rv64_sched_switch_to(cpu int, cur_slot int, next_slot int, from_preempt bool)
             g_rv64_tasks[next_slot].on_cpu = u8(1)
             g_rv64_tasks[next_slot].slice_ticks = u64(0)
             g_rv64_cur_slot[cpu] = next_slot
+            next_satp = g_rv64_tasks[next_slot].saved_satp
+            if g_rv64_tasks[next_slot].utrap_pa != u64(0) {
+                rv64hal.rv64_set_trap_kernel_sp(cpu, g_rv64_tasks[next_slot].utrap_pa + u64(RV64_UTRAP_BYTES))
+            } else {
+                rv64hal.rv64_set_trap_kernel_sp(cpu, u64(0))
+            }
+            rv64hal.rv64_umode_restore_hart_state(cpu, g_rv64_tasks[next_slot].saved_umode_active, g_rv64_tasks[next_slot].saved_umode_ctx)
+            rv64_set_active_user_root_unlocked(g_rv64_tasks[next_slot].saved_user_root)
+            rv64_vmar_next_set(g_rv64_tasks[next_slot].saved_vmar_next)
+            rv64_set_guest_linux_mode(g_rv64_tasks[next_slot].saved_guest_linux)
+            xkernel.syscall_session_restore(($&g_rv64_tasks[next_slot].sys_sess) as *raw xkernel.SyscallSessionState)
             _ := arch.atomic_fetch_add_u64(($&g_rv64_hart_runs[cpu]) as *raw u64, u64(1))
         } else {
             next_ctx = ($&g_rv64_idle_ctx[cpu]) as *raw task.TaskContext
             g_rv64_cur_slot[cpu] = -1
+            next_satp = g_rv64_idle_satp[cpu]
+            rv64hal.rv64_set_trap_kernel_sp(cpu, u64(0))
+            rv64hal.rv64_umode_restore_hart_state(cpu, 0, u64(0))
+            rv64_set_active_user_root_unlocked(g_rv64_idle_user_root[cpu])
+            rv64_vmar_next_set(g_rv64_idle_vmar_next[cpu])
+            rv64_set_guest_linux_mode(g_rv64_idle_guest_linux[cpu])
+            xkernel.syscall_session_restore(($&g_rv64_idle_sys_sess[cpu]) as *raw xkernel.SyscallSessionState)
+        }
+        if next_satp != u64(0) && next_satp != prev_satp {
+            arch.rv64_write_satp(next_satp)
+            arch.rv64_sfence_vma()
         }
         if from_preempt {
             _ := arch.atomic_fetch_add_u64(($&g_rv64_hart_preempts[cpu]) as *raw u64, u64(1))
@@ -133,8 +191,11 @@ fn rv64_sched_switch_to(cpu int, cur_slot int, next_slot int, from_preempt bool)
     unsafe {
         task.switch_context(prev_ctx, next_ctx)
         // Resumed on same hart: release whichever task just switched away from us.
-        _g := g_rv64_sched_lock.acquire()
-        rv64_sched_finish_prev_locked(cpu)
+        if true {
+            _g := g_rv64_sched_lock.acquire()
+            rv64_sched_finish_prev_locked(cpu)
+        }
+        arch.irq_restore(irq_flags)
     }
 }
 
@@ -143,6 +204,8 @@ fn rv64_task_trampoline() {
     $slot := -1
     $ekind := u8(0)
     $earg := u64(0)
+    $cfn_set := u8(0)
+    $cfn := rv64_st_worker
     unsafe {
         if true {
             _g := g_rv64_sched_lock.acquire()
@@ -151,6 +214,10 @@ fn rv64_task_trampoline() {
             if slot >= 0 && slot < RV64_MAX_SCHED_TASKS {
                 ekind = g_rv64_tasks[slot].entry_kind
                 earg = g_rv64_tasks[slot].arg
+                cfn_set = g_rv64_tasks[slot].custom_set
+                if cfn_set != u8(0) {
+                    cfn = (g_rv64_tasks[slot].custom_fn_addr as *raw u8) as fn(u64) u64
+                }
             }
         }
     }
@@ -160,17 +227,13 @@ fn rv64_task_trampoline() {
     if slot >= 0 {
         if ekind == u8(1) {
             rc = rv64_st_worker(earg)
-        } else {
-            unsafe {
-                if g_rv64_custom_set != 0 {
-                    cfn := g_rv64_custom_fn
-                    rc = cfn(earg)
-                }
-            }
+        } else if cfn_set != u8(0) {
+            rc = cfn(earg)
         }
     }
     $next_slot := -1
     unsafe {
+        exit_irq := arch.irq_save()
         if true {
             _g := g_rv64_sched_lock.acquire()
             if slot >= 0 && slot < RV64_MAX_SCHED_TASKS {
@@ -179,8 +242,9 @@ fn rv64_task_trampoline() {
             }
             next_slot = rv64_sched_pick_ready_locked(cpu, slot)
         }
+        rv64_sched_switch_to(cpu, slot, next_slot, false)
+        arch.irq_restore(exit_irq)
     }
-    rv64_sched_switch_to(cpu, slot, next_slot, false)
     while true {
         unsafe { arch.wfi() }
     }
@@ -188,10 +252,12 @@ fn rv64_task_trampoline() {
 
 fn rv64_sched_on_tick(cpu_idx int, now u64) {
     if cpu_idx < 0 || cpu_idx >= RV64_HARTS { << }
+    if cpu_idx == 1 {
+        _ := xkernel.xuring_poll_sqpoll_once()
+    }
     unsafe {
         if arch.atomic_load_u32(($&g_rv64_sched_ready) as *raw u32) == u32(0) { << }
     }
-    if rv64hal.umode_is_active(cpu_idx) { << }
     $cur := -1
     $next := -1
     $do_preempt := false
@@ -200,7 +266,7 @@ fn rv64_sched_on_tick(cpu_idx int, now u64) {
             _g := g_rv64_sched_lock.acquire()
             rv64_sched_wake_sleepers_locked(now)
             cur = g_rv64_cur_slot[cpu_idx]
-            if cur >= 0 && cur < RV64_MAX_SCHED_TASKS {
+            if cur >= 0 && cur < RV64_MAX_SCHED_TASKS && g_rv64_tasks[cur].state == u8(task.TASK_RUNNING) {
                 g_rv64_tasks[cur].ticks_run += u64(1)
                 g_rv64_tasks[cur].slice_ticks += u64(1)
                 if g_rv64_tasks[cur].slice_ticks >= RV64_QUANTUM_TICKS {
@@ -222,11 +288,15 @@ fn rv64_sched_on_tick(cpu_idx int, now u64) {
 
 fn rv64_ap_sched_poll() {
     cpu := rv64hal.rv64_current_cpu_idx()
-    if cpu != 1 { << }
+    if cpu <= 0 || cpu >= RV64_HARTS { << }
+    if cpu == 1 {
+        _ := xkernel.xuring_poll_sqpoll_once()
+    }
     unsafe {
         if arch.atomic_load_u32(($&g_rv64_sched_ready) as *raw u32) == u32(0) { << }
         if g_rv64_in_sched_poll[cpu] != u8(0) { << }
         $next := -1
+        poll_irq := arch.irq_save()
         if true {
             _g := g_rv64_sched_lock.acquire()
             rv64_sched_wake_sleepers_locked(rv64hal.hart_tick_count(cpu))
@@ -239,6 +309,7 @@ fn rv64_ap_sched_poll() {
             rv64_sched_switch_to(cpu, -1, next, false)
             g_rv64_in_sched_poll[cpu] = u8(0)
         }
+        arch.irq_restore(poll_irq)
     }
 }
 
@@ -249,6 +320,11 @@ pub fn rv64_sched_init() {
         g_rv64_next_tid = 1
         for c in 0:RV64_HARTS {
             g_rv64_idle_ctx[c] = task.task_context_new()
+            g_rv64_idle_satp[c] = u64(0)
+            g_rv64_idle_user_root[c] = u64(0)
+            g_rv64_idle_vmar_next[c] = rv64hal.RV64_USER_MMAP_BASE
+            g_rv64_idle_guest_linux[c] = 0
+            g_rv64_idle_sys_sess[c] = xkernel.empty_syscall_session()
             g_rv64_cur_slot[c] = -1
             g_rv64_pend_rel_slot[c] = -1
             g_rv64_hart_runs[c] = u64(0)
@@ -261,15 +337,24 @@ pub fn rv64_sched_init() {
     rv64hal.smp_register_ap_idle_hook(rv64_ap_sched_poll)
 }
 
-pub fn rv64_sched_spawn_kind(name string, cpu_affinity int, entry_kind u8, arg u64) int {
+fn rv64_sched_spawn_impl(name string, cpu_affinity int, entry_kind u8, entry_fn fn(u64) u64, has_fn bool, arg u64) int {
     $aff := cpu_affinity
-    if aff < 0 || aff >= RV64_HARTS { aff = 0 }
-    if aff == 1 && !rv64hal.smp_ap_is_online() { aff = 0 }
+    online := rv64hal.rv64_online_cpu_count()
+    if aff != int(xkernel.CORE_ANY) {
+        if aff < 0 || aff >= online || aff >= RV64_HARTS { aff = 0 }
+    }
     kstack := pmm.pmm_alloc_contiguous(RV64_KSTACK_PAGES)
     if kstack == u64(0) { << -1 }
+    utrap := pmm.pmm_alloc_contiguous(RV64_UTRAP_PAGES)
+    if utrap == u64(0) {
+        pmm.pmm_free_contiguous(kstack, RV64_KSTACK_PAGES)
+        << -1
+    }
     unsafe {
         mem.memset(usize(kstack) as *raw u8, u8(0), RV64_KSTACK_BYTES)
+        mem.memset(usize(utrap) as *raw u8, u8(0), RV64_UTRAP_BYTES)
     }
+    kern_satp := rv64hal.vmm_kern_root_pa() >> u64(12) | (u64(8) << u64(60))
     $tid := -1
     $slot := -1
     unsafe {
@@ -296,6 +381,14 @@ pub fn rv64_sched_spawn_kind(name string, cpu_affinity int, entry_kind u8, arg u
                 }
                 g_rv64_tasks[slot].name[nl] = u8(0)
                 g_rv64_tasks[slot].kstack_pa = kstack
+                g_rv64_tasks[slot].utrap_pa = utrap
+                g_rv64_tasks[slot].saved_satp = kern_satp
+                g_rv64_tasks[slot].saved_umode_active = 0
+                g_rv64_tasks[slot].saved_guest_linux = 0
+                g_rv64_tasks[slot].saved_umode_ctx = u64(0)
+                g_rv64_tasks[slot].saved_user_root = u64(0)
+                g_rv64_tasks[slot].saved_vmar_next = rv64hal.RV64_USER_MMAP_BASE
+                g_rv64_tasks[slot].sys_sess = xkernel.empty_syscall_session()
                 g_rv64_tasks[slot].entry_kind = entry_kind
                 g_rv64_tasks[slot].arg = arg
                 g_rv64_tasks[slot].exit_code = u64(0)
@@ -303,27 +396,38 @@ pub fn rv64_sched_spawn_kind(name string, cpu_affinity int, entry_kind u8, arg u
                 g_rv64_tasks[slot].slice_ticks = u64(0)
                 g_rv64_tasks[slot].ticks_run = u64(0)
                 g_rv64_tasks[slot].preempt_cnt = u64(0)
+                if has_fn {
+                    g_rv64_tasks[slot].custom_fn_addr = entry_fn as u64
+                    g_rv64_tasks[slot].custom_set = u8(1)
+                } else {
+                    g_rv64_tasks[slot].custom_set = u8(0)
+                }
                 g_rv64_tasks[slot].ctx = task.task_context_new()
                 g_rv64_tasks[slot].ctx.init(rv64_task_trampoline as u64, kstack + u64(RV64_KSTACK_BYTES))
             }
         }
     }
     if slot < 0 {
+        pmm.pmm_free_contiguous(utrap, RV64_UTRAP_PAGES)
         pmm.pmm_free_contiguous(kstack, RV64_KSTACK_PAGES)
         << -1
     }
-    if aff == 1 {
-        _ := arch.sbi_send_ipi(u64(1), rv64hal.smp_ap_hart())
+    if aff == int(xkernel.CORE_ANY) {
+        if online > 1 {
+            _ := arch.sbi_send_ipi(u64(1), rv64hal.rv64_cpu_hartid(1))
+        }
+    } else if aff > 0 && aff < online {
+        _ := arch.sbi_send_ipi(u64(1), rv64hal.rv64_cpu_hartid(aff))
     }
     << tid
 }
 
+pub fn rv64_sched_spawn_kind(name string, cpu_affinity int, entry_kind u8, arg u64) int {
+    << rv64_sched_spawn_impl(name, cpu_affinity, entry_kind, rv64_st_worker, false, arg)
+}
+
 pub fn rv64_sched_spawn(name string, cpu_affinity int, entry_fn fn(u64) u64, arg u64) int {
-    unsafe {
-        g_rv64_custom_fn = entry_fn
-        g_rv64_custom_set = 1
-    }
-    << rv64_sched_spawn_kind(name, cpu_affinity, u8(0), arg)
+    << rv64_sched_spawn_impl(name, cpu_affinity, u8(0), entry_fn, true, arg)
 }
 
 pub fn rv64_sched_yield() {
@@ -332,6 +436,7 @@ pub fn rv64_sched_yield() {
     $cur := -1
     $next := -1
     unsafe {
+        yield_irq := arch.irq_save()
         if true {
             _g := g_rv64_sched_lock.acquire()
             rv64_sched_wake_sleepers_locked(rv64hal.hart_tick_count(cpu))
@@ -342,9 +447,10 @@ pub fn rv64_sched_yield() {
                 g_rv64_tasks[cur].slice_ticks = u64(0)
             }
         }
-    }
-    if next >= 0 {
-        rv64_sched_switch_to(cpu, cur, next, false)
+        if next >= 0 {
+            rv64_sched_switch_to(cpu, cur, next, false)
+        }
+        arch.irq_restore(yield_irq)
     }
 }
 
@@ -354,6 +460,7 @@ pub fn rv64_sched_sleep_ticks(ticks u64) {
     $cur := -1
     $next := -1
     unsafe {
+        sleep_irq := arch.irq_save()
         if true {
             _g := g_rv64_sched_lock.acquire()
             cur = g_rv64_cur_slot[cpu]
@@ -363,9 +470,10 @@ pub fn rv64_sched_sleep_ticks(ticks u64) {
                 next = rv64_sched_pick_ready_locked(cpu, cur)
             }
         }
-    }
-    if cur >= 0 {
-        rv64_sched_switch_to(cpu, cur, next, false)
+        if cur >= 0 {
+            rv64_sched_switch_to(cpu, cur, next, false)
+        }
+        arch.irq_restore(sleep_irq)
     }
 }
 
@@ -375,6 +483,7 @@ pub fn rv64_sched_wait(tid int, timeout_ticks u64, out_code *raw u64) bool {
     while true {
         $found := false
         $dead_free := u64(0)
+        $dead_utrap := u64(0)
         $rc := u64(0)
         unsafe {
             if true {
@@ -385,9 +494,11 @@ pub fn rv64_sched_wait(tid int, timeout_ticks u64, out_code *raw u64) bool {
                         if g_rv64_tasks[i].state == u8(task.TASK_DEAD) && g_rv64_tasks[i].on_cpu == u8(0) {
                             rc = g_rv64_tasks[i].exit_code
                             dead_free = g_rv64_tasks[i].kstack_pa
+                            dead_utrap = g_rv64_tasks[i].utrap_pa
                             g_rv64_tasks[i].state = u8(task.TASK_UNUSED)
                             g_rv64_tasks[i].tid = 0
                             g_rv64_tasks[i].kstack_pa = u64(0)
+                            g_rv64_tasks[i].utrap_pa = u64(0)
                         }
                         <-
                     }
@@ -396,6 +507,9 @@ pub fn rv64_sched_wait(tid int, timeout_ticks u64, out_code *raw u64) bool {
         }
         if !found { << false }
         if dead_free != u64(0) {
+            if dead_utrap != u64(0) {
+                pmm.pmm_free_contiguous(dead_utrap, RV64_UTRAP_PAGES)
+            }
             pmm.pmm_free_contiguous(dead_free, RV64_KSTACK_PAGES)
             unsafe {
                 if (out_code as usize) != usize(0) { *out_code = rc }
@@ -410,6 +524,49 @@ pub fn rv64_sched_wait(tid int, timeout_ticks u64, out_code *raw u64) bool {
         unsafe { arch.cpu_relax() }
     }
     << false
+}
+
+pub fn rv64_sched_gc_dead() int {
+    $reaped := 0
+    $kstacks := [RV64_MAX_SCHED_TASKS]u64{}
+    $utraps := [RV64_MAX_SCHED_TASKS]u64{}
+    unsafe {
+        if true {
+            _g := g_rv64_sched_lock.acquire()
+            for i in 0:RV64_MAX_SCHED_TASKS {
+                if g_rv64_tasks[i].state == u8(task.TASK_DEAD) && g_rv64_tasks[i].on_cpu == u8(0) {
+                    kstacks[reaped] = g_rv64_tasks[i].kstack_pa
+                    utraps[reaped] = g_rv64_tasks[i].utrap_pa
+                    g_rv64_tasks[i].state = u8(task.TASK_UNUSED)
+                    g_rv64_tasks[i].tid = 0
+                    g_rv64_tasks[i].kstack_pa = u64(0)
+                    g_rv64_tasks[i].utrap_pa = u64(0)
+                    reaped += 1
+                }
+            }
+        }
+    }
+    for i in 0:reaped {
+        if utraps[i] != u64(0) {
+            pmm.pmm_free_contiguous(utraps[i], RV64_UTRAP_PAGES)
+        }
+        if kstacks[i] != u64(0) {
+            pmm.pmm_free_contiguous(kstacks[i], RV64_KSTACK_PAGES)
+        }
+    }
+    << reaped
+}
+
+pub fn rv64_sched_preempt_count() u64 {
+    $tot := u64(0)
+    unsafe {
+        $c := 0
+        while c < RV64_HARTS {
+            tot += arch.atomic_load_u64(($&g_rv64_hart_preempts[c]) as *raw u64)
+            c += 1
+        }
+    }
+    << tot
 }
 
 pub fn rv64_sched_ps_dump() {
@@ -442,27 +599,35 @@ pub fn rv64_sched_ps_dump() {
             }
         }
     }
-    $p0 := u64(0)
-    $p1 := u64(0)
+    $p_tot := u64(0)
     $r0 := u64(0)
     $r1 := u64(0)
     unsafe {
-        p0 = arch.atomic_load_u64(($&g_rv64_hart_preempts[0]) as *raw u64)
-        p1 = arch.atomic_load_u64(($&g_rv64_hart_preempts[1]) as *raw u64)
+        $c := 0
+        while c < RV64_HARTS {
+            p_tot += arch.atomic_load_u64(($&g_rv64_hart_preempts[c]) as *raw u64)
+            c += 1
+        }
         r0 = arch.atomic_load_u64(($&g_rv64_hart_runs[0]) as *raw u64)
         r1 = arch.atomic_load_u64(($&g_rv64_hart_runs[1]) as *raw u64)
     }
     rv64hal.serial_puts("0   0    RUN     ")
     rv64hal.serial_put_u64(rv64hal.hart_tick_count(0))
     rv64hal.serial_puts("     ")
-    rv64hal.serial_put_u64(p0)
+    unsafe { rv64hal.serial_put_u64(arch.atomic_load_u64(($&g_rv64_hart_preempts[0]) as *raw u64)) }
     rv64hal.serial_puts("       kernel-bsp\n")
-    if rv64hal.smp_ap_is_online() {
-        rv64hal.serial_puts("1   1    IDLE    ")
-        rv64hal.serial_put_u64(rv64hal.hart_tick_count(1))
+    online := rv64hal.rv64_online_cpu_count()
+    $hc := 1
+    while hc < online && hc < RV64_HARTS {
+        rv64hal.serial_put_dec(hc)
+        rv64hal.serial_puts("   ")
+        rv64hal.serial_put_dec(hc)
+        rv64hal.serial_puts("    IDLE    ")
+        rv64hal.serial_put_u64(rv64hal.hart_tick_count(hc))
         rv64hal.serial_puts("     ")
-        rv64hal.serial_put_u64(p1)
-        rv64hal.serial_puts("       kernel-ap1\n")
+        unsafe { rv64hal.serial_put_u64(arch.atomic_load_u64(($&g_rv64_hart_preempts[hc]) as *raw u64)) }
+        rv64hal.serial_puts("       kernel-ap\n")
+        hc += 1
     }
     rv64hal.serial_puts("active_tasks=")
     rv64hal.serial_put_dec(active)
@@ -471,7 +636,7 @@ pub fn rv64_sched_ps_dump() {
     rv64hal.serial_puts(" h1_runs=")
     rv64hal.serial_put_u64(r1)
     rv64hal.serial_puts(" preempts=")
-    rv64hal.serial_put_u64(p0 + p1)
+    rv64hal.serial_put_u64(p_tot)
     rv64hal.serial_puts("\n")
 }
 

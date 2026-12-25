@@ -11,6 +11,7 @@ pub const XEX_ARCH_X86_64 = u16(1)
 pub const XEX_ARCH_ARM64 = u16(2)
 pub const XEX_ARCH_RISCV32 = u16(3)
 pub const XEX_ARCH_ARM32 = u16(4)
+pub const XEX_ARCH_RISCV64 = u16(5)
 
 pub const XEX_ABI_XUCORE = u32(0x03000000)
 
@@ -57,6 +58,14 @@ pub const XEX_FLAG_PIE = u32(1)
 pub const XEX_FLAG_WX_STRICT = u32(2)
 pub const XEX_FLAG_SIGNED = u32(4)
 pub const XEX_FLAG_GUI_APP = u32(8)
+pub const XEX_FLAG_ASYM_SIGNED = u32(16)
+
+pub const XEX_SIG_MAGIC = u32(0x47495358) // "XSIG" LE
+pub const XEX_SIG_VERSION = u16(1)
+pub const XEX_SIG_ALG_ED25519 = u16(1)
+pub const XEX_SIG_KEY_ROOT_V2 = u16(2)
+pub const XEX_SIG_KEY_ROOT_V3 = u16(3)
+pub const XEX_SIG_BYTES = 80
 
 pub const XEX_SEG_TEXT = u32(1)
 pub const XEX_SEG_RODATA = u32(2)
@@ -304,8 +313,29 @@ pub fn xex_parse_and_validate_abi(buf *raw u8, buf_len int, expect_arch u16, exp
     if !entry_in_exec {
         << false
     }
+    if expect_abi == XEX_ABI_XUCORE && (flags & XEX_FLAG_SIGNED) == u32(0) {
+        << false
+    }
     if (flags & XEX_FLAG_SIGNED) != u32(0) && hash_page_count != total_hash_pages {
         << false
+    }
+    sig_off := xex_rd_u32(buf, 72)
+    sig_alg := xex_rd_u16(buf, 76)
+    sig_kid := xex_rd_u16(buf, 78)
+    hash_end := u64(hash_off) + hash_bytes
+    if (flags & XEX_FLAG_ASYM_SIGNED) != u32(0) || sig_off != u32(0) {
+        if (flags & XEX_FLAG_ASYM_SIGNED) == u32(0) {
+            << false
+        }
+        if u64(sig_off) < hash_end || u64(sig_off) > u64(buf_len) || u64(XEX_SIG_BYTES) > u64(buf_len) - u64(sig_off) {
+            << false
+        }
+        if (sig_off & u32(3)) != u32(0) || sig_alg != XEX_SIG_ALG_ED25519 {
+            << false
+        }
+        if sig_kid != XEX_SIG_KEY_ROOT_V2 && sig_kid != XEX_SIG_KEY_ROOT_V3 {
+            << false
+        }
     }
 
     // Validate all relocations lie within writable non-executable segments without page-boundary crossing.
@@ -495,9 +525,9 @@ pub fn xex_verify_one_page_sha256(buf *raw u8, page_off int, digest_off int) boo
     << true
 }
 
-/// Verifies per-page SHA-256 digests across every 4 KiB TEXT and DATA file page
-/// when `XEX_FLAG_SIGNED` is set in `parsed.flags`.
-pub fn xex_verify_page_hashes_raw(buf *raw u8, buf_len int, parsed *raw XexParsed) bool {
+/// Verifies per-page SHA-256 digests and (when `require_asym` is true, or whenever
+/// `XEX_FLAG_ASYM_SIGNED` is set) the appended RFC 8032 Ed25519 `XexSigTrailer`.
+pub fn xex_verify_page_hashes_tier_raw(buf *raw u8, buf_len int, parsed *raw XexParsed, require_asym bool) bool {
     if (buf as usize) == usize(0) || (parsed as usize) == usize(0) || buf_len < XEX_HEADER_SIZE {
         << false
     }
@@ -514,7 +544,8 @@ pub fn xex_verify_page_hashes_raw(buf *raw u8, buf_len int, parsed *raw XexParse
         hash_page_count = int((*parsed).hash_page_count)
     }
     if (flags & XEX_FLAG_SIGNED) == u32(0) {
-        << true
+        if require_asym { << false }
+        << xex_verify_asym_sig_raw(buf, buf_len, parsed, false)
     }
     $hash_idx := 0
     $si := 0
@@ -551,13 +582,798 @@ pub fn xex_verify_page_hashes_raw(buf *raw u8, buf_len int, parsed *raw XexParse
         }
         si += 1
     }
-    << hash_idx == hash_page_count
+    if hash_idx != hash_page_count {
+        << false
+    }
+    << xex_verify_asym_sig_raw(buf, buf_len, parsed, require_asym)
+}
+
+pub fn xex_verify_page_hashes_raw(buf *raw u8, buf_len int, parsed *raw XexParsed) bool {
+    << xex_verify_page_hashes_tier_raw(buf, buf_len, parsed, true)
 }
 
 pub fn xex_verify_page_hashes(buf *raw u8, buf_len int, parsed &XexParsed) bool {
     $copy := ~parsed
     unsafe {
-        << xex_verify_page_hashes_raw(buf, buf_len, ($&copy) as *raw XexParsed)
+        << xex_verify_page_hashes_tier_raw(buf, buf_len, ($&copy) as *raw XexParsed, true)
+    }
+}
+
+// ===== Freestanding RFC 8032 Ed25519 `.xex` Code-Signing Verifier (Public Keys Only) =====
+
+static xex_sha512_k [80]u64 = [80]u64{
+    0x428a2f98d728ae22u64, 0x7137449123ef65cdu64, 0xb5c0fbcfec4d3b2fu64, 0xe9b5dba58189dbbcu64,
+    0x3956c25bf348b538u64, 0x59f111f1b605d019u64, 0x923f82a4af194f9bu64, 0xab1c5ed5da6d8118u64,
+    0xd807aa98a3030242u64, 0x12835b0145706fbeu64, 0x243185be4ee4b28cu64, 0x550c7dc3d5ffb4e2u64,
+    0x72be5d74f27b896fu64, 0x80deb1fe3b1696b1u64, 0x9bdc06a725c71235u64, 0xc19bf174cf692694u64,
+    0xe49b69c19ef14ad2u64, 0xefbe4786384f25e3u64, 0x0fc19dc68b8cd5b5u64, 0x240ca1cc77ac9c65u64,
+    0x2de92c6f592b0275u64, 0x4a7484aa6ea6e483u64, 0x5cb0a9dcbd41fbd4u64, 0x76f988da831153b5u64,
+    0x983e5152ee66dfabu64, 0xa831c66d2db43210u64, 0xb00327c898fb213fu64, 0xbf597fc7beef0ee4u64,
+    0xc6e00bf33da88fc2u64, 0xd5a79147930aa725u64, 0x06ca6351e003826fu64, 0x142929670a0e6e70u64,
+    0x27b70a8546d22ffcu64, 0x2e1b21385c26c926u64, 0x4d2c6dfc5ac42aedu64, 0x53380d139d95b3dfu64,
+    0x650a73548baf63deu64, 0x766a0abb3c77b2a8u64, 0x81c2c92e47edaee6u64, 0x92722c851482353bu64,
+    0xa2bfe8a14cf10364u64, 0xa81a664bbc423001u64, 0xc24b8b70d0f89791u64, 0xc76c51a30654be30u64,
+    0xd192e819d6ef5218u64, 0xd69906245565a910u64, 0xf40e35855771202au64, 0x106aa07032bbd1b8u64,
+    0x19a4c116b8d2d0c8u64, 0x1e376c085141ab53u64, 0x2748774cdf8eeb99u64, 0x34b0bcb5e19b48a8u64,
+    0x391c0cb3c5c95a63u64, 0x4ed8aa4ae3418acbu64, 0x5b9cca4f7763e373u64, 0x682e6ff3d6b2b8a3u64,
+    0x748f82ee5defb2fcu64, 0x78a5636f43172f60u64, 0x84c87814a1f0ab72u64, 0x8cc702081a6439ecu64,
+    0x90befffa23631e28u64, 0xa4506cebde82bde9u64, 0xbef9a3f7b2c67915u64, 0xc67178f2e372532bu64,
+    0xca273eceea26619cu64, 0xd186b8c721c0c207u64, 0xeada7dd6cde0eb1eu64, 0xf57d4f7fee6ed178u64,
+    0x06f067aa72176fbau64, 0x0a637dc5a2c898a6u64, 0x113f9804bef90daeu64, 0x1b710b35131c471bu64,
+    0x28db77f523047d84u64, 0x32caab7b40c72493u64, 0x3c9ebe0a15c9bebcu64, 0x431d67c49c100d4cu64,
+    0x4cc5d4becb3e42b6u64, 0x597f299cfc657e2au64, 0x5fcb6fab3ad6faecu64, 0x6c44198c4a475817u64
+}
+
+static $xex_root_v2_pub [32]u8 = [32]u8{
+    u8(0x6D), u8(0x51), u8(0x22), u8(0x30), u8(0xA0), u8(0xC3), u8(0x99), u8(0xD7),
+    u8(0xA5), u8(0x36), u8(0xCB), u8(0x86), u8(0x83), u8(0x7C), u8(0xC5), u8(0x08),
+    u8(0x2E), u8(0x92), u8(0xED), u8(0x45), u8(0xA0), u8(0xE0), u8(0x28), u8(0x56),
+    u8(0xF7), u8(0x08), u8(0xEB), u8(0xA6), u8(0x5F), u8(0x29), u8(0xDC), u8(0x35)
+}
+
+static $xex_root_v3_pub [32]u8 = [32]u8{
+    u8(0x3C), u8(0xAA), u8(0x97), u8(0xA9), u8(0x5C), u8(0x38), u8(0xCB), u8(0xD7),
+    u8(0xAB), u8(0x6C), u8(0x45), u8(0x70), u8(0x4B), u8(0xF0), u8(0x70), u8(0xA3),
+    u8(0xF7), u8(0x37), u8(0xB7), u8(0xA0), u8(0xE7), u8(0x0F), u8(0x4A), u8(0x65),
+    u8(0x7B), u8(0xB7), u8(0x1C), u8(0x68), u8(0x87), u8(0xAD), u8(0x3B), u8(0x55)
+}
+
+static $xex_ed_d [16]i64 = [16]i64{
+    i64(0x78a3), i64(0x1359), i64(0x4dca), i64(0x75eb), i64(0xd8ab), i64(0x4141), i64(0x0a4d), i64(0x0070),
+    i64(0xe898), i64(0x7779), i64(0x4079), i64(0x8cc7), i64(0xfe73), i64(0x2b6f), i64(0x6cee), i64(0x5203)
+}
+static $xex_ed_d2 [16]i64 = [16]i64{
+    i64(0xf159), i64(0x26b2), i64(0x9b94), i64(0xebd6), i64(0xb156), i64(0x8283), i64(0x149a), i64(0x00e0),
+    i64(0xd130), i64(0xeef3), i64(0x80f2), i64(0x198e), i64(0xfce7), i64(0x56df), i64(0xd9dc), i64(0x2406)
+}
+static xex_ed_x [16]i64 = [16]i64{
+    i64(0xd51a), i64(0x8f25), i64(0x2d60), i64(0xc956), i64(0xa7b2), i64(0x9525), i64(0xc760), i64(0x692c),
+    i64(0xdc5c), i64(0xfdd6), i64(0xe231), i64(0xc0a4), i64(0x53fe), i64(0xcd6e), i64(0x36d3), i64(0x2169)
+}
+static xex_ed_y [16]i64 = [16]i64{
+    i64(0x6658), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666),
+    i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666), i64(0x6666)
+}
+static $xex_ed_i [16]i64 = [16]i64{
+    i64(0xa0b0), i64(0x4a0e), i64(0x1b27), i64(0xc4ee), i64(0xe478), i64(0xad2f), i64(0x1806), i64(0x2f43),
+    i64(0xd7a7), i64(0x3dfb), i64(0x0099), i64(0x2b4d), i64(0xdf0b), i64(0x4fc1), i64(0x2480), i64(0x2b83)
+}
+static xex_ed_l [32]i64 = [32]i64{
+    i64(0xed), i64(0xd3), i64(0xf5), i64(0x5c), i64(0x1a), i64(0x63), i64(0x12), i64(0x58),
+    i64(0xd6), i64(0x9c), i64(0xf7), i64(0xa2), i64(0xde), i64(0xf9), i64(0xde), i64(0x14),
+    i64(0), i64(0), i64(0), i64(0), i64(0), i64(0), i64(0), i64(0),
+    i64(0), i64(0), i64(0), i64(0), i64(0), i64(0), i64(0), i64(0x10)
+}
+
+fn xex_ct_eq(a *raw u8, b *raw u8, n int) bool {
+    $diff := u8(0)
+    $i := 0
+    while i < n {
+        diff = diff | (xex_rd_u8(a, i) ^ xex_rd_u8(b, i))
+        i += 1
+    }
+    << diff == u8(0)
+}
+
+fn xex_rotr64(x u64, n u64) u64 {
+    << (x >> n) | (x << (u64(64) - n))
+}
+
+fn xex_rd_be32(p *raw u8, i int) u32 {
+    b0 := u32(xex_rd_u8(p, i))
+    b1 := u32(xex_rd_u8(p, i + 1))
+    b2 := u32(xex_rd_u8(p, i + 2))
+    b3 := u32(xex_rd_u8(p, i + 3))
+    << (b0 << u32(24)) | (b1 << u32(16)) | (b2 << u32(8)) | b3
+}
+
+fn xex_rd_be64(p *raw u8, i int) u64 {
+    << (u64(xex_rd_be32(p, i)) << u64(32)) | u64(xex_rd_be32(p, i + 4))
+}
+
+fn xex_wr_be64(p *raw u8, i int, v u64) {
+    unsafe {
+        *(((p as usize) + usize(i + 0)) as *raw u8) = u8((v >> u64(56)) & u64(0xFF))
+        *(((p as usize) + usize(i + 1)) as *raw u8) = u8((v >> u64(48)) & u64(0xFF))
+        *(((p as usize) + usize(i + 2)) as *raw u8) = u8((v >> u64(40)) & u64(0xFF))
+        *(((p as usize) + usize(i + 3)) as *raw u8) = u8((v >> u64(32)) & u64(0xFF))
+        *(((p as usize) + usize(i + 4)) as *raw u8) = u8((v >> u64(24)) & u64(0xFF))
+        *(((p as usize) + usize(i + 5)) as *raw u8) = u8((v >> u64(16)) & u64(0xFF))
+        *(((p as usize) + usize(i + 6)) as *raw u8) = u8((v >> u64(8)) & u64(0xFF))
+        *(((p as usize) + usize(i + 7)) as *raw u8) = u8(v & u64(0xFF))
+    }
+}
+
+fn xex_sha256_block_st(h *raw u32, blk *raw u8) {
+    $w := [64]u32{}
+    $i := 0
+    while i < 16 {
+        w[i] = xex_rd_be32(blk, i * 4)
+        i += 1
+    }
+    $j := 16
+    while j < 64 {
+        x0 := w[j - 15]
+        s0 := xex_rotr32(x0, u32(7)) ^ xex_rotr32(x0, u32(18)) ^ (x0 >> u32(3))
+        x1 := w[j - 2]
+        s1 := xex_rotr32(x1, u32(17)) ^ xex_rotr32(x1, u32(19)) ^ (x1 >> u32(10))
+        w[j] = w[j - 16] + s0 + w[j - 7] + s1
+        j += 1
+    }
+    unsafe {
+        $a := *(((h as usize) + usize(0)) as *raw u32)
+        $b := *(((h as usize) + usize(4)) as *raw u32)
+        $c := *(((h as usize) + usize(8)) as *raw u32)
+        $d := *(((h as usize) + usize(12)) as *raw u32)
+        $e := *(((h as usize) + usize(16)) as *raw u32)
+        $f := *(((h as usize) + usize(20)) as *raw u32)
+        $g := *(((h as usize) + usize(24)) as *raw u32)
+        $hh := *(((h as usize) + usize(28)) as *raw u32)
+        $r := 0
+        while r < 64 {
+            sig1 := xex_rotr32(e, u32(6)) ^ xex_rotr32(e, u32(11)) ^ xex_rotr32(e, u32(25))
+            ch := (e & f) ^ ((e ^ u32(0xFFFFFFFF)) & g)
+            t1 := hh + sig1 + ch + sha256_k[r] + w[r]
+            sig0 := xex_rotr32(a, u32(2)) ^ xex_rotr32(a, u32(13)) ^ xex_rotr32(a, u32(22))
+            maj := (a & b) ^ (a & c) ^ (b & c)
+            t2 := sig0 + maj
+            hh = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b
+            b = a
+            a = t1 + t2
+            r += 1
+        }
+        *(((h as usize) + usize(0)) as *raw u32) += a
+        *(((h as usize) + usize(4)) as *raw u32) += b
+        *(((h as usize) + usize(8)) as *raw u32) += c
+        *(((h as usize) + usize(12)) as *raw u32) += d
+        *(((h as usize) + usize(16)) as *raw u32) += e
+        *(((h as usize) + usize(20)) as *raw u32) += f
+        *(((h as usize) + usize(24)) as *raw u32) += g
+        *(((h as usize) + usize(28)) as *raw u32) += hh
+    }
+}
+
+fn xex_sha256_manifest_msg48(buf *raw u8, hash_end int, out48 *raw u8) {
+    // Prefix: "XUOS-XEX-ASYM-V1\0" (17 bytes)
+    dom := "XUOS-XEX-ASYM-V1"
+    $h := [8]u32{
+        u32(0x6a09e667), u32(0xbb67ae85), u32(0x3c6ef372), u32(0xa54ff53a),
+        u32(0x510e527f), u32(0x9b05688c), u32(0x1f83d9ab), u32(0x5be0cd19)
+    }
+    $blk := [64]u8{}
+    $blen := 0
+    $total := u64(0)
+    unsafe {
+        hp := ($&h[0]) as *raw u32
+        bp := ($&blk[0]) as *raw u8
+        for i in 0:16 {
+            blk[blen] = u8(dom[i] & 255)
+            blen += 1
+            total += u64(1)
+        }
+        blk[blen] = u8(0)
+        blen += 1
+        total += u64(1)
+        // Canonical header[0..72] with XEX_FLAG_ASYM_SIGNED cleared in flags[12..16]
+        flags_canon := xex_rd_u32(buf, 12) & (XEX_FLAG_ASYM_SIGNED ^ u32(0xFFFFFFFF))
+        for i in 0:72 {
+            $bv := xex_rd_u8(buf, i)
+            if i == 12 { bv = u8(flags_canon & u32(0xFF)) }
+            else if i == 13 { bv = u8((flags_canon >> u32(8)) & u32(0xFF)) }
+            else if i == 14 { bv = u8((flags_canon >> u32(16)) & u32(0xFF)) }
+            else if i == 15 { bv = u8((flags_canon >> u32(24)) & u32(0xFF)) }
+            blk[blen] = bv
+            blen += 1
+            total += u64(1)
+            if blen == 64 {
+                xex_sha256_block_st(hp, bp)
+                blen = 0
+            }
+        }
+        // Tables[128 .. hash_end]
+        $ti := 128
+        while ti < hash_end {
+            blk[blen] = xex_rd_u8(buf, ti)
+            blen += 1
+            total += u64(1)
+            if blen == 64 {
+                xex_sha256_block_st(hp, bp)
+                blen = 0
+            }
+            ti += 1
+        }
+        blk[blen] = u8(0x80)
+        blen += 1
+        if blen > 56 {
+            while blen < 64 {
+                blk[blen] = u8(0)
+                blen += 1
+            }
+            xex_sha256_block_st(hp, bp)
+            blen = 0
+        }
+        while blen < 56 {
+            blk[blen] = u8(0)
+            blen += 1
+        }
+        bits := total * u64(8)
+        xex_wr_be64(bp, 56, bits)
+        xex_sha256_block_st(hp, bp)
+        sig_pfx := "XUOS-XEX-SIG-V1:"
+        for pi in 0:16 {
+            *(((out48 as usize) + usize(pi)) as *raw u8) = u8(sig_pfx[pi] & 255)
+        }
+        for hi in 0:8 {
+            hv := h[hi]
+            o := 16 + hi * 4
+            *(((out48 as usize) + usize(o + 0)) as *raw u8) = u8((hv >> u32(24)) & u32(0xFF))
+            *(((out48 as usize) + usize(o + 1)) as *raw u8) = u8((hv >> u32(16)) & u32(0xFF))
+            *(((out48 as usize) + usize(o + 2)) as *raw u8) = u8((hv >> u32(8)) & u32(0xFF))
+            *(((out48 as usize) + usize(o + 3)) as *raw u8) = u8(hv & u32(0xFF))
+        }
+    }
+}
+
+fn xex_sha512_block(h *raw u64, blk *raw u8) {
+    $w := [80]u64{}
+    for i in 0:16 { w[i] = xex_rd_be64(blk, i * 8) }
+    for j in 16:80 {
+        x0 := w[j - 15]
+        s0 := xex_rotr64(x0, u64(1)) ^ xex_rotr64(x0, u64(8)) ^ (x0 >> u64(7))
+        x1 := w[j - 2]
+        s1 := xex_rotr64(x1, u64(19)) ^ xex_rotr64(x1, u64(61)) ^ (x1 >> u64(6))
+        w[j] = w[j - 16] + s0 + w[j - 7] + s1
+    }
+    unsafe {
+        $a := *(((h as usize) + usize(0)) as *raw u64)
+        $b := *(((h as usize) + usize(8)) as *raw u64)
+        $c := *(((h as usize) + usize(16)) as *raw u64)
+        $d := *(((h as usize) + usize(24)) as *raw u64)
+        $e := *(((h as usize) + usize(32)) as *raw u64)
+        $f := *(((h as usize) + usize(40)) as *raw u64)
+        $g := *(((h as usize) + usize(48)) as *raw u64)
+        $hh := *(((h as usize) + usize(56)) as *raw u64)
+        for r in 0:80 {
+            sig1 := xex_rotr64(e, u64(14)) ^ xex_rotr64(e, u64(18)) ^ xex_rotr64(e, u64(41))
+            ch := (e & f) ^ ((e ^ 0xFFFFFFFFFFFFFFFFu64) & g)
+            t1 := hh + sig1 + ch + xex_sha512_k[r] + w[r]
+            sig0 := xex_rotr64(a, u64(28)) ^ xex_rotr64(a, u64(34)) ^ xex_rotr64(a, u64(39))
+            maj := (a & b) ^ (a & c) ^ (b & c)
+            t2 := sig0 + maj
+            hh = g
+            g = f
+            f = e
+            e = d + t1
+            d = c
+            c = b
+            b = a
+            a = t1 + t2
+        }
+        *(((h as usize) + usize(0)) as *raw u64) += a
+        *(((h as usize) + usize(8)) as *raw u64) += b
+        *(((h as usize) + usize(16)) as *raw u64) += c
+        *(((h as usize) + usize(24)) as *raw u64) += d
+        *(((h as usize) + usize(32)) as *raw u64) += e
+        *(((h as usize) + usize(40)) as *raw u64) += f
+        *(((h as usize) + usize(48)) as *raw u64) += g
+        *(((h as usize) + usize(56)) as *raw u64) += hh
+    }
+}
+
+fn xex_sha512_3part(a *raw u8, al int, b *raw u8, bl int, c *raw u8, cl int, out64 *raw u8) {
+    $h := [8]u64{
+        0x6a09e667f3bcc908u64, 0xbb67ae8584caa73bu64, 0x3c6ef372fe94f82bu64, 0xa54ff53a5f1d36f1u64,
+        0x510e527fade682d1u64, 0x9b05688c2b3e6c1fu64, 0x1f83d9abfb41bd6bu64, 0x5be0cd19137e2179u64
+    }
+    $buf := [128]u8{}
+    $blen := 0
+    total := u64(al + bl + cl)
+    unsafe {
+        hp := ($&h[0]) as *raw u64
+        bp := ($&buf[0]) as *raw u8
+        for part in 0:3 {
+            $pp := a
+            $pl := al
+            if part == 1 {
+                pp = b
+                pl = bl
+            } else if part == 2 {
+                pp = c
+                pl = cl
+            }
+            $off := 0
+            while off < pl {
+                buf[blen] = xex_rd_u8(pp, off)
+                blen += 1
+                off += 1
+                if blen == 128 {
+                    xex_sha512_block(hp, bp)
+                    blen = 0
+                }
+            }
+        }
+        buf[blen] = u8(0x80)
+        blen += 1
+        if blen > 112 {
+            while blen < 128 {
+                buf[blen] = u8(0)
+                blen += 1
+            }
+            xex_sha512_block(hp, bp)
+            blen = 0
+        }
+        while blen < 120 {
+            buf[blen] = u8(0)
+            blen += 1
+        }
+        xex_wr_be64(bp, 120, total * u64(8))
+        xex_sha512_block(hp, bp)
+        for i in 0:8 { xex_wr_be64(out64, i * 8, h[i]) }
+    }
+}
+
+fn xex_gf_car(o *raw i64) {
+    unsafe {
+        for i in 0:16 {
+            pi := ((o as usize) + usize(i * 8)) as *raw i64
+            *pi += i64(65536)
+            c := *pi >> i64(16)
+            if i < 15 {
+                *(((o as usize) + usize((i + 1) * 8)) as *raw i64) += c - i64(1)
+            } else {
+                *o += i64(38) * (c - i64(1))
+            }
+            *pi -= c << i64(16)
+        }
+    }
+}
+
+fn xex_gf_sel(p *raw i64, q *raw i64, b i64) {
+    c := i64(0) - b
+    unsafe {
+        for i in 0:16 {
+            pp := ((p as usize) + usize(i * 8)) as *raw i64
+            qp := ((q as usize) + usize(i * 8)) as *raw i64
+            t := c & (*pp ^ *qp)
+            *pp = *pp ^ t
+            *qp = *qp ^ t
+        }
+    }
+}
+
+fn xex_gf_add(o *raw i64, a *raw i64, b *raw i64) {
+    unsafe {
+        for i in 0:16 {
+            *(((o as usize) + usize(i * 8)) as *raw i64) = *(((a as usize) + usize(i * 8)) as *raw i64) + *(((b as usize) + usize(i * 8)) as *raw i64)
+        }
+    }
+}
+
+fn xex_gf_sub(o *raw i64, a *raw i64, b *raw i64) {
+    unsafe {
+        for i in 0:16 {
+            *(((o as usize) + usize(i * 8)) as *raw i64) = *(((a as usize) + usize(i * 8)) as *raw i64) - *(((b as usize) + usize(i * 8)) as *raw i64)
+        }
+    }
+}
+
+fn xex_gf_mul(o *raw i64, a *raw i64, b *raw i64) {
+    $t := [31]i64{}
+    unsafe {
+        for i in 0:16 {
+            ai := *(((a as usize) + usize(i * 8)) as *raw i64)
+            for j in 0:16 {
+                t[i + j] += ai * (*(((b as usize) + usize(j * 8)) as *raw i64))
+            }
+        }
+        for i in 0:15 { t[i] += i64(38) * t[i + 16] }
+        for i in 0:16 { *(((o as usize) + usize(i * 8)) as *raw i64) = t[i] }
+        xex_gf_car(o)
+        xex_gf_car(o)
+    }
+}
+
+fn xex_gf_sqr(o *raw i64, a *raw i64) { xex_gf_mul(o, a, a) }
+
+fn xex_gf_inv(o *raw i64, a *raw i64) {
+    $c := [16]i64{}
+    unsafe {
+        cp := ($&c[0]) as *raw i64
+        for i in 0:16 { c[i] = *(((a as usize) + usize(i * 8)) as *raw i64) }
+        $bi := 253
+        while bi >= 0 {
+            xex_gf_sqr(cp, cp)
+            if bi != 2 && bi != 4 { xex_gf_mul(cp, cp, a) }
+            bi -= 1
+        }
+        for i in 0:16 { *(((o as usize) + usize(i * 8)) as *raw i64) = c[i] }
+    }
+}
+
+fn xex_gf_unpack(o *raw i64, n32 *raw u8) {
+    unsafe {
+        for i in 0:16 {
+            *(((o as usize) + usize(i * 8)) as *raw i64) = i64(xex_rd_u8(n32, 2 * i)) + (i64(xex_rd_u8(n32, 2 * i + 1)) << i64(8))
+        }
+        *(((o as usize) + usize(15 * 8)) as *raw i64) = *(((o as usize) + usize(15 * 8)) as *raw i64) & i64(0x7FFF)
+    }
+}
+
+fn xex_gf_pack(o32 *raw u8, n *raw i64) {
+    $m := [16]i64{}
+    $t := [16]i64{}
+    unsafe {
+        tp := ($&t[0]) as *raw i64
+        for i in 0:16 { t[i] = *(((n as usize) + usize(i * 8)) as *raw i64) }
+        xex_gf_car(tp)
+        xex_gf_car(tp)
+        xex_gf_car(tp)
+        for _ in 0:2 {
+            m[0] = t[0] - i64(0xFFED)
+            for i in 1:15 {
+                m[i] = t[i] - i64(0xFFFF) - ((m[i - 1] >> i64(16)) & i64(1))
+                m[i - 1] = m[i - 1] & i64(0xFFFF)
+            }
+            m[15] = t[15] - i64(0x7FFF) - ((m[14] >> i64(16)) & i64(1))
+            b := (m[15] >> i64(16)) & i64(1)
+            m[14] = m[14] & i64(0xFFFF)
+            xex_gf_sel(tp, ($&m[0]) as *raw i64, i64(1) - b)
+        }
+        for i in 0:16 {
+            *(((o32 as usize) + usize(2 * i)) as *raw u8) = u8(t[i] & i64(0xFF))
+            *(((o32 as usize) + usize(2 * i + 1)) as *raw u8) = u8((t[i] >> i64(8)) & i64(0xFF))
+        }
+    }
+}
+
+fn xex_ed_pt_copy(dst *raw i64, src *raw i64) {
+    unsafe {
+        for i in 0:64 {
+            *(((dst as usize) + usize(i * 8)) as *raw i64) = *(((src as usize) + usize(i * 8)) as *raw i64)
+        }
+    }
+}
+
+fn xex_ed_cswap(p *raw i64, q *raw i64, b i64) {
+    unsafe {
+        for k in 0:4 {
+            xex_gf_sel(((p as usize) + usize(k * 128)) as *raw i64, ((q as usize) + usize(k * 128)) as *raw i64, b)
+        }
+    }
+}
+
+fn xex_ed_add(p *raw i64, q *raw i64) {
+    $a := [16]i64{}
+    $b := [16]i64{}
+    $c := [16]i64{}
+    $d := [16]i64{}
+    $t := [16]i64{}
+    $e := [16]i64{}
+    $f := [16]i64{}
+    $g := [16]i64{}
+    $h := [16]i64{}
+    unsafe {
+        p0 := p
+        p1 := ((p as usize) + usize(128)) as *raw i64
+        p2 := ((p as usize) + usize(256)) as *raw i64
+        p3 := ((p as usize) + usize(384)) as *raw i64
+        q0 := q
+        q1 := ((q as usize) + usize(128)) as *raw i64
+        q2 := ((q as usize) + usize(256)) as *raw i64
+        q3 := ((q as usize) + usize(384)) as *raw i64
+        ap := ($&a[0]) as *raw i64
+        bp := ($&b[0]) as *raw i64
+        cp := ($&c[0]) as *raw i64
+        dp := ($&d[0]) as *raw i64
+        tp := ($&t[0]) as *raw i64
+        ep := ($&e[0]) as *raw i64
+        fp := ($&f[0]) as *raw i64
+        gp := ($&g[0]) as *raw i64
+        hp := ($&h[0]) as *raw i64
+        xex_gf_sub(ap, p1, p0)
+        xex_gf_sub(tp, q1, q0)
+        xex_gf_mul(ap, ap, tp)
+        xex_gf_add(bp, p0, p1)
+        xex_gf_add(tp, q0, q1)
+        xex_gf_mul(bp, bp, tp)
+        xex_gf_mul(cp, p3, q3)
+        xex_gf_mul(cp, cp, ($&xex_ed_d2[0]) as *raw i64)
+        xex_gf_mul(dp, p2, q2)
+        xex_gf_add(dp, dp, dp)
+        xex_gf_sub(ep, bp, ap)
+        xex_gf_sub(fp, dp, cp)
+        xex_gf_add(gp, dp, cp)
+        xex_gf_add(hp, bp, ap)
+        xex_gf_mul(p0, ep, fp)
+        xex_gf_mul(p1, hp, gp)
+        xex_gf_mul(p2, gp, fp)
+        xex_gf_mul(p3, ep, hp)
+    }
+}
+
+fn xex_ed_scalarmult(p *raw i64, q *raw i64, s32 *raw u8) {
+    $acc := [64]i64{}
+    $tmp := [64]i64{}
+    acc[16] = i64(1)
+    acc[32] = i64(1)
+    unsafe {
+        ap := ($&acc[0]) as *raw i64
+        tp := ($&tmp[0]) as *raw i64
+        xex_ed_pt_copy(tp, q)
+        $i := 255
+        while i >= 0 {
+            b := i64((xex_rd_u8(s32, i >> 3) >> u8(i & 7)) & u8(1))
+            xex_ed_cswap(ap, tp, b)
+            xex_ed_add(tp, ap)
+            xex_ed_add(ap, ap)
+            xex_ed_cswap(ap, tp, b)
+            i -= 1
+        }
+        xex_ed_pt_copy(p, ap)
+    }
+}
+
+fn xex_ed_scalarbase(p *raw i64, s32 *raw u8) {
+    $q := [64]i64{}
+    unsafe {
+        for i in 0:16 {
+            q[i] = xex_ed_x[i]
+            q[16 + i] = xex_ed_y[i]
+        }
+    }
+    q[32] = i64(1)
+    unsafe {
+        qb := ($&q[0]) as *raw i64
+        xex_gf_mul(((qb as usize) + usize(48 * 8)) as *raw i64, qb, ((qb as usize) + usize(16 * 8)) as *raw i64)
+        xex_ed_scalarmult(p, qb, s32)
+    }
+}
+
+fn xex_ed_pack(o32 *raw u8, p *raw i64) {
+    $tx := [16]i64{}
+    $ty := [16]i64{}
+    $zi := [16]i64{}
+    unsafe {
+        xex_gf_inv(($&zi[0]) as *raw i64, ((p as usize) + usize(256)) as *raw i64)
+        xex_gf_mul(($&tx[0]) as *raw i64, p, ($&zi[0]) as *raw i64)
+        xex_gf_mul(($&ty[0]) as *raw i64, ((p as usize) + usize(128)) as *raw i64, ($&zi[0]) as *raw i64)
+        xex_gf_pack(o32, ($&ty[0]) as *raw i64)
+        $xp := [32]u8{}
+        xex_gf_pack(($&xp[0]) as *raw u8, ($&tx[0]) as *raw i64)
+        *(((o32 as usize) + usize(31)) as *raw u8) = *(((o32 as usize) + usize(31)) as *raw u8) ^ ((xp[0] & u8(1)) << u8(7))
+    }
+}
+
+fn xex_ed_unpackneg(r *raw i64, p32 *raw u8) bool {
+    $t := [16]i64{}
+    $chk := [16]i64{}
+    $num := [16]i64{}
+    $den := [16]i64{}
+    $den2 := [16]i64{}
+    $den4 := [16]i64{}
+    $den6 := [16]i64{}
+    $one := [16]i64{}
+    one[0] = i64(1)
+    unsafe {
+        r0 := r
+        r1 := ((r as usize) + usize(128)) as *raw i64
+        r2 := ((r as usize) + usize(256)) as *raw i64
+        r3 := ((r as usize) + usize(384)) as *raw i64
+        tp := ($&t[0]) as *raw i64
+        chkp := ($&chk[0]) as *raw i64
+        nump := ($&num[0]) as *raw i64
+        denp := ($&den[0]) as *raw i64
+        d2p := ($&den2[0]) as *raw i64
+        d4p := ($&den4[0]) as *raw i64
+        d6p := ($&den6[0]) as *raw i64
+        onep := ($&one[0]) as *raw i64
+        for i in 0:16 { *(((r2 as usize) + usize(i * 8)) as *raw i64) = i64(0) }
+        *r2 = i64(1)
+        xex_gf_unpack(r1, p32)
+        xex_gf_sqr(nump, r1)
+        xex_gf_mul(denp, nump, ($&xex_ed_d[0]) as *raw i64)
+        xex_gf_sub(nump, nump, onep)
+        xex_gf_add(denp, denp, onep)
+        xex_gf_sqr(d2p, denp)
+        xex_gf_sqr(d4p, d2p)
+        xex_gf_mul(d6p, d4p, d2p)
+        xex_gf_mul(tp, d6p, nump)
+        xex_gf_mul(tp, tp, denp)
+        $c := [16]i64{}
+        cp := ($&c[0]) as *raw i64
+        for i in 0:16 { c[i] = t[i] }
+        $bi := 250
+        while bi >= 0 {
+            xex_gf_sqr(cp, cp)
+            if bi != 1 { xex_gf_mul(cp, cp, tp) }
+            bi -= 1
+        }
+        xex_gf_mul(tp, cp, nump)
+        xex_gf_mul(tp, tp, d2p)
+        xex_gf_mul(r0, tp, denp)
+        xex_gf_sqr(chkp, r0)
+        xex_gf_mul(chkp, chkp, denp)
+        $b_chk := [32]u8{}
+        $b_num := [32]u8{}
+        xex_gf_pack(($&b_chk[0]) as *raw u8, chkp)
+        xex_gf_pack(($&b_num[0]) as *raw u8, nump)
+        if !xex_ct_eq(($&b_chk[0]) as *raw u8, ($&b_num[0]) as *raw u8, 32) {
+            xex_gf_mul(r0, r0, ($&xex_ed_i[0]) as *raw i64)
+        }
+        xex_gf_sqr(chkp, r0)
+        xex_gf_mul(chkp, chkp, denp)
+        xex_gf_pack(($&b_chk[0]) as *raw u8, chkp)
+        if !xex_ct_eq(($&b_chk[0]) as *raw u8, ($&b_num[0]) as *raw u8, 32) {
+            << false
+        }
+        $bx := [32]u8{}
+        xex_gf_pack(($&bx[0]) as *raw u8, r0)
+        if int(bx[0] & u8(1)) == int(xex_rd_u8(p32, 31) >> u8(7)) {
+            $z := [16]i64{}
+            xex_gf_sub(r0, ($&z[0]) as *raw i64, r0)
+        }
+        xex_gf_mul(r3, r0, r1)
+    }
+    << true
+}
+
+fn xex_ed_mod_l(r32 *raw u8, x64 *raw i64) {
+    unsafe {
+        $i := 63
+        while i >= 32 {
+            $carry := i64(0)
+            $j := i - 32
+            xi := *(((x64 as usize) + usize(i * 8)) as *raw i64)
+            while j < i - 12 {
+                pj := ((x64 as usize) + usize(j * 8)) as *raw i64
+                *pj += carry - i64(16) * xi * xex_ed_l[j - (i - 32)]
+                carry = (*pj + i64(128)) >> i64(8)
+                *pj -= carry << i64(8)
+                j += 1
+            }
+            *(((x64 as usize) + usize(j * 8)) as *raw i64) += carry
+            *(((x64 as usize) + usize(i * 8)) as *raw i64) = i64(0)
+            i -= 1
+        }
+        $carry := i64(0)
+        for j in 0:32 {
+            pj := ((x64 as usize) + usize(j * 8)) as *raw i64
+            *pj += carry - (*(((x64 as usize) + usize(31 * 8)) as *raw i64) >> i64(4)) * xex_ed_l[j]
+            carry = *pj >> i64(8)
+            *pj = *pj & i64(255)
+        }
+        for j in 0:32 {
+            pj := ((x64 as usize) + usize(j * 8)) as *raw i64
+            *pj -= carry * xex_ed_l[j]
+        }
+        for i2 in 0:32 {
+            p_cur := ((x64 as usize) + usize(i2 * 8)) as *raw i64
+            if i2 < 31 {
+                *(((x64 as usize) + usize((i2 + 1) * 8)) as *raw i64) += *p_cur >> i64(8)
+            }
+            *(((r32 as usize) + usize(i2)) as *raw u8) = u8(*p_cur & i64(255))
+        }
+    }
+}
+
+fn xex_ed_reduce(r64 *raw u8) {
+    $x := [64]i64{}
+    for i in 0:64 { x[i] = i64(xex_rd_u8(r64, i)) }
+    unsafe { xex_ed_mod_l(r64, ($&x[0]) as *raw i64) }
+}
+
+pub fn xex_ed25519_verify(pub32 *raw u8, msg *raw u8, msg_len int, sig64 *raw u8) bool {
+    // Reject non-canonical s >= L
+    $s_hi := 0
+    unsafe {
+        for i in 0:32 {
+            sv := int(xex_rd_u8(sig64, 32 + 31 - i))
+            lv := int(xex_ed_l[31 - i])
+            if sv < lv {
+                s_hi = -1
+                <-
+            }
+            if sv > lv {
+                s_hi = 1
+                <-
+            }
+        }
+    }
+    if s_hi >= 0 { << false }
+    $p_pt := [64]i64{}
+    $q_pt := [64]i64{}
+    $h64 := [64]u8{}
+    $t32 := [32]u8{}
+    unsafe {
+        if !xex_ed_unpackneg(($&q_pt[0]) as *raw i64, pub32) {
+            << false
+        }
+        xex_sha512_3part(sig64, 32, pub32, 32, msg, msg_len, ($&h64[0]) as *raw u8)
+        xex_ed_reduce(($&h64[0]) as *raw u8)
+        xex_ed_scalarmult(($&p_pt[0]) as *raw i64, ($&q_pt[0]) as *raw i64, ($&h64[0]) as *raw u8)
+        xex_ed_scalarbase(($&q_pt[0]) as *raw i64, ((sig64 as usize) + usize(32)) as *raw u8)
+        xex_ed_add(($&p_pt[0]) as *raw i64, ($&q_pt[0]) as *raw i64)
+        xex_ed_pack(($&t32[0]) as *raw u8, ($&p_pt[0]) as *raw i64)
+        << xex_ct_eq(($&t32[0]) as *raw u8, sig64, 32)
+    }
+}
+
+/// Verifies the offline-signed 80-byte `XexSigTrailer` ("XSIG") using embedded
+/// `root-v2` or `root-v3` Ed25519 public keys ONLY (zero private keys in kernel).
+/// When `require_asym` is true, unsigned `.xex` binaries fail closed.
+pub fn xex_verify_asym_sig_raw(buf *raw u8, buf_len int, parsed *raw XexParsed, require_asym bool) bool {
+    if (buf as usize) == usize(0) || (parsed as usize) == usize(0) || buf_len < XEX_HEADER_SIZE {
+        << false
+    }
+    $flags := u32(0)
+    $hash_off := u32(0)
+    $hash_cnt := u32(0)
+    unsafe {
+        flags = (*parsed).flags
+        hash_off = (*parsed).hash_off
+        hash_cnt = (*parsed).hash_page_count
+    }
+    if (flags & XEX_FLAG_ASYM_SIGNED) == u32(0) {
+        if xex_rd_u32(buf, 72) != u32(0) { << false }
+        << !require_asym
+    }
+    sig_off := xex_rd_u32(buf, 72)
+    sig_alg := xex_rd_u16(buf, 76)
+    sig_kid := xex_rd_u16(buf, 78)
+    hash_end := int(hash_off) + int(hash_cnt) * 32
+    if int(sig_off) < hash_end || int(sig_off) > buf_len - XEX_SIG_BYTES || (sig_off & u32(3)) != u32(0) {
+        << false
+    }
+    if sig_alg != XEX_SIG_ALG_ED25519 {
+        << false
+    }
+    to := int(sig_off)
+    if xex_rd_u32(buf, to + 0) != XEX_SIG_MAGIC ||
+       xex_rd_u16(buf, to + 4) != XEX_SIG_VERSION ||
+       xex_rd_u16(buf, to + 6) != XEX_SIG_ALG_ED25519 ||
+       xex_rd_u16(buf, to + 8) != sig_kid ||
+       xex_rd_u16(buf, to + 10) != u16(0) ||
+       xex_rd_u32(buf, to + 12) != u32(0) {
+        << false
+    }
+    $pub_ptr := 0 as *raw u8
+    unsafe {
+        if sig_kid == XEX_SIG_KEY_ROOT_V2 {
+            pub_ptr = ($&xex_root_v2_pub[0]) as *raw u8
+        } else if sig_kid == XEX_SIG_KEY_ROOT_V3 {
+            pub_ptr = ($&xex_root_v3_pub[0]) as *raw u8
+        } else {
+            << false
+        }
+        $msg48 := [48]u8{}
+        xex_sha256_manifest_msg48(buf, hash_end, ($&msg48[0]) as *raw u8)
+        sig_ptr := ((buf as usize) + usize(to + 16)) as *raw u8
+        << xex_ed25519_verify(pub_ptr, ($&msg48[0]) as *raw u8, 48, sig_ptr)
     }
 }
 
@@ -577,7 +1393,7 @@ fn xex_wr_u64(dst usize, val u64) {
 
 /// Validates a `.xex` image (header, W^X, per-page SHA-256 integrity), stages all
 /// segments into `[arena_base, arena_base + max_vaddr_rva)`, and applies 32-bit
-/// (`XEX_ARCH_RISCV32` / `XEX_ARCH_ARM32`) or 64-bit (`XEX_ARCH_X86_64` / `XEX_ARCH_ARM64`)
+/// (`XEX_ARCH_RISCV32` / `XEX_ARCH_ARM32`) or 64-bit (`XEX_ARCH_X86_64` / `XEX_ARCH_ARM64` / `XEX_ARCH_RISCV64`)
 /// PIE relocations in place.
 pub fn xex_stage_arena(buf *raw u8, buf_len int, expect_arch u16, arena_base usize, arena_size usize, out_parsed *raw XexParsed) bool {
     if arena_base == usize(0) || (out_parsed as usize) == usize(0) {

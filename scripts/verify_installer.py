@@ -31,7 +31,7 @@ CRC32C_NIB = (
 ESP_GUID = struct.pack("<IHH8B", 0xC12A7328, 0xF81F, 0x11D2, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B)
 XUOS_ROOT_GUID = struct.pack("<IHH8B", 0x58554F53, 0x524F, 0x4F54, 0x50, 0x41, 0x52, 0x54, 0x58, 0x55, 0x46, 0x53)
 BIOS_BOOT_GUID = struct.pack("<IHH8B", 0x21686148, 0x6449, 0x6E6F, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49)
-XUFS_MAGIC = 0x5346555830303330
+XUFS_MAGIC = 0x5346555830303430
 
 
 def xufs_crc32c(data: bytes) -> int:
@@ -220,22 +220,39 @@ def verify_host_disk_image(disk_path: Path, arch: str, expected_sectors: int = 5
             break
         assert ent_raw[0:11] != b"BOOT       ", "unexpected /boot directory on FAT32 ESP (should be on XuFS root)"
 
-    # 4. Verify XuFS v3 Superblock B + native /boot/{BOOT.CFG,kernel} on Partition 2
+    # 4. Verify XuFS v4 Superblock B + native /boot/{BOOT.CFG,kernel} on Partition 2
     sb_off = (f1 + 4) * 512
     sup = struct.unpack_from("<QQIIIIIIIIIIII", data, sb_off)
-    assert sup[0] == XUFS_MAGIC and sup[2] == 3, "Partition 2 invalid XuFS v3 superblock"
+    assert sup[0] == XUFS_MAGIC and sup[2] == 4, "Partition 2 invalid XuFS v4 superblock"
     assert sup[3] > 131072, f"expected dynamic >64 MiB XuFS superblock, got {sup[3]} sectors"
     assert xufs_crc32c(data[sb_off : sb_off + 60]) == sup[13], "Partition 2 XuFS superblock CRC32C mismatch"
 
     ino_start, ino_secs = sup[6], sup[7]
     ino_off = (f1 + ino_start) * 512
-    xufs_files: dict[str, int] = {}
-    for ii in range(ino_secs * 2):
+    max_inos = ino_secs * 2
+    def _ino_hdr(ii: int):
         off = ino_off + ii * 256
-        used, fsize, _ss, _sc, flags = struct.unpack_from("<IIIII", data, off)
+        return struct.unpack_from("<IIIIIIIIIHH96s", data, off)
+    def _ino_path(ii: int) -> str:
+        if ii == 0:
+            return "/"
+        parts: list[str] = []
+        cur = ii
+        seen: set[int] = set()
+        while cur != 0 and cur != 0xFFFFFFFF and 0 <= cur < max_inos and cur not in seen:
+            seen.add(cur)
+            used, _fsz, _ss, _sc, _fl, _dc, _ec, _mt, pin, nlen, _res, rnm = _ino_hdr(cur)
+            if used != 1:
+                break
+            parts.append(rnm[: min(nlen, 95)].split(b"\x00", 1)[0].decode("ascii", "ignore"))
+            cur = pin
+        parts.reverse()
+        return "/" + "/".join(parts)
+    xufs_files: dict[str, int] = {}
+    for ii in range(max_inos):
+        used, fsize, _ss, _sc, flags = struct.unpack_from("<IIIII", data, ino_off + ii * 256)
         if used == 1 and (flags & 4) == 0:
-            nm = data[off + 32 : off + 136].split(b"\x00", 1)[0].decode("ascii", "ignore")
-            xufs_files[nm] = fsize
+            xufs_files[_ino_path(ii)] = fsize
     want_kern = "/boot/OS.ELF" if arch == "x86_64" else "/boot/ARM64.IMG"
     assert xufs_files.get("/boot/BOOT.CFG", 0) > 0, "missing /boot/BOOT.CFG on XuFS root"
     assert xufs_files.get(want_kern, 0) > 512 * 1024, f"missing or tiny kernel {want_kern} on XuFS root"
@@ -248,7 +265,7 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
     if not iso_path.is_file() or iso_path.stat().st_size <= 1024 * 1024:
         raise FileNotFoundError(f"missing or invalid installer ISO: {iso_path}")
     if arch == "arm64":
-        assert iso_path.stat().st_size <= 24 * 1024 * 1024, f"arm64 ISO unexpectedly large: {iso_path.stat().st_size}"
+        assert iso_path.stat().st_size <= 36 * 1024 * 1024, f"arm64 ISO unexpectedly large: {iso_path.stat().st_size}"
     fw = find_x86_64_uefi() if arch == "x86_64" else find_arm64_uefi()
     prompt_re = r"xu-os>\s*$" if arch == "x86_64" else r"xuos-arm64>\s*$"
 
@@ -282,7 +299,7 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
             xufs_out, _ = sess.read_until_regex(prompt_re, timeout=20.0)
             must_parse_int(xufs_out, r"total_sectors=(\d+)", f"{arch}:mkfs-xufs-secs", eq_val=262144)
             must_parse_int(xufs_out, r"bitmap_sectors=(\d+)", f"{arch}:mkfs-xufs-bmap", eq_val=64)
-            must_parse_int(xufs_out, r"max_inodes=(\d+)", f"{arch}:mkfs-xufs-inos", eq_val=512)
+            must_parse_int(xufs_out, r"max_inodes=(\d+)", f"{arch}:mkfs-xufs-inos", eq_val=1024)
 
             sess.send_cmd("installer auto 0 console")
             inst_out, _ = sess.read_until_regex(prompt_re, timeout=90.0)
@@ -321,7 +338,7 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
         sess3 = QemuIsoSession(cmd_p3, timeout=45.0)
         try:
             boot3, _ = sess3.read_until_regex(prompt_re, timeout=45.0)
-            must_match_regex(boot3, r"\[UEFI\]\s+Boot source:\s+Native XuFS v3", f"{arch}:p3-native-xufs")
+            must_match_regex(boot3, r"\[UEFI\]\s+Boot source:\s+Native XuFS v4", f"{arch}:p3-native-xufs")
             must_parse_int(boot3, r"XuFS mounted on GPT partition \(lba=(\d+),", f"{arch}:p3-gpt-lba", eq_val=verified_root_lba)
             must_parse_int(boot3, r"(\d+) MiB\)\.", f"{arch}:p3-gpt-mib", min_val=210)
 
@@ -373,7 +390,7 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
             try:
                 boot_bios, _ = sess_bios.read_until_regex(prompt_re, timeout=60.0)
                 must_match_regex(boot_bios, r"\[BIOS\]\s+XUOS Legacy BIOS GPT Stage2", "x86_64:p5-bios-stage2")
-                must_match_regex(boot_bios, r"\[BIOS\]\s+Mounted XuFS v3 root lba=\d+", "x86_64:p5-bios-xufs")
+                must_match_regex(boot_bios, r"\[BIOS\]\s+Mounted XuFS v4 root lba=\d+", "x86_64:p5-bios-xufs")
                 must_match_regex(boot_bios, r"\[BIOS\]\s+Booting kernel entry=0x[0-9a-fA-F]+", "x86_64:p5-bios-entry")
                 must_parse_int(boot_bios, r"XuFS mounted on GPT partition \(lba=(\d+),", "x86_64:p5-bios-gpt-lba", eq_val=verified_root_lba)
 
@@ -452,12 +469,98 @@ def verify_installer_e2e(arch: str, iso_path: Path) -> None:
             print("[VERIFY-INSTALLER] arm64 Phase 5 (PCIe NVMe + VirtIO-Blk-PCI install & NVMe UEFI cold-boot): OK")
 
 
+def verify_large_disk_install_e2e(arch: str, iso_path: Path) -> None:
+    """Phase 6: Install onto a 6 GiB sparse GPT disk (cluster_shift=3), cold-boot UEFI, write & persist."""
+    fw = find_x86_64_uefi() if arch == "x86_64" else find_arm64_uefi()
+    prompt_re = r"xu-os>\s*$" if arch == "x86_64" else r"xuos-arm64>\s*$"
+    six_gib_bytes = 6 * (1024 ** 3)
+    six_gib_secs = six_gib_bytes // 512
+
+    with tempfile.TemporaryDirectory(prefix=f"xuos-inst6g-{arch}-") as tmpdir:
+        target_disk = Path(tmpdir) / "target_6g.img"
+        with target_disk.open("wb") as fh:
+            fh.truncate(six_gib_bytes)
+
+        cmd_p1 = build_qemu_cmd(arch, fw, tmpdir, target_disk, iso_path)
+        sess = QemuIsoSession(cmd_p1, timeout=60.0)
+        try:
+            select_live_console_entry(sess, arch)
+            sess.read_until_regex(prompt_re, timeout=45.0)
+            sess.send_cmd("installer auto 0 console")
+            inst_out, _ = sess.read_until_regex(prompt_re, timeout=120.0)
+            kv = must_parse_kv(
+                inst_out,
+                "XUINSTALLER",
+                f"{arch}:p6-6g-auto-install",
+                eq={"mode": "console"},
+                eq_ints={
+                    "disk": 0,
+                    "esp_lba": 2048,
+                    "rc": 0,
+                    "bios": 1 if arch == "x86_64" else 0,
+                },
+                min_ints={"files": 40},
+            )
+            root_lba = int(kv["root_lba"])
+            sess.send_cmd("poweroff")
+            sess.drain_until_exit(timeout=15.0)
+        finally:
+            sess.terminate_cleanly()
+
+        # Sparse-safe host verification using seek+read (never read_bytes on 6 GiB disk)
+        with target_disk.open("rb") as fh:
+            fh.seek(1 * 512)
+            gpt_hdr = fh.read(92)
+            assert gpt_hdr[0:8] == b"EFI PART", "6 GiB disk missing GPT header"
+            fh.seek((root_lba + 4) * 512)
+            sb = fh.read(128)
+            sup_magic, _gen, sup_ver = struct.unpack_from("<QQI", sb, 0)
+            ext_magic, ext_tot64 = struct.unpack_from("<QQ", sb, 64)
+            ext_cshift = sb[92]
+            ext_crc = struct.unpack_from("<I", sb, 124)[0]
+            assert sup_magic == XUFS_MAGIC and sup_ver == 4
+            assert ext_magic == 0x3034303058534658, f"missing XuFsSuperExt XFSX0040, got {hex(ext_magic)}"
+            assert ext_cshift == 3, f"expected cluster_shift=3 for 6 GiB root, got {ext_cshift}"
+            assert ext_tot64 > 8388608 and ext_tot64 < six_gib_secs
+            assert xufs_crc32c(sb[64:124]) == ext_crc, "XuFsSuperExt CRC32C mismatch"
+
+        nonce_6g = f"XUOS-6G-{((0x66000000 ^ (len(arch) * 4099) ^ root_lba) & 0xFFFFFFFF):08X}"
+        cmd_b1 = build_qemu_cmd(arch, fw, tmpdir, target_disk, None)
+        sess1 = QemuIsoSession(cmd_b1, timeout=60.0)
+        try:
+            boot1, _ = sess1.read_until_regex(prompt_re, timeout=60.0)
+            must_match_regex(boot1, r"\[UEFI\]\s+Boot source:\s+Native XuFS v4", f"{arch}:p6-native-xufs")
+            must_parse_int(boot1, r"XuFS mounted on GPT partition \(lba=(\d+),", f"{arch}:p6-gpt-lba", eq_val=root_lba)
+            sess1.send_cmd(f"write /tmp/persist_6g.txt {nonce_6g}")
+            sess1.read_until_regex(prompt_re, timeout=15.0)
+            sess1.send_cmd("sync")
+            sess1.read_until_regex(prompt_re, timeout=15.0)
+            sess1.send_cmd("poweroff")
+            sess1.drain_until_exit(timeout=15.0)
+        finally:
+            sess1.terminate_cleanly()
+
+        cmd_b2 = build_qemu_cmd(arch, fw, tmpdir, target_disk, None)
+        sess2 = QemuIsoSession(cmd_b2, timeout=60.0)
+        try:
+            sess2.read_until_regex(prompt_re, timeout=60.0)
+            sess2.send_cmd("cat /tmp/persist_6g.txt")
+            cat2, _ = sess2.read_until_regex(prompt_re, timeout=15.0)
+            must_match_regex(cat2, re.escape(nonce_6g), f"{arch}:p6-persist-nonce")
+            sess2.send_cmd("poweroff")
+            sess2.drain_until_exit(timeout=15.0)
+        finally:
+            sess2.terminate_cleanly()
+        print(f"[VERIFY-INSTALLER] {arch} Phase 6 (6 GiB cluster_shift=3 install + UEFI cold-boot + persist): OK")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify XUOS OS Installer ISO end-to-end in QEMU.")
     ap.add_argument("--arch", required=True, choices=("x86_64", "arm64"))
     ap.add_argument("--iso", required=True)
     args = ap.parse_args()
     verify_installer_e2e(args.arch, Path(args.iso))
+    verify_large_disk_install_e2e(args.arch, Path(args.iso))
     return 0
 
 

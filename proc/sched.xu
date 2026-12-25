@@ -11,7 +11,7 @@ $x64
 #xuos/hal/x64
 
 const TCB_STRIDE = sizeof(TaskControlBlock)
-const MAX_TASKS = 64
+const MAX_TASKS = 256
 const TASK_STACK_PAGES = 4
 const TASK_STACK_BYTES = 16384
 const USER_TASK_STACK_PAGES = 8
@@ -87,6 +87,17 @@ static $g_cpu_pending_release_xtid [x64.SMP_MAX_CPUS]u32
 static $g_sched_ap_preempt_paused sync.AtomicU32
 static $g_sched_cpu_switches [x64.SMP_MAX_CPUS]sync.AtomicU64
 static $g_sched_cpu_user_preempts [x64.SMP_MAX_CPUS]sync.AtomicU64
+
+@repr("C")
+@align(64)
+struct TaskFpuArea {
+    pub bytes [1024]u8
+}
+
+@align(64)
+static $g_tcb_fpu [MAX_TASKS]TaskFpuArea
+static $g_tcb_fpu_valid [MAX_TASKS]u8
+static $g_tcb_pkru [MAX_TASKS]u32
 
 pub fn sched_state() *raw SchedState {
     unsafe {
@@ -252,8 +263,32 @@ pub fn sched_ap_register_idle(cpu int) {
             user_gs_base: u64(0),
             sched_user_ptr: u64(0)
         }
-        idle_name := "ap1-idle"
-        set_tcb_name(tid, &idle_name)
+        $name_buf := [12]u8{u8(97), u8(112), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0), u8(0)}
+        $ni := 2
+        if cpu >= 10 {
+            name_buf[ni] = u8(48 + (cpu / 10))
+            ni += 1
+        }
+        name_buf[ni] = u8(48 + (cpu % 10))
+        ni += 1
+        name_buf[ni] = u8(45) // '-'
+        name_buf[ni + 1] = u8(105) // 'i'
+        name_buf[ni + 2] = u8(100) // 'd'
+        name_buf[ni + 3] = u8(108) // 'l'
+        name_buf[ni + 4] = u8(101) // 'e'
+        nlen := ni + 5
+        (*tcb).name_len = nlen
+        (*tcb).name_w0 = u64(0)
+        (*tcb).name_w1 = u64(0)
+        $bi := 0
+        while bi < nlen && bi < 8 {
+            (*tcb).name_w0 = (*tcb).name_w0 | (u64(name_buf[bi]) << u64(bi * 8))
+            bi += 1
+        }
+        while bi < nlen && bi < 12 {
+            (*tcb).name_w1 = (*tcb).name_w1 | (u64(name_buf[bi]) << u64((bi - 8) * 8))
+            bi += 1
+        }
         g_cpu_idle_tid[cpu] = tid
         g_cpu_current_tid[cpu] = tid
         (*st).task_count += 1
@@ -683,6 +718,9 @@ fn sched_on_tick_cpu(cpu int, tf *raw task.TrapFrame) u64 {
             *cur_cl_dst = *cl
             xkernel.syscall_session_save(cur_sys_dst)
             (*cur_us).personality = proc_get_active_personality_raw(cur_lock_dst)
+            x64.xsave_context_save(($&g_tcb_fpu[cur].bytes[0]) as *raw u8)
+            g_tcb_fpu_valid[cur] = u8(1)
+            g_tcb_pkru[cur] = x64.harden_rdpkru()
         }
 
         // Restore incoming hardware MSRs, CR3, TSS.rsp0 & per-process user state
@@ -715,6 +753,8 @@ fn sched_on_tick_cpu(cpu int, tf *raw task.TrapFrame) u64 {
                 if cr3_val != u64(0) {
                     arch.write_cr3(cr3_val)
                 }
+                x64.xsave_context_restore(($&g_tcb_fpu[chosen].bytes[0]) as *raw u8, g_tcb_fpu_valid[chosen] != u8(0))
+                x64.harden_wrpkru(g_tcb_pkru[chosen])
             } else {
                 (*cl).active_user_pml4 = u64(0)
                 (*cl).active_syscall_frame = u64(0)
@@ -798,7 +838,7 @@ fn sched_user_task_trampoline(tid int) {
         if (*us_ptr).guest_abi == u64(4) {
             si_pa := x64.vmm_translate((*us_ptr).user_pml4, USER_XEX_STARTINFO_VA)
             if si_pa != u64(0) {
-                si := si_pa as *raw xkernel.XexStartInfo
+                si := x64.vmm_phys_to_hhdm(si_pa) as *raw xkernel.XexStartInfo
                 (*si).pid = (*us_ptr).xproc_pid
                 (*si).bootstrap_chan_h = u64((*us_ptr).saved_sys_session.boot_chan_h)
                 // Async preemptive tasks execute across both BSP and AP1, so AP1 is
@@ -866,9 +906,14 @@ fn sched_user_task_trampoline(tid int) {
 
         if is_clone && (*us_ptr).clear_tid_va != u64(0) {
             ct_va := (*us_ptr).clear_tid_va
-            ct_pa := x64.vmm_translate((*us_ptr).user_pml4, ct_va)
-            if ct_pa != u64(0) {
-                *(ct_pa as *raw u32) = u32(0)
+            if user_range_ok(ct_va, u64(4), u64(4)) {
+                $bi := u64(0)
+                while bi < u64(4) {
+                    bpa := x64.vmm_translate_user((*us_ptr).user_pml4, ct_va + bi, true)
+                    if bpa == u64(0) { <- }
+                    *(x64.vmm_phys_to_hhdm(bpa) as *raw u8) = u8(0)
+                    bi += u64(1)
+                }
             }
             _ := xkernel.futex_wake((*us_ptr).user_pml4, ct_va, xkernel.FUTEX_MAX_WAITERS, xkernel.FUTEX_BITSET_MATCH_ANY)
             _ := xkernel.futex_wake(u64(0), ct_va, xkernel.FUTEX_MAX_WAITERS, xkernel.FUTEX_BITSET_MATCH_ANY)
@@ -1011,6 +1056,10 @@ pub fn sched_spawn_user_raw(name string, user_pml4 u64, entry_rip u64, user_rsp 
                     }
                     set_tcb_name(tid, &name)
                     (*st).task_count += 1
+                    mem.memset(($&g_tcb_fpu[tid].bytes[0]) as *raw u8, u8(0), 1024)
+                    x64.xsave_context_save(($&g_tcb_fpu[tid].bytes[0]) as *raw u8)
+                    g_tcb_fpu_valid[tid] = u8(1)
+                    g_tcb_pkru[tid] = x64.harden_rdpkru()
                 } else {
                     tid = -1
                 }
@@ -1370,6 +1419,10 @@ pub fn sched_spawn_user_async(
                         ni += 1
                     }
                     (*st).task_count += 1
+                    mem.memset(($&g_tcb_fpu[tid].bytes[0]) as *raw u8, u8(0), 1024)
+                    x64.xsave_context_save(($&g_tcb_fpu[tid].bytes[0]) as *raw u8)
+                    g_tcb_fpu_valid[tid] = u8(1)
+                    g_tcb_pkru[tid] = x64.harden_rdpkru()
                 } else {
                     tid = -1
                 }
@@ -1511,7 +1564,7 @@ pub fn sched_fork_linux_process(flags u64, child_stack u64, ptid_va u64, ctid_va
         if (flags & u64(0x200000)) != u64(0) { // CLONE_CHILD_CLEARTID
             (*us).clear_tid_va = ctid_va
         }
-        xkernel.syscall_session_save((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
+        xkernel.syscall_session_snapshot((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
 
         if xkernel.proc_attach_existing(parent_pid, u8(xkernel.PERSONALITY_LINUX), child_pml4, u32(0),
                                         ($&nm[0]) as *raw u8, 4, ($&xpid) as *raw u32) != xkernel.KERR_OK {
@@ -1535,10 +1588,12 @@ pub fn sched_fork_linux_process(flags u64, child_stack u64, ptid_va u64, ctid_va
         unsafe { _ := user_copy_to_user(ptid_va, ($&v32) as *raw u8, usize(4)) }
     }
     if (flags & u64(0x01000000)) != u64(0) && ctid_va != u64(0) && user_range_ok(ctid_va, u64(4), u64(4)) {
-        _ := x64.vmm_resolve_cow_page(child_pml4, ctid_va - (ctid_va & u64(0xFFF)), true)
-        ct_pa := x64.vmm_translate(child_pml4, ctid_va)
-        if ct_pa != u64(0) {
-            unsafe { *(ct_pa as *raw u32) = xpid }
+        $bi := u64(0)
+        while bi < u64(4) {
+            ct_pa := x64.vmm_translate_user(child_pml4, ctid_va + bi, true)
+            if ct_pa == u64(0) { <- }
+            unsafe { *(x64.vmm_phys_to_hhdm(ct_pa) as *raw u8) = u8((xpid >> u32(bi * u64(8))) & u32(0xFF)) }
+            bi += u64(1)
         }
     }
     $tid := -1
@@ -1593,6 +1648,10 @@ pub fn sched_fork_linux_process(flags u64, child_stack u64, ptid_va u64, ctid_va
                         sched_user_ptr: us_pa
                     }
                     (*st).task_count += 1
+                    mem.memset(($&g_tcb_fpu[tid].bytes[0]) as *raw u8, u8(0), 1024)
+                    x64.xsave_context_save(($&g_tcb_fpu[tid].bytes[0]) as *raw u8)
+                    g_tcb_fpu_valid[tid] = u8(1)
+                    g_tcb_pkru[tid] = x64.harden_rdpkru()
                 } else {
                     tid = -1
                 }
@@ -1742,7 +1801,7 @@ pub fn sched_spawn_linux_thread(flags u64, child_stack u64, ptid_va u64, ctid_va
         (*us).clear_tid_va = ctid_clear
         (*us).init_mmap_cursor = cur_cursor
         (*us).ppid = parent_pid
-        xkernel.syscall_session_save((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
+        xkernel.syscall_session_snapshot((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
 
         st := sched_state()
         if true {
@@ -1818,6 +1877,10 @@ pub fn sched_spawn_linux_thread(flags u64, child_stack u64, ptid_va u64, ctid_va
                     sched_user_ptr: us_pa
                 }
                 (*st).task_count += 1
+                mem.memset(($&g_tcb_fpu[tid].bytes[0]) as *raw u8, u8(0), 1024)
+                x64.xsave_context_save(($&g_tcb_fpu[tid].bytes[0]) as *raw u8)
+                g_tcb_fpu_valid[tid] = u8(1)
+                g_tcb_pkru[tid] = x64.harden_rdpkru()
                 spawned = true
             } else {
                 (*tcb_at(tid)).state = task.TASK_UNUSED
@@ -1889,7 +1952,7 @@ pub fn sched_spawn_user_thread_ext(entry_rip u64, child_stack u64, init_rdi u64,
         (*us).clear_tid_va = ctid_va
         (*us).init_mmap_cursor = cur_cursor
         (*us).ppid = parent_pid
-        xkernel.syscall_session_save((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
+        xkernel.syscall_session_snapshot((us_pa + u64(offsetof(SchedUserState, saved_sys_session))) as *raw xkernel.SyscallSessionState)
 
         st := sched_state()
         if true {
@@ -1957,6 +2020,10 @@ pub fn sched_spawn_user_thread_ext(entry_rip u64, child_stack u64, init_rdi u64,
                     sched_user_ptr: us_pa
                 }
                 (*st).task_count += 1
+                mem.memset(($&g_tcb_fpu[tid].bytes[0]) as *raw u8, u8(0), 1024)
+                x64.xsave_context_save(($&g_tcb_fpu[tid].bytes[0]) as *raw u8)
+                g_tcb_fpu_valid[tid] = u8(1)
+                g_tcb_pkru[tid] = x64.harden_rdpkru()
                 spawned = true
             } else {
                 (*tcb_at(tid)).state = task.TASK_UNUSED

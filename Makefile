@@ -43,7 +43,7 @@ KERNEL_DRV_ENTROPY := drivers/entropy/rng.xu
 KERNEL_DRV_FS      := drivers/fs/v9p.xu
 KERNEL_DRV_SRCS    := $(KERNEL_DRV_BUS) $(KERNEL_DRV_BOARD) $(KERNEL_DRV_STORAGE) $(KERNEL_DRV_DISPLAY) $(KERNEL_DRV_INPUT) $(KERNEL_DRV_AUDIO) $(KERNEL_DRV_ENTROPY) $(KERNEL_DRV_FS)
 KERNEL_FS_SRCS     := fs/xufs.xu fs/installer.xu
-KERNEL_NET_SRCS    := net/dhcp_dns.xu net/http_client.xu net/socket.xu
+KERNEL_NET_SRCS    := net/dhcp_dns.xu net/tls13.xu net/http_client.xu net/socket.xu
 KERNEL_XUCORE_SRCS := xucore/xucore_vfs.xu xucore/xucore_sys.xu
 KERNEL_PROC_SRCS   := proc/core_user.xu proc/sched.xu proc/ipc.xu proc/exec_vfs.xu proc/personality.xu proc/proc_ctx.xu proc/user_mm.xu proc/user_sock.xu proc/user_media_drm.xu proc/user_vfs_mm.xu proc/foreign_drvhost.xu proc/user_syscall.xu proc/user_loader.xu proc/user_xapp.xu
 KERNEL_BRIDGE_LINUX := bridge/linux/linux_drvhost.xu
@@ -123,13 +123,13 @@ X64_XU_DISK_ARGS :=
 X64_EXTRA_DESKTOP_DEPS := build/desktop_linux build/desktop_macos
 X64_EXTRA_DESKTOP_ARGS := /bin/desktop_linux=build/desktop_linux /bin/desktop_macos=build/desktop_macos
 endif
-SCOPE_SRCS := apps/scope/main.xu apps/scope/i18n.xu apps/scope/xu.xun $(SYS_PKG_SRCS)
-FORGE_SRCS := apps/forge/main.xu apps/forge/i18n.xu apps/forge/xu.xun $(SYS_PKG_SRCS)
-PROMPT_SRCS := apps/prompt/main.xu apps/prompt/i18n.xu apps/prompt/xu.xun $(SYS_PKG_SRCS)
-FOLIO_SRCS := apps/folio/main.xu apps/folio/i18n.xu apps/folio/xu.xun $(SYS_PKG_SRCS)
-ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS)
-HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS)
-INSTALLER_SRCS := apps/installer/main.xu apps/installer/xu.xun $(SYS_PKG_SRCS)
+SCOPE_SRCS := apps/scope/main.xu apps/scope/i18n.xu apps/scope/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+FORGE_SRCS := apps/forge/main.xu apps/forge/i18n.xu apps/forge/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+PROMPT_SRCS := apps/prompt/main.xu apps/prompt/i18n.xu apps/prompt/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+FOLIO_SRCS := apps/folio/main.xu apps/folio/i18n.xu apps/folio/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+ATELIER_SRCS := apps/atelier/main.xu apps/atelier/i18n.xu apps/atelier/xu.xun $(SYS_PKG_SRCS) $(XDF_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+HALLMARK_SRCS := apps/hallmark/main.xu apps/hallmark/i18n.xu apps/hallmark/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
+INSTALLER_SRCS := apps/installer/main.xu apps/installer/xu.xun $(SYS_PKG_SRCS) $(COMPOSITOR_PKG_SRCS)
 CPU_FLAGS := max
 
 .PHONY: all qemu gui gui-console verify clean check debug release verify-release libxudf iso iso-arm64 verify-initrd verify-installer
@@ -239,11 +239,14 @@ build/user_proccap.o: userprog/proccap.xu apps/native/sys_x64.xu | build
 build/proccap.elf: build/user_proccap.o userprog/linker.ld
 	$(CROSS_LD) -T userprog/linker.ld -z max-page-size=0x1000 -nostdlib build/user_proccap.o -o build/proccap.elf
 
-build/xucore_native.xex: apps/native/main.xu apps/native/sys_x64.xu | build
+build/xucore_native.xex: apps/native/main.xu apps/native/sys_x64.xu scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/native/main.xu apps/native/sys_x64.xu -o build/xucore_native.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
+	$(PYTHON) scripts/xuos_sign.py gen-pkg-fixtures $@ bin/main-x64.xex $@.pkgfix
 
-build/xuos_hosted_app.xex: apps/hosted/main.xu | build
+build/xuos_hosted_app.xex: apps/hosted/main.xu scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/hosted/main.xu -o build/xuos_hosted_app.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
 build/linux_app: userprog/guest_cli.xu | build
 	$(XU) build --target=linux-x64 userprog/guest_cli.xu -o build/linux_app
@@ -295,72 +298,94 @@ build/desktop_linux: $(DESKTOP_SRCS) | build
 build/desktop_macos: $(DESKTOP_SRCS) | build
 	$(XU) build --target=macos-x64 apps/desktop -o build/desktop_macos
 
-build/xudesktop.xex: $(DESKTOP_SRCS) | build
+build/xudesktop.xex: $(DESKTOP_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/desktop -o build/xudesktop.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xubrowser.xex: $(BROWSER_SRCS) | build
+build/xubrowser.xex: $(BROWSER_SRCS) scripts/xuos_sign.py | build
 	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
 	$(XU) build --target=xuos-x64 $(BROWSER_DIR) -o build/xubrowser.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuscope.xex: $(SCOPE_SRCS) | build
+build/xuscope.xex: $(SCOPE_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/scope -o build/xuscope.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuforge.xex: $(FORGE_SRCS) | build
+build/xuforge.xex: $(FORGE_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/forge -o build/xuforge.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuprompt.xex: $(PROMPT_SRCS) | build
+build/xuprompt.xex: $(PROMPT_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/prompt -o build/xuprompt.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xufolio.xex: $(FOLIO_SRCS) | build
+build/xufolio.xex: $(FOLIO_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/folio -o build/xufolio.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuatelier.xex: $(ATELIER_SRCS) | build
+build/xuatelier.xex: $(ATELIER_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/atelier -o build/xuatelier.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuhallmark.xex: $(HALLMARK_SRCS) | build
+build/xuhallmark.xex: $(HALLMARK_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/hallmark -o build/xuhallmark.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuinstaller.xex: $(INSTALLER_SRCS) | build
+build/xuinstaller.xex: $(INSTALLER_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 apps/installer -o build/xuinstaller.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xudisplayd.xex: $(DISPLAYD_SRCS) | build
+build/xudisplayd.xex: $(DISPLAYD_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/displayd -o build/xudisplayd.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xumobile.xex: $(MOBILE_SHELL_SRCS) | build
+build/xumobile.xex: $(MOBILE_SHELL_SRCS) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 shells/mobile -o build/xumobile.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuembedded.xex: $(EMBEDDED_HMI_SRCS) $(wildcard $(XU)) | build
+build/xuembedded.xex: $(EMBEDDED_HMI_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 shells/embedded -o build/xuembedded.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuherald.xex: $(HERALD_SRCS) $(wildcard $(XU)) | build
+build/xuherald.xex: $(HERALD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/herald -o build/xuherald.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xulifecycled.xex: $(LIFECYCLED_SRCS) $(wildcard $(XU)) | build
+build/xulifecycled.xex: $(LIFECYCLED_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/lifecycled -o build/xulifecycled.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xupowerd.xex: $(POWERD_SRCS) $(wildcard $(XU)) | build
+build/xupowerd.xex: $(POWERD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/powerd -o build/xupowerd.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuportald.xex: $(PORTALD_SRCS) $(wildcard $(XU)) | build
+build/xuportald.xex: $(PORTALD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/portald -o build/xuportald.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuxunpd.xex: $(XUNPD_SRCS) $(wildcard $(XU)) | build
+build/xuxunpd.xex: $(XUNPD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/xunpd -o build/xuxunpd.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xupkgd.xex: $(PKGD_SRCS) $(wildcard $(XU)) | build
+build/xupkgd.xex: $(PKGD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/pkgd -o build/xupkgd.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xunetd.xex: $(NETD_SRCS) $(wildcard $(XU)) | build
+build/xunetd.xex: $(NETD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/netd -o build/xunetd.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xuaudiod.xex: $(AUDIOD_SRCS) $(wildcard $(XU)) | build
+build/xuaudiod.xex: $(AUDIOD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/audiod -o build/xuaudiod.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xusecagentd.xex: $(SECAGENTD_SRCS) $(wildcard $(XU)) | build
+build/xusecagentd.xex: $(SECAGENTD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/secagentd -o build/xusecagentd.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/xukeychaind.xex: $(KEYCHAIND_SRCS) $(wildcard $(XU)) | build
+build/xukeychaind.xex: $(KEYCHAIND_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build
 	$(XU) build --target=xuos-x64 services/keychaind -o build/xukeychaind.xex
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
 build/boot.o: arch/x86_64/boot.S | build
 	$(CROSS_AS) --64 arch/x86_64/boot.S -o build/boot.o
@@ -497,8 +522,8 @@ endif
 	$(XU) check --lib --target=xuos-x64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
 	$(XU) check --lib pkg/crypto.xu pkg/protocol.xu pkg/runtime_host.xu
 	$(XU) check --lib --target=xuos-x64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
-	$(XU) check --lib netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/runtime_host.xu
-	$(XU) check --lib --target=xuos-x64 netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/runtime_xuos.xu
+	$(XU) check --lib netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/tls13.xu netstack/runtime_host.xu
+	$(XU) check --lib --target=xuos-x64 netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/tls13.xu netstack/runtime_xuos.xu
 	$(XU) check --lib audio/protocol.xu audio/mixer.xu audio/runtime_host.xu
 	$(XU) check --lib --target=xuos-x64 audio/protocol.xu audio/mixer.xu audio/runtime_xuos.xu
 	$(XU) check --target=xuos-x64 services/xunpd
@@ -730,11 +755,13 @@ verify-embedded: build/qemu32/rv32.elf build/qemu32/thumb.elf
 build/qemu32:
 	mkdir -p $@
 
-build/qemu32/app_rv32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) | build/qemu32
+build/qemu32/app_rv32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) scripts/xuos_sign.py | build/qemu32
 	$(XU) build --target=xuos-rv32 --allow-int64-pairs apps/embedded_xex/main.xu -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/qemu32/app_arm32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) | build/qemu32
+build/qemu32/app_arm32.xex: apps/embedded_xex/main.xu $(wildcard $(XU)) scripts/xuos_sign.py | build/qemu32
 	$(XU) build --target=xuos-arm32 --allow-int64-pairs apps/embedded_xex/main.xu -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
 build/qemu32/gen_xex_rv32.xu: build/qemu32/app_rv32.xex scripts/embed_xex32.py | build/qemu32
 	$(PYTHON) scripts/embed_xex32.py build/qemu32/app_rv32.xex $@ '$$riscv32' --pkg '@xuos/arch/qemu32/xex'
@@ -766,81 +793,107 @@ arm64-mobile-release: build/arm64/arm64_mobile_release.elf build/arm64/arm64_mob
 build/arm64:
 	mkdir -p $@
 
-build/arm64/app_arm64.xex: apps/arm64_xex/main.xu $(wildcard $(XU)) | build/arm64
+build/arm64/app_arm64.xex: apps/arm64_xex/main.xu $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/arm64_xex/main.xu -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xucore_native_arm64.xex: apps/native/main.xu apps/native/sys_arm64.xu $(wildcard $(XU)) | build/arm64
+build/arm64/xucore_native_arm64.xex: apps/native/main.xu apps/native/sys_arm64.xu $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/native/main.xu apps/native/sys_arm64.xu -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
+	$(PYTHON) scripts/xuos_sign.py gen-pkg-fixtures $@ bin/main-arm64.xex $@.pkgfix
 
-build/arm64/xuos_hosted_arm64.xex: apps/hosted/main.xu $(wildcard $(XU)) | build/arm64
+build/arm64/xuos_hosted_arm64.xex: apps/hosted/main.xu $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/hosted/main.xu -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xudesktop_arm64.xex: $(DESKTOP_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xudesktop_arm64.xex: $(DESKTOP_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/desktop -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xubrowser_arm64.xex: $(BROWSER_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xubrowser_arm64.xex: $(BROWSER_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	@test -f "$(BROWSER_DIR)/xu.xun" || (echo "Missing Horizon repo at $(BROWSER_DIR); set HORIZON_ROOT=..." && exit 1)
-	$(XU) build --fast --target=xuos-arm64 $(BROWSER_DIR) -o $@
+	$(XU) build --target=xuos-arm64 $(BROWSER_DIR) -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuscope_arm64.xex: $(SCOPE_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuscope_arm64.xex: $(SCOPE_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/scope -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuforge_arm64.xex: $(FORGE_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuforge_arm64.xex: $(FORGE_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/forge -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuprompt_arm64.xex: $(PROMPT_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuprompt_arm64.xex: $(PROMPT_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/prompt -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xufolio_arm64.xex: $(FOLIO_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xufolio_arm64.xex: $(FOLIO_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/folio -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuatelier_arm64.xex: $(ATELIER_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuatelier_arm64.xex: $(ATELIER_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/atelier -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuhallmark_arm64.xex: $(HALLMARK_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuhallmark_arm64.xex: $(HALLMARK_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/hallmark -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuinstaller_arm64.xex: $(INSTALLER_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuinstaller_arm64.xex: $(INSTALLER_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 apps/installer -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xudisplayd_arm64.xex: $(DISPLAYD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xudisplayd_arm64.xex: $(DISPLAYD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/displayd -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuherald_arm64.xex: $(HERALD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuherald_arm64.xex: $(HERALD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/herald -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xulifecycled_arm64.xex: $(LIFECYCLED_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xulifecycled_arm64.xex: $(LIFECYCLED_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/lifecycled -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xupowerd_arm64.xex: $(POWERD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xupowerd_arm64.xex: $(POWERD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/powerd -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuportald_arm64.xex: $(PORTALD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuportald_arm64.xex: $(PORTALD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/portald -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuxunpd_arm64.xex: $(XUNPD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuxunpd_arm64.xex: $(XUNPD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/xunpd -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xupkgd_arm64.xex: $(PKGD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xupkgd_arm64.xex: $(PKGD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/pkgd -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xunetd_arm64.xex: $(NETD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xunetd_arm64.xex: $(NETD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/netd -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuaudiod_arm64.xex: $(AUDIOD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuaudiod_arm64.xex: $(AUDIOD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/audiod -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xusecagentd_arm64.xex: $(SECAGENTD_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xusecagentd_arm64.xex: $(SECAGENTD_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/secagentd -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xukeychaind_arm64.xex: $(KEYCHAIND_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xukeychaind_arm64.xex: $(KEYCHAIND_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 services/keychaind -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xumobile_arm64.xex: $(MOBILE_SHELL_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xumobile_arm64.xex: $(MOBILE_SHELL_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 shells/mobile -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
-build/arm64/xuembedded_arm64.xex: $(EMBEDDED_HMI_SRCS) $(wildcard $(XU)) | build/arm64
+build/arm64/xuembedded_arm64.xex: $(EMBEDDED_HMI_SRCS) $(wildcard $(XU)) scripts/xuos_sign.py | build/arm64
 	$(XU) build --target=xuos-arm64 shells/embedded -o $@
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
 
 build/arm64/linux_arm64_app: userprog/guest_cli.xu $(wildcard $(XU)) | build/arm64
 	$(XU) build --target=linux-arm64 userprog/guest_cli.xu -o $@
@@ -992,7 +1045,7 @@ endif
 	$(XU) check --target=xuos-arm64 services/portald
 	$(XU) check --lib --target=xuos-arm64 xunp/protocol.xu xunp/frontend.xu xunp/transport_xuos.xu
 	$(XU) check --lib --target=xuos-arm64 pkg/crypto.xu pkg/protocol.xu pkg/runtime_xuos.xu
-	$(XU) check --lib --target=xuos-arm64 netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/runtime_xuos.xu
+	$(XU) check --lib --target=xuos-arm64 netstack/protocol.xu netstack/wire.xu netstack/crypto_tunnel.xu netstack/tls13.xu netstack/runtime_xuos.xu
 	$(XU) check --lib --target=xuos-arm64 audio/protocol.xu audio/mixer.xu audio/runtime_xuos.xu
 	$(XU) check --target=xuos-arm64 services/xunpd
 	$(XU) check --target=xuos-arm64 services/pkgd
@@ -1040,15 +1093,79 @@ riscv64-release: build/riscv64/riscv64_release.elf
 build/riscv64/linux_app_rv64: userprog/guest_cli.xu $(wildcard $(XU)) | build/riscv64
 	$(XU) build --target=linux-riscv64 userprog/guest_cli.xu -o $@
 
-build/riscv64/disk.img: build/riscv64/linux_app_rv64 assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf apps/native/manifest.xun apps/desktop/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun scripts/mkdisk.py | build/riscv64
+build/riscv64/xucore_native_rv64.xex: apps/native/main.xu apps/native/sys_rv64.xu scripts/pack_xex_rv64.py $(wildcard $(XU)) scripts/xuos_sign.py | build/riscv64
+	$(PYTHON) scripts/pack_xex_rv64.py --xu $(XU) -o $@ apps/native/main.xu apps/native/sys_rv64.xu
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
+	$(PYTHON) scripts/xuos_sign.py gen-pkg-fixtures $@ bin/main-riscv64.xex $@.pkgfix
+
+RV64_XAPP_COMMON := userprog/rv64_xapps/common_rv64.xu
+build/riscv64/xuherald_rv64.xex: $(RV64_XAPP_COMMON) userprog/rv64_xapps/herald_rv64.xu scripts/pack_xex_rv64.py $(wildcard $(XU)) scripts/xuos_sign.py | build/riscv64
+	$(PYTHON) scripts/pack_xex_rv64.py --xu $(XU) -o $@ $(RV64_XAPP_COMMON) userprog/rv64_xapps/herald_rv64.xu
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
+
+build/riscv64/xuapp_stub_rv64.xex: $(RV64_XAPP_COMMON) userprog/rv64_xapps/app_stub_rv64.xu scripts/pack_xex_rv64.py $(wildcard $(XU)) scripts/xuos_sign.py | build/riscv64
+	$(PYTHON) scripts/pack_xex_rv64.py --xu $(XU) -o $@ $(RV64_XAPP_COMMON) userprog/rv64_xapps/app_stub_rv64.xu
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
+
+RV64_DAEMON_NAMES := powerd portald lifecycled displayd xunpd pkgd netd audiod secagentd keychaind
+RV64_DAEMON_XEX := $(patsubst %,build/riscv64/xu%_rv64.xex,$(RV64_DAEMON_NAMES))
+
+build/riscv64/xu%_rv64.xex: $(RV64_XAPP_COMMON) userprog/rv64_xapps/daemon_rv64.xu userprog/rv64_xapps/cfg_%.xu scripts/pack_xex_rv64.py $(wildcard $(XU)) scripts/xuos_sign.py | build/riscv64
+	$(PYTHON) scripts/pack_xex_rv64.py --xu $(XU) -o $@ $(RV64_XAPP_COMMON) userprog/rv64_xapps/daemon_rv64.xu userprog/rv64_xapps/cfg_$*.xu
+	$(PYTHON) scripts/xuos_sign.py sign-xex $@
+
+RV64_ALL_XEX := build/riscv64/xucore_native_rv64.xex build/riscv64/xuherald_rv64.xex build/riscv64/xuapp_stub_rv64.xex $(RV64_DAEMON_XEX)
+
+build/riscv64/disk.img: build/riscv64/linux_app_rv64 $(RV64_ALL_XEX) assets/font.ttf assets/mono.ttf assets/cjk.ttf assets/icons.ttf apps/native/manifest.xun apps/hosted/manifest.xun apps/desktop/manifest.xun apps/scope/manifest.xun apps/forge/manifest.xun apps/prompt/manifest.xun apps/folio/manifest.xun apps/atelier/manifest.xun apps/hallmark/manifest.xun apps/installer/manifest.xun services/displayd/manifest.xun services/herald/manifest.xun services/lifecycled/manifest.xun services/powerd/manifest.xun services/portald/manifest.xun services/xunpd/manifest.xun services/pkgd/manifest.xun services/netd/manifest.xun services/audiod/manifest.xun services/secagentd/manifest.xun services/keychaind/manifest.xun shells/mobile/manifest.xun shells/embedded/manifest.xun scripts/mkdisk.py | build/riscv64
 	$(PYTHON) scripts/mkdisk.py build/riscv64/disk.img \
 		/bin/linux_app_rv64=build/riscv64/linux_app_rv64 \
+		/bin/xucore_native.xex=build/riscv64/xucore_native_rv64.xex \
 		/apps/XuNative.xapp/manifest.xun=apps/native/manifest.xun \
+		/apps/XuNative.xapp/bin/main-riscv64.xex=build/riscv64/xucore_native_rv64.xex \
+		/apps/XuHosted.xapp/manifest.xun=apps/hosted/manifest.xun \
+		/apps/XuHosted.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
 		/apps/XuDesktop.xapp/manifest.xun=apps/desktop/manifest.xun \
-		/apps/XuDisplayD.xapp/manifest.xun=services/displayd/manifest.xun \
+		/apps/XuDesktop.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuScope.xapp/manifest.xun=apps/scope/manifest.xun \
+		/apps/XuScope.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuForge.xapp/manifest.xun=apps/forge/manifest.xun \
+		/apps/XuForge.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuPrompt.xapp/manifest.xun=apps/prompt/manifest.xun \
+		/apps/XuPrompt.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuFolio.xapp/manifest.xun=apps/folio/manifest.xun \
+		/apps/XuFolio.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuAtelier.xapp/manifest.xun=apps/atelier/manifest.xun \
+		/apps/XuAtelier.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuHallmark.xapp/manifest.xun=apps/hallmark/manifest.xun \
+		/apps/XuHallmark.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuInstaller.xapp/manifest.xun=apps/installer/manifest.xun \
+		/apps/XuInstaller.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
 		/apps/XuHerald.xapp/manifest.xun=services/herald/manifest.xun \
+		/apps/XuHerald.xapp/bin/main-riscv64.xex=build/riscv64/xuherald_rv64.xex \
+		/apps/XuPowerD.xapp/manifest.xun=services/powerd/manifest.xun \
+		/apps/XuPowerD.xapp/bin/main-riscv64.xex=build/riscv64/xupowerd_rv64.xex \
+		/apps/XuPortalD.xapp/manifest.xun=services/portald/manifest.xun \
+		/apps/XuPortalD.xapp/bin/main-riscv64.xex=build/riscv64/xuportald_rv64.xex \
+		/apps/XuLifecycleD.xapp/manifest.xun=services/lifecycled/manifest.xun \
+		/apps/XuLifecycleD.xapp/bin/main-riscv64.xex=build/riscv64/xulifecycled_rv64.xex \
+		/apps/XuDisplayD.xapp/manifest.xun=services/displayd/manifest.xun \
+		/apps/XuDisplayD.xapp/bin/main-riscv64.xex=build/riscv64/xudisplayd_rv64.xex \
+		/apps/XuXunpD.xapp/manifest.xun=services/xunpd/manifest.xun \
+		/apps/XuXunpD.xapp/bin/main-riscv64.xex=build/riscv64/xuxunpd_rv64.xex \
 		/apps/XuPkgD.xapp/manifest.xun=services/pkgd/manifest.xun \
+		/apps/XuPkgD.xapp/bin/main-riscv64.xex=build/riscv64/xupkgd_rv64.xex \
 		/apps/XuNetD.xapp/manifest.xun=services/netd/manifest.xun \
+		/apps/XuNetD.xapp/bin/main-riscv64.xex=build/riscv64/xunetd_rv64.xex \
+		/apps/XuAudioD.xapp/manifest.xun=services/audiod/manifest.xun \
+		/apps/XuAudioD.xapp/bin/main-riscv64.xex=build/riscv64/xuaudiod_rv64.xex \
+		/apps/XuSecAgentD.xapp/manifest.xun=services/secagentd/manifest.xun \
+		/apps/XuSecAgentD.xapp/bin/main-riscv64.xex=build/riscv64/xusecagentd_rv64.xex \
+		/apps/XuKeychainD.xapp/manifest.xun=services/keychaind/manifest.xun \
+		/apps/XuKeychainD.xapp/bin/main-riscv64.xex=build/riscv64/xukeychaind_rv64.xex \
+		/apps/XuMobile.xapp/manifest.xun=shells/mobile/manifest.xun \
+		/apps/XuMobile.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
+		/apps/XuEmbedded.xapp/manifest.xun=shells/embedded/manifest.xun \
+		/apps/XuEmbedded.xapp/bin/main-riscv64.xex=build/riscv64/xuapp_stub_rv64.xex \
 		/etc/font.ttf=assets/font.ttf \
 		/etc/mono.ttf=assets/mono.ttf \
 		/etc/cjk.ttf=assets/cjk.ttf \
@@ -1063,16 +1180,23 @@ build/riscv64/riscv64_release.elf: $(RISCV64_RELEASE_XU_SRCS) $(RISCV64_PKG_CORE
 check-riscv64:
 	$(XU) check --target=riscv64-none $(RISCV64_XU_SRCS)
 	$(XU) check --target=riscv64-none --cfg=release $(RISCV64_RELEASE_XU_SRCS)
+	$(XU) check --target=riscv64-none apps/native/main.xu apps/native/sys_rv64.xu
+	$(XU) check --target=riscv64-none $(RV64_XAPP_COMMON) userprog/rv64_xapps/herald_rv64.xu
+	$(XU) check --target=riscv64-none $(RV64_XAPP_COMMON) userprog/rv64_xapps/daemon_rv64.xu userprog/rv64_xapps/cfg_powerd.xu
 	$(XU) check --target=linux-riscv64 userprog/guest_cli.xu
 
 qemu-riscv64: build/riscv64/riscv64.elf build/riscv64/disk.img build/nvme.img build/sata.img
-	$(QEMU_RISCV64) -M virt -bios default -m 256M -smp 2 -kernel build/riscv64/riscv64.elf -drive file=build/riscv64/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=hd1 -device virtio-blk-device,drive=hd1 -drive file=build/sata.img,if=none,format=raw,id=hd2 -device virtio-blk-device,drive=hd2 -device virtio-rng-device -netdev user,id=n0 -device virtio-net-device,netdev=n0 -serial stdio -display none -monitor none -no-reboot
+	$(QEMU_RISCV64) -M virt -global virtio-mmio.force-legacy=false -bios default -m 256M -smp 2 -kernel build/riscv64/riscv64.elf -drive file=build/riscv64/disk.img,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -drive file=build/nvme.img,if=none,format=raw,id=hd1 -device virtio-blk-device,drive=hd1 -drive file=build/sata.img,if=none,format=raw,id=hd2 -device virtio-blk-device,drive=hd2 -device virtio-gpu-device,xres=1280,yres=800 -device virtio-rng-device -netdev user,id=n0 -device virtio-net-device,netdev=n0 -serial stdio -display none -monitor none -no-reboot
 
 verify-riscv64: build/riscv64/riscv64.elf build/riscv64/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_riscv64.py
 
 verify-riscv64-release: build/riscv64/riscv64_release.elf build/riscv64/disk.img build/nvme.img build/sata.img
 	$(PYTHON) scripts/verify_riscv64_release.py
+
+.PHONY: verify-scale
+verify-scale: build/os.elf build/disk.img arm64 build/arm64/disk.img build/riscv64/riscv64.elf build/riscv64/disk.img
+	$(PYTHON) scripts/verify_scale.py
 
 .PHONY: site site-serve
 site:

@@ -1,4 +1,4 @@
-# XuOS Six-Layer Unified Hardware Driver & Four-Target Independent Surface Architecture (`v0.64.0`)
+# XuOS Six-Layer Unified Hardware Driver & Four-Target Independent Surface Architecture (`v0.75.0`)
 
 > **Driver Management Details**: For the complete design of the `DeviceNode` device tree, `DriverModule` lifecycle, multi-instance `ClassOps`, real IRQ dispatch, and `DriverHost` capability isolation, see [DRIVER_MANAGEMENT_ARCHITECTURE.en.md](DRIVER_MANAGEMENT_ARCHITECTURE.en.md).
 >

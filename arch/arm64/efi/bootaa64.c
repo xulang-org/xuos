@@ -1341,7 +1341,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     con_puts(SystemTable, "  XUOS AArch64 UEFI Bootloader (BOOTAA64.EFI)\n");
     con_puts(SystemTable, "====================================================\n");
     if (use_xufs) {
-        con_puts(SystemTable, "[UEFI] Boot source: Native XuFS v3 (GPT XUOS_ROOT)\n");
+        con_puts(SystemTable, "[UEFI] Boot source: Native XuFS v4 (GPT XUOS_ROOT)\n");
     } else if (use_iso) {
         con_puts(SystemTable, "[UEFI] Boot source: Live ISO9660 (gzip RAM-disk)\n");
     }
@@ -1669,8 +1669,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 uint64_t seg_start = d->PhysicalStart;
                 uint64_t seg_end = seg_start + d->NumberOfPages * 4096ULL;
                 if (efi_type_is_boot_ram(d->Type)) {
-                    if (seg_start >= 0x40000000ULL && seg_start < 0x60000000ULL) {
-                        if (seg_end > 0x60000000ULL) seg_end = 0x60000000ULL;
+                    if (seg_start >= 0x40000000ULL && seg_start < 0x1040000000ULL) {
+                        if (seg_end > 0x1040000000ULL) seg_end = 0x1040000000ULL;
                         if (seg_end > max_end) max_end = seg_end;
                     }
                 }

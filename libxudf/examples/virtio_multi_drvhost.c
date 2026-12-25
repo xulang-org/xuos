@@ -456,7 +456,7 @@ static int run_virtio_blk(int32_t drv_h, int32_t srv_chan_h, const xu_drv_host_i
     if (prx_ch[0] > 0) { (void)xudf_handle_close(prx_ch[0]); }
     if (prx_ch[1] > 0) { (void)xudf_handle_close(prx_ch[1]); }
 
-    if (!prx_ok || uval == 0U || blk_st != 0U || cap_secs == 0ULL || sec3_magic != 0x5346555830303330ULL) { return -5; }
+    if (!prx_ok || uval == 0U || blk_st != 0U || cap_secs == 0ULL || sec3_magic != 0x5346555830303430ULL) { return -5; }
     resp->val0 = cap_secs;
     resp->val1 = sec3_magic >> 32;
     return 0;

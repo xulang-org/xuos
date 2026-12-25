@@ -7,9 +7,10 @@ $freestanding
 #xuos/hal
 
 pub const PAGE_SIZE = 4096
-pub const PMM_MAX_FRAMES = 1048576 // up to 4 GiB
+pub const PMM_MAX_FRAMES = 1048576 // ZONE_DMA32: up to 4 GiB
+pub const PMM_HIGH_MAX_FRAMES = 16777216 // ZONE_HIGH: up to 64 GiB
 const PMM_RESERVED_FRAMES = 4352 // 0x0000_0000 .. 0x0110_0000 (17 MiB; [16,17) MiB holds supervisor tables)
-const PCP_MAX_CPUS = 16
+const PCP_MAX_CPUS = 64
 const PCP_MAG_CAP = 32
 const PCP_BATCH = 16
 
@@ -62,6 +63,148 @@ static $g_pmm_bitmap_bytes int = 16384
 static $g_pmm_pinned_lo u64 = u64(0)
 static $g_pmm_pinned_hi u64 = u64(0)
 static $g_pmm_reserved_frames int = PMM_RESERVED_FRAMES
+static $g_pmm_dma32_frames int = 0
+
+// Registered ZONE_HIGH (typically >= 4 GiB PA, accessed via HHDM KVA)
+static $g_pmm_high_lock sync.IrqSpinlock
+static $g_pmm_high_active u8 = u8(0)
+static $g_pmm_high_base_pa u64 = u64(0)
+static $g_pmm_high_span_frames int = 0
+static $g_pmm_high_total_frames int = 0
+static $g_pmm_high_free_frames int = 0
+static $g_pmm_high_bitmap_kva u64 = u64(0)
+static $g_pmm_high_refcnt_kva u64 = u64(0)
+static $g_pmm_high_cursor int = 0
+
+fn pmm_high_refcnt_ptr(idx int) *raw u16 {
+    unsafe {
+        << (usize(g_pmm_high_refcnt_kva) + usize(idx * 2)) as *raw u16
+    }
+}
+
+fn pmm_high_bitmap_byte(idx int) *raw u8 {
+    unsafe {
+        << (usize(g_pmm_high_bitmap_kva) + usize(idx)) as *raw u8
+    }
+}
+
+fn pmm_high_test_bit(idx int) bool {
+    unsafe {
+        b := *pmm_high_bitmap_byte(idx >> 3)
+        << (int(b) & (1 << (idx & 7))) != 0
+    }
+}
+
+fn pmm_high_set_bit(idx int) {
+    unsafe {
+        p := pmm_high_bitmap_byte(idx >> 3)
+        *p = u8(int(*p) | (1 << (idx & 7)))
+    }
+}
+
+fn pmm_high_clear_bit(idx int) {
+    unsafe {
+        p := pmm_high_bitmap_byte(idx >> 3)
+        *p = u8(int(*p) & (255 ^ (1 << (idx & 7))))
+    }
+}
+
+fn pmm_high_idx(pa u64) int {
+    unsafe {
+        if g_pmm_high_active == u8(0) || (pa & u64(PAGE_SIZE - 1)) != u64(0) || pa < g_pmm_high_base_pa {
+            << -1
+        }
+        diff := (pa - g_pmm_high_base_pa) >> u64(12)
+        if diff >= u64(g_pmm_high_span_frames) {
+            << -1
+        }
+        << int(diff)
+    }
+}
+
+pub fn pmm_register_highmem_zone(base_pa u64, span_frames int, bitmap_kva u64, refcnt_kva u64) {
+    if span_frames <= 0 || bitmap_kva == u64(0) || refcnt_kva == u64(0) {
+        <<
+    }
+    $clamped := span_frames
+    if clamped > PMM_HIGH_MAX_FRAMES {
+        clamped = PMM_HIGH_MAX_FRAMES
+    }
+    bbytes := (clamped + 7) / 8
+    unsafe {
+        g_pmm_high_lock = sync.irq_spinlock_new()
+        _hg := g_pmm_high_lock.acquire()
+        g_pmm_high_base_pa = base_pa
+        g_pmm_high_span_frames = clamped
+        g_pmm_high_total_frames = 0
+        g_pmm_high_free_frames = 0
+        g_pmm_high_bitmap_kva = bitmap_kva
+        g_pmm_high_refcnt_kva = refcnt_kva
+        g_pmm_high_cursor = 0
+        mem.memset(usize(bitmap_kva) as *raw u8, u8(0xFF), bbytes)
+        mem.memset(usize(refcnt_kva) as *raw u8, u8(0), clamped * 2)
+        g_pmm_high_active = u8(1)
+    }
+}
+
+pub fn pmm_highmem_release_range(base_pa u64, end_pa u64) {
+    if end_pa <= base_pa {
+        <<
+    }
+    $released := 0
+    unsafe {
+        if g_pmm_high_active == u8(0) {
+            <<
+        }
+        _hg := g_pmm_high_lock.acquire()
+        $s := (base_pa + u64(PAGE_SIZE - 1)) & 0xFFFFFFFFFFFFF000u64
+        e := end_pa & 0xFFFFFFFFFFFFF000u64
+        if s < g_pmm_high_base_pa {
+            s = g_pmm_high_base_pa
+        }
+        zone_end := g_pmm_high_base_pa + u64(g_pmm_high_span_frames) * u64(PAGE_SIZE)
+        $ce := e
+        if ce > zone_end {
+            ce = zone_end
+        }
+        if ce <= s {
+            <<
+        }
+        f_start := int((s - g_pmm_high_base_pa) >> u64(12))
+        f_end := int((ce - g_pmm_high_base_pa) >> u64(12))
+        $f := f_start
+        while f < f_end {
+            if pmm_high_test_bit(f) {
+                pmm_high_clear_bit(f)
+                arch.atomic_store_u16(pmm_high_refcnt_ptr(f), u16(0))
+                released += 1
+            }
+            f += 1
+        }
+        g_pmm_high_total_frames += released
+        g_pmm_high_free_frames += released
+        if f_start < g_pmm_high_cursor {
+            g_pmm_high_cursor = f_start
+        }
+    }
+    if released > 0 {
+        unsafe {
+            st := pmm_state()
+            _sg := (*st).lock.acquire()
+            (*st).total_frames += released
+            (*st).mem_bytes += u64(released) * u64(PAGE_SIZE)
+            _ := arch.atomic_fetch_add_u64(($&g_pmm_state.free_frames) as *raw u64, u64(released))
+        }
+    }
+}
+
+pub fn pmm_highmem_total_frames() int {
+    unsafe { << g_pmm_high_total_frames }
+}
+
+pub fn pmm_highmem_free_frames() int {
+    unsafe { << g_pmm_high_free_frames }
+}
 
 fn pmm_refcnt_ptr(frame int) *raw u16 {
     unsafe {
@@ -147,6 +290,15 @@ pub fn pmm_init_region(cfg *raw PmmRegionConfig) {
         g_pmm_bitmap_base = (*cfg).bitmap_base
         g_pmm_pinned_lo = (*cfg).pinned_lo
         g_pmm_pinned_hi = (*cfg).pinned_hi
+        g_pmm_high_lock = sync.irq_spinlock_new()
+        g_pmm_high_active = u8(0)
+        g_pmm_high_base_pa = u64(0)
+        g_pmm_high_span_frames = 0
+        g_pmm_high_total_frames = 0
+        g_pmm_high_free_frames = 0
+        g_pmm_high_bitmap_kva = u64(0)
+        g_pmm_high_refcnt_kva = u64(0)
+        g_pmm_high_cursor = 0
         $frames := (*cfg).total_frames
         if frames < 1 {
             frames = 1
@@ -162,6 +314,7 @@ pub fn pmm_init_region(cfg *raw PmmRegionConfig) {
             rsvd = frames
         }
         g_pmm_reserved_frames = rsvd
+        g_pmm_dma32_frames = frames
 
         bbytes := (frames + 7) / 8
         g_pmm_bitmap_bytes = bbytes
@@ -210,7 +363,7 @@ pub fn pmm_release_usable_range(base_pa u64, len u64) {
         st := pmm_state()
         _sg := (*st).lock.acquire()
         pool_start := g_pmm_pool_base + u64(g_pmm_reserved_frames) * u64(PAGE_SIZE)
-        pool_end := g_pmm_pool_base + u64((*st).total_frames) * u64(PAGE_SIZE)
+        pool_end := g_pmm_pool_base + u64(g_pmm_dma32_frames) * u64(PAGE_SIZE)
         $raw_end := u64(0)
         if len > (0xFFFFFFFFFFFFFFFFu64 - base_pa) {
             raw_end = pool_end
@@ -268,7 +421,7 @@ pub fn pmm_reserve_range(base_pa u64, len u64) {
         st := pmm_state()
         _sg := (*st).lock.acquire()
         pool_start := g_pmm_pool_base + u64(g_pmm_reserved_frames) * u64(PAGE_SIZE)
-        pool_end := g_pmm_pool_base + u64((*st).total_frames) * u64(PAGE_SIZE)
+        pool_end := g_pmm_pool_base + u64(g_pmm_dma32_frames) * u64(PAGE_SIZE)
         $s := base_pa - (base_pa & u64(PAGE_SIZE - 1))
         $raw_end := u64(0)
         if len > (0xFFFFFFFFFFFFFFFFu64 - base_pa) {
@@ -312,12 +465,20 @@ pub fn pmm_reserve_range(base_pa u64, len u64) {
     }
 }
 
-pub fn pmm_is_frame_free(pa u64) bool {
+pub fn pmm_is_frame_free(raw_pa u64) bool {
+    pa := hal.arch_kva_to_pa(raw_pa)
+    hi_idx := pmm_high_idx(pa)
+    if hi_idx >= 0 {
+        unsafe {
+            _hg := g_pmm_high_lock.acquire()
+            << !pmm_high_test_bit(hi_idx)
+        }
+    }
     frame := pmm_pa_to_frame(pa)
     unsafe {
         st := pmm_state()
         _sg := (*st).lock.acquire()
-        if frame < g_pmm_reserved_frames || frame >= (*st).total_frames {
+        if frame < g_pmm_reserved_frames || frame >= g_pmm_dma32_frames {
             << false
         }
         << !pmm_test_bit(frame)
@@ -380,7 +541,7 @@ fn pmm_claim_bitmap_batch(out_frames *raw int, max_count int) int {
     unsafe {
         st := pmm_state()
         _sg := (*st).lock.acquire()
-        total := (*st).total_frames
+        total := g_pmm_dma32_frames
         rsvd := g_pmm_reserved_frames
         $checked := 0
         $f := (*st).next_hint
@@ -493,7 +654,7 @@ fn pmm_alloc_contiguous_locked(count int) u64 {
     unsafe {
         st := pmm_state()
         _sg := (*st).lock.acquire()
-        total := (*st).total_frames
+        total := g_pmm_dma32_frames
         rsvd := g_pmm_reserved_frames
         $run_start := rsvd
         $run_len := 0
@@ -543,11 +704,77 @@ pub fn pmm_alloc_contiguous(count int) u64 {
     << addr
 }
 
-pub fn pmm_ref_inc(addr u64) u16 {
+pub fn pmm_alloc_user_frame() u64 {
+    $pa := u64(0)
+    unsafe {
+        if g_pmm_high_active != u8(0) && g_pmm_high_free_frames > 0 {
+            _hg := g_pmm_high_lock.acquire()
+            span := g_pmm_high_span_frames
+            if g_pmm_high_free_frames > 0 && span > 0 {
+                $idx := g_pmm_high_cursor
+                if idx < 0 || idx >= span { idx = 0 }
+                $checked := 0
+                while checked < span {
+                    if (idx & 7) == 0 && idx + 8 <= span {
+                        if *pmm_high_bitmap_byte(idx >> 3) == u8(0xFF) {
+                            idx += 8
+                            checked += 8
+                            if idx >= span { idx = 0 }
+                            ->
+                        }
+                    }
+                    if !pmm_high_test_bit(idx) {
+                        pmm_high_set_bit(idx)
+                        arch.atomic_store_u16(pmm_high_refcnt_ptr(idx), u16(1))
+                        g_pmm_high_free_frames -= 1
+                        $next_c := idx + 1
+                        if next_c >= span { next_c = 0 }
+                        g_pmm_high_cursor = next_c
+                        pa = g_pmm_high_base_pa + u64(idx) * u64(PAGE_SIZE)
+                        <-
+                    }
+                    idx += 1
+                    checked += 1
+                    if idx >= span { idx = 0 }
+                }
+            }
+        }
+    }
+    if pa != u64(0) {
+        pmm_acct_alloc(1)
+        kva := hal.arch_pa_to_kva(pa)
+        unsafe {
+            mem.memset(usize(kva) as *raw u8, u8(0), PAGE_SIZE)
+        }
+        << pa
+    }
+    << pmm_alloc_frame()
+}
+
+pub fn pmm_ref_inc(raw_addr u64) u16 {
+    addr := hal.arch_kva_to_pa(raw_addr)
+    hi_idx := pmm_high_idx(addr)
+    if hi_idx >= 0 {
+        unsafe {
+            rp := pmm_high_refcnt_ptr(hi_idx)
+            while true {
+                cur := arch.atomic_load_u16(rp)
+                if cur == u16(0) || cur >= u16(0xFFFE) {
+                    << u16(0)
+                }
+                nxt := cur + u16(1)
+                if arch.atomic_cas_u16(rp, cur, nxt) == cur {
+                    << nxt
+                }
+                arch.pause()
+            }
+        }
+        << u16(0)
+    }
     frame := pmm_pa_to_frame(addr)
     unsafe {
         st := pmm_state()
-        if frame < g_pmm_reserved_frames || frame >= (*st).total_frames {
+        if frame < g_pmm_reserved_frames || frame >= g_pmm_dma32_frames {
             if pmm_is_pinned_alias(addr) {
                 << u16(2)
             }
@@ -572,11 +799,51 @@ pub fn pmm_ref_inc(addr u64) u16 {
     << u16(0)
 }
 
-pub fn pmm_ref_dec(addr u64) u16 {
+pub fn pmm_ref_dec(raw_addr u64) u16 {
+    addr := hal.arch_kva_to_pa(raw_addr)
+    hi_idx := pmm_high_idx(addr)
+    if hi_idx >= 0 {
+        unsafe {
+            rp := pmm_high_refcnt_ptr(hi_idx)
+            while true {
+                cur := arch.atomic_load_u16(rp)
+                if cur == u16(0) {
+                    << u16(0)
+                }
+                if cur == u16(0xFFFF) {
+                    << u16(0xFFFF)
+                }
+                if cur > u16(1) {
+                    nxt := cur - u16(1)
+                    if arch.atomic_cas_u16(rp, cur, nxt) == cur {
+                        << nxt
+                    }
+                    arch.pause()
+                    ->
+                }
+                if arch.atomic_cas_u16(rp, u16(1), u16(0)) == u16(1) {
+                    <-
+                }
+                arch.pause()
+            }
+            if true {
+                _hg := g_pmm_high_lock.acquire()
+                if pmm_high_test_bit(hi_idx) {
+                    pmm_high_clear_bit(hi_idx)
+                    g_pmm_high_free_frames += 1
+                    if hi_idx < g_pmm_high_cursor {
+                        g_pmm_high_cursor = hi_idx
+                    }
+                }
+            }
+            pmm_acct_free(1)
+        }
+        << u16(0)
+    }
     frame := pmm_pa_to_frame(addr)
     unsafe {
         st := pmm_state()
-        if frame < g_pmm_reserved_frames || frame >= (*st).total_frames {
+        if frame < g_pmm_reserved_frames || frame >= g_pmm_dma32_frames {
             << u16(0)
         }
         rp := pmm_refcnt_ptr(frame)
@@ -645,11 +912,18 @@ pub fn pmm_ref_dec(addr u64) u16 {
     }
 }
 
-pub fn pmm_ref_count(addr u64) u16 {
+pub fn pmm_ref_count(raw_addr u64) u16 {
+    addr := hal.arch_kva_to_pa(raw_addr)
+    hi_idx := pmm_high_idx(addr)
+    if hi_idx >= 0 {
+        unsafe {
+            << arch.atomic_load_u16(pmm_high_refcnt_ptr(hi_idx))
+        }
+    }
     frame := pmm_pa_to_frame(addr)
     unsafe {
         st := pmm_state()
-        if frame < 0 || frame >= (*st).total_frames {
+        if frame < 0 || frame >= g_pmm_dma32_frames {
             if pmm_is_pinned_alias(addr) {
                 << u16(2)
             }

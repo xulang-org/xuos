@@ -31,7 +31,9 @@ const SMMU_CR0_EN              = u32(0x0D) // SMMUEN | EVENTQEN | CMDQEN
 const SMMU_STRTAB_LOG2         = u32(8)    // 256 STEs (16 KiB)
 const SMMU_CMDQ_LOG2           = u32(8)    // 256 entries (4 KiB)
 const SMMU_EVQ_LOG2            = u32(7)    // 128 entries (4 KiB)
-const SMMU_MAX_DOMAINS         = 8
+const SMMU_MAX_SID_2LVL      = u32(65536)
+const SMMU_L1_ENTRIES        = 256
+const SMMU_MAX_DOMAINS       = 8
 
 @repr("C")
 struct SmmuDomain {
@@ -45,11 +47,14 @@ struct SmmuDomain {
 
 static $g_smmu_lock sync.IrqSpinlock
 static $g_smmu_active bool = false
+static $g_smmu_two_level bool = false
 static $g_smmu_base u64 = u64(0)
 static $g_smmu_strtab_raw u64 = u64(0)
-static $g_smmu_strtab_pa u64 = u64(0)
-static $g_smmu_cmdq_pa u64 = u64(0)
-static $g_smmu_evq_pa u64 = u64(0)
+static $g_smmu_strtab_kva u64 = u64(0)
+static $g_smmu_l2_raw [SMMU_L1_ENTRIES]u64
+static $g_smmu_l2_kva [SMMU_L1_ENTRIES]u64
+static $g_smmu_cmdq_kva u64 = u64(0)
+static $g_smmu_evq_kva u64 = u64(0)
 static $g_smmu_cmd_prod u32 = u32(0)
 static $g_smmu_domains [SMMU_MAX_DOMAINS]SmmuDomain
 
@@ -77,9 +82,9 @@ fn smmu_wait_cr0ack(want u32) bool {
 
 fn smmu_cmd_push(dw0 u64, dw1 u64) {
     unsafe {
-        if g_smmu_cmdq_pa == u64(0) { << }
+        if g_smmu_cmdq_kva == u64(0) { << }
         idx := g_smmu_cmd_prod & u32(0xFF)
-        p := usize(g_smmu_cmdq_pa + u64(idx) * u64(16)) as *raw u64
+        p := usize(g_smmu_cmdq_kva + u64(idx) * u64(16)) as *raw u64
         *p = dw0
         *(((p as usize) + usize(8)) as *raw u64) = dw1
         arch.fence()
@@ -102,10 +107,48 @@ fn smmu_cmd_sync() {
     }
 }
 
-fn smmu_set_ste_bypass(sid u32) {
-    if sid >= u32(256) { << }
+fn smmu_ste_kva_locked(sid u32, alloc_if_missing bool) u64 {
     unsafe {
-        p := usize(g_smmu_strtab_pa + u64(sid) * u64(64)) as *raw u64
+        if g_smmu_two_level {
+            if sid >= SMMU_MAX_SID_2LVL { << u64(0) }
+            l1_idx := int(sid >> u32(8))
+            l2_idx := int(sid & u32(0xFF))
+            $l2_kva := g_smmu_l2_kva[l1_idx]
+            if l2_kva == u64(0) {
+                if !alloc_if_missing { << u64(0) }
+                raw_l2 := pmm.pmm_alloc_contiguous(8)
+                if raw_l2 == u64(0) { << u64(0) }
+                l2_kva = (raw_l2 + u64(0x3FFF)) & 0xFFFFFFFFFFFFC000u64
+                mem.memset(usize(l2_kva) as *raw u8, u8(0), 16384)
+                $li := 0
+                while li < 256 {
+                    lp := usize(l2_kva + u64(li * 64)) as *raw u64
+                    *lp = u64(1) | (u64(4) << u64(1)) // V=1, Bypass (100b)
+                    li += 1
+                }
+                g_smmu_l2_raw[l1_idx] = raw_l2
+                g_smmu_l2_kva[l1_idx] = l2_kva
+                l2_pa := arm64_kva_to_pa(l2_kva)
+                l1p := usize(g_smmu_strtab_kva + u64(l1_idx * 8)) as *raw u64
+                // L1STD: Span=9 (2^(9-1)=256 STEs), L2Ptr=l2_pa[51:6]
+                *l1p = (l2_pa & 0x000FFFFFFFFFFFC0u64) | u64(9)
+                arch.fence()
+                if g_smmu_active {
+                    smmu_cmd_push(u64(0x03) | (u64(l1_idx) << u64(40)), u64(8)) // CMD_CFGI_STE Range=256
+                }
+            }
+            << l2_kva + u64(l2_idx * 64)
+        }
+        if sid >= u32(256) { << u64(0) }
+        << g_smmu_strtab_kva + u64(sid) * u64(64)
+    }
+}
+
+fn smmu_set_ste_bypass(sid u32) {
+    ste_kva := smmu_ste_kva_locked(sid, false)
+    if ste_kva == u64(0) { << }
+    unsafe {
+        p := usize(ste_kva) as *raw u64
         mem.memset(p as *raw u8, u8(0), 64)
         *p = u64(1) | (u64(4) << u64(1)) // V=1, Config=Bypass (100b)
     }
@@ -120,49 +163,84 @@ pub fn smmu_base() u64 {
 }
 
 pub fn smmu_init() bool {
-    base := arm64_smmu_mmio_base()
-    if base == u64(0) { << false }
+    phys_base := arm64_smmu_mmio_base()
+    if phys_base == u64(0) { << false }
+    mmio_va := arm64_map_mmio_region(phys_base, u64(0x20000), false)
+    if mmio_va == u64(0) { << false }
     unsafe {
         _g := g_smmu_lock.acquire()
         if g_smmu_active { << true }
-        g_smmu_base = base
+        g_smmu_base = mmio_va
         idr0 := smmu_r32(SMMU_REG_IDR0)
         if (idr0 & u32(2)) == u32(0) { // S1P required
             << false
         }
+        st_lvl := (idr0 >> u32(27)) & u32(3)
+        two_lvl := st_lvl >= u32(1)
+        g_smmu_two_level = two_lvl
+        for li in 0:SMMU_L1_ENTRIES {
+            g_smmu_l2_raw[li] = u64(0)
+            g_smmu_l2_kva[li] = u64(0)
+        }
+
         // Disable SMMU before configuring tables/queues
         smmu_w32(SMMU_REG_CR0, u32(0))
         _ := smmu_wait_cr0ack(u32(0))
 
-        // Allocate 16 KiB-aligned linear Stream Table (alloc 8 pages, align up)
-        raw_st := pmm.pmm_alloc_contiguous(8)
-        if raw_st == u64(0) { << false }
-        st_pa := (raw_st + u64(0x3FFF)) & 0xFFFFFFFFFFFFC000u64
-        cmdq_pa := pmm.pmm_alloc_frame()
-        if cmdq_pa == u64(0) {
-            pmm.pmm_free_contiguous(raw_st, 8)
+        $raw_st := u64(0)
+        $st_kva := u64(0)
+        $st_pages := 8
+        if two_lvl {
+            // 2-level Stream Table: 1-page L1 (256 x 8B L1STDs -> 16-bit SIDs) + lazy 16 KiB L2 leaves
+            raw_st = pmm.pmm_alloc_frame()
+            st_pages = 1
+            if raw_st == u64(0) { << false }
+            st_kva = raw_st
+            mem.memset(usize(st_kva) as *raw u8, u8(0), 4096)
+        } else {
+            // 16 KiB-aligned linear Stream Table (alloc 8 pages, align up)
+            raw_st = pmm.pmm_alloc_contiguous(8)
+            if raw_st == u64(0) { << false }
+            st_kva = (raw_st + u64(0x3FFF)) & 0xFFFFFFFFFFFFC000u64
+            mem.memset(usize(st_kva) as *raw u8, u8(0), 16384)
+        }
+        cmdq_kva := pmm.pmm_alloc_frame()
+        if cmdq_kva == u64(0) {
+            if st_pages == 1 { pmm.pmm_free_frame(raw_st) } else { pmm.pmm_free_contiguous(raw_st, 8) }
             << false
         }
-        evq_pa := pmm.pmm_alloc_frame()
-        if evq_pa == u64(0) {
-            pmm.pmm_free_frame(cmdq_pa)
-            pmm.pmm_free_contiguous(raw_st, 8)
+        evq_kva := pmm.pmm_alloc_frame()
+        if evq_kva == u64(0) {
+            pmm.pmm_free_frame(cmdq_kva)
+            if st_pages == 1 { pmm.pmm_free_frame(raw_st) } else { pmm.pmm_free_contiguous(raw_st, 8) }
             << false
         }
-        mem.memset(usize(st_pa) as *raw u8, u8(0), 16384)
-        mem.memset(usize(cmdq_pa) as *raw u8, u8(0), 4096)
-        mem.memset(usize(evq_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(cmdq_kva) as *raw u8, u8(0), 4096)
+        mem.memset(usize(evq_kva) as *raw u8, u8(0), 4096)
 
         g_smmu_strtab_raw = raw_st
-        g_smmu_strtab_pa = st_pa
-        g_smmu_cmdq_pa = cmdq_pa
-        g_smmu_evq_pa = evq_pa
+        g_smmu_strtab_kva = st_kva
+        g_smmu_cmdq_kva = cmdq_kva
+        g_smmu_evq_kva = evq_kva
         g_smmu_cmd_prod = u32(0)
 
-        $si := u32(0)
-        while si < u32(256) {
-            smmu_set_ste_bypass(si)
-            si += u32(1)
+        if two_lvl {
+            if smmu_ste_kva_locked(u32(0), true) == u64(0) {
+                pmm.pmm_free_frame(evq_kva)
+                pmm.pmm_free_frame(cmdq_kva)
+                pmm.pmm_free_frame(raw_st)
+                g_smmu_evq_kva = u64(0)
+                g_smmu_cmdq_kva = u64(0)
+                g_smmu_strtab_raw = u64(0)
+                g_smmu_strtab_kva = u64(0)
+                << false
+            }
+        } else {
+            $si := u32(0)
+            while si < u32(256) {
+                smmu_set_ste_bypass(si)
+                si += u32(1)
+            }
         }
         arch.fence()
 
@@ -171,8 +249,15 @@ pub fn smmu_init() bool {
         smmu_w32(SMMU_REG_CR2, u32(0))
 
         ra_bit := u64(1) << u64(62)
+        st_pa := arm64_kva_to_pa(st_kva)
+        cmdq_pa := arm64_kva_to_pa(cmdq_kva)
+        evq_pa := arm64_kva_to_pa(evq_kva)
         smmu_w64(SMMU_REG_STRTAB_BASE, (st_pa & 0x000FFFFFFFFFFFC0u64) | ra_bit)
-        smmu_w32(SMMU_REG_STRTAB_BASE_CFG, SMMU_STRTAB_LOG2)
+        if two_lvl {
+            smmu_w32(SMMU_REG_STRTAB_BASE_CFG, (u32(1) << u32(16)) | (u32(8) << u32(6)) | u32(16))
+        } else {
+            smmu_w32(SMMU_REG_STRTAB_BASE_CFG, SMMU_STRTAB_LOG2)
+        }
 
         smmu_w64(SMMU_REG_CMDQ_BASE, (cmdq_pa & 0x000FFFFFFFFFFFE0u64) | ra_bit | u64(SMMU_CMDQ_LOG2))
         smmu_w32(SMMU_REG_CMDQ_PROD, u32(0))
@@ -185,13 +270,20 @@ pub fn smmu_init() bool {
         arch.fence()
         smmu_w32(SMMU_REG_CR0, SMMU_CR0_EN)
         if !smmu_wait_cr0ack(SMMU_CR0_EN) {
-            pmm.pmm_free_frame(evq_pa)
-            pmm.pmm_free_frame(cmdq_pa)
-            pmm.pmm_free_contiguous(raw_st, 8)
-            g_smmu_evq_pa = u64(0)
-            g_smmu_cmdq_pa = u64(0)
+            pmm.pmm_free_frame(evq_kva)
+            pmm.pmm_free_frame(cmdq_kva)
+            for li in 0:SMMU_L1_ENTRIES {
+                if g_smmu_l2_raw[li] != u64(0) {
+                    pmm.pmm_free_contiguous(g_smmu_l2_raw[li], 8)
+                    g_smmu_l2_raw[li] = u64(0)
+                    g_smmu_l2_kva[li] = u64(0)
+                }
+            }
+            if st_pages == 1 { pmm.pmm_free_frame(raw_st) } else { pmm.pmm_free_contiguous(raw_st, 8) }
+            g_smmu_evq_kva = u64(0)
+            g_smmu_cmdq_kva = u64(0)
             g_smmu_strtab_raw = u64(0)
-            g_smmu_strtab_pa = u64(0)
+            g_smmu_strtab_kva = u64(0)
             << false
         }
         smmu_cmd_push(u64(0x04), u64(31)) // CMD_CFGI_ALL
@@ -203,10 +295,16 @@ pub fn smmu_init() bool {
 }
 
 pub fn smmu_domain_create(sid u32) int {
-    if sid >= u32(256) { << -1 }
     unsafe {
         _g := g_smmu_lock.acquire()
         if !g_smmu_active { << -1 }
+        if g_smmu_two_level {
+            if sid >= SMMU_MAX_SID_2LVL { << -1 }
+        } else if sid >= u32(256) {
+            << -1
+        }
+        ste_kva := smmu_ste_kva_locked(sid, true)
+        if ste_kva == u64(0) { << -1 }
         $slot := -1
         for i in 0:SMMU_MAX_DOMAINS {
             if g_smmu_domains[i].active == u8(0) {
@@ -215,15 +313,17 @@ pub fn smmu_domain_create(sid u32) int {
             }
         }
         if slot < 0 { << -1 }
-        cd_pa := pmm.pmm_alloc_frame()
-        if cd_pa == u64(0) { << -1 }
-        l0_pa := pmm.pmm_alloc_frame()
-        if l0_pa == u64(0) {
-            pmm.pmm_free_frame(cd_pa)
+        cd_kva := pmm.pmm_alloc_frame()
+        if cd_kva == u64(0) { << -1 }
+        l0_kva := pmm.pmm_alloc_frame()
+        if l0_kva == u64(0) {
+            pmm.pmm_free_frame(cd_kva)
             << -1
         }
-        mem.memset(usize(cd_pa) as *raw u8, u8(0), 4096)
-        mem.memset(usize(l0_pa) as *raw u8, u8(0), 4096)
+        mem.memset(usize(cd_kva) as *raw u8, u8(0), 4096)
+        mem.memset(usize(l0_kva) as *raw u8, u8(0), 4096)
+        cd_pa := arm64_kva_to_pa(cd_kva)
+        l0_pa := arm64_kva_to_pa(l0_kva)
 
         asid := u16(slot + 1)
         g_smmu_domains[slot].active = u8(1)
@@ -247,13 +347,13 @@ pub fn smmu_domain_create(sid u32) int {
                (u64(1) << u64(46)) |
                (u64(1) << u64(47)) |
                (u64(asid) << u64(48))
-        cdp := usize(cd_pa) as *raw u64
+        cdp := usize(cd_kva) as *raw u64
         *cdp = cd0
         *(((cdp as usize) + usize(8)) as *raw u64) = l0_pa & 0x000FFFFFFFFFF000u64
         *(((cdp as usize) + usize(24)) as *raw u64) = u64(0xFF) // MAIR0: Attr0 = Normal WB
 
         // Stream Table Entry (64B): V=1, Config=S1-translate (101b), S1ContextPtr=cd_pa, S1DSS=2, S1CIR/COR=1, S1CSH=3
-        step := usize(g_smmu_strtab_pa + u64(sid) * u64(64)) as *raw u64
+        step := usize(ste_kva) as *raw u64
         mem.memset(step as *raw u8, u8(0), 64)
         *step = u64(1) | (u64(5) << u64(1)) | (cd_pa & 0x000FFFFFFFFFFFC0u64)
         *(((step as usize) + usize(8)) as *raw u64) = u64(2) | (u64(1) << u64(2)) | (u64(1) << u64(4)) | (u64(3) << u64(6))
@@ -268,10 +368,11 @@ pub fn smmu_domain_create(sid u32) int {
 
 fn smmu_free_pt_level(tbl_pa u64, level int) {
     if tbl_pa == u64(0) { << }
+    tbl_kva := arm64_pa_to_kva(tbl_pa)
     if level < 3 {
         unsafe {
             for i in 0:512 {
-                v := *(usize(tbl_pa + u64(i * 8)) as *raw u64)
+                v := *(usize(tbl_kva + u64(i * 8)) as *raw u64)
                 if (v & u64(3)) == u64(3) {
                     next_pa := v & 0x0000FFFFFFFFF000u64
                     if next_pa != u64(0) {
@@ -281,7 +382,7 @@ fn smmu_free_pt_level(tbl_pa u64, level int) {
             }
         }
     }
-    pmm.pmm_free_frame(tbl_pa)
+    pmm.pmm_free_frame(tbl_kva)
 }
 
 pub fn smmu_domain_map_4k(dom int, iova u64, pa u64, writable bool) bool {
@@ -290,26 +391,26 @@ pub fn smmu_domain_map_4k(dom int, iova u64, pa u64, writable bool) bool {
     unsafe {
         _g := g_smmu_lock.acquire()
         if !g_smmu_active || g_smmu_domains[dom].active == u8(0) { << false }
-        $tbl := g_smmu_domains[dom].l0_pa
+        $tbl_kva := arm64_pa_to_kva(g_smmu_domains[dom].l0_pa)
         $lvl := 0
         while lvl < 3 {
             shift := u64(39 - lvl * 9)
             idx := int((iova >> shift) & u64(0x1FF))
-            ep := usize(tbl + u64(idx * 8)) as *raw u64
+            ep := usize(tbl_kva + u64(idx * 8)) as *raw u64
             $v := *ep
             if (v & u64(3)) != u64(3) {
-                np := pmm.pmm_alloc_frame()
-                if np == u64(0) { << false }
-                mem.memset(usize(np) as *raw u8, u8(0), 4096)
-                v = (np & 0x0000FFFFFFFFF000u64) | u64(3)
+                np_kva := pmm.pmm_alloc_frame()
+                if np_kva == u64(0) { << false }
+                mem.memset(usize(np_kva) as *raw u8, u8(0), 4096)
+                v = (arm64_kva_to_pa(np_kva) & 0x0000FFFFFFFFF000u64) | u64(3)
                 *ep = v
                 arch.fence()
             }
-            tbl = v & 0x0000FFFFFFFFF000u64
+            tbl_kva = arm64_pa_to_kva(v & 0x0000FFFFFFFFF000u64)
             lvl += 1
         }
         l3_idx := int((iova >> u64(12)) & u64(0x1FF))
-        leaf_p := usize(tbl + u64(l3_idx * 8)) as *raw u64
+        leaf_p := usize(tbl_kva + u64(l3_idx * 8)) as *raw u64
         $ap := u64(0) // AP[2:1]=00 (RW)
         if !writable { ap = u64(2) << u64(6) } // AP[2:1]=10 (RO)
         // AF=1 (bit 10), SH=ISH (3<<8), AttrIndx=0, type=page (3)
@@ -326,18 +427,18 @@ pub fn smmu_domain_unmap_4k(dom int, iova u64) bool {
     unsafe {
         _g := g_smmu_lock.acquire()
         if !g_smmu_active || g_smmu_domains[dom].active == u8(0) { << false }
-        $tbl := g_smmu_domains[dom].l0_pa
+        $tbl_kva := arm64_pa_to_kva(g_smmu_domains[dom].l0_pa)
         $lvl := 0
         while lvl < 3 {
             shift := u64(39 - lvl * 9)
             idx := int((iova >> shift) & u64(0x1FF))
-            v := *(usize(tbl + u64(idx * 8)) as *raw u64)
+            v := *(usize(tbl_kva + u64(idx * 8)) as *raw u64)
             if (v & u64(3)) != u64(3) { << false }
-            tbl = v & 0x0000FFFFFFFFF000u64
+            tbl_kva = arm64_pa_to_kva(v & 0x0000FFFFFFFFF000u64)
             lvl += 1
         }
         l3_idx := int((iova >> u64(12)) & u64(0x1FF))
-        *(usize(tbl + u64(l3_idx * 8)) as *raw u64) = u64(0)
+        *(usize(tbl_kva + u64(l3_idx * 8)) as *raw u64) = u64(0)
         arch.fence()
         smmu_cmd_push(u64(0x10), u64(0))
         smmu_cmd_sync()
@@ -356,7 +457,7 @@ pub fn smmu_domain_destroy(dom int) {
         g_smmu_domains[dom].active = u8(0)
         g_smmu_domains[dom].cd_pa = u64(0)
         g_smmu_domains[dom].l0_pa = u64(0)
-        if g_smmu_strtab_pa != u64(0) {
+        if g_smmu_strtab_kva != u64(0) {
             smmu_set_ste_bypass(sid)
             arch.fence()
             if g_smmu_active {
@@ -366,7 +467,7 @@ pub fn smmu_domain_destroy(dom int) {
             }
         }
         smmu_free_pt_level(l0_pa, 0)
-        if cd_pa != u64(0) { pmm.pmm_free_frame(cd_pa) }
+        if cd_pa != u64(0) { pmm.pmm_free_frame(arm64_pa_to_kva(cd_pa)) }
     }
 }
 
@@ -382,12 +483,12 @@ pub fn smmu_clear_events() {
 pub fn smmu_poll_event(out_ev *raw u8, out_sid *raw u32, out_iova *raw u64, out_rnw *raw bool) bool {
     unsafe {
         _g := g_smmu_lock.acquire()
-        if !g_smmu_active || g_smmu_evq_pa == u64(0) { << false }
+        if !g_smmu_active || g_smmu_evq_kva == u64(0) { << false }
         prod := smmu_r32(SMMU_REG_EVENTQ_PROD)
         cons := smmu_r32(SMMU_REG_EVENTQ_CONS)
         if prod == cons { << false }
         idx := cons & u32(0x7F)
-        ep := usize(g_smmu_evq_pa + u64(idx) * u64(32)) as *raw u64
+        ep := usize(g_smmu_evq_kva + u64(idx) * u64(32)) as *raw u64
         dw0 := *ep
         dw1 := *(((ep as usize) + usize(8)) as *raw u64)
         dw2 := *(((ep as usize) + usize(16)) as *raw u64)
@@ -410,18 +511,29 @@ pub fn smmu_shutdown_for_test() bool {
         }
         smmu_w32(SMMU_REG_CR0, u32(0))
         _ := smmu_wait_cr0ack(u32(0))
-        if g_smmu_evq_pa != u64(0) {
-            pmm.pmm_free_frame(g_smmu_evq_pa)
-            g_smmu_evq_pa = u64(0)
+        if g_smmu_evq_kva != u64(0) {
+            pmm.pmm_free_frame(g_smmu_evq_kva)
+            g_smmu_evq_kva = u64(0)
         }
-        if g_smmu_cmdq_pa != u64(0) {
-            pmm.pmm_free_frame(g_smmu_cmdq_pa)
-            g_smmu_cmdq_pa = u64(0)
+        if g_smmu_cmdq_kva != u64(0) {
+            pmm.pmm_free_frame(g_smmu_cmdq_kva)
+            g_smmu_cmdq_kva = u64(0)
+        }
+        for li in 0:SMMU_L1_ENTRIES {
+            if g_smmu_l2_raw[li] != u64(0) {
+                pmm.pmm_free_contiguous(g_smmu_l2_raw[li], 8)
+                g_smmu_l2_raw[li] = u64(0)
+                g_smmu_l2_kva[li] = u64(0)
+            }
         }
         if g_smmu_strtab_raw != u64(0) {
-            pmm.pmm_free_contiguous(g_smmu_strtab_raw, 8)
+            if g_smmu_two_level {
+                pmm.pmm_free_frame(g_smmu_strtab_raw)
+            } else {
+                pmm.pmm_free_contiguous(g_smmu_strtab_raw, 8)
+            }
             g_smmu_strtab_raw = u64(0)
-            g_smmu_strtab_pa = u64(0)
+            g_smmu_strtab_kva = u64(0)
         }
         g_smmu_active = false
         << true

@@ -17,6 +17,8 @@ const RV32_UART0_BASE = usize(0x10000000)
 static $g_xex_arena_raw [1048576]u64
 static $g_rv32_ctx [24]u32
 static $g_rv32_trap_stack [8192]u8
+static $g_rv32_umode_ecalls u32 = u32(0)
+static $g_rv32_last_fault_cause u32 = u32(0)
 
 fn xex_arch_arena_base() usize {
     unsafe {
@@ -43,6 +45,11 @@ fn rv32_read_mcause() u32 {
 }
 
 @naked
+fn rv32_set_mpp_mmode() {
+    unsafe { asm!(".u32 0x00002537; .u32 0x80050513; .u32 0x30052073; .u32 0x00008067") }
+}
+
+@naked
 fn rv32_enter_guest(ctx_ptr u32) {
     _ := ctx_ptr
     unsafe {
@@ -50,8 +57,11 @@ fn rv32_enter_guest(ctx_ptr u32) {
         asm!(".u32 0x00852823; .u32 0x00952A23; .u32 0x01252C23; .u32 0x01352E23")
         asm!(".u32 0x03452023; .u32 0x03552223; .u32 0x03652423; .u32 0x03752623")
         asm!(".u32 0x03852823; .u32 0x03952A23; .u32 0x03A52C23; .u32 0x03B52E23")
-        asm!(".u32 0x34051073; .u32 0x0000100F; .u32 0x05052283; .u32 0x05452103")
-        asm!(".u32 0x05852503; .u32 0x00000593; .u32 0x00028067")
+        // Drop into hardware U-mode (mstatus.MPP = 0) via mepc + mret under live PMP enforcement
+        asm!(".u32 0x34051073; .u32 0x0000100F; .u32 0x05052283; .u32 0x34129073")
+        asm!(".u32 0x00002337; .u32 0x80030313; .u32 0x30033073; .u32 0x05452103")
+        asm!(".u32 0x05852503; .u32 0x00000593; .u32 0x00000293; .u32 0x00000313")
+        asm!(".u32 0x30200073")
     }
 }
 
@@ -102,7 +112,9 @@ fn xex_arch_putc(ch u8) {
 fn xex_rv32_trap_c(frame_ptr usize) {
     cause := rv32_read_mcause()
     unsafe {
-        if cause == u32(8) || cause == u32(11) {
+        if cause == u32(8) {
+            // Only genuine U-mode `ecall` (mcause == 8) is accepted as a guest syscall.
+            g_rv32_umode_ecalls += u32(1)
             nr := *((frame_ptr + usize(17 * 4)) as *raw u32)
             a0 := *((frame_ptr + usize(10 * 4)) as *raw u32)
             a1 := *((frame_ptr + usize(11 * 4)) as *raw u32)
@@ -112,15 +124,50 @@ fn xex_rv32_trap_c(frame_ptr usize) {
             *((frame_ptr + usize(10 * 4)) as *raw u32) = res
             if g_guest_exited {
                 *((frame_ptr + usize(0)) as *raw u32) = g_rv32_ctx[17]
+                rv32_set_mpp_mmode()
             } else {
                 mepc := *((frame_ptr + usize(0)) as *raw u32)
                 *((frame_ptr + usize(0)) as *raw u32) = mepc + u32(4)
             }
         } else {
+            g_rv32_last_fault_cause = cause
             g_guest_exit_code = -99
             g_guest_exited = true
             *((frame_ptr + usize(0)) as *raw u32) = g_rv32_ctx[17]
+            rv32_set_mpp_mmode()
         }
+    }
+}
+
+/// Proves U-mode ran under hardware PMP and confirms a U-mode read of M-mode kernel `.bss`
+/// triggers a contained PMP Load Access Fault (`mcause == 5`).
+fn xex_arch_verify_umode_isolation(arena_base usize, guest_sp usize) bool {
+    unsafe {
+        if g_rv32_umode_ecalls == u32(0) {
+            << false
+        }
+        saved_exited := g_guest_exited
+        saved_code := g_guest_exit_code
+        probe_pc := arena_base + usize(0x1000)
+        orig0 := *(probe_pc as *raw u32)
+        orig1 := *((probe_pc + usize(4)) as *raw u32)
+        *(probe_pc as *raw u32) = u32(0x00052503)           // lw a0, 0(a0)
+        *((probe_pc + usize(4)) as *raw u32) = u32(0x00000073) // ecall
+        asm!(".u32 0x0000100F") // fence.i
+
+        g_guest_exited = false
+        g_guest_exit_code = 0
+        g_rv32_last_fault_cause = u32(0)
+        secret_addr := (($&g_rv32_ctx[0]) as *raw u32) as usize
+        ran := xex_arch_run_guest(probe_pc, guest_sp, secret_addr)
+        ok := ran && g_guest_exited && g_guest_exit_code == -99 && g_rv32_last_fault_cause == u32(5)
+
+        *(probe_pc as *raw u32) = orig0
+        *((probe_pc + usize(4)) as *raw u32) = orig1
+        asm!(".u32 0x0000100F")
+        g_guest_exited = saved_exited
+        g_guest_exit_code = saved_code
+        << ok
     }
 }
 

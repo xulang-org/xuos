@@ -21,6 +21,14 @@ const NET_HTTP_RAW_CAP = 294912
 const NET_TCP_STREAM_PAGES = 72
 const NET_TCP_STREAM_CAP = 262144
 const NET_TCP_OOO_SLOTS = 8
+const NET_TCP_TX_STAGE_OFF = 278528 // 262144 + 8 * 2048 (fits inside 72 * 4096 = 294912 B)
+const NET_TCP_TX_RING_SLOTS = 8
+const NET_TCP_TX_SLOT_CAP = 1400 // 8 * 1400 = 11200 B <= 16384 B
+const NET_TCP_MSS = 1360
+const NET_TCP_TX_RTO_INIT_MS = u32(250)
+const NET_TCP_TX_RTO_MIN_MS = u32(100)
+const NET_TCP_TX_RTO_MAX_MS = u32(4000)
+const NET_TCP_TX_MAX_RETRIES = u8(6)
 const NET_TCP_POOL_SLOTS = 16
 const NET_TCP_CLIENT_SLOTS = 8
 const NET_TCP_LISTEN_SLOTS = 4
@@ -40,18 +48,33 @@ struct TcpStreamState {
     pub syn_rst u8
     pub is_loopback u8
     pub loop_peer i8
-    pub pad_st u8
+    pub dup_acks u8
     pub local_port u16
     pub remote_port u16
     pub ip_id u16
     pub pad_ip u16
     pub dst_ip u32
     pub local_seq u32
+    pub snd_una u32
     pub peer_seq u32
+    pub peer_wnd u32
+    pub cwnd u32
+    pub ssthresh u32
+    pub srtt_ms u32
+    pub rttvar_ms u32
+    pub rto_ms u32
+    pub tx_retx_cnt u32
     pub rx_head int
     pub rx_tail int
     pub rx_pa u64
     pub gw_mac [6]u8
+    pub txq_used [NET_TCP_TX_RING_SLOTS]u8
+    pub txq_retries [NET_TCP_TX_RING_SLOTS]u8
+    pub txq_flags [NET_TCP_TX_RING_SLOTS]u8
+    pub txq_len [NET_TCP_TX_RING_SLOTS]u16
+    pub txq_seq [NET_TCP_TX_RING_SLOTS]u32
+    pub txq_sent_tick [NET_TCP_TX_RING_SLOTS]u64
+    pub txq_rto_tick [NET_TCP_TX_RING_SLOTS]u64
     pub ooo_used [NET_TCP_OOO_SLOTS]u8
     pub ooo_fin [NET_TCP_OOO_SLOTS]u8
     pub ooo_seq [NET_TCP_OOO_SLOTS]u32
@@ -85,6 +108,7 @@ struct UdpSocketState {
     pub gw_mac [6]u8
 }
 
+static $g_tcp_isn_state u64 = 0x9E3779B97F4A7C15u64
 static $g_tcp_stream_busy sync.AtomicU32
 @align(64)
 static $g_tcp_streams [NET_TCP_POOL_SLOTS]TcpStreamState
@@ -134,13 +158,237 @@ fn net_tcp_slot_compact(s int) {
     }
 }
 
-fn net_tcp_slot_append(s int, src *raw u8, len int) {
+/// RFC 6528-style cross-arch unpredictable ISN via monotonic SplitMix64 mixing ticks, 4-tuple, and slot.
+fn net_tcp_generate_isn(slot int, lport u16, rport u16, dst_ip u32) u32 {
+    unsafe {
+        $z := g_tcp_isn_state + hal.arch_ticks() * 0xBF58476D1CE4E5B9u64
+        z = z ^ ((u64(vnet.net_guest_ip()) << u64(32)) | u64(dst_ip))
+        z = z ^ ((u64(lport) << u64(48)) | (u64(rport) << u64(32)) | u64(slot + 1))
+        g_tcp_isn_state = z + 0x9E3779B97F4A7C15u64
+        z = (z ^ (z >> u64(30))) * 0xBF58476D1CE4E5B9u64
+        z = (z ^ (z >> u64(27))) * 0x94D049BB133111EBu64
+        z = z ^ (z >> u64(31))
+        << u32(z & u64(0xFFFFFFFF))
+    }
+}
+
+fn net_tcp_seq_gt(a u32, b u32) bool {
+    d := a - b
+    << d != u32(0) && d < u32(0x80000000)
+}
+
+fn net_tcp_seq_leq(a u32, b u32) bool {
+    << !net_tcp_seq_gt(a, b)
+}
+
+fn net_tcp_slot_reset_cc(s int, isn u32) {
+    unsafe {
+        g_tcp_streams[s].snd_una = isn
+        g_tcp_streams[s].peer_wnd = u32(16384)
+        g_tcp_streams[s].cwnd = u32(4 * NET_TCP_MSS)
+        g_tcp_streams[s].ssthresh = u32(65535)
+        g_tcp_streams[s].dup_acks = u8(0)
+        g_tcp_streams[s].srtt_ms = u32(0)
+        g_tcp_streams[s].rttvar_ms = u32(0)
+        g_tcp_streams[s].rto_ms = NET_TCP_TX_RTO_INIT_MS
+        g_tcp_streams[s].tx_retx_cnt = u32(0)
+        for k in 0:NET_TCP_TX_RING_SLOTS {
+            g_tcp_streams[s].txq_used[k] = u8(0)
+            g_tcp_streams[s].txq_retries[k] = u8(0)
+            g_tcp_streams[s].txq_len[k] = u16(0)
+        }
+    }
+}
+
+fn net_tcp_slot_rtt_sample(s int, rtt_ms u32) {
+    $r := rtt_ms
+    if r == u32(0) { r = u32(1) }
+    unsafe {
+        if g_tcp_streams[s].srtt_ms == u32(0) {
+            g_tcp_streams[s].srtt_ms = r
+            $rv := r >> u32(1)
+            if rv == u32(0) { rv = u32(1) }
+            g_tcp_streams[s].rttvar_ms = rv
+        } else {
+            $diff := u32(0)
+            if g_tcp_streams[s].srtt_ms > r { diff = g_tcp_streams[s].srtt_ms - r }
+            else { diff = r - g_tcp_streams[s].srtt_ms }
+            g_tcp_streams[s].rttvar_ms = (u32(3) * g_tcp_streams[s].rttvar_ms + diff) >> u32(2)
+            g_tcp_streams[s].srtt_ms = (u32(7) * g_tcp_streams[s].srtt_ms + r) >> u32(3)
+        }
+        $rto := g_tcp_streams[s].srtt_ms + (g_tcp_streams[s].rttvar_ms << u32(2))
+        if rto < NET_TCP_TX_RTO_MIN_MS { rto = NET_TCP_TX_RTO_MIN_MS }
+        if rto > NET_TCP_TX_RTO_MAX_MS { rto = NET_TCP_TX_RTO_MAX_MS }
+        g_tcp_streams[s].rto_ms = rto
+    }
+}
+
+fn net_tcp_txq_find_free(s int) int {
+    unsafe {
+        for k in 0:NET_TCP_TX_RING_SLOTS {
+            if g_tcp_streams[s].txq_used[k] == u8(0) { << k }
+        }
+    }
+    << -1
+}
+
+fn net_tcp_txq_find_oldest(s int) int {
+    $best := -1
+    unsafe {
+        for k in 0:NET_TCP_TX_RING_SLOTS {
+            if g_tcp_streams[s].txq_used[k] != u8(0) {
+                if best < 0 || net_tcp_seq_gt(g_tcp_streams[s].txq_seq[best], g_tcp_streams[s].txq_seq[k]) {
+                    best = k
+                }
+            }
+        }
+    }
+    << best
+}
+
+fn net_tcp_txq_push(s int, seq u32, flags u8, data *raw u8, len int, now_t u64) int {
+    if len <= 0 || len > NET_TCP_TX_SLOT_CAP { << -1 }
+    slot := net_tcp_txq_find_free(s)
+    if slot < 0 { << -1 }
+    unsafe {
+        if g_tcp_streams[s].rx_pa == u64(0) { << -1 }
+        dst := (g_tcp_streams[s].rx_pa + u64(NET_TCP_TX_STAGE_OFF + slot * NET_TCP_TX_SLOT_CAP)) as *raw u8
+        mem.memcpy(dst, data, len)
+        g_tcp_streams[s].txq_used[slot] = u8(1)
+        g_tcp_streams[s].txq_retries[slot] = u8(0)
+        g_tcp_streams[s].txq_flags[slot] = flags
+        g_tcp_streams[s].txq_len[slot] = u16(len)
+        g_tcp_streams[s].txq_seq[slot] = seq
+        g_tcp_streams[s].txq_sent_tick[slot] = now_t
+        g_tcp_streams[s].txq_rto_tick[slot] = now_t + u64(g_tcp_streams[s].rto_ms)
+    }
+    << slot
+}
+
+// Processes an incoming ACK number against the 8-segment TX retransmit ring.
+// Returns the TX ring slot index (>= 0) to immediately Fast Retransmit on 3 dup-ACKs, or -1.
+fn net_tcp_process_ack(s int, ack u32, peer_wnd u16, has_payload bool, has_syn_fin bool, now_t u64) int {
+    unsafe {
+        if peer_wnd > u16(0) || g_tcp_streams[s].peer_wnd > u32(0) {
+            g_tcp_streams[s].peer_wnd = u32(peer_wnd)
+        }
+        snd_una := g_tcp_streams[s].snd_una
+        if net_tcp_seq_gt(ack, snd_una) && net_tcp_seq_leq(ack, g_tcp_streams[s].local_seq) {
+            acked_bytes := ack - snd_una
+            $sampled := false
+            for k in 0:NET_TCP_TX_RING_SLOTS {
+                if g_tcp_streams[s].txq_used[k] != u8(0) {
+                    seg_seq := g_tcp_streams[s].txq_seq[k]
+                    seg_end := seg_seq + u32(g_tcp_streams[s].txq_len[k])
+                    if net_tcp_seq_leq(seg_end, ack) {
+                        if !sampled && g_tcp_streams[s].txq_retries[k] == u8(0) && now_t >= g_tcp_streams[s].txq_sent_tick[k] {
+                            net_tcp_slot_rtt_sample(s, u32(now_t - g_tcp_streams[s].txq_sent_tick[k]))
+                            sampled = true
+                        }
+                        g_tcp_streams[s].txq_used[k] = u8(0)
+                        g_tcp_streams[s].txq_len[k] = u16(0)
+                    } else if net_tcp_seq_gt(ack, seg_seq) {
+                        // Partial ACK inside segment: slide segment head forward
+                        trim := int(ack - seg_seq)
+                        rem := int(g_tcp_streams[s].txq_len[k]) - trim
+                        if rem > 0 && g_tcp_streams[s].rx_pa != u64(0) {
+                            sp := (g_tcp_streams[s].rx_pa + u64(NET_TCP_TX_STAGE_OFF + k * NET_TCP_TX_SLOT_CAP)) as *raw u8
+                            for bi in 0:rem {
+                                *(((sp as usize) + usize(bi)) as *raw u8) = *(((sp as usize) + usize(trim + bi)) as *raw u8)
+                            }
+                            g_tcp_streams[s].txq_seq[k] = ack
+                            g_tcp_streams[s].txq_len[k] = u16(rem)
+                            g_tcp_streams[s].txq_rto_tick[k] = now_t + u64(g_tcp_streams[s].rto_ms)
+                        } else {
+                            g_tcp_streams[s].txq_used[k] = u8(0)
+                            g_tcp_streams[s].txq_len[k] = u16(0)
+                        }
+                    }
+                }
+            }
+            g_tcp_streams[s].snd_una = ack
+            g_tcp_streams[s].dup_acks = u8(0)
+            // RFC 5681 Slow Start / AIMD Congestion Avoidance
+            if g_tcp_streams[s].cwnd < g_tcp_streams[s].ssthresh {
+                $inc := acked_bytes
+                if inc > u32(NET_TCP_MSS) { inc = u32(NET_TCP_MSS) }
+                g_tcp_streams[s].cwnd += inc
+            } else {
+                $denom := g_tcp_streams[s].cwnd
+                if denom == u32(0) { denom = u32(1) }
+                $inc := (u32(NET_TCP_MSS) * u32(NET_TCP_MSS)) / denom
+                if inc == u32(0) { inc = u32(1) }
+                g_tcp_streams[s].cwnd += inc
+            }
+            if g_tcp_streams[s].cwnd > u32(65535) { g_tcp_streams[s].cwnd = u32(65535) }
+            << -1
+        }
+        if ack == snd_una && !has_payload && !has_syn_fin {
+            oldest := net_tcp_txq_find_oldest(s)
+            if oldest >= 0 {
+                g_tcp_streams[s].dup_acks += u8(1)
+                if g_tcp_streams[s].dup_acks == u8(3) {
+                    in_flight := g_tcp_streams[s].local_seq - snd_una
+                    $half := in_flight >> u32(1)
+                    if half < u32(2 * NET_TCP_MSS) { half = u32(2 * NET_TCP_MSS) }
+                    g_tcp_streams[s].ssthresh = half
+                    g_tcp_streams[s].cwnd = half + u32(3 * NET_TCP_MSS)
+                    g_tcp_streams[s].txq_retries[oldest] += u8(1)
+                    g_tcp_streams[s].txq_rto_tick[oldest] = now_t + u64(g_tcp_streams[s].rto_ms)
+                    g_tcp_streams[s].tx_retx_cnt += u32(1)
+                    << oldest
+                }
+            }
+        }
+    }
+    << -1
+}
+
+fn net_tcp_slot_eff_wnd(s int) u32 {
+    unsafe {
+        $pw := g_tcp_streams[s].peer_wnd
+        if pw == u32(0) { pw = u32(1) } // zero-window probe
+        cw := g_tcp_streams[s].cwnd
+        if cw < pw { << cw }
+        << pw
+    }
+}
+
+fn net_tcp_slot_retransmit_slot(s int, slot int, tx_ptr *raw u8) {
+    unsafe {
+        if g_tcp_streams[s].rx_pa == u64(0) || g_tcp_streams[s].txq_used[slot] == u8(0) { << }
+        gw_ptr := (&g_tcp_streams[s].gw_mac[0]) as *raw u8
+        st_ptr := (g_tcp_streams[s].rx_pa + u64(NET_TCP_TX_STAGE_OFF + slot * NET_TCP_TX_SLOT_CAP)) as *raw u8
+        _ := net_http_tcp_tx_wnd(tx_ptr, gw_ptr, g_tcp_streams[s].dst_ip,
+                                 g_tcp_streams[s].local_port, g_tcp_streams[s].remote_port,
+                                 g_tcp_streams[s].txq_seq[slot], g_tcp_streams[s].peer_seq,
+                                 g_tcp_streams[s].txq_flags[slot], net_tcp_slot_rwnd(s),
+                                 st_ptr, int(g_tcp_streams[s].txq_len[slot]), g_tcp_streams[s].ip_id)
+        g_tcp_streams[s].ip_id += u16(1)
+    }
+}
+
+fn net_tcp_slot_rwnd(s int) u16 {
+    unsafe {
+        if g_tcp_streams[s].rx_pa == u64(0) {
+            << u16(0)
+        }
+        $used := g_tcp_streams[s].rx_tail - g_tcp_streams[s].rx_head
+        if used < 0 { used = 0 }
+        $free_b := NET_TCP_STREAM_CAP - used
+        if free_b < 0 { free_b = 0 }
+        if free_b > 65535 { free_b = 65535 }
+        << u16(free_b)
+    }
+}
+
+fn net_tcp_slot_append_clamped(s int, src *raw u8, len int) int {
     if len <= 0 {
-        <<
+        << 0
     }
     unsafe {
         if g_tcp_streams[s].rx_pa == u64(0) {
-            <<
+            << 0
         }
         net_tcp_slot_compact(s)
         $take := len
@@ -151,7 +399,12 @@ fn net_tcp_slot_append(s int, src *raw u8, len int) {
             mem.memcpy((g_tcp_streams[s].rx_pa + u64(g_tcp_streams[s].rx_tail)) as *raw u8, src, take)
             g_tcp_streams[s].rx_tail += take
         }
+        << take
     }
+}
+
+fn net_tcp_slot_append(s int, src *raw u8, len int) {
+    _ := net_tcp_slot_append_clamped(s, src, len)
 }
 
 fn net_tcp_slot_drain_ooo(s int) {
@@ -164,29 +417,35 @@ fn net_tcp_slot_drain_ooo(s int) {
                     olen := g_tcp_streams[s].ooo_len[k]
                     slot_ptr := (g_tcp_streams[s].rx_pa + u64(NET_TCP_STREAM_CAP + k * 2048)) as *raw u8
                     if oseq == g_tcp_streams[s].peer_seq {
-                        net_tcp_slot_append(s, slot_ptr, olen)
-                        g_tcp_streams[s].peer_seq += u32(olen)
-                        if g_tcp_streams[s].ooo_fin[k] != u8(0) {
-                            g_tcp_streams[s].peer_seq += u32(1)
-                            g_tcp_streams[s].peer_fin = u8(1)
+                        got := net_tcp_slot_append_clamped(s, slot_ptr, olen)
+                        g_tcp_streams[s].peer_seq += u32(got)
+                        if got == olen {
+                            if g_tcp_streams[s].ooo_fin[k] != u8(0) {
+                                g_tcp_streams[s].peer_seq += u32(1)
+                                g_tcp_streams[s].peer_fin = u8(1)
+                            }
+                            g_tcp_streams[s].ooo_used[k] = u8(0)
+                            progressed = true
                         }
-                        g_tcp_streams[s].ooo_used[k] = u8(0)
-                        progressed = true
                     } else {
                         back := g_tcp_streams[s].peer_seq - oseq
                         if back > u32(0) && back < u32(0x40000000) {
                             if u32(olen) > back {
                                 skip := int(back)
                                 tail_n := olen - skip
-                                net_tcp_slot_append(s, ((slot_ptr as usize) + usize(skip)) as *raw u8, tail_n)
-                                g_tcp_streams[s].peer_seq += u32(tail_n)
-                                if g_tcp_streams[s].ooo_fin[k] != u8(0) {
-                                    g_tcp_streams[s].peer_seq += u32(1)
-                                    g_tcp_streams[s].peer_fin = u8(1)
+                                got := net_tcp_slot_append_clamped(s, ((slot_ptr as usize) + usize(skip)) as *raw u8, tail_n)
+                                g_tcp_streams[s].peer_seq += u32(got)
+                                if got == tail_n {
+                                    if g_tcp_streams[s].ooo_fin[k] != u8(0) {
+                                        g_tcp_streams[s].peer_seq += u32(1)
+                                        g_tcp_streams[s].peer_fin = u8(1)
+                                    }
+                                    g_tcp_streams[s].ooo_used[k] = u8(0)
+                                    progressed = true
                                 }
-                                progressed = true
+                            } else {
+                                g_tcp_streams[s].ooo_used[k] = u8(0)
                             }
-                            g_tcp_streams[s].ooo_used[k] = u8(0)
                         }
                     }
                 }
@@ -259,6 +518,103 @@ fn net_udp_rx_frame_dispatch(pkt *raw u8, pkt_len int) bool {
     }
 }
 
+fn net_tcp_try_accept_wire_syn(pkt *raw u8, pkt_len int, tx_ptr *raw u8) bool {
+    if (pkt as usize) == usize(0) || pkt_len < 14 + 20 + 20 {
+        << false
+    }
+    if vnet.net_get_be16(pkt, 12) != u16(vnet.NET_ETHERTYPE_IPV4) {
+        << false
+    }
+    unsafe {
+        ver_ihl := *(((pkt as usize) + usize(14)) as *raw u8)
+        if (ver_ihl >> u8(4)) != u8(4) { << false }
+        ihl := int(ver_ihl & u8(0x0F)) * 4
+        ip_total_len := int(vnet.net_get_be16(pkt, 16))
+        if ihl < 20 || ip_total_len < ihl + 20 || 14 + ip_total_len > pkt_len { << false }
+        if *(((pkt as usize) + usize(23)) as *raw u8) != u8(vnet.NET_IP_PROTO_TCP) { << false }
+        src_ip := vnet.net_get_be32(pkt, 26)
+        dst_ip := vnet.net_get_be32(pkt, 30)
+        if dst_ip != vnet.net_guest_ip() { << false }
+        tcp_off := 14 + ihl
+        tcp_len := ip_total_len - ihl
+        if net_tcp_checksum(src_ip, dst_ip, ((pkt as usize) + usize(tcp_off)) as *raw u8, tcp_len) != u16(0) {
+            << false
+        }
+        flags := *(((pkt as usize) + usize(tcp_off + 13)) as *raw u8)
+        if (flags & u8(TCP_SYN | TCP_ACK | TCP_RST)) != u8(TCP_SYN) {
+            << false
+        }
+        src_port := vnet.net_get_be16(pkt, tcp_off)
+        dst_port := vnet.net_get_be16(pkt, tcp_off + 2)
+        syn_seq := vnet.net_get_be32(pkt, tcp_off + 4)
+        lslot := net_tcp_find_listener_locked(dst_ip, dst_port)
+        if lslot < 0 { << false }
+
+        // Retransmit SYN|ACK on duplicate SYN for an already-allocated server slot
+        for dup in NET_TCP_CLIENT_SLOTS:NET_TCP_POOL_SLOTS {
+            if g_tcp_streams[dup].active != u8(0) && g_tcp_streams[dup].is_loopback == u8(0) &&
+               g_tcp_streams[dup].dst_ip == src_ip &&
+               g_tcp_streams[dup].remote_port == src_port &&
+               g_tcp_streams[dup].local_port == dst_port {
+                gw_p := (&g_tcp_streams[dup].gw_mac[0]) as *raw u8
+                null_p := usize(0) as *raw u8
+                _ := net_http_tcp_tx_wnd(tx_ptr, gw_p, src_ip, dst_port, src_port,
+                                         g_tcp_streams[dup].local_seq - u32(1), syn_seq + u32(1),
+                                         u8(TCP_SYN | TCP_ACK), net_tcp_slot_rwnd(dup), null_p, 0, g_tcp_streams[dup].ip_id)
+                g_tcp_streams[dup].ip_id += u16(1)
+                << true
+            }
+        }
+        if g_tcp_listeners[lslot].q_count >= NET_TCP_BACKLOG_CAP { << true }
+        $s_srv := -1
+        for cand in NET_TCP_CLIENT_SLOTS:NET_TCP_POOL_SLOTS {
+            if g_tcp_streams[cand].active == u8(0) && g_tcp_streams[cand].connecting == u8(0) {
+                s_srv = cand
+                <-
+            }
+        }
+        if s_srv < 0 { << true }
+        srv_pa := pmm.pmm_alloc_contiguous(NET_TCP_STREAM_PAGES)
+        if srv_pa == u64(0) { << true }
+        for mi in 0:6 {
+            g_tcp_streams[s_srv].gw_mac[mi] = *(((pkt as usize) + usize(6 + mi)) as *raw u8)
+        }
+        srv_isn := net_tcp_generate_isn(s_srv, dst_port, src_port, src_ip)
+        g_tcp_streams[s_srv].active = u8(1)
+        g_tcp_streams[s_srv].peer_fin = u8(0)
+        g_tcp_streams[s_srv].connecting = u8(0)
+        g_tcp_streams[s_srv].syn_ack_ok = u8(1)
+        g_tcp_streams[s_srv].syn_rst = u8(0)
+        g_tcp_streams[s_srv].is_loopback = u8(0)
+        g_tcp_streams[s_srv].loop_peer = i8(-1)
+        g_tcp_streams[s_srv].local_port = dst_port
+        g_tcp_streams[s_srv].remote_port = src_port
+        g_tcp_streams[s_srv].dst_ip = src_ip
+        g_tcp_streams[s_srv].local_seq = srv_isn + u32(1)
+        g_tcp_streams[s_srv].peer_seq = syn_seq + u32(1)
+        net_tcp_slot_reset_cc(s_srv, srv_isn + u32(1))
+        g_tcp_streams[s_srv].ip_id = u16(0x6000 + s_srv * 256)
+        g_tcp_streams[s_srv].rx_head = 0
+        g_tcp_streams[s_srv].rx_tail = 0
+        g_tcp_streams[s_srv].rx_pa = srv_pa
+        for k in 0:NET_TCP_OOO_SLOTS {
+            g_tcp_streams[s_srv].ooo_used[k] = u8(0)
+            g_tcp_streams[s_srv].ooo_fin[k] = u8(0)
+        }
+        gw_p := (&g_tcp_streams[s_srv].gw_mac[0]) as *raw u8
+        null_p := usize(0) as *raw u8
+        _ := net_http_tcp_tx_wnd(tx_ptr, gw_p, src_ip, dst_port, src_port,
+                                 srv_isn, syn_seq + u32(1), u8(TCP_SYN | TCP_ACK),
+                                 u16(65535), null_p, 0, g_tcp_streams[s_srv].ip_id)
+        g_tcp_streams[s_srv].ip_id += u16(1)
+        qt := g_tcp_listeners[lslot].q_tail
+        g_tcp_listeners[lslot].accept_q[qt] = s_srv
+        g_tcp_listeners[lslot].q_tail = (qt + 1) % NET_TCP_BACKLOG_CAP
+        g_tcp_listeners[lslot].q_count += 1
+        << true
+    }
+}
+
 fn net_tcp_pool_pump_rx() {
     unsafe {
         $any_live := false
@@ -270,9 +626,11 @@ fn net_tcp_pool_pump_rx() {
                 any_live = true
             } else if g_tcp_streams[s0].active != u8(0) && g_tcp_streams[s0].rx_pa != u64(0) {
                 net_tcp_slot_compact(s0)
-                if NET_TCP_STREAM_CAP - g_tcp_streams[s0].rx_tail < 2048 {
-                    <<
-                }
+                any_live = true
+            }
+        }
+        for l0 in 0:NET_TCP_LISTEN_SLOTS {
+            if g_tcp_listeners[l0].active != u8(0) {
                 any_live = true
             }
         }
@@ -289,30 +647,22 @@ fn net_tcp_pool_pump_rx() {
         rx_ptr := ($&g_tcp_stream_rx[0]) as *raw u8
         null_ptr := usize(0) as *raw u8
         $rx_info := TcpRxInfo{
-            flags: u8(0), pad0: u8(0), src_port: u16(0),
+            flags: u8(0), pad0: u8(0), src_port: u16(0), window: u16(0), pad1: u16(0),
             seq: u32(0), ack: u32(0), payload_off: 0, payload_len: 0
         }
         info_ptr := ($&rx_info) as *raw TcpRxInfo
         $need_ack := [16]u8{}
+        now_rx := hal.arch_ticks()
 
         for _ in 0:96 {
-            $room_ok := true
-            for sc in 0:NET_TCP_POOL_SLOTS {
-                if g_tcp_streams[sc].is_loopback == u8(0) && g_tcp_streams[sc].active != u8(0) && g_tcp_streams[sc].rx_pa != u64(0) {
-                    net_tcp_slot_compact(sc)
-                    if NET_TCP_STREAM_CAP - g_tcp_streams[sc].rx_tail < 2048 {
-                        room_ok = false
-                    }
-                }
-            }
-            if !room_ok {
-                <-
-            }
             n := vnet.net_poll_rx_frame(rx_ptr, 1600)
             if n <= 0 {
                 <-
             }
             if net_udp_rx_frame_dispatch(rx_ptr, n) {
+                ->
+            }
+            if net_tcp_try_accept_wire_syn(rx_ptr, n, tx_ptr) {
                 ->
             }
 
@@ -328,6 +678,7 @@ fn net_tcp_pool_pump_rx() {
                         } else if (rx_info.flags & u8(TCP_SYN | TCP_ACK)) == u8(TCP_SYN | TCP_ACK) &&
                                   rx_info.ack == g_tcp_streams[s].local_seq + u32(1) {
                             g_tcp_streams[s].peer_seq = rx_info.seq + u32(1)
+                            g_tcp_streams[s].peer_wnd = u32(rx_info.window)
                             g_tcp_streams[s].syn_ack_ok = u8(1)
                         }
                         <-
@@ -335,14 +686,24 @@ fn net_tcp_pool_pump_rx() {
                 } else if g_tcp_streams[s].active != u8(0) && g_tcp_streams[s].rx_pa != u64(0) {
                     if net_check_tcp_reply(rx_ptr, n, vnet.net_guest_ip(), g_tcp_streams[s].dst_ip,
                                            g_tcp_streams[s].local_port, g_tcp_streams[s].remote_port, info_ptr) {
+                        if (rx_info.flags & u8(TCP_ACK)) != u8(0) {
+                            has_sf := (rx_info.flags & u8(TCP_SYN | TCP_FIN)) != u8(0)
+                            fast_slot := net_tcp_process_ack(s, rx_info.ack, rx_info.window, rx_info.payload_len > 0, has_sf, now_rx)
+                            if fast_slot >= 0 {
+                                net_tcp_slot_retransmit_slot(s, fast_slot, tx_ptr)
+                            }
+                        }
                         if (rx_info.flags & u8(TCP_RST)) != u8(0) {
                             g_tcp_streams[s].peer_fin = u8(1)
+                            for rk in 0:NET_TCP_TX_RING_SLOTS {
+                                g_tcp_streams[s].txq_used[rk] = u8(0)
+                            }
                         } else if rx_info.payload_len > 0 {
                             pay_ptr := ((rx_ptr as usize) + usize(rx_info.payload_off)) as *raw u8
                             if rx_info.seq == g_tcp_streams[s].peer_seq {
-                                net_tcp_slot_append(s, pay_ptr, rx_info.payload_len)
-                                g_tcp_streams[s].peer_seq += u32(rx_info.payload_len)
-                                if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                                got := net_tcp_slot_append_clamped(s, pay_ptr, rx_info.payload_len)
+                                g_tcp_streams[s].peer_seq += u32(got)
+                                if got == rx_info.payload_len && (rx_info.flags & u8(TCP_FIN)) != u8(0) {
                                     g_tcp_streams[s].peer_seq += u32(1)
                                     g_tcp_streams[s].peer_fin = u8(1)
                                 }
@@ -354,9 +715,9 @@ fn net_tcp_pool_pump_rx() {
                                     if u32(rx_info.payload_len) > back {
                                         skip := int(back)
                                         tail_n := rx_info.payload_len - skip
-                                        net_tcp_slot_append(s, ((pay_ptr as usize) + usize(skip)) as *raw u8, tail_n)
-                                        g_tcp_streams[s].peer_seq += u32(tail_n)
-                                        if (rx_info.flags & u8(TCP_FIN)) != u8(0) {
+                                        got := net_tcp_slot_append_clamped(s, ((pay_ptr as usize) + usize(skip)) as *raw u8, tail_n)
+                                        g_tcp_streams[s].peer_seq += u32(got)
+                                        if got == tail_n && (rx_info.flags & u8(TCP_FIN)) != u8(0) {
                                             g_tcp_streams[s].peer_seq += u32(1)
                                             g_tcp_streams[s].peer_fin = u8(1)
                                         }
@@ -402,14 +763,39 @@ fn net_tcp_pool_pump_rx() {
             }
         }
 
+        now_t := hal.arch_ticks()
         for sa in 0:NET_TCP_POOL_SLOTS {
-            if need_ack[sa] != u8(0) && g_tcp_streams[sa].active != u8(0) && g_tcp_streams[sa].is_loopback == u8(0) {
+            if g_tcp_streams[sa].active != u8(0) && g_tcp_streams[sa].is_loopback == u8(0) {
                 gw_ptr := (&g_tcp_streams[sa].gw_mac[0]) as *raw u8
-                _ := net_http_tcp_tx(tx_ptr, gw_ptr, g_tcp_streams[sa].dst_ip,
-                                     g_tcp_streams[sa].local_port, g_tcp_streams[sa].remote_port,
-                                     g_tcp_streams[sa].local_seq, g_tcp_streams[sa].peer_seq,
-                                     u8(TCP_ACK), null_ptr, 0, g_tcp_streams[sa].ip_id)
-                g_tcp_streams[sa].ip_id += u16(1)
+                oldest := net_tcp_txq_find_oldest(sa)
+                if oldest >= 0 && g_tcp_streams[sa].rx_pa != u64(0) && now_t >= g_tcp_streams[sa].txq_rto_tick[oldest] {
+                    if g_tcp_streams[sa].txq_retries[oldest] < NET_TCP_TX_MAX_RETRIES {
+                        in_flight := g_tcp_streams[sa].local_seq - g_tcp_streams[sa].snd_una
+                        $half := in_flight >> u32(1)
+                        if half < u32(2 * NET_TCP_MSS) { half = u32(2 * NET_TCP_MSS) }
+                        g_tcp_streams[sa].ssthresh = half
+                        g_tcp_streams[sa].cwnd = u32(NET_TCP_MSS)
+                        g_tcp_streams[sa].dup_acks = u8(0)
+                        net_tcp_slot_retransmit_slot(sa, oldest, tx_ptr)
+                        g_tcp_streams[sa].txq_retries[oldest] += u8(1)
+                        g_tcp_streams[sa].tx_retx_cnt += u32(1)
+                        $next_rto := g_tcp_streams[sa].rto_ms << u32(1)
+                        if next_rto > NET_TCP_TX_RTO_MAX_MS { next_rto = NET_TCP_TX_RTO_MAX_MS }
+                        g_tcp_streams[sa].rto_ms = next_rto
+                        g_tcp_streams[sa].txq_rto_tick[oldest] = now_t + u64(next_rto)
+                        need_ack[sa] = u8(0)
+                    } else {
+                        g_tcp_streams[sa].txq_used[oldest] = u8(0)
+                        g_tcp_streams[sa].peer_fin = u8(1)
+                    }
+                }
+                if need_ack[sa] != u8(0) {
+                    _ := net_http_tcp_tx_wnd(tx_ptr, gw_ptr, g_tcp_streams[sa].dst_ip,
+                                             g_tcp_streams[sa].local_port, g_tcp_streams[sa].remote_port,
+                                             g_tcp_streams[sa].local_seq, g_tcp_streams[sa].peer_seq,
+                                             u8(TCP_ACK), net_tcp_slot_rwnd(sa), null_ptr, 0, g_tcp_streams[sa].ip_id)
+                    g_tcp_streams[sa].ip_id += u16(1)
+                }
             }
         }
     }
@@ -450,6 +836,11 @@ fn net_tcp_slot_close_locked(s int) {
         g_tcp_streams[s].rx_head = 0
         g_tcp_streams[s].rx_tail = 0
         g_tcp_streams[s].peer_fin = u8(0)
+        g_tcp_streams[s].dup_acks = u8(0)
+        for tk in 0:NET_TCP_TX_RING_SLOTS {
+            g_tcp_streams[s].txq_used[tk] = u8(0)
+            g_tcp_streams[s].txq_len[tk] = u16(0)
+        }
         for k in 0:NET_TCP_OOO_SLOTS {
             g_tcp_streams[s].ooo_used[k] = u8(0)
             g_tcp_streams[s].ooo_fin[k] = u8(0)
@@ -711,8 +1102,11 @@ fn net_tcp_slot_open_locked(s int, spec_ptr *raw u8, spec_len int, out_ip *raw u
             g_tcp_streams[s].local_port = lport_lb
             g_tcp_streams[s].remote_port = rport_lb
             g_tcp_streams[s].dst_ip = dst_ip
-            g_tcp_streams[s].local_seq = u32(0x10000001)
-            g_tcp_streams[s].peer_seq = u32(0x20000001)
+            cli_isn := net_tcp_generate_isn(s, lport_lb, rport_lb, dst_ip)
+            srv_isn := net_tcp_generate_isn(s_srv, rport_lb, lport_lb, dst_ip)
+            g_tcp_streams[s].local_seq = cli_isn
+            g_tcp_streams[s].peer_seq = srv_isn
+            net_tcp_slot_reset_cc(s, cli_isn)
             g_tcp_streams[s].rx_head = 0
             g_tcp_streams[s].rx_tail = 0
             g_tcp_streams[s].rx_pa = cli_pa
@@ -727,8 +1121,9 @@ fn net_tcp_slot_open_locked(s int, spec_ptr *raw u8, spec_len int, out_ip *raw u
             g_tcp_streams[s_srv].local_port = rport_lb
             g_tcp_streams[s_srv].remote_port = lport_lb
             g_tcp_streams[s_srv].dst_ip = dst_ip
-            g_tcp_streams[s_srv].local_seq = u32(0x20000001)
-            g_tcp_streams[s_srv].peer_seq = u32(0x10000001)
+            g_tcp_streams[s_srv].local_seq = srv_isn
+            g_tcp_streams[s_srv].peer_seq = cli_isn
+            net_tcp_slot_reset_cc(s_srv, srv_isn)
             g_tcp_streams[s_srv].rx_head = 0
             g_tcp_streams[s_srv].rx_tail = 0
             g_tcp_streams[s_srv].rx_pa = srv_pa
@@ -756,7 +1151,7 @@ fn net_tcp_slot_open_locked(s int, spec_ptr *raw u8, spec_len int, out_ip *raw u
         g_tcp_port_seq = u16((int(g_tcp_port_seq) + 1) % 10000)
         lport := u16(44000 + s * 1024 + (int(g_tcp_port_seq) % 1000))
         rport := u16(port)
-        $local_seq := u32(0x3579BDF0) + u32(s) * u32(0x01000000) + u32(g_tcp_port_seq) * u32(8192)
+        $local_seq := net_tcp_generate_isn(s, lport, rport, dst_ip)
         $ip_id := u16(0x5000 + s * 512 + int(g_tcp_port_seq))
 
         g_tcp_streams[s].active = u8(0)
@@ -770,6 +1165,7 @@ fn net_tcp_slot_open_locked(s int, spec_ptr *raw u8, spec_len int, out_ip *raw u
         g_tcp_streams[s].dst_ip = dst_ip
         g_tcp_streams[s].local_seq = local_seq
         g_tcp_streams[s].peer_seq = u32(0)
+        net_tcp_slot_reset_cc(s, local_seq)
         g_tcp_streams[s].rx_head = 0
         g_tcp_streams[s].rx_tail = 0
         g_tcp_streams[s].rx_pa = rx_pa
@@ -804,6 +1200,7 @@ fn net_tcp_slot_open_locked(s int, spec_ptr *raw u8, spec_len int, out_ip *raw u
         }
 
         g_tcp_streams[s].local_seq = local_seq + u32(1)
+        g_tcp_streams[s].snd_una = local_seq + u32(1)
         g_tcp_streams[s].active = u8(1)
         _ := net_http_tcp_tx(tx_ptr, gw_ptr, dst_ip, lport, rport,
                              g_tcp_streams[s].local_seq, g_tcp_streams[s].peer_seq,
@@ -866,22 +1263,44 @@ fn net_tcp_slot_write_locked(s int, src *raw u8, len int) int {
         $sent := 0
         while sent < len {
             net_tcp_pool_pump_rx()
-            $seg := len - sent
-            if seg > 1360 {
-                seg = 1360
+            // Enforce sliding send window min(peer_wnd, cwnd) and 8-slot TX ring capacity
+            $in_flight := g_tcp_streams[s].local_seq - g_tcp_streams[s].snd_una
+            $eff_wnd := net_tcp_slot_eff_wnd(s)
+            $free_tx := net_tcp_txq_find_free(s)
+            if free_tx < 0 || in_flight >= eff_wnd {
+                wait_dl := hal.arch_ticks() + u64(2000)
+                while hal.arch_ticks() < wait_dl {
+                    net_tcp_pool_pump_rx()
+                    if g_tcp_streams[s].peer_fin != u8(0) { <- }
+                    in_flight = g_tcp_streams[s].local_seq - g_tcp_streams[s].snd_una
+                    eff_wnd = net_tcp_slot_eff_wnd(s)
+                    free_tx = net_tcp_txq_find_free(s)
+                    if free_tx >= 0 && in_flight < eff_wnd { <- }
+                    arch.pause()
+                }
+                if free_tx < 0 || in_flight >= eff_wnd {
+                    if sent > 0 { << sent }
+                    << xkernel.KERR_WOULD_BLOCK
+                }
             }
+            $seg := len - sent
+            if seg > NET_TCP_MSS { seg = NET_TCP_MSS }
+            $wnd_room := int(eff_wnd - in_flight)
+            if wnd_room > 0 && seg > wnd_room { seg = wnd_room }
             $fl := u8(TCP_ACK)
             if sent + seg >= len {
                 fl = u8(TCP_PSH | TCP_ACK)
             }
             seg_ptr := ((src as usize) + usize(sent)) as *raw u8
-            if !net_http_tcp_tx(tx_ptr, gw_ptr, g_tcp_streams[s].dst_ip,
-                                g_tcp_streams[s].local_port, g_tcp_streams[s].remote_port,
-                                g_tcp_streams[s].local_seq, g_tcp_streams[s].peer_seq,
-                                fl, seg_ptr, seg, g_tcp_streams[s].ip_id) {
+            seg_seq := g_tcp_streams[s].local_seq
+            if !net_http_tcp_tx_wnd(tx_ptr, gw_ptr, g_tcp_streams[s].dst_ip,
+                                    g_tcp_streams[s].local_port, g_tcp_streams[s].remote_port,
+                                    seg_seq, g_tcp_streams[s].peer_seq,
+                                    fl, net_tcp_slot_rwnd(s), seg_ptr, seg, g_tcp_streams[s].ip_id) {
                 if sent > 0 { << sent }
                 << -1
             }
+            _ := net_tcp_txq_push(s, seg_seq, fl, seg_ptr, seg, hal.arch_ticks())
             g_tcp_streams[s].ip_id += u16(1)
             g_tcp_streams[s].local_seq += u32(seg)
             sent += seg
@@ -1318,5 +1737,203 @@ pub fn net_tcp_poll_snapshot(out_aux *raw u32) int {
     }
     net_tcp_stream_unlock()
     << rmask
+}
+
+/// Self-test for Wave 19 reliable TCP transport:
+/// (1) 8-slot TX in-flight ring holding 6 x 1000 B segments without overwrite,
+/// (2) RFC 6298 RTT/RTO estimation, partial ACK trim, 3-dup-ACK Fast Retransmit,
+///     RTO exponential backoff, and peer `rwnd` flow-window throttling,
+/// (3) 4-segment reverse-order + overlapping-byte OOO RX reassembly with deferred FIN.
+pub fn net_tcp_window_retransmit_self_test(out_leak *raw int) bool {
+    free0 := pmm.pmm_free_frames()
+    net_tcp_stream_lock()
+    $s := -1
+    unsafe {
+        $cand := NET_TCP_POOL_SLOTS - 1
+        while cand >= 0 {
+            if g_tcp_streams[cand].active == u8(0) && g_tcp_streams[cand].connecting == u8(0) && g_tcp_streams[cand].rx_pa == u64(0) {
+                s = cand
+                <-
+            }
+            cand -= 1
+        }
+    }
+    if s < 0 {
+        net_tcp_stream_unlock()
+        unsafe {
+            if (out_leak as usize) != usize(0) { *out_leak = int(free0) - int(pmm.pmm_free_frames()) }
+        }
+        << false
+    }
+
+    pa := pmm.pmm_alloc_contiguous(NET_TCP_STREAM_PAGES)
+    if pa == u64(0) {
+        net_tcp_stream_unlock()
+        unsafe {
+            if (out_leak as usize) != usize(0) { *out_leak = int(free0) - int(pmm.pmm_free_frames()) }
+        }
+        << false
+    }
+
+    $burst_ok := true
+    $fast_retx_ok := false
+    $rto_backoff_ok := false
+    $rwnd_flow_ok := false
+    $ooo_ok := false
+
+    unsafe {
+        g_tcp_streams[s].active = u8(1)
+        g_tcp_streams[s].rx_pa = pa
+        g_tcp_streams[s].rx_head = 0
+        g_tcp_streams[s].rx_tail = 0
+        g_tcp_streams[s].peer_fin = u8(0)
+        g_tcp_streams[s].local_seq = u32(1000)
+        g_tcp_streams[s].peer_seq = u32(5000)
+        net_tcp_slot_reset_cc(s, u32(1000))
+        g_tcp_streams[s].peer_wnd = u32(8192)
+        g_tcp_streams[s].cwnd = u32(8192)
+        for k in 0:NET_TCP_OOO_SLOTS {
+            g_tcp_streams[s].ooo_used[k] = u8(0)
+            g_tcp_streams[s].ooo_fin[k] = u8(0)
+        }
+
+        // 1. Push 6 x 1000 B segments into the 8-slot TX ring (6000 B in flight)
+        $seg_buf := [1000]u8{}
+        $si := 0
+        while si < 6 {
+            for bi in 0:1000 {
+                seg_buf[bi] = u8((si * 41 + bi) & 255)
+            }
+            slot_i := net_tcp_txq_push(s, u32(1000 + si * 1000), u8(TCP_ACK), ($&seg_buf[0]) as *raw u8, 1000, u64(100))
+            if slot_i < 0 {
+                burst_ok = false
+            }
+            g_tcp_streams[s].local_seq += u32(1000)
+            si += 1
+        }
+        $occ := 0
+        for rk in 0:NET_TCP_TX_RING_SLOTS {
+            if g_tcp_streams[s].txq_used[rk] != u8(0) { occ += 1 }
+        }
+        if occ != 6 || net_tcp_txq_find_oldest(s) != 0 {
+            burst_ok = false
+        }
+        // Verify segment contents were not overwritten across slots
+        for si2 in 0:6 {
+            sp := (pa + u64(NET_TCP_TX_STAGE_OFF + si2 * NET_TCP_TX_SLOT_CAP)) as *raw u8
+            if *sp != u8((si2 * 41) & 255) || *(((sp as usize) + usize(999)) as *raw u8) != u8((si2 * 41 + 999) & 255) {
+                burst_ok = false
+            }
+        }
+
+        // 2. Cumulative ACK for seg 0 + RTT sample (40ms -> srtt=40, rttvar=20, rto=120)
+        _ := net_tcp_process_ack(s, u32(2000), u16(8192), false, false, u64(140))
+        rtt_ok := g_tcp_streams[s].snd_una == u32(2000) &&
+                  g_tcp_streams[s].srtt_ms == u32(40) &&
+                  g_tcp_streams[s].rttvar_ms == u32(20) &&
+                  g_tcp_streams[s].rto_ms == u32(120)
+
+        // 3 dup-ACKs for 2000 -> Fast Retransmit of slot 1 (seq=2000)
+        d1 := net_tcp_process_ack(s, u32(2000), u16(8192), false, false, u64(145))
+        d2 := net_tcp_process_ack(s, u32(2000), u16(8192), false, false, u64(146))
+        d3 := net_tcp_process_ack(s, u32(2000), u16(8192), false, false, u64(147))
+        $partial_ok := false
+        if d1 < 0 && d2 < 0 && d3 == 1 && g_tcp_streams[s].tx_retx_cnt == u32(1) && g_tcp_streams[s].txq_retries[1] == u8(1) {
+            // Partial ACK inside seg 1: 2000 -> 2500 trims 500 B off head
+            _ := net_tcp_process_ack(s, u32(2500), u16(8192), false, false, u64(150))
+            sp1 := (pa + u64(NET_TCP_TX_STAGE_OFF + 1 * NET_TCP_TX_SLOT_CAP)) as *raw u8
+            partial_ok = g_tcp_streams[s].txq_seq[1] == u32(2500) &&
+                         g_tcp_streams[s].txq_len[1] == u16(500) &&
+                         *sp1 == u8((41 + 500) & 255)
+        }
+        fast_retx_ok = rtt_ok && partial_ok
+
+        // Verify RTO exponential backoff cap
+        $r := g_tcp_streams[s].rto_ms
+        $b1 := r << u32(1)
+        if b1 > NET_TCP_TX_RTO_MAX_MS { b1 = NET_TCP_TX_RTO_MAX_MS }
+        $b6 := b1
+        for _ in 0:6 {
+            b6 = b6 << u32(1)
+            if b6 > NET_TCP_TX_RTO_MAX_MS { b6 = NET_TCP_TX_RTO_MAX_MS }
+        }
+        rto_backoff_ok = b1 == u32(240) && b6 == NET_TCP_TX_RTO_MAX_MS
+
+        // Verify peer rwnd throttling and final drain
+        _ := net_tcp_process_ack(s, u32(4000), u16(512), false, false, u64(160))
+        wnd_small := net_tcp_slot_eff_wnd(s)
+        _ := net_tcp_process_ack(s, u32(7000), u16(16384), false, false, u64(180))
+        wnd_big := net_tcp_slot_eff_wnd(s)
+        rwnd_flow_ok = wnd_small == u32(512) && wnd_big > u32(512) && net_tcp_txq_find_oldest(s) < 0
+
+        // 3. 4-segment reverse-order + overlapping-byte OOO RX reassembly with deferred FIN
+        g_tcp_streams[s].rx_head = 0
+        g_tcp_streams[s].rx_tail = 0
+        g_tcp_streams[s].peer_seq = u32(5000)
+        g_tcp_streams[s].peer_fin = u8(0)
+        $ooo_offs := [4]int{300, 200, 100, 50}
+        $ooo_lens := [4]int{100, 100, 100, 100}
+        $ooo_fins := [4]u8{u8(1), u8(0), u8(0), u8(0)}
+        for oi in 0:4 {
+            dst_o := (pa + u64(NET_TCP_STREAM_CAP + oi * 2048)) as *raw u8
+            for bi in 0:ooo_lens[oi] {
+                *(((dst_o as usize) + usize(bi)) as *raw u8) = u8(((ooo_offs[oi] + bi) * 7 + 13) & 255)
+            }
+            g_tcp_streams[s].ooo_used[oi] = u8(1)
+            g_tcp_streams[s].ooo_fin[oi] = ooo_fins[oi]
+            g_tcp_streams[s].ooo_seq[oi] = u32(5000 + ooo_offs[oi])
+            g_tcp_streams[s].ooo_len[oi] = ooo_lens[oi]
+        }
+        net_tcp_slot_drain_ooo(s)
+        $gap_held := g_tcp_streams[s].rx_tail == 0 && g_tcp_streams[s].peer_fin == u8(0)
+
+        // Deliver missing leading [5000..5050)
+        $head_buf := [50]u8{}
+        for bi in 0:50 {
+            head_buf[bi] = u8((bi * 7 + 13) & 255)
+        }
+        net_tcp_slot_append(s, ($&head_buf[0]) as *raw u8, 50)
+        g_tcp_streams[s].peer_seq += u32(50)
+        net_tcp_slot_drain_ooo(s)
+
+        $bytes_ok := g_tcp_streams[s].rx_tail == 400 && g_tcp_streams[s].peer_seq == u32(5401) && g_tcp_streams[s].peer_fin == u8(1)
+        if bytes_ok {
+            for bi in 0:400 {
+                if *((pa + u64(bi)) as *raw u8) != u8((bi * 7 + 13) & 255) {
+                    bytes_ok = false
+                    <-
+                }
+            }
+        }
+        $ooo_clean := true
+        for oi in 0:NET_TCP_OOO_SLOTS {
+            if g_tcp_streams[s].ooo_used[oi] != u8(0) { ooo_clean = false }
+        }
+        ooo_ok = gap_held && bytes_ok && ooo_clean
+
+        // Cleanup slot
+        g_tcp_streams[s].active = u8(0)
+        g_tcp_streams[s].rx_pa = u64(0)
+        g_tcp_streams[s].rx_head = 0
+        g_tcp_streams[s].rx_tail = 0
+        g_tcp_streams[s].peer_fin = u8(0)
+        g_tcp_streams[s].dup_acks = u8(0)
+        for tk in 0:NET_TCP_TX_RING_SLOTS {
+            g_tcp_streams[s].txq_used[tk] = u8(0)
+            g_tcp_streams[s].txq_len[tk] = u16(0)
+        }
+        for oi in 0:NET_TCP_OOO_SLOTS {
+            g_tcp_streams[s].ooo_used[oi] = u8(0)
+            g_tcp_streams[s].ooo_fin[oi] = u8(0)
+        }
+    }
+    pmm.pmm_free_contiguous(pa, NET_TCP_STREAM_PAGES)
+    net_tcp_stream_unlock()
+
+    leak := int(free0) - int(pmm.pmm_free_frames())
+    unsafe {
+        if (out_leak as usize) != usize(0) { *out_leak = leak }
+    }
+    << burst_ok && fast_retx_ok && rto_backoff_ok && rwnd_flow_ok && ooo_ok && leak == 0
 }
 

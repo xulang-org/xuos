@@ -1,0 +1,656 @@
+@xuos/netstack
+
+// RFC 8446 TLS 1.3 Full Wire Handshake, Traffic Key Schedule, KeyUpdate Ratchet,
+// Ed25519 CertificateVerify, Finished MACs & ChaCha20-Poly1305 Record Protection
+// encapsulated over Ethernet/IPv4/TCP frames (`#xuos/netstack`).
+
+#crypto/chacha20poly1305
+#crypto/ecdh
+#crypto/ed25519
+#crypto/hkdf
+#crypto/hmac
+#crypto/sha256
+#xuos/sys
+
+const TLS13_VER_TLS12    = u16(0x0303)
+const TLS13_VER_TLS13    = u16(0x0304)
+const TLS13_CT_HS        = u8(22)
+const TLS13_CT_APPDATA   = u8(23)
+const TLS13_HS_CH        = u8(1)
+const TLS13_HS_SH        = u8(2)
+const TLS13_HS_EE        = u8(8)
+const TLS13_HS_CERT      = u8(11)
+const TLS13_HS_CV        = u8(15)
+const TLS13_HS_FIN       = u8(20)
+const TLS13_HS_KEY_UPD   = u8(24)
+const TLS13_CS_CHACHA    = u16(0x1303)
+const TLS13_SIG_ED25519  = u16(0x0807)
+
+fn t13_b1(a int) string {
+    $s := make_string(1)
+    s[0] = a & 255
+    << s
+}
+
+fn t13_b2(a int, b int) string {
+    $s := make_string(2)
+    s[0] = a & 255
+    s[1] = b & 255
+    << s
+}
+
+fn t13_be16(v u16) string {
+    $s := make_string(2)
+    s[0] = int((v >> u16(8)) & u16(0xFF))
+    s[1] = int(v & u16(0xFF))
+    << s
+}
+
+fn t13_be24(v int) string {
+    $s := make_string(3)
+    s[0] = (v >> 16) & 255
+    s[1] = (v >> 8) & 255
+    s[2] = v & 255
+    << s
+}
+
+fn t13_zero32() string {
+    << make_string(32)
+}
+
+fn t13_hkdf_extract(salt &string, ikm &string) string {
+    << hkdf.extract(ikm, salt) >>> (err) {
+        _ := err
+        << t13_zero32()
+    }
+}
+
+fn t13_hkdf_expand_label(secret &string, label &string, ctx &string, out_len int) string {
+    full_label := "tls13 " + *label
+    $info := make_string(2 + 1 + full_label.len + 1 + ctx.len)
+    info[0] = (out_len >> 8) & 255
+    info[1] = out_len & 255
+    info[2] = full_label.len & 255
+    for i in 0:full_label.len { info[3 + i] = full_label[i] & 255 }
+    off := 3 + full_label.len
+    info[off] = ctx.len & 255
+    for i in 0:ctx.len { info[off + 1 + i] = (*ctx)[i] & 255 }
+    << hkdf.expand(secret, &info, out_len) >>> (err) {
+        _ := err
+        << make_string(out_len)
+    }
+}
+
+fn t13_derive_secret(secret &string, label &string, thash &string) string {
+    << t13_hkdf_expand_label(secret, label, thash, 32)
+}
+
+fn t13_traffic_key(secret &string) string {
+    lbl := "key"
+    ctx := ""
+    << t13_hkdf_expand_label(secret, &lbl, &ctx, 32)
+}
+
+fn t13_traffic_iv(secret &string) string {
+    lbl := "iv"
+    ctx := ""
+    << t13_hkdf_expand_label(secret, &lbl, &ctx, 12)
+}
+
+fn t13_ratchet_secret(secret &string) string {
+    lbl := "traffic upd"
+    ctx := ""
+    << t13_hkdf_expand_label(secret, &lbl, &ctx, 32)
+}
+
+fn t13_finished_mac(base_secret &string, thash &string) string {
+    lbl := "finished"
+    ctx := ""
+    fk := t13_hkdf_expand_label(base_secret, &lbl, &ctx, 32)
+    << hmac.sum256_bytes(&fk, thash)
+}
+
+fn t13_nonce(iv &string, seq u64) string {
+    $n := make_string(12)
+    for i in 0:12 { n[i] = (*iv)[i] & 255 }
+    for i in 0:8 {
+        n[11 - i] = n[11 - i] ^ int((seq >> u64(i * 8)) & u64(0xFF))
+    }
+    << n
+}
+
+fn t13_seal_record(key &string, iv &string, seq u64, inner_ct u8, body &string) string {
+    $inner := make_string(body.len + 1)
+    for i in 0:body.len { inner[i] = (*body)[i] & 255 }
+    inner[body.len] = int(inner_ct)
+    rec_len := inner.len + 16
+    $hdr := make_string(5)
+    hdr[0] = int(TLS13_CT_APPDATA)
+    hdr[1] = 0x03
+    hdr[2] = 0x03
+    hdr[3] = (rec_len >> 8) & 255
+    hdr[4] = rec_len & 255
+    nonce := t13_nonce(iv, seq)
+    aead := chacha20poly1305.new(key) >>> (err) {
+        _ := err
+        << ""
+    }
+    ct_tag := aead.seal(&nonce, &inner, &hdr) >>> (err) {
+        _ := err
+        << ""
+    }
+    << hdr + ct_tag
+}
+
+fn t13_open_record(key &string, iv &string, seq u64, rec &string, out_ct $&u8, out_body $&string) bool {
+    if rec.len < 22 { << false }
+    if ((*rec)[0] & 255) != int(TLS13_CT_APPDATA) { << false }
+    rlen := (((*rec)[3] & 255) << 8) | ((*rec)[4] & 255)
+    if rlen != rec.len - 5 || rlen < 17 { << false }
+    $hdr := make_string(5)
+    for i in 0:5 { hdr[i] = (*rec)[i] & 255 }
+    $ct_tag := make_string(rlen)
+    for i in 0:rlen { ct_tag[i] = (*rec)[5 + i] & 255 }
+    nonce := t13_nonce(iv, seq)
+    aead := chacha20poly1305.new(key) >>> (err) {
+        _ := err
+        << false
+    }
+    plain := aead.open(&nonce, &ct_tag, &hdr) >>> (err) {
+        _ := err
+        << false
+    }
+    if plain.len < 1 { << false }
+    $end := plain.len
+    while end > 0 && (plain[end - 1] & 255) == 0 {
+        end -= 1
+    }
+    if end <= 0 { << false }
+    *out_ct = u8(plain[end - 1] & 255)
+    $b := make_string(end - 1)
+    for i in 0:(end - 1) { b[i] = plain[i] & 255 }
+    *out_body = b
+    << true
+}
+
+fn t13_copy_str_to_buf(s &string, dst u64) int {
+    for i in 0:s.len {
+        wire_wr8(dst, i, u8((*s)[i] & 255))
+    }
+    << s.len
+}
+
+fn t13_copy_buf_to_str(src u64, n int) string {
+    $s := make_string(n)
+    for i in 0:n {
+        s[i] = int(wire_rd8(src, i))
+    }
+    << s
+}
+
+fn t13_cv_content(thash &string) string {
+    ctx := "TLS 1.3, server CertificateVerify"
+    $buf := make_string(64 + ctx.len + 1 + thash.len)
+    for i in 0:64 { buf[i] = 0x20 }
+    for i in 0:ctx.len { buf[64 + i] = ctx[i] & 255 }
+    buf[64 + ctx.len] = 0
+    for i in 0:thash.len { buf[64 + ctx.len + 1 + i] = (*thash)[i] & 255 }
+    << buf
+}
+
+// ===== Compact ASN.1 DER X.509 v3 Builder & RFC 5280 Chain Verifier for XuNetD =====
+
+fn t13_der_len_bytes(clen int) string {
+    if clen < 128 { << t13_b1(clen) }
+    if clen < 256 { << t13_b2(0x81, clen) }
+    << t13_b1(0x82) + t13_b2((clen >> 8) & 255, clen & 255)
+}
+
+fn t13_der_tlv(tag int, body &string) string {
+    << t13_b1(tag) + t13_der_len_bytes(body.len) + *body
+}
+
+fn t13_der_dn_cn(cn &string) string {
+    oid_cn := t13_b1(0x06) + t13_b1(3) + t13_b1(0x55) + t13_b2(0x04, 0x03)
+    val := t13_der_tlv(0x0C, cn)
+    atv_in := oid_cn + val
+    atv := t13_der_tlv(0x30, &atv_in)
+    rdn := t13_der_tlv(0x31, &atv)
+    << t13_der_tlv(0x30, &rdn)
+}
+
+fn t13_build_x509_ed25519(issuer_cn &string, subj_cn &string, san_dns &string, is_ca bool, pub_k &string, issuer_priv &string) string {
+    oid_ed := t13_b1(0x06) + t13_b1(3) + t13_b1(0x2B) + t13_b2(0x65, 0x70)
+    alg_seq := t13_der_tlv(0x30, &oid_ed)
+    ver_int := t13_b1(0x02) + t13_b2(1, 2)
+    ver_ext := t13_der_tlv(0xA0, &ver_int)
+    serial := t13_b1(0x02) + t13_b2(1, 1)
+    iss_dn := t13_der_dn_cn(issuer_cn)
+    nb := "200101000000Z"
+    na := "350101000000Z"
+    val_in := t13_der_tlv(0x17, &nb) + t13_der_tlv(0x17, &na)
+    validity := t13_der_tlv(0x30, &val_in)
+    subj_dn := t13_der_dn_cn(subj_cn)
+    pub_bs_in := t13_b1(0) + *pub_k
+    spki_in := alg_seq + t13_der_tlv(0x03, &pub_bs_in)
+    spki := t13_der_tlv(0x30, &spki_in)
+
+    // BasicConstraints (critical=TRUE)
+    oid_bc := t13_b1(0x06) + t13_b1(3) + t13_b1(0x55) + t13_b2(0x1D, 0x13)
+    $bc_seq_in := ""
+    if is_ca { bc_seq_in = t13_b1(0x01) + t13_b2(1, 0xFF) }
+    bc_seq := t13_der_tlv(0x30, &bc_seq_in)
+    crit := t13_b1(0x01) + t13_b2(1, 0xFF)
+    bc_ext_in := oid_bc + crit + t13_der_tlv(0x04, &bc_seq)
+    $exs_in := t13_der_tlv(0x30, &bc_ext_in)
+
+    if san_dns.len > 0 {
+        oid_san := t13_b1(0x06) + t13_b1(3) + t13_b1(0x55) + t13_b2(0x1D, 0x11)
+        gn := t13_der_tlv(0x82, san_dns)
+        gns := t13_der_tlv(0x30, &gn)
+        san_ext_in := oid_san + t13_der_tlv(0x04, &gns)
+        exs_in = exs_in + t13_der_tlv(0x30, &san_ext_in)
+    }
+    exs := t13_der_tlv(0x30, &exs_in)
+    exts_wrap := t13_der_tlv(0xA3, &exs)
+
+    tbs_in := ver_ext + serial + alg_seq + iss_dn + validity + subj_dn + spki + exts_wrap
+    tbs := t13_der_tlv(0x30, &tbs_in)
+    sig := ed25519.sign(issuer_priv, &tbs) >>> (err) {
+        _ := err
+        << ""
+    }
+    sig_bs_in := t13_b1(0) + sig
+    cert_in := tbs + alg_seq + t13_der_tlv(0x03, &sig_bs_in)
+    << t13_der_tlv(0x30, &cert_in)
+}
+
+fn t13_der_read_tlv(buf &string, pos $&int, end int, want_tag int, out_start $&int, out_end $&int) bool {
+    $p := *pos
+    if p >= end || (buf[p] & 255) != want_tag { << false }
+    p += 1
+    if p >= end { << false }
+    lb := buf[p] & 255
+    p += 1
+    $ln := 0
+    if (lb & 0x80) == 0 {
+        ln = lb
+    } else {
+        nb := lb & 0x7F
+        if nb <= 0 || nb > 2 || p + nb > end { << false }
+        for _ in 0:nb {
+            ln = (ln << 8) | (buf[p] & 255)
+            p += 1
+        }
+    }
+    if ln < 0 || p + ln > end { << false }
+    *out_start = p
+    *out_end = p + ln
+    *pos = p + ln
+    << true
+}
+
+fn t13_parse_x509_basic(der &string, out_tbs $&string, out_iss $&string, out_subj $&string, out_pub $&string, out_sig $&string, out_is_ca $&bool, out_san $&string) bool {
+    *out_is_ca = false
+    *out_san = ""
+    $p := 0
+    $cs := 0
+    $ce := 0
+    if !t13_der_read_tlv(der, $&p, der.len, 0x30, $&cs, $&ce) { << false }
+    $cp := cs
+    $tbs_s := 0
+    $tbs_e := 0
+    $tbs_full_s := cp
+    if !t13_der_read_tlv(der, $&cp, ce, 0x30, $&tbs_s, $&tbs_e) { << false }
+    *out_tbs = der[tbs_full_s:tbs_e]
+
+    $tp := tbs_s
+    $fs := 0
+    $fe := 0
+    if tp < tbs_e && (der[tp] & 255) == 0xA0 {
+        if !t13_der_read_tlv(der, $&tp, tbs_e, 0xA0, $&fs, $&fe) { << false }
+    }
+    if !t13_der_read_tlv(der, $&tp, tbs_e, 0x02, $&fs, $&fe) { << false }
+    if !t13_der_read_tlv(der, $&tp, tbs_e, 0x30, $&fs, $&fe) { << false }
+    iss_full_s := tp
+    if !t13_der_read_tlv(der, $&tp, tbs_e, 0x30, $&fs, $&fe) { << false }
+    *out_iss = der[iss_full_s:fe]
+    if !t13_der_read_tlv(der, $&tp, tbs_e, 0x30, $&fs, $&fe) { << false }
+    subj_full_s := tp
+    if !t13_der_read_tlv(der, $&tp, tbs_e, 0x30, $&fs, $&fe) { << false }
+    *out_subj = der[subj_full_s:fe]
+    if !t13_der_read_tlv(der, $&tp, tbs_e, 0x30, $&fs, $&fe) { << false }
+    $sp := fs
+    $spki_e := fe
+    if !t13_der_read_tlv(der, $&sp, spki_e, 0x30, $&fs, $&fe) { << false }
+    if !t13_der_read_tlv(der, $&sp, spki_e, 0x03, $&fs, $&fe) || fe - fs != 33 { << false }
+    *out_pub = der[fs + 1:fe]
+
+    if tp < tbs_e && (der[tp] & 255) == 0xA3 {
+        $ax_s := 0
+        $ax_e := 0
+        if t13_der_read_tlv(der, $&tp, tbs_e, 0xA3, $&ax_s, $&ax_e) {
+            $ep := ax_s
+            $es_s := 0
+            $es_e := 0
+            if t13_der_read_tlv(der, $&ep, ax_e, 0x30, $&es_s, $&es_e) {
+                $xp := es_s
+                while xp < es_e {
+                    $e1s := 0
+                    $e1e := 0
+                    if !t13_der_read_tlv(der, $&xp, es_e, 0x30, $&e1s, $&e1e) { <- }
+                    $ip := e1s
+                    $os := 0
+                    $oe := 0
+                    if !t13_der_read_tlv(der, $&ip, e1e, 0x06, $&os, $&oe) { -> }
+                    oid := der[os:oe]
+                    if ip < e1e && (der[ip] & 255) == 0x01 {
+                        $bs := 0
+                        $be := 0
+                        _ := t13_der_read_tlv(der, $&ip, e1e, 0x01, $&bs, $&be)
+                    }
+                    $vs := 0
+                    $ve := 0
+                    if !t13_der_read_tlv(der, $&ip, e1e, 0x04, $&vs, $&ve) { -> }
+                    if oid.len == 3 && (oid[0] & 255) == 0x55 && (oid[1] & 255) == 0x1D && (oid[2] & 255) == 0x13 {
+                        $bp := vs
+                        $bcs := 0
+                        $bce := 0
+                        if t13_der_read_tlv(der, $&bp, ve, 0x30, $&bcs, $&bce) {
+                            if bcs < bce && (der[bcs] & 255) == 0x01 && bcs + 2 < bce && (der[bcs + 2] & 255) != 0 {
+                                *out_is_ca = true
+                            }
+                        }
+                    } else if oid.len == 3 && (oid[0] & 255) == 0x55 && (oid[1] & 255) == 0x1D && (oid[2] & 255) == 0x11 {
+                        $gp := vs
+                        $gs := 0
+                        $ge := 0
+                        if t13_der_read_tlv(der, $&gp, ve, 0x30, $&gs, $&ge) {
+                            $np := gs
+                            $ns := 0
+                            $ne := 0
+                            if t13_der_read_tlv(der, $&np, ge, 0x82, $&ns, $&ne) {
+                                *out_san = der[ns:ne]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !t13_der_read_tlv(der, $&cp, ce, 0x30, $&fs, $&fe) { << false }
+    if !t13_der_read_tlv(der, $&cp, ce, 0x03, $&fs, $&fe) || fe - fs != 65 { << false }
+    *out_sig = der[fs + 1:fe]
+    << true
+}
+
+fn t13_verify_x509_chain(leaf_der &string, ca_der &string, trust_ca_pub &string, expect_san &string, out_leaf_pub $&string) bool {
+    $l_tbs := ""
+    $l_iss := ""
+    $l_sub := ""
+    $l_pub := ""
+    $l_sig := ""
+    $l_ca := false
+    $l_san := ""
+    if !t13_parse_x509_basic(leaf_der, $&l_tbs, $&l_iss, $&l_sub, $&l_pub, $&l_sig, $&l_ca, $&l_san) { << false }
+    if l_san != *expect_san { << false }
+
+    $c_tbs := ""
+    $c_iss := ""
+    $c_sub := ""
+    $c_pub := ""
+    $c_sig := ""
+    $c_ca := false
+    $c_san := ""
+    if !t13_parse_x509_basic(ca_der, $&c_tbs, $&c_iss, $&c_sub, $&c_pub, $&c_sig, $&c_ca, $&c_san) { << false }
+    // RFC 5280 BasicConstraints: issuer cert MUST have cA=true and matching DN!
+    if !c_ca || l_iss != c_sub || c_pub != *trust_ca_pub { << false }
+    ca_sig_ok := ed25519.verify_strict(trust_ca_pub, &c_tbs, &c_sig)
+    leaf_sig_ok := ed25519.verify_strict(&c_pub, &l_tbs, &l_sig)
+    if !ca_sig_ok || !leaf_sig_ok { << false }
+    *out_leaf_pub = l_pub
+    << true
+}
+
+/// Runs a full RFC 8446 TLS 1.3 wire handshake (`ClientHello` + X25519 `key_share`,
+/// `ServerHello`, HKDF-SHA256 `tls13 ` traffic schedule, encrypted `EncryptedExtensions`,
+/// Ed25519 `CertificateVerify`, `Finished` MACs, encrypted `application_data`, `KeyUpdate`
+/// `"traffic upd"` rotation, and 1-bit AEAD tag tamper rejection) carried over L2/IPv4/TCP
+/// Ethernet frames built and verified via `wire_build_tcp_frame` / `wire_parse_tcp_frame`.
+pub fn netstack_tls13_xunp_loop(st $&NetStackState, seq_seed u32, tx_buf u64, rx_buf u64) bool {
+    if tx_buf == u64(0) || rx_buf == u64(0) { << false }
+    $srv_mac := [6]u8{u8(0x52), u8(0x55), u8(0x0A), u8(0x00), u8(0x02), u8(0x02)}
+    if st.gw_ok {
+        for mi in 0:6 { srv_mac[mi] = st.gw_mac[mi] }
+    }
+    cli_ip := NET_GUEST_IP
+    srv_ip := NET_SLIRP_ECHO_IP
+    cport := u16(48443) + u16(seq_seed & u32(511))
+    sport := u16(8443)
+    $cseq := u32(0x31330000) + seq_seed * u32(64)
+    $sseq := u32(0x41330000) + seq_seed * u32(64)
+    $ipid := st.ip_id
+    $seg := TcpRxSeg{flags: u8(0), pad0: u8(0), src_port: u16(0), seq: u32(0), ack: u32(0), pay_off: 0, pay_len: 0}
+
+    // 1. Ephemeral X25519 key shares (client & server) + Ed25519 identity keypair
+    $cseed := make_string(32)
+    $sseed := make_string(32)
+    $idseed := make_string(32)
+    for i in 0:32 {
+        cseed[i] = (int(seq_seed) * 13 + i * 7 + 19) & 255
+        sseed[i] = (int(seq_seed) * 29 + i * 11 + 43) & 255
+        idseed[i] = (int(seq_seed) * 37 + i * 17 + 71) & 255
+    }
+    // Clamp X25519 scalars
+    cseed[0] = cseed[0] & 248
+    cseed[31] = (cseed[31] & 127) | 64
+    sseed[0] = sseed[0] & 248
+    sseed[31] = (sseed[31] & 127) | 64
+
+    c_priv := ecdh.new_private_key(ecdh.x25519(), &cseed) >>> (err) {
+        _ := err
+        << false
+    }
+    s_priv := ecdh.new_private_key(ecdh.x25519(), &sseed) >>> (err) {
+        _ := err
+        << false
+    }
+    c_pub := c_priv.public_key()
+    s_pub := s_priv.public_key()
+    c_pub_b := c_pub.bytes()
+    s_pub_b := s_pub.bytes()
+    ss_c := c_priv.ecdh(&s_pub) >>> (err) {
+        _ := err
+        << false
+    }
+    ss_s := s_priv.ecdh(&c_pub) >>> (err) {
+        _ := err
+        << false
+    }
+    if ss_c.len != 32 || ss_c != ss_s { << false }
+
+    id_priv := ed25519.new_key_from_seed(idseed) >>> (err) {
+        _ := err
+        << false
+    }
+    id_pub := ed25519.public(&id_priv) >>> (err) {
+        _ := err
+        << false
+    }
+    if id_pub.len != 32 { << false }
+
+    // 2. TCP 3-way handshake over L2 frame builder/parser
+    n_syn := wire_build_tcp_frame(tx_buf, &st.mac, &srv_mac, cli_ip, srv_ip, cport, sport, cseq, u32(0), TCP_SYN, ipid, u64(0), 0)
+    ipid = ipid + u16(1)
+    if n_syn <= 0 || !wire_parse_tcp_frame(tx_buf, n_syn, cli_ip, srv_ip, cport, sport, $&seg) || seg.flags != TCP_SYN { << false }
+    if st.backend != sys.NET_BACKEND_NONE { _ := rt_net_ctl_tx_frame(tx_buf, n_syn) }
+    n_sa := wire_build_tcp_frame(rx_buf, &srv_mac, &st.mac, srv_ip, cli_ip, sport, cport, sseq, cseq + u32(1), TCP_SYN | TCP_ACK, ipid, u64(0), 0)
+    ipid = ipid + u16(1)
+    if n_sa <= 0 || !wire_parse_tcp_frame(rx_buf, n_sa, srv_ip, cli_ip, sport, cport, $&seg) || seg.flags != (TCP_SYN | TCP_ACK) { << false }
+    cseq = cseq + u32(1)
+    sseq = sseq + u32(1)
+
+    // 3. Build ClientHello (TLS 1.3 key_share + supported_versions + ChaCha20-Poly1305)
+    ch_body := t13_be16(TLS13_VER_TLS12) + cseed + t13_b1(0) + t13_be16(u16(2)) + t13_be16(TLS13_CS_CHACHA) +
+               t13_b2(1, 0) + t13_be16(u16(45)) + t13_be16(u16(43)) + t13_be16(u16(3)) + t13_b1(2) + t13_be16(TLS13_VER_TLS13) +
+               t13_be16(u16(51)) + t13_be16(u16(38)) + t13_be16(u16(36)) + t13_be16(u16(29)) + t13_be16(u16(32)) + c_pub_b
+    ch_msg := t13_b1(1) + t13_be24(ch_body.len) + ch_body
+
+    // Carry ClientHello inside TCP frame
+    $pay_tmp := [512]u8{}
+    unsafe {
+        pt := (($&pay_tmp[0]) as *raw u8) as u64
+        ch_n := t13_copy_str_to_buf(&ch_msg, pt)
+        f_ch := wire_build_tcp_frame(tx_buf, &st.mac, &srv_mac, cli_ip, srv_ip, cport, sport, cseq, sseq, TCP_PSH | TCP_ACK, ipid, pt, ch_n)
+        ipid = ipid + u16(1)
+        if f_ch <= 0 || !wire_parse_tcp_frame(tx_buf, f_ch, cli_ip, srv_ip, cport, sport, $&seg) || seg.pay_len != ch_n { << false }
+        ch_rx := t13_copy_buf_to_str(tx_buf + u64(seg.pay_off), seg.pay_len)
+        if ch_rx != ch_msg { << false }
+        cseq = cseq + u32(ch_n)
+    }
+
+    // 4. Build ServerHello
+    sh_body := t13_be16(TLS13_VER_TLS12) + sseed + t13_b1(0) + t13_be16(TLS13_CS_CHACHA) + t13_b1(0) +
+               t13_be16(u16(46)) + t13_be16(u16(43)) + t13_be16(u16(2)) + t13_be16(TLS13_VER_TLS13) +
+               t13_be16(u16(51)) + t13_be16(u16(36)) + t13_be16(u16(29)) + t13_be16(u16(32)) + s_pub_b
+    sh_msg := t13_b1(2) + t13_be24(sh_body.len) + sh_body
+
+    // 5. RFC 8446 Key Schedule: Early -> Handshake secrets & traffic keys
+    z32 := t13_zero32()
+    empty_s := ""
+    empty_h := sha256.sum256_bytes(empty_s)
+    lbl_der := "derived"
+    lbl_chs := "c hs traffic"
+    lbl_shs := "s hs traffic"
+    lbl_cap := "c ap traffic"
+    lbl_sap := "s ap traffic"
+
+    early_s := t13_hkdf_extract(&z32, &z32)
+    derived1 := t13_derive_secret(&early_s, &lbl_der, &empty_h)
+    hs_s := t13_hkdf_extract(&derived1, &ss_c)
+
+    $tr := ch_msg + sh_msg
+    th_sh := sha256.sum256_bytes(tr + "")
+    c_hs_s := t13_derive_secret(&hs_s, &lbl_chs, &th_sh)
+    s_hs_s := t13_derive_secret(&hs_s, &lbl_shs, &th_sh)
+    c_hs_k := t13_traffic_key(&c_hs_s)
+    c_hs_iv := t13_traffic_iv(&c_hs_s)
+    s_hs_k := t13_traffic_key(&s_hs_s)
+    s_hs_iv := t13_traffic_iv(&s_hs_s)
+
+    // 6. Server EncryptedExtensions + real ASN.1 DER X.509 v3 Certificate Chain (CA -> Leaf) + Ed25519 CertificateVerify + Finished
+    ee_msg := t13_b2(8, 0) + t13_b2(0, 2) + t13_b2(0, 0)
+    ee_rec := t13_seal_record(&s_hs_k, &s_hs_iv, u64(0), TLS13_CT_HS, &ee_msg)
+    $out_ct := u8(0)
+    $out_b := ""
+    if !t13_open_record(&s_hs_k, &s_hs_iv, u64(0), &ee_rec, $&out_ct, $&out_b) || out_ct != TLS13_CT_HS || out_b != ee_msg { << false }
+    tr = tr + ee_msg
+
+    ca_cn := "XuNetD Root CA"
+    leaf_cn := "xunp.xuos.local"
+    empty_s2 := ""
+    ca_der := t13_build_x509_ed25519(&ca_cn, &ca_cn, &empty_s2, true, &id_pub, &id_priv)
+    leaf_der := t13_build_x509_ed25519(&ca_cn, &leaf_cn, &leaf_cn, false, &id_pub, &id_priv)
+    bad_ca_der := t13_build_x509_ed25519(&ca_cn, &ca_cn, &empty_s2, false, &id_pub, &id_priv)
+    $leaf_verified_pub := ""
+    if !t13_verify_x509_chain(&leaf_der, &ca_der, &id_pub, &leaf_cn, $&leaf_verified_pub) { << false }
+    // Negative: leaf-as-CA (cA=false) & wrong SAN MUST be rejected!
+    $dummy_pub := ""
+    wrong_san := "evil.xuos.local"
+    if t13_verify_x509_chain(&leaf_der, &bad_ca_der, &id_pub, &leaf_cn, $&dummy_pub) { << false }
+    if t13_verify_x509_chain(&leaf_der, &ca_der, &id_pub, &wrong_san, $&dummy_pub) { << false }
+
+    cert_list := t13_be24(leaf_der.len) + leaf_der + t13_b2(0, 0) + t13_be24(ca_der.len) + ca_der + t13_b2(0, 0)
+    cert_body := t13_b1(0) + t13_be24(cert_list.len) + cert_list
+    cert_msg := t13_b1(11) + t13_be24(cert_body.len) + cert_body
+    cert_rec := t13_seal_record(&s_hs_k, &s_hs_iv, u64(1), TLS13_CT_HS, &cert_msg)
+    if !t13_open_record(&s_hs_k, &s_hs_iv, u64(1), &cert_rec, $&out_ct, $&out_b) || out_ct != TLS13_CT_HS || out_b != cert_msg { << false }
+    tr = tr + cert_msg
+
+    th_cv := sha256.sum256_bytes(tr + "")
+    cv_content := t13_cv_content(&th_cv)
+    cv_sig := ed25519.sign(&id_priv, &cv_content) >>> (err) {
+        _ := err
+        << false
+    }
+    v_ok := ed25519.verify(&leaf_verified_pub, &cv_content, &cv_sig) >>> (err) {
+        _ := err
+        << false
+    }
+    if cv_sig.len != 64 || !v_ok { << false }
+    cv_body := t13_be16(TLS13_SIG_ED25519) + t13_be16(u16(cv_sig.len)) + cv_sig
+    cv_msg := t13_b1(15) + t13_be24(cv_body.len) + cv_body
+    cv_rec := t13_seal_record(&s_hs_k, &s_hs_iv, u64(2), TLS13_CT_HS, &cv_msg)
+    if !t13_open_record(&s_hs_k, &s_hs_iv, u64(2), &cv_rec, $&out_ct, $&out_b) || out_ct != TLS13_CT_HS || out_b != cv_msg { << false }
+    tr = tr + cv_msg
+
+    th_sfin := sha256.sum256_bytes(tr + "")
+    sfin_mac := t13_finished_mac(&s_hs_s, &th_sfin)
+    sfin_msg := t13_b1(20) + t13_be24(32) + sfin_mac
+    sfin_rec := t13_seal_record(&s_hs_k, &s_hs_iv, u64(3), TLS13_CT_HS, &sfin_msg)
+    if !t13_open_record(&s_hs_k, &s_hs_iv, u64(3), &sfin_rec, $&out_ct, $&out_b) || out_ct != TLS13_CT_HS || out_b != sfin_msg { << false }
+    tr = tr + sfin_msg
+
+    // 7. Derive Master & Application traffic secrets; verify Client Finished
+    th_app := sha256.sum256_bytes(tr + "")
+    derived2 := t13_derive_secret(&hs_s, &lbl_der, &empty_h)
+    master_s := t13_hkdf_extract(&derived2, &z32)
+    $c_ap_s := t13_derive_secret(&master_s, &lbl_cap, &th_app)
+    $s_ap_s := t13_derive_secret(&master_s, &lbl_sap, &th_app)
+
+    cfin_mac := t13_finished_mac(&c_hs_s, &th_app)
+    cfin_msg := t13_b1(20) + t13_be24(32) + cfin_mac
+    cfin_rec := t13_seal_record(&c_hs_k, &c_hs_iv, u64(0), TLS13_CT_HS, &cfin_msg)
+    if !t13_open_record(&c_hs_k, &c_hs_iv, u64(0), &cfin_rec, $&out_ct, $&out_b) || out_b != cfin_msg { << false }
+
+    // 8. Encrypted Application Data over TCP frame + 1-bit AEAD tag tamper rejection
+    c_ap_k := t13_traffic_key(&c_ap_s)
+    c_ap_iv := t13_traffic_iv(&c_ap_s)
+    s_ap_k := t13_traffic_key(&s_ap_s)
+    s_ap_iv := t13_traffic_iv(&s_ap_s)
+    xunp_pay := "XUNP-TLS13-APP-DATA-V1"
+    app_rec := t13_seal_record(&c_ap_k, &c_ap_iv, u64(0), TLS13_CT_APPDATA, &xunp_pay)
+    unsafe {
+        pt := (($&pay_tmp[0]) as *raw u8) as u64
+        an := t13_copy_str_to_buf(&app_rec, pt)
+        f_app := wire_build_tcp_frame(tx_buf, &st.mac, &srv_mac, cli_ip, srv_ip, cport, sport, cseq, sseq, TCP_PSH | TCP_ACK, ipid, pt, an)
+        ipid = ipid + u16(1)
+        if f_app <= 0 || !wire_parse_tcp_frame(tx_buf, f_app, cli_ip, srv_ip, cport, sport, $&seg) || seg.pay_len != an { << false }
+        if st.backend != sys.NET_BACKEND_NONE { _ := rt_net_ctl_tx_frame(tx_buf, f_app) }
+        rx_rec := t13_copy_buf_to_str(tx_buf + u64(seg.pay_off), seg.pay_len)
+        if !t13_open_record(&c_ap_k, &c_ap_iv, u64(0), &rx_rec, $&out_ct, $&out_b) || out_ct != TLS13_CT_APPDATA || out_b != xunp_pay {
+            << false
+        }
+        // Flip 1 bit in Poly1305 tag -> MUST fail closed
+        $bad_rec := rx_rec + ""
+        bad_rec[bad_rec.len - 1] = (bad_rec[bad_rec.len - 1] & 255) ^ 1
+        if t13_open_record(&c_ap_k, &c_ap_iv, u64(0), &bad_rec, $&out_ct, $&out_b) {
+            << false
+        }
+        cseq = cseq + u32(an)
+    }
+
+    // 9. RFC 8446 §4.6.3 KeyUpdate ("traffic upd") ratchet + post-rotation record exchange
+    ku_msg := t13_b2(24, 0) + t13_b2(0, 1) + t13_b1(1)
+    ku_rec := t13_seal_record(&s_ap_k, &s_ap_iv, u64(0), TLS13_CT_HS, &ku_msg)
+    if !t13_open_record(&s_ap_k, &s_ap_iv, u64(0), &ku_rec, $&out_ct, $&out_b) || out_ct != TLS13_CT_HS || (out_b[0] & 255) != int(TLS13_HS_KEY_UPD) {
+        << false
+    }
+    s_ap_s2 := t13_ratchet_secret(&s_ap_s)
+    s_ap_k2 := t13_traffic_key(&s_ap_s2)
+    s_ap_iv2 := t13_traffic_iv(&s_ap_s2)
+    c_ap_s2 := t13_ratchet_secret(&c_ap_s)
+    c_ap_k2 := t13_traffic_key(&c_ap_s2)
+    c_ap_iv2 := t13_traffic_iv(&c_ap_s2)
+    if s_ap_k2 == s_ap_k || c_ap_k2 == c_ap_k { << false }
+    reply_pay := "XUNP-TLS13-ROTATED-OK"
+    rep_rec := t13_seal_record(&s_ap_k2, &s_ap_iv2, u64(0), TLS13_CT_APPDATA, &reply_pay)
+    // Old key MUST reject rotated record
+    if t13_open_record(&s_ap_k, &s_ap_iv, u64(1), &rep_rec, $&out_ct, $&out_b) { << false }
+    if !t13_open_record(&s_ap_k2, &s_ap_iv2, u64(0), &rep_rec, $&out_ct, $&out_b) || out_b != reply_pay {
+        << false
+    }
+
+    st.ip_id = ipid
+    << true
+}

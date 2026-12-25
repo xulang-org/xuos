@@ -634,6 +634,7 @@ def main() -> int:
                 "xuv55test",
                 "xuv56test",
                 "xuv57test",
+                "tls13test",
                 "drvinfo",
                 "drvctl",
                 "surfinfo",
@@ -643,6 +644,38 @@ def main() -> int:
             ):
                 if cmd_name not in help_cmds:
                     raise AssertionError(f"[help] Missing command {cmd_name!r} in help table:\n{out_help}")
+
+            out_tls13 = sess.send_cmd("tls13test", timeout=scaled_timeout(60.0))
+            must_parse_kv(
+                out_tls13,
+                "TLS13-WIRE",
+                "tls13test",
+                eq={
+                    "rfc8446": "OK",
+                    "x25519": "OK",
+                    "chacha20_poly1305": "OK",
+                    "aes_128_gcm": "OK",
+                    "x509_san": "OK",
+                    "key_update": "OK",
+                    "tamper_reject": "OK",
+                    "rsa_pss": "OK",
+                    "hrr_p256": "OK",
+                    "rfc5280_bc": "OK",
+                },
+                eq_ints={"webpki_roots": 6, "leak": 0},
+            )
+            must_parse_kv(
+                out_tls13,
+                "TCP-WINDOW",
+                "tls13test:tcp_window",
+                eq={
+                    "fast_retx": "OK",
+                    "rto_backoff": "OK",
+                    "rwnd_flow": "OK",
+                    "ooo_4seg": "OK",
+                },
+                eq_ints={"tx_ring": 8, "leak": 0},
+            )
 
             out_self = sess.send_cmd("selftest", timeout=scaled_timeout(240.0))
             if "[FAIL]" in out_self:
@@ -672,7 +705,8 @@ def main() -> int:
                 raise AssertionError(f"[mem] PMM accounting mismatch: total={pmm_total} free={pmm_free} used={pmm_used} reserved={pmm_res}")
             must_parse_int(out_mem, r"e820_regions=(\d+)", "mem", min_val=1)
             must_parse_hex(out_mem, r"\[VMM\]\s+kernel_pml4=0x([0-9a-fA-F]+)", "mem", min_val=0x1000)
-            must_parse_int(out_mem, r"\[VMM\].*mapped_4k=(\d+)", "mem", min_val=512)
+            must_parse_int(out_mem, r"\[VMM\].*mapped_4k=(\d+)", "mem", min_val=1)
+            must_parse_int(out_mem, r"\[VMM\].*kmmio_4k=(\d+)", "mem", min_val=512)
             must_parse_int(out_mem, r"\[HEAP\].*\bsize=(\d+)", "mem", min_val=1048576)
             must_parse_int(out_mem, r"\[HEAP\].*\bsegs=(\d+)", "mem", min_val=1)
 
@@ -1085,7 +1119,21 @@ def main() -> int:
             must_pass(out_xusys, "XUCORE-SYS", "xusystest")
 
             out_xex = sess.send_cmd("xextest")
-            must_parse_kv(out_xex, "XEX", "xextest", eq={"run_xex": "OK", "startinfo": "OK", "aslr": "OK", "sha256_tamper_deny": "OK", "wx_deny": "OK", "reclaim": "OK"})
+            must_parse_kv(
+                out_xex,
+                "XEX",
+                "xextest",
+                eq={
+                    "run_xex": "OK",
+                    "startinfo": "OK",
+                    "aslr": "OK",
+                    "sha256_tamper_deny": "OK",
+                    "ed25519_sig_deny": "OK",
+                    "unsigned_sys_deny": "OK",
+                    "wx_deny": "OK",
+                    "reclaim": "OK",
+                },
+            )
             must_pass(out_xex, "XEX", "xextest")
 
             out_xapp = sess.send_cmd("xapptest")
@@ -1342,6 +1390,7 @@ def main() -> int:
                     "ipv6_ndp": "OK",
                     "tcpv6_xunp": "OK",
                     "sec_v6": "OK",
+                    "tls13": "OK",
                     "ro_vmo": "OK",
                     "tamper_reject": "OK",
                     "master": "OK",
@@ -1368,6 +1417,7 @@ def main() -> int:
                     "ipv6_ndp": "OK",
                     "tcpv6_xunp": "OK",
                     "sec_v6": "OK",
+                    "tls13": "OK",
                     "zc_vmo": "OK",
                     "tamper_reject": "OK",
                     "crash_reclaim": "OK",
@@ -1475,7 +1525,7 @@ def main() -> int:
                 out_p13,
                 "P13-SCALE",
                 "p13test",
-                eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK"},
+                eq={"cow_split": "OK", "xufs_wal": "OK", "xufs_ind_ext": "OK", "xufs_cow_clone": "OK", "xufs_fscrypt": "OK", "xufs_dir_v4": "OK"},
                 eq_ints={
                     "hts": 40,
                     "slots": 48,
@@ -1483,7 +1533,7 @@ def main() -> int:
                     "vmo_l2_pages": 8200,
                     "xufs_large_bytes": 2621440,
                     "pmm_max_frames": 1048576,
-                    "smp_max_cpus": 16,
+                    "smp_max_cpus": 64,
                     "leak": 0,
                 },
             )
@@ -1735,6 +1785,8 @@ def main() -> int:
                     "persist": "OK",
                     "hkdf_aead": "OK",
                     "epoch_rot": "OK",
+                    "multi_key": "OK",
+                    "nonce_mono": "OK",
                 },
                 eq_ints={"rc": 0},
             )

@@ -16,6 +16,7 @@ $!cfg(profile_mobile)
 #core/arch
 #core/elf
 #core/mem
+#core/sync
 #core/task
 #xuos/xkernel
 #xuos/hal/pmm
@@ -168,6 +169,7 @@ struct A64GuestFd {
     path [256]u8
 }
 
+static $g_a64_guest_fd_lock sync.IrqSpinlock
 static $g_a64_guest_fds [GUEST_FD_CAP]A64GuestFd
 static $g_a64_guest_host_fs [A64_MAX_NEST]u8
 static $g_a64_guest_rng u64 = 0x517CC1B727220A95u64
@@ -500,6 +502,7 @@ fn ga_win_resolve_path(user_va u64, _d int, is_write bool, out_p *raw u8, out_le
 
 fn ga_fds_reset() {
     unsafe {
+        _g := g_a64_guest_fd_lock.acquire()
         for i in 0:GUEST_FD_CAP {
             g_a64_guest_fds[i].active = u8(0)
         }
@@ -508,9 +511,11 @@ fn ga_fds_reset() {
 
 fn ga_fd_alloc() int {
     unsafe {
+        _g := g_a64_guest_fd_lock.acquire()
         for i in 0:GUEST_FD_CAP {
             if g_a64_guest_fds[i].active == u8(0) {
                 mem.memset((($&g_a64_guest_fds[i]) as *raw A64GuestFd) as *raw u8, u8(0), sizeof(A64GuestFd))
+                g_a64_guest_fds[i].active = u8(1)
                 << i
             }
         }
@@ -739,6 +744,7 @@ fn ga_fd_close(fd int) i64 {
     slot := fd - GUEST_FD_BASE
     if slot < 0 || slot >= GUEST_FD_CAP { << i64(-9) }
     unsafe {
+        _g := g_a64_guest_fd_lock.acquire()
         if g_a64_guest_fds[slot].active == u8(0) { << i64(-9) }
         g_a64_guest_fds[slot].active = u8(0)
     }
@@ -2197,7 +2203,10 @@ fn ga_load_pe_into_l0(bin_buf *raw u8, bin_size int, user_l0 u64, out_entry *raw
         if avail > u64(1) {
             $cnt := u64(0)
             unsafe { cnt = u64(arch.arm64_cntpct()) }
-            $slot := ((cnt & u64(0xFF)) + u64(1)) % avail
+            $slot := u64(1)
+            if avail != u64(0) {
+                slot = ((cnt & u64(0xFF)) + u64(1)) % avail
+            }
             if slot == u64(0) { slot = u64(1) }
             load_base = a64hal.USER_PE_BASE + slot * u64(0x10000)
         }
@@ -2362,8 +2371,8 @@ fn ga_handle_linux_svc(frame *raw task.Arm64TrapFrame, d int) {
         a1 := (*frame).x1
         a2 := (*frame).x2
         a3 := (*frame).x3
-        _ := (*frame).x4
-        _ := (*frame).x5
+        a4 := (*frame).x4
+        a5 := (*frame).x5
 
         // exit(93) / exit_group(94)
         if nr == u64(93) || nr == u64(94) {
@@ -2378,7 +2387,21 @@ fn ga_handle_linux_svc(frame *raw task.Arm64TrapFrame, d int) {
                 (*frame).x0 = u64(i64(-22))
                 <<
             }
-            (*frame).x0 = a64_mmap_anon(a1)
+            va := a64_mmap_anon(a1)
+            fd_i := int(i64(a4))
+            if va < 0xFFFFFFFFFFFFF000u64 && fd_i >= GUEST_FD_BASE {
+                foff := a5
+                $done := u64(0)
+                while done < a1 {
+                    $chk := a1 - done
+                    if chk > u64(4096) { chk = u64(4096) }
+                    got := ga_fd_pread(fd_i, va + done, chk, foff + done)
+                    if got <= i64(0) { <- }
+                    done += u64(got)
+                    if u64(got) < chk { <- }
+                }
+            }
+            (*frame).x0 = va
             <<
         }
         // munmap(215)
@@ -2540,13 +2563,17 @@ fn ga_handle_linux_svc(frame *raw task.Arm64TrapFrame, d int) {
                 (*frame).x0 = u64(i64(-9))
                 <<
             }
+            pp := ga_fd_path_ptr(slot)
+            plen := g_a64_guest_fds[slot].path_len
             if a1 == u64(0) {
-                pp := ga_fd_path_ptr(slot)
-                plen := g_a64_guest_fds[slot].path_len
                 _ := xucore.xucore_vfs_write_core(pp, plen, u64(0), 0 as *raw u8, 0, true)
                 g_a64_guest_fds[slot].off = u64(0)
+                (*frame).x0 = u64(0)
+            } else if fs.fs_truncate64(pp, plen, a1) {
+                (*frame).x0 = u64(0)
+            } else {
+                (*frame).x0 = u64(i64(-5))
             }
-            (*frame).x0 = u64(0)
             <<
         }
         // readlinkat(78): a0=dfd, a1=path, a2=buf, a3=bufsiz
@@ -2644,6 +2671,20 @@ fn ga_handle_linux_svc(frame *raw task.Arm64TrapFrame, d int) {
         // pread64(67)
         if nr == u64(67) {
             (*frame).x0 = u64(ga_fd_pread(int(a0), a1, a2, a3))
+            <<
+        }
+        // pwrite64(68)
+        if nr == u64(68) {
+            slot := int(a0) - GUEST_FD_BASE
+            if slot < 0 || slot >= GUEST_FD_CAP || g_a64_guest_fds[slot].active == u8(0) || g_a64_guest_fds[slot].writable == u8(0) {
+                (*frame).x0 = u64(i64(-9))
+                <<
+            }
+            saved := g_a64_guest_fds[slot].off
+            g_a64_guest_fds[slot].off = a3
+            wr := ga_fd_write(int(a0), a1, a2)
+            g_a64_guest_fds[slot].off = saved
+            (*frame).x0 = u64(wr)
             <<
         }
         // readv(65)

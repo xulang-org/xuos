@@ -13,9 +13,30 @@ $x64
 const SMP_SCHED_TASKS = 4
 const SMP_SCHED_SLICES = 100
 const SMP_SCHED_STACKS_BASE = 0x010D4000u64
-const AP_STACK_BASE = 0x010E0000u64
 const SMP_MAX_AP_CMDS = 16
-pub const SMP_MAX_CPUS = 16
+pub const SMP_MAX_CPUS = 64
+const MSR_X2APIC_ID = u32(0x802)
+const MSR_X2APIC_EOI = u32(0x80B)
+const MSR_X2APIC_SVR = u32(0x80F)
+const MSR_X2APIC_ICR = u32(0x830)
+const MSR_X2APIC_LVT_TIMER = u32(0x832)
+const MSR_X2APIC_INIT_COUNT = u32(0x838)
+const MSR_X2APIC_DIV_CONF = u32(0x83E)
+const SMP_CMD_TARGET_BROADCAST = u32(0xFFFFFFFF)
+const SMP_AP_STACK_PAGES = 4
+const SMP_AP_STACK_BYTES = 16384
+
+@repr("C")
+struct SmpMadtInfo {
+    lapic_addr u64
+    ioapic_addr u64
+    ioapic_id u8
+    pad0 u8
+    pad1 u16
+    ioapic_gsi_base u32
+    lapic_count int
+    lapic_ids [SMP_MAX_CPUS]u32
+}
 
 extern "C" {
     static ap_trampoline_start u8
@@ -48,25 +69,34 @@ pub struct PerCpu {
 }
 
 static $g_percpu [SMP_MAX_CPUS]PerCpu
-static $g_apic_to_cpu [256]i8
+static $g_apic_to_cpu [256]i16
 static $g_apic_map_inited u8 = u8(0)
 static $g_smp_online_cpus sync.AtomicU32
+static $g_smp_online_mask sync.AtomicU64
+static $g_smp_x2apic_mode u8 = u8(0)
 static $g_smp_ap_init_hook *raw u8
 static $g_smp_lapic_base u64
 static $g_smp_lock sync.TicketLock
 static $g_smp_shared u64
 static $g_smp_ap_online sync.AtomicU64
+static $g_smp_boot_target_cpu sync.AtomicU32
+static $g_smp_boot_done_cpu sync.AtomicU32
+static $g_ap_stack_bases [SMP_MAX_CPUS]u64
 static $g_smp_bsp_id sync.AtomicU64
 static $g_smp_ap_id sync.AtomicU64
 static $g_smp_cmd sync.AtomicU64
+static $g_smp_cmd_target_cpu sync.AtomicU32
 static $g_smp_ack sync.AtomicU64
+static $g_smp_ncore_ack_mask sync.AtomicU64
+static $g_smp_ncore_seen_mask sync.AtomicU64
+static $g_smp_ncore_sum sync.AtomicU64
 static $g_smp_ap_cr4 sync.AtomicU64
 static $g_smp_ap_xcr0 sync.AtomicU64
 static $g_smp_ipi_count sync.AtomicU64
 static $g_smp_ipi_cpu sync.AtomicU64
 static $g_smp_timer_count sync.AtomicU64
 static $g_ap_timer_ticks sync.AtomicU64
-static $g_tlb_shootdown_lock sync.Spinlock
+static $g_tlb_shootdown_busy sync.AtomicU32
 static $g_tlb_shootdown_va sync.AtomicU64
 static $g_tlb_shootdown_pages sync.AtomicU64
 static $g_tlb_shootdown_seq sync.AtomicU64
@@ -89,12 +119,12 @@ static $g_bar_rounds sync.AtomicU64
 @align(16)
 static $g_smp_tasks [SMP_SCHED_TASKS]SmpCoopTask
 @align(16)
-static $g_smp_host_ctx [2]task.TaskContext
+static $g_smp_host_ctx [SMP_MAX_CPUS]task.TaskContext
 static $g_smp_sched_lock sync.IrqSpinlock
 static $g_smp_rq [8]int
 static $g_smp_rq_head int
 static $g_smp_rq_tail int
-static $g_smp_cpu_current_tid [2]int
+static $g_smp_cpu_current_tid [SMP_MAX_CPUS]int
 static $g_smp_sched_cpu0_slices sync.AtomicU64
 static $g_smp_sched_cpu1_slices sync.AtomicU64
 static $g_smp_sched_migrations sync.AtomicU64
@@ -108,17 +138,199 @@ static $g_smp_ap_idle_hook *raw u8
 static $g_smp_lapic_tick_hook *raw u8
 static $g_smp_preempt_ctl_hook *raw u8
 
+fn smp_is_x2apic() bool {
+    unsafe {
+        if g_smp_x2apic_mode != u8(0) {
+            << true
+        }
+        if (arch.rdmsr(u32(arch.MSR_IA32_APIC_BASE)) & u64(0x400)) != u64(0) {
+            g_smp_x2apic_mode = u8(1)
+            << true
+        }
+    }
+    << false
+}
+
+fn smp_lapic_id(base u64) u32 {
+    unsafe {
+        if smp_is_x2apic() {
+            << u32(arch.rdmsr(MSR_X2APIC_ID))
+        }
+        << arch.lapic_id(base)
+    }
+}
+
+fn smp_lapic_eoi(base u64) {
+    unsafe {
+        if smp_is_x2apic() {
+            arch.wrmsr(MSR_X2APIC_EOI, u64(0))
+        } else {
+            arch.lapic_eoi(base)
+        }
+    }
+}
+
+fn smp_lapic_enable(base u64, spurious_vec u8) {
+    unsafe {
+        if smp_is_x2apic() {
+            svr := arch.rdmsr(MSR_X2APIC_SVR)
+            arch.wrmsr(MSR_X2APIC_SVR, (svr & u64(0xFFFFFF00)) | u64(0x100) | u64(spurious_vec))
+        } else {
+            arch.lapic_enable(base, spurious_vec)
+        }
+    }
+}
+
+fn smp_lapic_send_init(base u64, dest_apic_id u32) {
+    unsafe {
+        if smp_is_x2apic() {
+            low := u64(arch.LAPIC_ICR_DELIV_INIT | arch.LAPIC_ICR_LEVEL_ASSERT)
+            arch.wrmsr(MSR_X2APIC_ICR, (u64(dest_apic_id) << u64(32)) | low)
+        } else {
+            arch.lapic_send_init(base, u8(dest_apic_id & u32(0xFF)))
+        }
+    }
+}
+
+fn smp_lapic_send_sipi(base u64, dest_apic_id u32, vector_page u8) {
+    unsafe {
+        if smp_is_x2apic() {
+            low := u64(arch.LAPIC_ICR_DELIV_STARTUP) | u64(vector_page)
+            arch.wrmsr(MSR_X2APIC_ICR, (u64(dest_apic_id) << u64(32)) | low)
+        } else {
+            arch.lapic_send_sipi(base, u8(dest_apic_id & u32(0xFF)), vector_page)
+        }
+    }
+}
+
+fn smp_lapic_send_ipi(base u64, dest_apic_id u32, vector u8) {
+    unsafe {
+        if smp_is_x2apic() {
+            low := u64(arch.LAPIC_ICR_DELIV_FIXED | arch.LAPIC_ICR_LEVEL_ASSERT) | u64(vector)
+            arch.wrmsr(MSR_X2APIC_ICR, (u64(dest_apic_id) << u64(32)) | low)
+        } else {
+            arch.lapic_send_ipi(base, u8(dest_apic_id & u32(0xFF)), vector)
+        }
+    }
+}
+
+fn smp_lapic_timer_init(base u64, vector u8, div_val u32, init_count u32, periodic bool) {
+    unsafe {
+        if smp_is_x2apic() {
+            arch.wrmsr(MSR_X2APIC_DIV_CONF, u64(div_val))
+            $lvt := u64(vector)
+            if periodic {
+                lvt = lvt | u64(arch.LAPIC_TIMER_PERIODIC)
+            }
+            arch.wrmsr(MSR_X2APIC_LVT_TIMER, lvt)
+            arch.wrmsr(MSR_X2APIC_INIT_COUNT, u64(init_count))
+        } else {
+            arch.lapic_timer_init(base, vector, div_val, init_count, periodic)
+        }
+    }
+}
+
+fn smp_read_u32_le(ptr u64) u32 {
+    unsafe {
+        p := ptr as *raw u8
+        << u32(*p) | (u32(*((ptr + u64(1)) as *raw u8)) << u32(8)) |
+           (u32(*((ptr + u64(2)) as *raw u8)) << u32(16)) |
+           (u32(*((ptr + u64(3)) as *raw u8)) << u32(24))
+    }
+}
+
+fn smp_read_u64_le(ptr u64) u64 {
+    lo := u64(smp_read_u32_le(ptr))
+    hi := u64(smp_read_u32_le(ptr + u64(4)))
+    << lo | (hi << u64(32))
+}
+
+fn smp_parse_madt_64(madt_addr u64, out *raw SmpMadtInfo) bool {
+    if madt_addr == u64(0) || (out as usize) == usize(0) {
+        << false
+    }
+    unsafe {
+        mem.memset(out as *raw u8, u8(0), sizeof(SmpMadtInfo))
+        table_len := smp_read_u32_le(madt_addr + u64(4))
+        if table_len < u32(44) {
+            << false
+        }
+        (*out).lapic_addr = u64(smp_read_u32_le(madt_addr + u64(36)))
+        $off := u32(44)
+        while off + u32(2) <= table_len {
+            eptr := madt_addr + u64(off)
+            etype := *(eptr as *raw u8)
+            elen := *((eptr + u64(1)) as *raw u8)
+            if elen < u8(2) || off + u32(elen) > table_len {
+                <-
+            }
+            if etype == u8(0) && elen >= u8(8) {
+                flags := smp_read_u32_le(eptr + u64(4))
+                if (flags & u32(3)) != u32(0) && (*out).lapic_count < SMP_MAX_CPUS {
+                    aid := u32(*((eptr + u64(3)) as *raw u8))
+                    $dup := false
+                    $j := 0
+                    while j < (*out).lapic_count {
+                        if (*out).lapic_ids[j] == aid {
+                            dup = true
+                            <-
+                        }
+                        j += 1
+                    }
+                    if !dup {
+                        cnt := (*out).lapic_count
+                        dst := (((out as usize) + usize(offsetof(SmpMadtInfo, lapic_ids))) + usize(cnt) * usize(4)) as *raw u32
+                        *dst = aid
+                        (*out).lapic_count = cnt + 1
+                    }
+                }
+            } else if etype == u8(1) && elen >= u8(12) {
+                if (*out).ioapic_addr == u64(0) {
+                    (*out).ioapic_id = *((eptr + u64(2)) as *raw u8)
+                    (*out).ioapic_addr = u64(smp_read_u32_le(eptr + u64(4)))
+                    (*out).ioapic_gsi_base = smp_read_u32_le(eptr + u64(8))
+                }
+            } else if etype == u8(5) && elen >= u8(12) {
+                (*out).lapic_addr = smp_read_u64_le(eptr + u64(4))
+            } else if etype == u8(9) && elen >= u8(16) {
+                flags := smp_read_u32_le(eptr + u64(8))
+                if (flags & u32(3)) != u32(0) && (*out).lapic_count < SMP_MAX_CPUS {
+                    aid := smp_read_u32_le(eptr + u64(4))
+                    $dup := false
+                    $j := 0
+                    while j < (*out).lapic_count {
+                        if (*out).lapic_ids[j] == aid {
+                            dup = true
+                            <-
+                        }
+                        j += 1
+                    }
+                    if !dup {
+                        cnt := (*out).lapic_count
+                        dst := (((out as usize) + usize(offsetof(SmpMadtInfo, lapic_ids))) + usize(cnt) * usize(4)) as *raw u32
+                        *dst = aid
+                        (*out).lapic_count = cnt + 1
+                    }
+                }
+            }
+            off += u32(elen)
+        }
+        << (*out).lapic_count > 0
+    }
+}
+
 pub fn smp_register_bsp_percpu(bsp_apic_id u8, lapic_base u64) {
     unsafe {
         $i := 0
         while i < 256 {
-            g_apic_to_cpu[i] = i8(-1)
+            g_apic_to_cpu[i] = i16(-1)
             i += 1
         }
         g_apic_map_inited = u8(1)
-        g_apic_to_cpu[int(bsp_apic_id)] = i8(0)
+        g_apic_to_cpu[int(bsp_apic_id)] = i16(0)
         g_smp_lapic_base = lapic_base
         g_smp_bsp_id.store(u64(bsp_apic_id))
+        g_smp_cmd_target_cpu.store(u32(1))
         g_percpu[0] = PerCpu{
             cpu_id: u64(0),
             apic_id: u64(bsp_apic_id),
@@ -128,6 +340,7 @@ pub fn smp_register_bsp_percpu(bsp_apic_id u8, lapic_base u64) {
             online: u32(1),
             pad0: u32(0)
         }
+        _ := g_smp_online_mask.fetch_or(u64(1))
         if g_smp_online_cpus.load() == u32(0) {
             g_smp_online_cpus.store(u32(1))
         }
@@ -206,7 +419,7 @@ fn smp_ap_preempt_ctl(enable bool) {
 pub fn smp_on_sqpoll_exit_irq(tf *raw task.TrapFrame) {
     unsafe {
         if g_smp_lapic_base != u64(0) {
-            arch.lapic_eoi(g_smp_lapic_base)
+            smp_lapic_eoi(g_smp_lapic_base)
         }
         if g_smp_sqpoll_exit_hook != 0 as *raw u8 {
             h := g_smp_sqpoll_exit_hook as fn(*raw task.TrapFrame)
@@ -215,19 +428,35 @@ pub fn smp_on_sqpoll_exit_irq(tf *raw task.TrapFrame) {
     }
 }
 
-pub fn smp_send_bsp_sqpoll_exit_ipi() bool {
+pub fn smp_send_sqpoll_exit_ipi_to(target_cpu int) bool {
+    if target_cpu < 0 || target_cpu >= SMP_MAX_CPUS {
+        << false
+    }
     unsafe {
-        if g_smp_ap_online.load() == u64(0) || g_smp_lapic_base == u64(0) {
+        if g_smp_ap_online.load() == u64(0) || g_smp_lapic_base == u64(0) || g_percpu[target_cpu].online == u32(0) {
             << false
         }
-        cur_apic := u64(arch.lapic_id(g_smp_lapic_base))
-        bsp_apic := g_smp_bsp_id.load()
-        if cur_apic == bsp_apic {
+        cur_apic := u64(smp_lapic_id(g_smp_lapic_base))
+        dst_apic := g_percpu[target_cpu].apic_id
+        if cur_apic == dst_apic {
             << false
         }
         _ := g_smp_sqpoll_exit_ipis.fetch_add(u64(1))
-        arch.lapic_send_ipi(g_smp_lapic_base, u8(bsp_apic & u64(0xFF)), u8(0x85))
+        smp_lapic_send_ipi(g_smp_lapic_base, u32(dst_apic), u8(0x85))
         << true
+    }
+}
+
+pub fn smp_send_bsp_sqpoll_exit_ipi() bool {
+    << smp_send_sqpoll_exit_ipi_to(0)
+}
+
+pub fn smp_cpu_online(cpu int) bool {
+    if cpu < 0 || cpu >= SMP_MAX_CPUS {
+        << false
+    }
+    unsafe {
+        << g_percpu[cpu].online != u32(0)
     }
 }
 
@@ -246,7 +475,7 @@ pub fn smp_ipi82_isr() {
         g_smp_ipi_count.fetch_add(u64(1))
         (*pc).ipi_hits += u64(1)
         if g_smp_lapic_base != u64(0) {
-            arch.lapic_eoi(g_smp_lapic_base)
+            smp_lapic_eoi(g_smp_lapic_base)
         }
     }
 }
@@ -257,12 +486,12 @@ pub fn smp_on_lapic_timer_irq(tf *raw task.TrapFrame) u64 {
             pc := smp_this_percpu()
             (*pc).timer_hits += u64(1)
             cpu := smp_current_cpu_idx()
-            if cpu > 0 || (u64(arch.lapic_id(g_smp_lapic_base)) == g_smp_ap_id.load() && g_smp_ap_online.load() != u64(0)) {
+            if cpu > 0 {
                 g_ap_timer_ticks.fetch_add(u64(1))
             } else {
                 g_smp_timer_count.fetch_add(u64(1))
             }
-            arch.lapic_eoi(g_smp_lapic_base)
+            smp_lapic_eoi(g_smp_lapic_base)
             if cpu > 0 && g_smp_lapic_tick_hook != 0 as *raw u8 {
                 h := g_smp_lapic_tick_hook as fn(*raw task.TrapFrame) u64
                 << h(tf)
@@ -278,23 +507,24 @@ pub fn smp_lapic_timer_isr() {
         if g_smp_lapic_base != u64(0) {
             pc := smp_this_percpu()
             (*pc).timer_hits += u64(1)
-            if u64(arch.lapic_id(g_smp_lapic_base)) == g_smp_ap_id.load() && g_smp_ap_online.load() != u64(0) {
+            if smp_current_cpu_idx() > 0 {
                 g_ap_timer_ticks.fetch_add(u64(1))
             } else {
                 g_smp_timer_count.fetch_add(u64(1))
             }
-            arch.lapic_eoi(g_smp_lapic_base)
+            smp_lapic_eoi(g_smp_lapic_base)
         }
     }
 }
 
-@interrupt
-pub fn smp_tlb_shootdown_isr() {
+fn smp_tlb_flush_local_va(va u64, pages u64) {
     unsafe {
-        seq := g_tlb_shootdown_seq.load()
-        va := g_tlb_shootdown_va.load()
-        pages := g_tlb_shootdown_pages.load()
-        if pages <= u64(1) {
+        if vmm_pcide_active() && vmm_invpcid_supported() {
+            os_invpcid(u64(3), u64(0), u64(0))
+            if pages > u64(16) {
+                _ := g_tlb_full_flushes.fetch_add(u64(1))
+            }
+        } else if pages <= u64(1) {
             arch.invlpg(va)
         } else if pages <= u64(16) {
             $i := u64(0)
@@ -303,21 +533,35 @@ pub fn smp_tlb_shootdown_isr() {
                 i += u64(1)
             }
         } else {
-            if vmm_pcide_active() && vmm_invpcid_supported() {
-                os_invpcid(u64(3), u64(0), u64(0))
-            } else {
-                arch.write_cr3(arch.read_cr3() & 0x7FFFFFFFFFFFFFFFu64)
-            }
+            arch.write_cr3(arch.read_cr3() & 0x7FFFFFFFFFFFFFFFu64)
             _ := g_tlb_full_flushes.fetch_add(u64(1))
         }
-        cid := smp_current_cpu_idx()
-        if cid >= 0 && cid < SMP_MAX_CPUS {
+    }
+}
+
+fn smp_tlb_poll_pending(cid int) {
+    if cid < 0 || cid >= SMP_MAX_CPUS {
+        <<
+    }
+    unsafe {
+        seq := g_tlb_shootdown_seq.load()
+        if g_tlb_cpu_acked[cid].load() < seq {
+            va := g_tlb_shootdown_va.load()
+            pages := g_tlb_shootdown_pages.load()
+            smp_tlb_flush_local_va(va, pages)
             g_percpu[cid].tlb_flushes += u64(1)
             g_tlb_cpu_acked[cid].store(seq)
+            g_tlb_shootdown_ack.fetch_add(u64(1))
         }
-        g_tlb_shootdown_ack.fetch_add(u64(1))
+    }
+}
+
+@interrupt
+pub fn smp_tlb_shootdown_isr() {
+    smp_tlb_poll_pending(smp_current_cpu_idx())
+    unsafe {
         if g_smp_lapic_base != u64(0) {
-            arch.lapic_eoi(g_smp_lapic_base)
+            smp_lapic_eoi(g_smp_lapic_base)
         }
     }
 }
@@ -326,16 +570,23 @@ pub fn smp_tlb_shootdown_isr() {
 @export("smp_ap_main")
 pub fn smp_ap_main() {
     unsafe {
+        my_cpu := int(g_smp_boot_target_cpu.load())
+        $cid := my_cpu
+        if cid <= 0 || cid >= SMP_MAX_CPUS {
+            cid = 1
+        }
         lapic := g_smp_lapic_base
         $aid := u64(0)
         if lapic != u64(0) {
-            arch.lapic_enable(lapic, u8(0xFF))
-            aid = u64(arch.lapic_id(lapic))
-            g_smp_ap_id.store(aid)
+            smp_lapic_enable(lapic, u8(0xFF))
+            aid = u64(smp_lapic_id(lapic))
+            if cid == 1 {
+                g_smp_ap_id.store(aid)
+            }
         }
-        was_online := g_percpu[1].online
-        g_percpu[1] = PerCpu{
-            cpu_id: u64(1),
+        was_online := g_percpu[cid].online
+        g_percpu[cid] = PerCpu{
+            cpu_id: u64(cid),
             apic_id: aid,
             ipi_hits: u64(0),
             timer_hits: u64(0),
@@ -343,14 +594,17 @@ pub fn smp_ap_main() {
             online: u32(1),
             pad0: u32(0)
         }
-        g_apic_to_cpu[int(aid & u64(0xFF))] = i8(1)
+        if aid < u64(256) {
+            g_apic_to_cpu[int(aid)] = i16(cid)
+        }
         if was_online == u32(0) {
             _ := g_smp_online_cpus.fetch_add(u32(1))
         }
-        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (($&g_percpu[1]) as *raw PerCpu) as u64)
+        _ := g_smp_online_mask.fetch_or(u64(1) << u64(cid))
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (($&g_percpu[cid]) as *raw PerCpu) as u64)
         if g_smp_ap_init_hook != 0 as *raw u8 {
             init_fn := g_smp_ap_init_hook as fn(int)
-            init_fn(1)
+            init_fn(cid)
         }
         arch.write_cr0(arch.read_cr0() | u64(1 << 16))
         $ap_cp := arch.CpuidResult{eax: u32(0), ebx: u32(0), ecx: u32(0), edx: u32(0)}
@@ -382,18 +636,21 @@ pub fn smp_ap_main() {
                 harden_reset_pkru()
             }
         }
-        g_smp_ap_cr4.store(arch.read_cr4())
-        if (arch.read_cr4() & u64(arch.CR4_OSXSAVE)) != u64(0) {
-            g_smp_ap_xcr0.store(xsave_read_xcr0())
+        if cid == 1 {
+            g_smp_ap_cr4.store(arch.read_cr4())
+            if (arch.read_cr4() & u64(arch.CR4_OSXSAVE)) != u64(0) {
+                g_smp_ap_xcr0.store(xsave_read_xcr0())
+            }
         }
         if g_smp_ap_idle_hook != 0 as *raw u8 {
             idle_fn := g_smp_ap_idle_hook as fn(int)
-            idle_fn(1)
+            idle_fn(cid)
         }
         g_smp_ap_online.store(u64(1))
+        g_smp_boot_done_cpu.store(u32(cid))
         arch.sti()
         if lapic != u64(0) {
-            arch.lapic_timer_init(lapic, u8(0x83), u32(0x3), u32(150000), true)
+            smp_lapic_timer_init(lapic, u8(0x83), u32(0x3), u32(150000), true)
         }
 
         while true {
@@ -413,7 +670,18 @@ pub fn smp_ap_main() {
                 g_job_done.fetch_add(u64(1))
             } else {
                 cmd := g_smp_cmd.load()
-                if cmd != u64(0) {
+                target := g_smp_cmd_target_cpu.load()
+                if cmd != u64(0) && target == SMP_CMD_TARGET_BROADCAST && cmd == u64(9) {
+                    bit := u64(1) << u64(cid)
+                    if (g_smp_ncore_seen_mask.load() & bit) == u64(0) {
+                        prev := g_smp_ncore_seen_mask.fetch_or(bit)
+                        if (prev & bit) == u64(0) {
+                            _ := g_smp_ncore_sum.fetch_add(u64(cid))
+                            _ := g_smp_ncore_ack_mask.fetch_or(bit)
+                        }
+                    }
+                    arch.pause()
+                } else if cmd != u64(0) && target == u32(cid) {
                     smp_ap_preempt_ctl(false)
                     if cmd == u64(1) {
                         $k := 0
@@ -444,7 +712,7 @@ pub fn smp_ap_main() {
                         g_smp_ack.fetch_add(u64(1))
                     } else if cmd == u64(4) {
                         g_smp_sched_ap_entered.store(u64(1))
-                        smp_sched_worker_loop(1)
+                        smp_sched_worker_loop(cid)
                         g_smp_cmd.store(u64(0))
                         g_smp_ack.fetch_add(u64(1))
                     } else if cmd == u64(6) {
@@ -466,14 +734,23 @@ pub fn smp_ap_main() {
                     }
                     smp_ap_preempt_ctl(true)
                 } else {
-                    polled := xkernel.xuring_poll_sqpoll_once()
-                    if polled > 0 {
-                        _ := g_smp_sqpoll_ap_done.fetch_add(u64(polled))
-                        if lapic != u64(0) {
-                            arch.lapic_send_ipi(lapic, u8(g_percpu[0].apic_id & u64(0xFF)), u8(0x82))
+                    if cid == 1 {
+                        polled := xkernel.xuring_poll_sqpoll_once()
+                        if polled > 0 {
+                            _ := g_smp_sqpoll_ap_done.fetch_add(u64(polled))
+                            if lapic != u64(0) {
+                                smp_lapic_send_ipi(lapic, u32(g_percpu[0].apic_id), u8(0x82))
+                            }
+                        } else {
+                            arch.pause()
                         }
                     } else {
-                        arch.pause()
+                        polled := xkernel.xuring_poll_sqpoll_once()
+                        if polled > 0 {
+                            _ := g_smp_sqpoll_ap_done.fetch_add(u64(polled))
+                        } else {
+                            arch.pause()
+                        }
                     }
                 }
             }
@@ -494,76 +771,69 @@ fn smp_delay(iters int) {
     }
 }
 
-pub fn smp_self_test() bool {
-    rsdp := acpi.find_rsdp()
+/// Brings up all secondary AP cores (`1..min(madt.lapic_count, SMP_MAX_CPUS)-1`)
+/// cleanly without touching BSP's live `MSR_IA32_GS_BASE` or hijacking BSP's LAPIC timer.
+/// Returns `true` if at least one AP is online, or `false` quietly on single-core systems.
+pub fn smp_boot_all_aps() bool {
+    unsafe {
+        if g_smp_ap_online.load() != u64(0) {
+            << true
+        }
+    }
+    rsdp := x64_find_rsdp()
     if rsdp == u64(0) {
-        serial_puts("[SMP] FAIL: ACPI RSDP not found\n")
+        vmm_lock_ap_trampoline_nx()
         << false
     }
     madt_addr := acpi.find_table(rsdp, u8(65), u8(80), u8(73), u8(67)) // "APIC"
     if madt_addr == u64(0) {
-        serial_puts("[SMP] FAIL: ACPI MADT not found\n")
+        vmm_lock_ap_trampoline_nx()
         << false
     }
-    $madt := acpi.MadtInfo{
+    $madt := SmpMadtInfo{
         lapic_addr: u64(0),
         ioapic_addr: u64(0),
         ioapic_id: u8(0),
+        pad0: u8(0),
+        pad1: u16(0),
         ioapic_gsi_base: u32(0),
         lapic_count: 0,
-        lapic_ids: [32]u8{},
-        iso_count: 0,
-        isos: [16]acpi.MadtIso{}
+        lapic_ids: [SMP_MAX_CPUS]u32{}
     }
     $madt_ok := false
     unsafe {
-        madt_ok = acpi.parse_madt(madt_addr, ($&madt) as *raw acpi.MadtInfo)
+        madt_ok = smp_parse_madt_64(madt_addr, ($&madt) as *raw SmpMadtInfo)
     }
-    if !madt_ok {
-        serial_puts("[SMP] FAIL: parse_madt failed\n")
+    if !madt_ok || madt.lapic_count < 2 || madt.ioapic_addr == u64(0) || madt.lapic_addr == u64(0) {
+        vmm_lock_ap_trampoline_nx()
         << false
     }
-    if madt.lapic_count < 2 || madt.ioapic_addr == u64(0) || madt.lapic_addr == u64(0) {
-        serial_puts("[SMP] FAIL: MADT reports <2 CPUs or missing IOAPIC\n")
-        << false
-    }
-
     mmio_flags := u64(VMM_PAGE_WRITABLE | VMM_PAGE_PCD | VMM_PAGE_PWT) | vmm_nx_bit()
-    if !vmm_map_page(vmm_kernel_pml4(), madt.lapic_addr, madt.lapic_addr, mmio_flags) {
-        serial_puts("[SMP] FAIL: map LAPIC\n")
+    if !vmm_map_page(vmm_kernel_pml4(), madt.lapic_addr, madt.lapic_addr, mmio_flags) ||
+       !vmm_map_page(vmm_kernel_pml4(), madt.ioapic_addr, madt.ioapic_addr, mmio_flags) {
+        vmm_lock_ap_trampoline_nx()
         << false
     }
-    if !vmm_map_page(vmm_kernel_pml4(), madt.ioapic_addr, madt.ioapic_addr, mmio_flags) {
-        serial_puts("[SMP] FAIL: map IOAPIC\n")
-        << false
-    }
-
     ioapic_ver := arch.ioapic_version(madt.ioapic_addr)
-    ioapic_max := arch.ioapic_max_redir(madt.ioapic_addr)
     if ioapic_ver == u32(0) {
-        serial_puts("[SMP] FAIL: invalid IOAPIC version\n")
+        vmm_lock_ap_trampoline_nx()
         << false
     }
-
-    arch.lapic_enable(madt.lapic_addr, u8(0xFF))
-    bsp_id := u8(arch.lapic_id(madt.lapic_addr))
-
-    $ap_id := u8(0)
-    $found_ap := false
+    smp_lapic_enable(madt.lapic_addr, u8(0xFF))
+    bsp_id := smp_lapic_id(madt.lapic_addr)
+    $ap_ids := [SMP_MAX_CPUS]u32{}
+    $ap_count := 0
     for ci in 0:madt.lapic_count {
-        if madt.lapic_ids[ci] != bsp_id {
-            ap_id = madt.lapic_ids[ci]
-            found_ap = true
-            <-
+        if madt.lapic_ids[ci] != bsp_id && ap_count < (SMP_MAX_CPUS - 1) {
+            ap_ids[ap_count] = madt.lapic_ids[ci]
+            ap_count += 1
         }
     }
-    if !found_ap {
-        serial_puts("[SMP] FAIL: no secondary APIC ID found\n")
+    if ap_count == 0 {
+        vmm_lock_ap_trampoline_nx()
         << false
     }
-
     unsafe {
-        orig_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
         g_percpu[0] = PerCpu{
             cpu_id: u64(0),
             apic_id: u64(bsp_id),
@@ -576,22 +846,19 @@ pub fn smp_self_test() bool {
         if g_apic_map_inited == u8(0) {
             $mi := 0
             while mi < 256 {
-                g_apic_to_cpu[mi] = i8(-1)
+                g_apic_to_cpu[mi] = i16(-1)
                 mi += 1
             }
             g_apic_map_inited = u8(1)
         }
-        g_apic_to_cpu[int(bsp_id)] = i8(0)
+        if bsp_id < u32(256) {
+            g_apic_to_cpu[int(bsp_id)] = i16(0)
+        }
+        _ := g_smp_online_mask.fetch_or(u64(1))
         if g_smp_online_cpus.load() == u32(0) {
             g_smp_online_cpus.store(u32(1))
         }
-        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (($&g_percpu[0]) as *raw PerCpu) as u64)
-        if arch.gs_read_u64(u64(0)) != u64(0) || arch.gs_read_u64(u64(8)) != u64(bsp_id) {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
-            serial_puts("[SMP] FAIL: BSP PerCpu GS base mismatch\n")
-            << false
-        }
-
+        g_smp_cmd_target_cpu.store(u32(1))
         g_smp_lapic_base = madt.lapic_addr
         g_smp_bsp_id.store(u64(bsp_id))
         idt_set_gate_pub(0x82, (smp_ipi82_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
@@ -599,43 +866,118 @@ pub fn smp_self_test() bool {
         idt_set_gate_pub(0x84, (smp_tlb_shootdown_isr as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
         idt_set_gate_pub(0x85, ((&sqpoll_exit_ipi_asm) as *raw u8) as u64, u8(arch.IDT_ATTR_INT32))
 
-        if g_smp_ap_online.load() == u64(0) {
-            t_start := ((&ap_trampoline_start) as *raw u8) as u64
-            t_end := ((&ap_trampoline_end) as *raw u8) as u64
-            t_len := int(t_end - t_start)
-            mem.memcpy(u64(0x8000) as *raw u8, t_start as *raw u8, t_len)
-
-            stack_top := AP_STACK_BASE + u64(16384)
-            entry_addr := (smp_ap_main as *raw u8) as u64
-            idtr_ptr := idt_pointer_addr()
-
-            *(u64(0x8F00) as *raw u64) = vmm_kernel_pml4()
-            *(u64(0x8F08) as *raw u64) = stack_top
-            *(u64(0x8F10) as *raw u64) = entry_addr
-            *(u64(0x8F18) as *raw u64) = idtr_ptr
-
-            arch.lapic_send_init(madt.lapic_addr, ap_id)
-            smp_delay(200000)
-            arch.lapic_send_sipi(madt.lapic_addr, ap_id, u8(0x08))
-            smp_delay(100000)
-            if g_smp_ap_online.load() == u64(0) {
-                arch.lapic_send_sipi(madt.lapic_addr, ap_id, u8(0x08))
+        t_start := ((&ap_trampoline_start) as *raw u8) as u64
+        t_end := ((&ap_trampoline_end) as *raw u8) as u64
+        t_len := int(t_end - t_start)
+        $trampoline_copied := false
+        $ai := 0
+        while ai < ap_count {
+            target_cpu := ai + 1
+            if g_percpu[target_cpu].online == u32(0) {
+                if !trampoline_copied {
+                    mem.memcpy(u64(0x8000) as *raw u8, t_start as *raw u8, t_len)
+                    trampoline_copied = true
+                }
+                if g_ap_stack_bases[target_cpu] == u64(0) {
+                    st_pa := pmm.pmm_alloc_contiguous(SMP_AP_STACK_PAGES)
+                    if st_pa == u64(0) {
+                        serial_puts("[SMP] WARN: OOM for AP stack cpu=")
+                        serial_put_dec(target_cpu)
+                        serial_puts("\n")
+                        <-
+                    }
+                    g_ap_stack_bases[target_cpu] = st_pa
+                }
+                stack_top := g_ap_stack_bases[target_cpu] + u64(SMP_AP_STACK_BYTES)
+                entry_addr := (smp_ap_main as *raw u8) as u64
+                idtr_ptr := idt_pointer_addr()
+                g_smp_boot_done_cpu.store(u32(0))
+                g_smp_boot_target_cpu.store(u32(target_cpu))
+                *(u64(0x8F00) as *raw u64) = vmm_kernel_pml4()
+                *(u64(0x8F08) as *raw u64) = stack_top
+                *(u64(0x8F10) as *raw u64) = entry_addr
+                *(u64(0x8F18) as *raw u64) = idtr_ptr
+                target_aid := ap_ids[ai]
+                smp_lapic_send_init(madt.lapic_addr, target_aid)
+                smp_delay(200000)
+                smp_lapic_send_sipi(madt.lapic_addr, target_aid, u8(0x08))
+                smp_delay(100000)
+                if g_smp_boot_done_cpu.load() != u32(target_cpu) {
+                    smp_lapic_send_sipi(madt.lapic_addr, target_aid, u8(0x08))
+                }
+                $tries := 0
+                while g_smp_boot_done_cpu.load() != u32(target_cpu) && tries < 20000000 {
+                    arch.pause()
+                    tries += 1
+                }
+                if g_smp_boot_done_cpu.load() != u32(target_cpu) {
+                    serial_puts("[SMP] WARN: AP timed out cpu=")
+                    serial_put_dec(target_cpu)
+                    serial_puts("\n")
+                }
             }
+            ai += 1
+        }
+        vmm_lock_ap_trampoline_nx()
+        << g_smp_ap_online.load() != u64(0)
+    }
+}
 
-            $tries := 0
-            while g_smp_ap_online.load() == u64(0) && tries < 20000000 {
-                arch.pause()
-                tries += 1
-            }
-            if g_smp_ap_online.load() == u64(0) {
-                arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
-                serial_puts("[SMP] FAIL: AP did not come online\n")
-                << false
-            }
+pub fn smp_self_test() bool {
+    if !smp_boot_all_aps() {
+        serial_puts("[SMP] FAIL: AP did not come online\n")
+        << false
+    }
+    rsdp := x64_find_rsdp()
+    if rsdp == u64(0) {
+        serial_puts("[SMP] FAIL: ACPI RSDP not found\n")
+        << false
+    }
+    madt_addr := acpi.find_table(rsdp, u8(65), u8(80), u8(73), u8(67)) // "APIC"
+    if madt_addr == u64(0) {
+        serial_puts("[SMP] FAIL: ACPI MADT not found\n")
+        << false
+    }
+    $madt := SmpMadtInfo{
+        lapic_addr: u64(0),
+        ioapic_addr: u64(0),
+        ioapic_id: u8(0),
+        pad0: u8(0),
+        pad1: u16(0),
+        ioapic_gsi_base: u32(0),
+        lapic_count: 0,
+        lapic_ids: [SMP_MAX_CPUS]u32{}
+    }
+    $madt_ok := false
+    unsafe {
+        madt_ok = smp_parse_madt_64(madt_addr, ($&madt) as *raw SmpMadtInfo)
+    }
+    if !madt_ok || madt.lapic_count < 2 || madt.ioapic_addr == u64(0) || madt.lapic_addr == u64(0) {
+        serial_puts("[SMP] FAIL: MADT reports <2 CPUs or missing IOAPIC\n")
+        << false
+    }
+    ioapic_ver := arch.ioapic_version(madt.ioapic_addr)
+    ioapic_max := arch.ioapic_max_redir(madt.ioapic_addr)
+    bsp_id := smp_lapic_id(madt.lapic_addr)
+    $ap_id := u32(0)
+    unsafe { ap_id = u32(g_smp_ap_id.load()) }
+
+    unsafe {
+        // Brief GS_BASE sanity check with IRQs masked so preemption never observes &g_percpu[0]
+        irq_f := arch.irq_save()
+        orig_gs := arch.rdmsr(u32(arch.MSR_IA32_GS_BASE))
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), (($&g_percpu[0]) as *raw PerCpu) as u64)
+        gs_ok := arch.gs_read_u64(u64(0)) == u64(0) && arch.gs_read_u64(u64(8)) == u64(bsp_id)
+        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
+        arch.irq_restore(irq_f)
+        if !gs_ok {
+            serial_puts("[SMP] FAIL: BSP PerCpu GS base mismatch\n")
+            << false
         }
 
-        // Dual-core TicketLock contention stress: 20,000 increments on BSP + 20,000 on AP.
+        // Dual-core TicketLock contention stress: 20,000 increments on BSP + 20,000 on AP1.
         g_smp_shared = u64(0)
+        g_smp_cmd_target_cpu.store(u32(1))
         prev_ack := g_smp_ack.load()
         g_smp_cmd.store(u64(1))
         $bk := 0
@@ -652,30 +994,27 @@ pub fn smp_self_test() bool {
             wait_ack += 1
         }
         if g_smp_shared != u64(40000) {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
             serial_puts("[SMP] FAIL: TicketLock shared_counter=")
             serial_put_dec(int(g_smp_shared))
             serial_puts(" (expected 40000)\n")
             << false
         }
 
-        // Cross-core LAPIC Fixed IPI to AP at IDT vector 0x82 (@interrupt + AP PerCpu GS)
+        // Cross-core LAPIC Fixed IPI to AP1 at IDT vector 0x82 (@interrupt + AP PerCpu GS)
         g_smp_ipi_cpu.store(u64(999))
         prev_ipi := g_smp_ipi_count.load()
-        arch.lapic_send_ipi(madt.lapic_addr, ap_id, u8(0x82))
+        smp_lapic_send_ipi(madt.lapic_addr, ap_id, u8(0x82))
         $wait_ipi := 0
         while g_smp_ipi_count.load() <= prev_ipi && wait_ipi < 10000000 {
             arch.pause()
             wait_ipi += 1
         }
         if g_smp_ipi_count.load() <= prev_ipi {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
             serial_puts("[SMP] FAIL: LAPIC IPI to AP timed out\n")
             << false
         }
         ipi_cid := g_smp_ipi_cpu.load()
         if ipi_cid != u64(1) {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
             serial_puts("[SMP] FAIL: AP PerCpu GS cpu_id=")
             serial_put_dec(int(ipi_cid))
             serial_puts(" (expected 1)\n")
@@ -684,22 +1023,21 @@ pub fn smp_self_test() bool {
 
         // Hardware LAPIC one-shot Timer IRQ at vector 0x83
         prev_tmr := g_smp_timer_count.load()
-        arch.lapic_timer_init(madt.lapic_addr, u8(0x83), u32(0x3), u32(50000), false)
+        smp_lapic_timer_init(madt.lapic_addr, u8(0x83), u32(0x3), u32(50000), false)
         $wait_tmr := 0
         while g_smp_timer_count.load() <= prev_tmr && wait_tmr < 20000000 {
             arch.pause()
             wait_tmr += 1
         }
         if g_smp_timer_count.load() <= prev_tmr {
-            arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
             serial_puts("[SMP] FAIL: LAPIC timer IRQ 0x83 timed out\n")
             << false
         }
 
-        arch.wrmsr(u32(arch.MSR_IA32_GS_BASE), orig_gs)
-
         serial_puts("[SMP] ACPI MADT cpus=")
         serial_put_dec(madt.lapic_count)
+        serial_puts(" online=")
+        serial_put_dec(int(smp_online_cpu_count()))
         serial_puts(" ioapic_ver=")
         serial_put_dec(int(ioapic_ver))
         serial_puts(" max_redir=")
@@ -714,17 +1052,26 @@ pub fn smp_self_test() bool {
         serial_put_dec(int(g_smp_timer_count.load()))
         serial_puts(" OK\n")
     }
-    vmm_lock_ap_trampoline_nx()
     << true
 }
 
 pub fn smp_current_cpu_idx() int {
     unsafe {
         if g_smp_lapic_base != u64(0) {
-            aid := int(arch.lapic_id(g_smp_lapic_base) & u32(0xFF))
-            cid := int(g_apic_to_cpu[aid])
-            if cid >= 0 && cid < SMP_MAX_CPUS {
-                << cid
+            aid := smp_lapic_id(g_smp_lapic_base)
+            if aid < u32(256) {
+                cid := int(g_apic_to_cpu[int(aid)])
+                if cid >= 0 && cid < SMP_MAX_CPUS {
+                    << cid
+                }
+            } else {
+                $ci := 0
+                while ci < SMP_MAX_CPUS {
+                    if g_percpu[ci].online != u32(0) && g_percpu[ci].apic_id == u64(aid) {
+                        << ci
+                    }
+                    ci += 1
+                }
             }
             if g_smp_ap_online.load() != u64(0) && u64(aid) == g_smp_ap_id.load() {
                 << 1
@@ -732,6 +1079,55 @@ pub fn smp_current_cpu_idx() int {
         }
     }
     << 0
+}
+
+pub fn smp_ncore_scale_self_test() bool {
+    unsafe {
+        if g_smp_ap_online.load() == u64(0) {
+            if !smp_self_test() {
+                << false
+            }
+        }
+        $expected_mask := u64(0)
+        $expected_sum := u64(0)
+        $online := u32(1)
+        $c := 1
+        while c < SMP_MAX_CPUS {
+            if g_percpu[c].online != u32(0) {
+                expected_mask = expected_mask | (u64(1) << u64(c))
+                expected_sum += u64(c)
+                online += u32(1)
+            }
+            c += 1
+        }
+        g_smp_ncore_seen_mask.store(u64(0))
+        g_smp_ncore_ack_mask.store(u64(0))
+        g_smp_ncore_sum.store(u64(0))
+        g_smp_cmd_target_cpu.store(SMP_CMD_TARGET_BROADCAST)
+        g_smp_cmd.store(u64(9))
+        $tries := 0
+        while (g_smp_ncore_ack_mask.load() & expected_mask) != expected_mask && tries < 20000000 {
+            arch.pause()
+            tries += 1
+        }
+        g_smp_cmd.store(u64(0))
+        g_smp_cmd_target_cpu.store(u32(1))
+        got_mask := g_smp_ncore_ack_mask.load() & expected_mask
+        got_sum := g_smp_ncore_sum.load()
+        tlb_ok := smp_tlb_shootdown(u64(0x0000004000020000))
+        serial_puts("[SMP-NCORE] online=")
+        serial_put_dec(int(online))
+        serial_puts(" ack_mask=")
+        serial_put_hex(got_mask)
+        serial_puts(" sum=")
+        serial_put_dec(int(got_sum))
+        serial_puts(" tlb=")
+        if tlb_ok { serial_puts("1") } else { serial_puts("0") }
+        serial_puts(" ok=")
+        ok := (got_mask == expected_mask) && (got_sum == expected_sum) && tlb_ok
+        if ok { serial_puts("1\n") } else { serial_puts("0\n") }
+        << ok
+    }
 }
 
 pub fn smp_tlb_shootdown_peer_range(start_va u64, pages u64) bool {
@@ -744,40 +1140,48 @@ pub fn smp_tlb_shootdown_peer_range(start_va u64, pages u64) bool {
             << true
         }
         cur_cpu := smp_current_cpu_idx()
-        _sg := g_tlb_shootdown_lock.acquire()
+        // IRQ-safe lock acquisition: service peer TLB shootdowns while waiting to avoid ABBA IPI deadlock.
+        while g_tlb_shootdown_busy.compare_exchange(u32(0), u32(1)) != u32(0) {
+            smp_tlb_poll_pending(cur_cpu)
+            arch.pause()
+        }
         g_tlb_shootdown_pages.store(pages)
         g_tlb_shootdown_va.store(va)
         seq := g_tlb_shootdown_seq.fetch_add(u64(1)) + u64(1)
-        $sent_mask := u32(0)
+        $sent_mask := u64(0)
         $c := 0
         while c < SMP_MAX_CPUS {
             if c != cur_cpu && g_percpu[c].online != u32(0) {
-                arch.lapic_send_ipi(g_smp_lapic_base, u8(g_percpu[c].apic_id & u64(0xFF)), u8(0x84))
-                sent_mask = sent_mask | (u32(1) << u32(c))
+                smp_lapic_send_ipi(g_smp_lapic_base, u32(g_percpu[c].apic_id), u8(0x84))
+                sent_mask = sent_mask | (u64(1) << u64(c))
             }
             c += 1
         }
-        if sent_mask == u32(0) {
+        if sent_mask == u64(0) {
+            g_tlb_shootdown_busy.store(u32(0))
             << true
         }
         $tries := 0
+        $ok := false
         while tries < 20000000 {
             $all_ok := true
             $k := 0
             while k < SMP_MAX_CPUS {
-                if (sent_mask & (u32(1) << u32(k))) != u32(0) && g_tlb_cpu_acked[k].load() < seq {
+                if (sent_mask & (u64(1) << u64(k))) != u64(0) && g_tlb_cpu_acked[k].load() < seq {
                     all_ok = false
                     <-
                 }
                 k += 1
             }
             if all_ok {
-                << true
+                ok = true
+                <-
             }
             arch.pause()
             tries += 1
         }
-        << false
+        g_tlb_shootdown_busy.store(u32(0))
+        << ok
     }
 }
 
@@ -831,6 +1235,7 @@ fn smp_ap_peek_u64(va u64, out *raw u64) bool {
     unsafe {
         prev := g_ap_peek_done.load()
         g_ap_peek_va.store(va)
+        g_smp_cmd_target_cpu.store(u32(1))
         g_smp_cmd.store(u64(2))
         $tries := 0
         while g_ap_peek_done.load() <= prev && tries < 20000000 {
@@ -852,7 +1257,7 @@ pub fn smp_tlb_and_acpi_self_test() bool {
                 << false
             }
         }
-        rsdp := acpi.find_rsdp()
+        rsdp := x64_find_rsdp()
         fadt_addr := acpi.find_fadt(rsdp)
         if fadt_addr == u64(0) {
             serial_puts("[SMP-TLB] FAIL: ACPI FADT not found\n")
@@ -954,7 +1359,7 @@ pub fn smp_hpet_and_fpu_self_test() bool {
                 << false
             }
         }
-        rsdp := acpi.find_rsdp()
+        rsdp := x64_find_rsdp()
         hpet_addr := acpi.find_hpet(rsdp)
         if hpet_addr == u64(0) {
             serial_puts("[SMP-HPET] FAIL: ACPI HPET table not found\n")
@@ -1114,7 +1519,7 @@ pub fn smp_barrier_and_tsc_self_test() bool {
                 << false
             }
         }
-        rsdp := acpi.find_rsdp()
+        rsdp := x64_find_rsdp()
         hpet_addr := acpi.find_hpet(rsdp)
         if hpet_addr == u64(0) {
             serial_puts("[SMP-BARRIER] FAIL: ACPI HPET table not found\n")
@@ -1174,6 +1579,7 @@ pub fn smp_barrier_and_tsc_self_test() bool {
         g_bar_sense.store(u32(0))
         g_bar_rounds.store(u64(0))
         ack_before := g_smp_ack.load()
+        g_smp_cmd_target_cpu.store(u32(1))
         g_smp_cmd.store(u64(3))
 
         $ri := 0
@@ -1282,7 +1688,7 @@ pub fn smp_sched_self_test() bool {
 
         mem.memset(SMP_SCHED_STACKS_BASE as *raw u8, u8(0), SMP_SCHED_TASKS * 4096)
         mem.memset((($&g_smp_tasks[0]) as *raw SmpCoopTask) as *raw u8, u8(0), sizeof([SMP_SCHED_TASKS]SmpCoopTask))
-        mem.memset((($&g_smp_host_ctx[0]) as *raw task.TaskContext) as *raw u8, u8(0), sizeof([2]task.TaskContext))
+        mem.memset((($&g_smp_host_ctx[0]) as *raw task.TaskContext) as *raw u8, u8(0), sizeof([SMP_MAX_CPUS]task.TaskContext))
 
         g_smp_sched_lock = sync.irq_spinlock_new()
         g_smp_rq_head = 0
@@ -1314,6 +1720,7 @@ pub fn smp_sched_self_test() bool {
         }
 
         ack_before := g_smp_ack.load()
+        g_smp_cmd_target_cpu.store(u32(1))
         g_smp_cmd.store(u64(4))
 
         $wait_enter := 0
@@ -1376,19 +1783,15 @@ pub fn smp_sqpoll_ap_completions() u64 {
     }
 }
 
-/// Ensures the secondary AP core is online, booting it via `smp_self_test()` if needed.
+/// Ensures all secondary AP cores are online via clean `smp_boot_all_aps()`.
 pub fn smp_ensure_online() bool {
-    unsafe {
-        if g_smp_ap_online.load() != u64(0) {
-            << true
-        }
-    }
-    << smp_self_test()
+    << smp_boot_all_aps()
 }
 
 /// Captures the current SMP ack counter and dispatches `cmd` to the AP worker loop.
 pub fn smp_dispatch_cmd(cmd u64) u64 {
     unsafe {
+        g_smp_cmd_target_cpu.store(u32(1))
         ack0 := g_smp_ack.load()
         g_smp_cmd.store(cmd)
         << ack0
