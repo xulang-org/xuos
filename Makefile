@@ -5,7 +5,7 @@ HOST_XU_ARM64_BIN ?= $(HOST_XU_ROOT)/bin/platform/linux-arm64/xu
 HOST_XU_STDLIB_ROOT := $(HOST_XU_ROOT)/src
 ifeq ($(origin XU), undefined)
 ifneq ($(wildcard $(HOST_XU_BIN)),)
-XU := $(HOST_XU_BIN)
+export XU := $(HOST_XU_BIN)
 export XU_ROOT := $(HOST_XU_ROOT)
 export XU_STDLIB_ROOT := $(HOST_XU_ROOT)/src
 export XUPATH := $(HOST_XU_ROOT)/src

@@ -189,6 +189,12 @@ def _find_xu() -> str:
     env_xu = os.environ.get("XU")
     if env_xu and os.path.exists(env_xu):
         return env_xu
+    for var in ("XU_ROOT", "HOST_XU_ROOT"):
+        root = os.environ.get(var)
+        if root:
+            cand = os.path.join(root, "bin", "xu")
+            if os.path.exists(cand):
+                return cand
     local_xu = os.path.abspath(os.path.join(ROOT, "..", "xu", "bin", "xu"))
     if os.path.exists(local_xu):
         return local_xu
@@ -197,7 +203,7 @@ def _find_xu() -> str:
 
 def _xu_env() -> dict[str, str]:
     env = os.environ.copy()
-    xu_root = os.path.abspath(os.path.join(ROOT, "..", "xu"))
+    xu_root = env.get("XU_ROOT") or env.get("HOST_XU_ROOT") or os.path.abspath(os.path.join(ROOT, "..", "xu"))
     if os.path.isdir(os.path.join(xu_root, "src")):
         env.setdefault("XU_ROOT", xu_root)
         env.setdefault("XU_STDLIB_ROOT", os.path.join(xu_root, "src"))
@@ -259,6 +265,7 @@ def _run_helper(args: list[str]) -> str:
 
 
 def _sign_ed25519_bytes(seed_path: str, msg: bytes) -> bytes:
+    os.makedirs(HOST_SIGNER_DIR, exist_ok=True)
     msg_path = os.path.join(HOST_SIGNER_DIR, f"_tmp_msg_{os.getpid()}.bin")
     try:
         with open(msg_path, "wb") as f:
@@ -273,6 +280,7 @@ def _sign_ed25519_bytes(seed_path: str, msg: bytes) -> bytes:
 
 
 def _sign_mldsa65_bytes(seed_path: str, msg: bytes, ctx: str) -> bytes:
+    os.makedirs(HOST_SIGNER_DIR, exist_ok=True)
     msg_path = os.path.join(HOST_SIGNER_DIR, f"_tmp_pq_{os.getpid()}.bin")
     try:
         with open(msg_path, "wb") as f:
